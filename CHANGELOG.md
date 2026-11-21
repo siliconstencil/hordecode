@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Release `preflight` passes when the changelog or package version match sits near the top of a large
+  file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
+
 ## [0.1.6] - 2026-11-20
 
 ### Added

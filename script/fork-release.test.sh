@@ -75,4 +75,44 @@ echo "$out" | grep -q 'FAIL isolated PATH already resolves a horde binary'; chec
 # The script comment names the dropped proxy and CA variables.
 grep -q 'HTTPS_PROXY' "$SCRIPT" && grep -q 'SSL_CERT_FILE' "$SCRIPT"; check "script comment mentions the dropped proxy/CA variables" $?
 
+# RS1: preflight reads each blob once; `git show | grep -q` SIGPIPEs git show (141) when the first
+# match sits near the top of a large file under `set -euo pipefail`. Fixture: match on line 1,
+# more than a pipe buffer after it.
+helper="$(sed -n '/^sha_has_line() {/,/^}/p' "$SCRIPT")"
+if [ -n "$helper" ]; then r=0; else r=1; fi
+check "preflight: sha_has_line() is defined" $r
+fixture="$work/fixture"; mkdir -p "$fixture/packages/opencode"
+{ printf '## [0.1.6] - 2026-11-20\n\n'
+  awk 'BEGIN { for (i = 0; i < 5000; i++) print "filler line for the pipe buffer" }'; } > "$fixture/CHANGELOG.md"
+{ printf '{"version": "0.1.6",\n'
+  awk 'BEGIN { for (i = 0; i < 5000; i++) print "  \"filler\": \"x\"," }'
+  printf '  "end": true\n}\n'; } > "$fixture/packages/opencode/package.json"
+size="$(wc -c < "$fixture/CHANGELOG.md")"
+[ "$size" -gt 65536 ]; check "preflight fixture: CHANGELOG exceeds a pipe buffer ($size bytes)" $?
+git -C "$fixture" init -q
+git -C "$fixture" -c user.name=t -c user.email=t@example.invalid add -A
+git -C "$fixture" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm fixture
+fxsha="$(git -C "$fixture" rev-parse HEAD)"
+run_helper() { REPO="$fixture" SHA="$fxsha" bash -c 'set -euo pipefail; eval "$1"; sha_has_line "$2" "$3"' _ "$helper" "$1" "$2"; }
+run_helper CHANGELOG.md '^## \[0.1.6\]' && r=0 || r=1
+check "preflight: CHANGELOG check passes with the match on line 1 of a large file" $r
+run_helper packages/opencode/package.json '"version": "0.1.6"' && r=0 || r=1
+check "preflight: package.json check passes with the match on line 1 of a large file" $r
+if run_helper CHANGELOG.md '^## \[9.9.9\]'; then r=1; else r=0; fi
+check "preflight: a missing section still fails" $r
+if grep -qE 'git [^|]*show[^|]*\| *grep -q' <<<"$(grep -vE '^[[:space:]]*#' "$SCRIPT" || true)"; then r=1; else r=0; fi
+check "preflight: no git show | grep -q left in the script" $r
+
+# The npm phase hands npm publish an explicit fetch timeout and polls the registry for a
+# configurable number of 10 s rounds.
+phase_npm="$(sed -n '/^phase_npm() {/,/^}/p' "$SCRIPT")"
+grep -q 'HORDECODE_NPM_FETCH_TIMEOUT:-1800000' <<<"$phase_npm" && r=0 || r=1
+check "npm: fetch timeout defaults to 1800000 ms" $r
+grep -q 'npm publish "\$tgz".*--fetch-timeout="\$fetch_timeout"' <<<"$phase_npm" && r=0 || r=1
+check "npm: publish gets --fetch-timeout from the variable" $r
+grep -q 'HORDECODE_NPM_POLL_ROUNDS:-36' <<<"$phase_npm" && r=0 || r=1
+check "npm: poll rounds default to 36" $r
+grep -q 'seq 1 "\$poll_rounds"' <<<"$phase_npm" && r=0 || r=1
+check "npm: the registry poll uses the round variable" $r
+
 [ "$fails" -eq 0 ]
