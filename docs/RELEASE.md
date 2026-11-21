@@ -48,7 +48,13 @@ edit during the `github` phase of 0.1.2 produced a syntax error after the releas
 Patch the script between phases and run `bash -n` on it first.
 
 The registry needs a few minutes to process large tarballs (the Windows packages took longest for
-0.1.2); the `npm` phase polls for up to three minutes and the `status` phase can be rerun later.
+0.1.2); the `npm` phase polls for up to six minutes by default and the `status` phase can be rerun
+later.
+
+The `npm` phase reads two environment variables. `HORDECODE_NPM_FETCH_TIMEOUT` (milliseconds, default
+1800000) is passed to `npm publish` as `--fetch-timeout`, for large tarballs on a slow uplink.
+`HORDECODE_NPM_POLL_ROUNDS` (default 36) sets how many 10 s rounds the phase waits for the registry
+to list the version.
 
 Sequential npm publishing is deliberate: the parallel publish in `publish.ts` hit `ECONNRESET`
 for 0.1.1. Each package is skipped when the registry already has that version, so a failed run is

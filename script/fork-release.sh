@@ -68,14 +68,22 @@ npm_tag() {
   esac
 }
 published() { npm view "$1@$2" version >/dev/null 2>&1; }
+# RS1: read the blob once; `git show | grep -q` SIGPIPEs git show (141) when the first match sits
+# near the top of a large file, and `set -euo pipefail` then aborts the preflight check.
+sha_has_line() { # sha_has_line <path-in-$SHA> <extended-regex>
+  local text
+  text="$(git -C "$REPO" show "$SHA:$1")" || return 1
+  grep -qE -- "$2" <<<"$text"
+}
 
 phase_preflight() {
   local ok=0 bad=0
   check() { if eval "$2"; then echo "  ok   $1"; ok=$((ok + 1)); else echo "  FAIL $1"; bad=$((bad + 1)); fi; }
   check "working tree clean" '[ -z "$(git -C "$REPO" status --porcelain)" ]'
   check "HEAD of $BRANCH is $SHORT" '[ "$(git -C "$REPO" rev-parse "$BRANCH")" = "$SHA" ]'
-  check "packages/opencode/package.json version is $VER" 'git -C "$REPO" show "$SHA:packages/opencode/package.json" | grep -q "\"version\": \"$VER\""'
-  check "CHANGELOG.md has a [$VER] section" 'git -C "$REPO" show "$SHA:CHANGELOG.md" | grep -q "^## \[$VER\]"'
+  # RS1: match through sha_has_line so a first-line hit cannot SIGPIPE git show.
+  check "packages/opencode/package.json version is $VER" 'sha_has_line packages/opencode/package.json "\"version\": \"$VER\""'
+  check "CHANGELOG.md has a [$VER] section" 'sha_has_line CHANGELOG.md "^## \[$VER\]"'
   check "origin is https://github.com/$GH_REPO.git" '[ "$(git -C "$REPO" remote get-url origin)" = "https://github.com/$GH_REPO.git" ]'
   if git -C "$REPO" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
     local at; at="$(git -C "$REPO" rev-parse "$TAG^{commit}")"
@@ -167,6 +175,11 @@ phase_push() {
 phase_npm() {
   need_confirm
   local tag; tag="$(npm_tag)"
+  # RS1: the large Windows baseline tarball hits npm's 300000 ms fetch-timeout on a slow uplink; pass
+  # a configurable timeout and make the registry poll window configurable (36 rounds x 10 s = 6 min).
+  local fetch_timeout poll_rounds
+  fetch_timeout="${HORDECODE_NPM_FETCH_TIMEOUT:-1800000}"
+  poll_rounds="${HORDECODE_NPM_POLL_ROUNDS:-36}"
   local dist="$WT/packages/opencode/dist"
   [ -d "$dist" ] || fail "no dist in $WT; run the build phase first"
   if [ ! -f "$dist/hordecode/hordecode-$VER.tgz" ]; then
@@ -185,22 +198,23 @@ phase_npm() {
     if published "$n" "$VER"; then echo "already published $n@$VER"; continue; fi
     local try
     for try in 1 2 3; do
-      if npm publish "$tgz" --access public --tag "$tag"; then break; fi
+      if npm publish "$tgz" --access public --tag "$tag" --fetch-timeout="$fetch_timeout"; then break; fi
       [ "$try" -lt 3 ] || fail "npm publish $n@$VER failed 3 times"
       echo "retry $try for $n in 10 s"; sleep 10
     done
   done
   (cd "$OUT/npm" && sha256sum *.tgz > SHA256SUMS)
-  # The registry needs a moment after publish before `npm view` sees the version; poll up to 3 minutes.
+  # The registry needs a moment after publish before `npm view` sees the version; poll up to
+  # $poll_rounds rounds of 10 s (default 6 minutes).
   local missing=0 round
-  for round in $(seq 1 18); do
+  for round in $(seq 1 "$poll_rounds"); do
     missing=0
     for n in "${names[@]}"; do published "$n" "$VER" || missing=$((missing + 1)); done
     [ "$missing" -eq 0 ] && break
-    echo "registry shows $((${#names[@]} - missing))/${#names[@]} so far; waiting 10 s (round $round/18)"; sleep 10
+    echo "registry shows $((${#names[@]} - missing))/${#names[@]} so far; waiting 10 s (round $round/$poll_rounds)"; sleep 10
   done
   for n in "${names[@]}"; do published "$n" "$VER" || echo "NOT on registry: $n@$VER"; done
-  [ "$missing" -eq 0 ] || fail "$missing packages missing on the registry after 3 minutes"
+  [ "$missing" -eq 0 ] || fail "$missing packages missing on the registry after $poll_rounds rounds of 10 s"
   echo "npm: ${#names[@]} packages at $VER, dist-tag $tag"
 }
 
