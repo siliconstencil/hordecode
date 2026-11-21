@@ -2,7 +2,7 @@ import type { Hooks, PluginInput } from "@opencode-ai/plugin"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import { runValidatorsForCkpt, buildExtractionReflection, buildReflectionMessage } from "@opencode-ai/core/session/checkpoint-retry"
-import { checkpointPath, memoryPath } from "@opencode-ai/core/session/checkpoint-paths"
+import { checkpointPath, memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import * as CheckpointContext from "@opencode-ai/core/session/checkpoint-context"
 
 const EMPTY_CTX: CheckpointContext.CheckpointContext = {
@@ -12,6 +12,9 @@ const EMPTY_CTX: CheckpointContext.CheckpointContext = {
 
 export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promise<Hooks> {
   const projectID = pluginInput.project.id as ProjectID
+  // SX2: same key as MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+  // (git project id) plus the non-git exact directory from PluginInput.
+  const projectKey = projectMemoryKey({ projectID, directory: pluginInput.directory })
 
   return {
     "supervisor.preStop": {
@@ -23,7 +26,7 @@ export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promi
           const violations = await runValidatorsForCkpt(sessionID, {
             priorTitles: ctx.priorTitles,
             expectedRevisions: ctx.expectedRevisions,
-            projectID,
+            projectKey,
           })
           if (violations.length === 0) return
 
@@ -39,7 +42,7 @@ export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promi
             output.continue = true
             output.reason = buildReflectionMessage(errors, {
               checkpoint: checkpointPath(sessionID),
-              memory: memoryPath(projectID),
+              memory: memoryPath(projectKey),
             })
             return
           }

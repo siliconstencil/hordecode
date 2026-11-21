@@ -94,6 +94,66 @@ async function resolveWith(toolWhitelist: readonly string[] | undefined, calls: 
   }
 }
 
+async function resolveAs(
+  agentName: string,
+  toolIds: string[],
+  toolWhitelist: readonly string[] | undefined,
+  calls: string[],
+) {
+  const sessionID = SessionID.descending()
+  const processor = {
+    message: { id: MessageID.ascending(), sessionID, role: "assistant" },
+    updateToolCall: () => Effect.void,
+    completeToolCall: () => Effect.void,
+  }
+  const tools = await Effect.runPromise(
+    SessionTools.resolve({
+      agent: { name: agentName, mode: "subagent", options: {}, permission: [] } as never,
+      model: { providerID: ProviderV2.ID.make("test"), api: { id: ModelV2.ID.make("test-model") } } as never,
+      session: { id: sessionID, permission: [] } as never,
+      processor: processor as never,
+      bypassAgentCheck: false,
+      messages: [],
+      promptOps: {} as never,
+      toolWhitelist,
+    } as never).pipe(Effect.provide(layerWith(toolIds.map((id) => spyTool(id, calls))))),
+  )
+  const opts = { toolCallId: "call", abortSignal: new AbortController().signal, messages: [] }
+  return { tools, run: (name: string) => (tools[name] as any).execute({}, opts) }
+}
+
+describe("checkpoint-writer tool contract at execution", () => {
+  const contract = ["read", "write", "edit", "glob", "grep", "task"]
+
+  it("refuses bash, multiedit and supervisor with a model-visible error", async () => {
+    const calls: string[] = []
+    const { run } = await resolveAs("checkpoint-writer", [...contract, "bash", "multiedit", "supervisor"], undefined, calls)
+    for (const tool of ["bash", "multiedit", "supervisor"]) {
+      const result = await run(tool)
+      expect(result.output).toContain(`"${tool}"`)
+      expect(result.output).toContain("checkpoint-writer")
+      expect(calls).not.toContain(tool)
+    }
+  })
+
+  it("still executes read, write, edit, glob, grep and task", async () => {
+    const calls: string[] = []
+    const { run } = await resolveAs("checkpoint-writer", contract, undefined, calls)
+    for (const tool of contract) {
+      const result = await run(tool)
+      expect(result.output).toBe(`${tool} ran`)
+    }
+    expect(calls).toEqual(contract)
+  })
+
+  it("keeps the same tool schema as the parent for cache parity", async () => {
+    const calls: string[] = []
+    const parent = await resolveAs("build", [...contract, "bash"], undefined, calls)
+    const writer = await resolveAs("checkpoint-writer", [...contract, "bash"], undefined, calls)
+    expect(Object.keys(writer.tools).sort()).toEqual(Object.keys(parent.tools).sort())
+  })
+})
+
 describe("per-supervisor tool allowlist", () => {
   it("a tool outside the supervisor allowlist is rejected and its execute never runs", async () => {
     const calls: string[] = []

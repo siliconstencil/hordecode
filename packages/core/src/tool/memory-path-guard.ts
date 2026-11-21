@@ -1,12 +1,42 @@
 import * as path from "path"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import type { SessionID } from "../session/schema"
+import { projectMemoryKey } from "../session/checkpoint-paths"
 
 const VALID_SCOPES = ["global", "projects", "sessions"] as const
+
+// CW1: contract from MiMo packages/cli/src/session/checkpoint.ts:447
+// (read/write/edit/glob/grep/task). MiMo limits by instruction only; refusing
+// non-contract tools at execution is the departure.
+/** Tools the checkpoint-writer agent may execute. The schema stays the parent's
+ *  (prompt-cache parity); this set is enforced at execution only. */
+export const CHECKPOINT_WRITER_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "write",
+  "edit",
+  "glob",
+  "grep",
+  "task",
+])
 
 /** Agents that may write memory or the project's `.hordecode/` directory. The
  *  checkpoint writer has a stricter memory-only policy below. */
 const WRITE_SANDBOXED_AGENTS: ReadonlySet<string> = new Set(["dream", "distill"])
+
+/**
+ * Refusal message when the checkpoint-writer calls a tool outside its contract.
+ * Returns undefined for every other agent, and for contract tools. Execution-time
+ * only: the model still receives the parent's full tool schema for cache parity.
+ */
+export function checkpointWriterToolRefusal(agentName: string, toolName: string): string | undefined {
+  if (agentName !== "checkpoint-writer") return undefined
+  if (CHECKPOINT_WRITER_TOOLS.has(toolName)) return undefined
+  return (
+    `The checkpoint-writer agent may only use read, write, edit, glob, grep, task.\n` +
+    `Refused: the "${toolName}" tool is outside that contract.\n` +
+    `Use write or edit for <MEMORY_PATH> and <CHECKPOINT_PATH>; use task for task state.`
+  )
+}
 
 /**
  * Hard write-boundary for sandboxed system agents. checkpoint-writer is
@@ -25,6 +55,8 @@ export function assertAgentWriteSandbox(input: {
   agentName: string
   memoryRoot: string
   worktree: string
+  /** True when the writing session descends from a checkpoint-writer session. */
+  writerDescendant?: boolean
 }): void {
   // Resolve here rather than trusting the caller: write.ts/edit.ts pass an
   // absolute file_path THROUGH unnormalized, so a target like
@@ -34,7 +66,9 @@ export function assertAgentWriteSandbox(input: {
   // callers.) The roots are resolved too so the comparison is apples-to-apples.
   const target = path.resolve(input.target)
   const memoryRoot = path.resolve(input.memoryRoot)
-  if (input.agentName === "checkpoint-writer") {
+  // CW1: MiMo memory-path-guard.ts:37 keys the sandbox on the agent name only;
+  // extending it to writer-descendant sessions is the departure.
+  if (input.agentName === "checkpoint-writer" || input.writerDescendant) {
     if (pathContains(memoryRoot, target)) return
     throw new Error(
       `Agent '${input.agentName}' may only write under the memory tree.\n` +
@@ -161,13 +195,20 @@ export function assertMemoryWriteAllowed(input: {
   agentName: string
   memoryRoot: string
   projectID: ProjectID
+  /** SX2: exact working directory; resolves the non-git project memory key. */
+  directory?: string
   sessionID: SessionID
   taskId?: string
   /** Whether memory writing is enabled. Omitted -> enabled (the default). */
   writeEnabled?: boolean
 }): void {
   const { target, agentName, memoryRoot, projectID, sessionID } = input
-  const memoryFile = path.join(memoryRoot, "projects", projectID, "MEMORY.md")
+  // SX2: owner decision -- the hint and allowlist must name the same key the
+  // checkpoint writer uses. MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+  // keys by project id only; the directory-derived non-git key is the departure.
+  // Core external-directory.ts:110-116 previously passed only the raw project id.
+  const projectKey = input.directory ? projectMemoryKey({ projectID, directory: input.directory }) : projectID
+  const memoryFile = path.join(memoryRoot, "projects", projectKey, "MEMORY.md")
   const notesFile = path.join(memoryRoot, "sessions", sessionID, "notes.md")
   const checkpointFile = path.join(memoryRoot, "sessions", sessionID, "checkpoint.md")
   const taskMemDir = path.join(memoryRoot, "sessions", sessionID, "tasks")

@@ -1,7 +1,8 @@
 import path from "path"
 import fs from "fs/promises"
+import { createHash } from "crypto"
 import { Global } from "@opencode-ai/global"
-import type { ProjectID } from "@opencode-ai/project/schema"
+import { ProjectID } from "@opencode-ai/project/schema"
 import { SessionID } from "./schema"
 
 // ---------------------------------------------------------------------------
@@ -24,10 +25,25 @@ export function checkpointPath(sessionID: SessionID): string {
 }
 
 /**
- * v5 per-project memory file at `<data>/memory/projects/<pid>/MEMORY.md`.
+ * Project-memory storage key. Git projects keep the project id (MiMo
+ * packages/cli/src/session/checkpoint-paths.ts:29-30). For a non-git project
+ * (id `global`) the key is derived from the exact directory, so two non-git
+ * directories no longer share `projects/global`. Legacy `projects/global`
+ * files stay on disk and remain readable (read-forward).
  */
-export function memoryPath(projectID: ProjectID): string {
-  return path.join(Global.Path.memory, "projects", projectID, "MEMORY.md")
+// SX2: MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30 keys by
+// project id only; the directory-derived key for non-git projects is the departure.
+export function projectMemoryKey(input: { projectID: ProjectID; directory: string }): string {
+  if (input.projectID !== ProjectID.global) return input.projectID
+  const hash = createHash("sha256").update(path.resolve(input.directory)).digest("hex").slice(0, 12)
+  return `dir-${hash}`
+}
+
+/**
+ * v5 per-project memory file at `<data>/memory/projects/<key>/MEMORY.md`.
+ */
+export function memoryPath(projectKey: string): string {
+  return path.join(Global.Path.memory, "projects", projectKey, "MEMORY.md")
 }
 
 /**
@@ -45,8 +61,8 @@ export function globalMemoryPath(): string {
  * the old or new name, never a missing file. Call before reading/writing
  * project memory so the uppercase path is authoritative.
  */
-export async function migrateProjectMemory(projectID: ProjectID): Promise<void> {
-  const upper = memoryPath(projectID)
+export async function migrateProjectMemory(projectKey: string): Promise<void> {
+  const upper = memoryPath(projectKey)
   const lower = path.join(path.dirname(upper), "memory.md")
   if (await Bun.file(upper).exists()) return
   if (await Bun.file(lower).exists())

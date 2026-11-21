@@ -172,6 +172,7 @@ export default {
           \`project_id\` text NOT NULL,
           \`action\` text NOT NULL,
           \`resource\` text NOT NULL,
+          \`directory\` text,
           \`time_created\` integer NOT NULL,
           \`time_updated\` integer NOT NULL,
           CONSTRAINT \`fk_permission_saved_project_id_project_id_fk\` FOREIGN KEY (\`project_id\`) REFERENCES \`project\`(\`id\`) ON DELETE CASCADE
@@ -432,7 +433,10 @@ export default {
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`session_context_from_idx\` ON \`session\` (\`context_from\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`todo_session_idx\` ON \`todo\` (\`session_id\`);`)
       yield* tx.run(
-        `CREATE UNIQUE INDEX IF NOT EXISTS \`permission_saved_project_action_resource_idx\` ON \`permission_saved\` (\`project_id\`,\`action\`,\`resource\`);`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS \`permission_saved_project_action_resource_idx\` ON \`permission_saved\` (\`project_id\`,\`action\`,\`resource\`) WHERE "permission_saved"."directory" IS NULL;`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX IF NOT EXISTS \`permission_saved_project_action_resource_directory_idx\` ON \`permission_saved\` (\`project_id\`,\`action\`,\`resource\`,\`directory\`) WHERE "permission_saved"."directory" IS NOT NULL;`,
       )
       yield* tx.run(
         `CREATE UNIQUE INDEX IF NOT EXISTS \`event_aggregate_seq_idx\` ON \`event\` (\`aggregate_id\`,\`seq\`);`,

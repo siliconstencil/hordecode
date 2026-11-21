@@ -25,6 +25,7 @@ import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import sessionMetadataMigration from "@opencode-ai/core/database/migration/20260511173437_session-metadata"
+import permissionSavedDirectoryMigration from "@opencode-ai/core/database/migration/20261121212436_permission_saved_directory"
 
 import type { SqlClient as SqlClientService } from "effect/unstable/sql/SqlClient"
 import { Database } from "@opencode-ai/core/database/database"
@@ -809,6 +810,51 @@ describe("DatabaseMigration", () => {
           ).not.toBeUndefined()
         }
       }).pipe(Effect.provide(SqliteClient.layer({ filename, disableWAL: true })), Effect.scoped),
+    )
+  })
+})
+
+describe("permission_saved directory migration (SX2-A)", () => {
+  test("adds a nullable directory without rewriting existing rows", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`
+          CREATE TABLE permission_saved (
+            id text PRIMARY KEY,
+            project_id text NOT NULL,
+            action text NOT NULL,
+            resource text NOT NULL,
+            time_created integer NOT NULL,
+            time_updated integer NOT NULL
+          )
+        `)
+        yield* db.run(
+          sql`CREATE UNIQUE INDEX permission_saved_project_action_resource_idx ON permission_saved (project_id, action, resource)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO permission_saved (id, project_id, action, resource, time_created, time_updated) VALUES ('psv_legacy', 'global', 'bash', 'pwd', 1, 2)`,
+        )
+
+        yield* DatabaseMigration.applyOnly(db, [permissionSavedDirectoryMigration])
+
+        expect(
+          yield* db.get(sql`SELECT id, project_id, action, resource, directory FROM permission_saved`),
+        ).toEqual({ id: "psv_legacy", project_id: "global", action: "bash", resource: "pwd", directory: null })
+        const indexes = yield* db.all<{ name: string; sql: string | null }>(
+          sql`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'permission_saved' ORDER BY name`,
+        )
+        expect(
+          indexes.some((i) => i.name === "permission_saved_project_action_resource_idx" && (i.sql ?? "").includes("IS NULL")),
+        ).toBe(true)
+        expect(
+          indexes.some(
+            (i) =>
+              i.name === "permission_saved_project_action_resource_directory_idx" &&
+              (i.sql ?? "").includes("IS NOT NULL"),
+          ),
+        ).toBe(true)
+      }),
     )
   })
 })

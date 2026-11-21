@@ -20,6 +20,7 @@
 import { describe, expect } from "bun:test"
 import path from "path"
 import { Cause, Effect, Exit } from "effect"
+import { Global } from "@opencode-ai/core/global"
 import { TestInstance } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { assertWriteAllowed } from "../../src/tool/external-directory"
@@ -29,7 +30,7 @@ import { it } from "../lib/effect"
 // assertWriteAllowed is self-contained other than the InstanceState that
 // it.instance() provides; no extra layer needed.
 
-function makeCtx(agent: string): Tool.Context {
+function makeCtx(agent: string, outsideWorktree = false): Tool.Context {
   return {
     sessionID: SessionID.make("ses_sandbox_repro"),
     messageID: MessageID.make("msg_sandbox_repro"),
@@ -39,10 +40,12 @@ function makeCtx(agent: string): Tool.Context {
     messages: [],
     metadata: () => Effect.void,
     // assertExternalDirectoryEffect only calls ask when the target is OUTSIDE
-    // the worktree. Our targets are inside (source files in the project), so
-    // ask is never reached. Provide a fail-fast stub anyway, so a regression
+    // the worktree. Most targets are inside (source files in the project), so
+    // ask is never reached. Provide a fail-fast stub by default, so a regression
     // that does try to ask shows up as a clear test error rather than a hang.
-    ask: () => Effect.die(new Error("assertWriteAllowed reached permission ask for in-worktree target")),
+    ask: outsideWorktree
+      ? () => Effect.void
+      : () => Effect.die(new Error("assertWriteAllowed reached permission ask for in-worktree target")),
   }
 }
 
@@ -141,6 +144,25 @@ describe("assertWriteAllowed tool-layer sandbox", () => {
         const ctx = makeCtx("dream")
 
         yield* expectThrow(runGate(ctx, target), /Agent 'dream' may only write under the memory tree/)
+      }),
+  )
+
+  it.instance(
+    "non-git memory help names the directory key, not projects/global",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const ctx = makeCtx("build", true)
+        const target = path.join(Global.Path.memory, "invalid", "scope", "file.md")
+
+        const exit = yield* Effect.exit(runGate(ctx, target))
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          const msg = Cause.pretty(exit.cause)
+          expect(msg).toMatch(/projects\/dir-[0-9a-f]{12}\/MEMORY\.md/)
+          expect(msg).not.toMatch(/projects\/global\/MEMORY\.md/)
+        }
+        expect(test.directory.length).toBeGreaterThan(0)
       }),
   )
 

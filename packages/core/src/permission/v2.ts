@@ -131,10 +131,17 @@ const layer = Layer.effect(
       ),
     )
 
+    // SX2: caller of opencode 1.19.6 packages/core/src/permission/saved.ts:46,66.
+    // Git projects keep the project-wide key; a non-git project (id `global`,
+    // no vcs) passes its exact directory, which is the departure.
+    const savedDirectory = location.vcs ? undefined : location.directory
     const savedRules = EffectRuntime.fnUntraced(function* () {
-      return (yield* saved.list({ projectID: location.project.id })).map(
-        (item): Permission.Rule => ({ action: item.action, resource: item.resource, effect: "allow" }),
-      )
+      return (
+        yield* saved.list({
+          projectID: location.project.id,
+          ...(savedDirectory ? { directory: savedDirectory } : {}),
+        })
+      ).map((item): Permission.Rule => ({ action: item.action, resource: item.resource, effect: "allow" }))
     })
 
     const configured = EffectRuntime.fn("PermissionV2.configured")(function* (
@@ -253,6 +260,7 @@ const layer = Layer.effect(
           if (input.reply === "always" && existing.request.save?.length) {
             yield* saved.add({
               projectID: location.project.id,
+              ...(savedDirectory ? { directory: savedDirectory } : {}),
               action: existing.request.action,
               resources: existing.request.save,
             })
