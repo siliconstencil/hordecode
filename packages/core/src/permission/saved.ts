@@ -1,6 +1,6 @@
 export * as PermissionSaved from "./saved"
 
-import { eq } from "drizzle-orm"
+import { and, eq, isNull, or } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
@@ -14,20 +14,30 @@ export type ID = typeof ID.Type
 export const Info = PermissionSaved.Info
 export type Info = typeof Info.Type
 
+// SX2: opencode 1.19.6 packages/core/src/permission/saved.ts:46,66 keys rows by
+// project only. The wire Info stays byte-identical (PARITY); the runtime entry
+// carries the exact directory for non-git rows as an additive optional field.
+export type Entry = Info & { readonly directory?: string }
+
 export const ListInput = Schema.Struct({
   projectID: ProjectV2.ID.pipe(Schema.optional),
+  // SX2-A: exact directory for a non-git project. When supplied, the read
+  // matches rows stored for that directory OR legacy rows with no directory
+  // (directory IS NULL). When omitted, the read stays project-only.
+  directory: Schema.String.pipe(Schema.optional),
 }).annotate({ identifier: "PermissionSaved.ListInput" })
 export type ListInput = typeof ListInput.Type
 
 export const AddInput = Schema.Struct({
   projectID: ProjectV2.ID,
+  directory: Schema.String.pipe(Schema.optional),
   action: Schema.String,
   resources: Schema.Array(Schema.String),
 }).annotate({ identifier: "PermissionSaved.AddInput" })
 export type AddInput = typeof AddInput.Type
 
 export interface Interface {
-  readonly list: (input?: ListInput) => Effect.Effect<ReadonlyArray<Info>>
+  readonly list: (input?: ListInput) => Effect.Effect<ReadonlyArray<Entry>>
   readonly add: (input: AddInput) => Effect.Effect<void>
   readonly remove: (id: ID) => Effect.Effect<void>
 }
@@ -40,16 +50,22 @@ const layer = Layer.effect(
     const { db } = yield* Database.Service
 
     const list = Effect.fn("PermissionSaved.list")(function* (input?: ListInput) {
-      const rows = yield* db
-        .select()
-        .from(PermissionSavedTable)
-        .where(input?.projectID ? eq(PermissionSavedTable.project_id, input.projectID) : undefined)
-        .all()
-        .pipe(Effect.orDie)
+      const byProject = input?.projectID ? eq(PermissionSavedTable.project_id, input.projectID) : undefined
+      // SX2-A: a directory-scoped read also returns legacy rows (directory NULL)
+      // so grants saved before this change keep working; new rows carry the
+      // exact directory and never match another directory.
+      const byDirectory =
+        input?.directory !== undefined
+          ? or(eq(PermissionSavedTable.directory, input.directory), isNull(PermissionSavedTable.directory))
+          : undefined
+      const where = and(byProject, byDirectory)
+      const rows = yield* db.select().from(PermissionSavedTable).where(where).all().pipe(Effect.orDie)
       return rows.map(
-        (row): Info => ({
+        (row): Entry => ({
           id: row.id as PermissionSaved.ID,
           projectID: row.project_id as ProjectV2.ID,
+          // SX2-A: omit the key entirely for git/legacy rows.
+          ...(row.directory ? { directory: row.directory } : {}),
           action: row.action,
           resource: row.resource,
         }),
@@ -66,6 +82,7 @@ const layer = Layer.effect(
             project_id: input.projectID,
             action: input.action,
             resource,
+            directory: input.directory ?? null,
           })),
         )
         .onConflictDoNothing()

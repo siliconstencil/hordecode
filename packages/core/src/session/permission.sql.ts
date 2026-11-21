@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm"
 import { sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { ProjectTable } from "@opencode-ai/project/project.sql"
 import type { Ruleset } from "@opencode-ai/core/permission"
@@ -27,13 +28,21 @@ export const PermissionSavedTable = sqliteTable(
       .references(() => ProjectTable.id, { onDelete: "cascade" }),
     action: text().notNull(),
     resource: text().notNull(),
+    // SX2: opencode 1.19.6 packages/core/src/permission/saved.ts keeps rows
+    // project-wide; the nullable directory (NULL for git/legacy) is the
+    // departure. No row rewrite.
+    directory: text(),
     ...Timestamps,
   },
   (table) => [
-    uniqueIndex("permission_saved_project_action_resource_idx").on(
-      table.project_id,
-      table.action,
-      table.resource,
-    ),
+    // Legacy/git rows (directory NULL) keep the original project-wide dedupe.
+    uniqueIndex("permission_saved_project_action_resource_idx")
+      .on(table.project_id, table.action, table.resource)
+      .where(sql`${table.directory} IS NULL`),
+    // Non-git rows dedupe within their exact directory. SQLite treats NULLs as
+    // distinct, so a single index on the four columns would lose git dedupe.
+    uniqueIndex("permission_saved_project_action_resource_directory_idx")
+      .on(table.project_id, table.action, table.resource, table.directory)
+      .where(sql`${table.directory} IS NOT NULL`),
   ],
 )

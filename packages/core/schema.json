@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "a78adbc8-b898-4fe4-97d6-808ec2b4bbff",
+  "id": "7e8e8168-a4a5-4e59-bafa-d9e66274b6f1",
   "prevIds": [
-    "0efe1ef2-2a62-4043-bf3b-5f628a0777aa"
+    "a78adbc8-b898-4fe4-97d6-808ec2b4bbff"
   ],
   "ddl": [
     {
@@ -1163,6 +1163,16 @@
       "default": null,
       "generated": null,
       "name": "resource",
+      "entityType": "columns",
+      "table": "permission_saved"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "directory",
       "entityType": "columns",
       "table": "permission_saved"
     },
@@ -3454,9 +3464,35 @@
         }
       ],
       "isUnique": true,
-      "where": null,
+      "where": "\"permission_saved\".\"directory\" IS NULL",
       "origin": "manual",
       "name": "permission_saved_project_action_resource_idx",
+      "entityType": "indexes",
+      "table": "permission_saved"
+    },
+    {
+      "columns": [
+        {
+          "value": "project_id",
+          "isExpression": false
+        },
+        {
+          "value": "action",
+          "isExpression": false
+        },
+        {
+          "value": "resource",
+          "isExpression": false
+        },
+        {
+          "value": "directory",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"permission_saved\".\"directory\" IS NOT NULL",
+      "origin": "manual",
+      "name": "permission_saved_project_action_resource_directory_idx",
       "entityType": "indexes",
       "table": "permission_saved"
     },
