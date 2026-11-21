@@ -173,6 +173,9 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     agentName: ctx.agent,
     memoryRoot: Global.Path.memory,
     projectID: ins.project.id,
+    // SX2: exact directory so the non-git memory hint names the directory key
+    // (owner decision; mirrors core external-directory.ts).
+    directory: ins.directory,
     sessionID: ctx.sessionID,
     // Ported from MiMo tool/external-directory.ts:145 (taskId: ctx.taskId).
     taskId: ctx.taskId,

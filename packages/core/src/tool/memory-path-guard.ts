@@ -1,6 +1,7 @@
 import * as path from "path"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import type { SessionID } from "../session/schema"
+import { projectMemoryKey } from "../session/checkpoint-paths"
 
 const VALID_SCOPES = ["global", "projects", "sessions"] as const
 
@@ -194,13 +195,20 @@ export function assertMemoryWriteAllowed(input: {
   agentName: string
   memoryRoot: string
   projectID: ProjectID
+  /** SX2: exact working directory; resolves the non-git project memory key. */
+  directory?: string
   sessionID: SessionID
   taskId?: string
   /** Whether memory writing is enabled. Omitted -> enabled (the default). */
   writeEnabled?: boolean
 }): void {
   const { target, agentName, memoryRoot, projectID, sessionID } = input
-  const memoryFile = path.join(memoryRoot, "projects", projectID, "MEMORY.md")
+  // SX2: owner decision -- the hint and allowlist must name the same key the
+  // checkpoint writer uses. MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+  // keys by project id only; the directory-derived non-git key is the departure.
+  // Core external-directory.ts:110-116 previously passed only the raw project id.
+  const projectKey = input.directory ? projectMemoryKey({ projectID, directory: input.directory }) : projectID
+  const memoryFile = path.join(memoryRoot, "projects", projectKey, "MEMORY.md")
   const notesFile = path.join(memoryRoot, "sessions", sessionID, "notes.md")
   const checkpointFile = path.join(memoryRoot, "sessions", sessionID, "checkpoint.md")
   const taskMemDir = path.join(memoryRoot, "sessions", sessionID, "tasks")

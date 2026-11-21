@@ -129,6 +129,10 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     agentName: ctx.agent,
     memoryRoot: path.join(Global.Path.data, "memory"),
     projectID,
+    // SX2: pass the exact directory so the memory help names the same
+    // directory-derived key the checkpoint writer uses (owner decision; the
+    // gate previously passed only the raw project id).
+    directory: ins.directory,
     sessionID: ctx.sessionID,
     taskId: ctx.taskId,
   })

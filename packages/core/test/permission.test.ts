@@ -233,7 +233,12 @@ describe("PermissionV2", () => {
     Effect.gen(function* () {
       yield* setup()
       const saved = yield* PermissionSaved.Service
-      yield* saved.add({ projectID: Project.ID.global, action: "bash", resources: ["pwd"] })
+      yield* saved.add({
+        projectID: Project.ID.global,
+        directory: "/project",
+        action: "bash",
+        resources: ["pwd"],
+      })
 
       const service = yield* PermissionV2.Service
       expect(yield* service.ask(assertion({ action: "bash", resources: ["pwd"] }))).toEqual({
@@ -247,6 +252,25 @@ describe("PermissionV2", () => {
         id: PermissionV2.ID.create("per_test"),
         effect: "deny",
       })
+    }),
+  )
+
+  it.effect("does not apply a legacy directoryless grant in a non-git project", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const saved = yield* PermissionSaved.Service
+      yield* saved.add({ projectID: Project.ID.global, action: "bash", resources: ["pwd"] })
+
+      const service = yield* PermissionV2.Service
+      expect(yield* service.ask(assertion({ action: "bash", resources: ["pwd"] }))).toEqual({
+        id: PermissionV2.ID.create("per_test"),
+        effect: "ask",
+      })
+
+      const { db } = yield* Database.Service
+      const rows = yield* db.select().from(PermissionSavedTable).all().pipe(Effect.orDie)
+      expect(rows).toHaveLength(1)
+      expect(rows[0].directory).toBeNull()
     }),
   )
 
@@ -357,7 +381,7 @@ describe("PermissionSaved directory keying (SX2-A)", () => {
     }),
   )
 
-  it.effect("keeps legacy rows with no directory readable by a project-only read", () =>
+  it.effect("ignores legacy rows with no directory in a directory-scoped read", () =>
     Effect.gen(function* () {
       yield* setup()
       const saved = yield* PermissionSaved.Service
@@ -366,9 +390,7 @@ describe("PermissionSaved directory keying (SX2-A)", () => {
       expect(yield* saved.list({ projectID: Project.ID.global })).toMatchObject([
         { projectID: Project.ID.global, action: "bash", resource: "legacy" },
       ])
-      expect(yield* saved.list({ projectID: Project.ID.global, directory: "/work/A" })).toMatchObject([
-        { projectID: Project.ID.global, action: "bash", resource: "legacy" },
-      ])
+      expect(yield* saved.list({ projectID: Project.ID.global, directory: "/work/A" })).toEqual([])
     }),
   )
 })

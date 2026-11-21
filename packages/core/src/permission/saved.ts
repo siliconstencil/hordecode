@@ -1,6 +1,6 @@
 export * as PermissionSaved from "./saved"
 
-import { and, eq, isNull, or } from "drizzle-orm"
+import { and, eq } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
@@ -22,8 +22,8 @@ export type Entry = Info & { readonly directory?: string }
 export const ListInput = Schema.Struct({
   projectID: ProjectV2.ID.pipe(Schema.optional),
   // SX2-A: exact directory for a non-git project. When supplied, the read
-  // matches rows stored for that directory OR legacy rows with no directory
-  // (directory IS NULL). When omitted, the read stays project-only.
+  // matches only rows stored for that directory. When omitted, the read stays
+  // project-only (git and legacy callers).
   directory: Schema.String.pipe(Schema.optional),
 }).annotate({ identifier: "PermissionSaved.ListInput" })
 export type ListInput = typeof ListInput.Type
@@ -51,13 +51,13 @@ const layer = Layer.effect(
 
     const list = Effect.fn("PermissionSaved.list")(function* (input?: ListInput) {
       const byProject = input?.projectID ? eq(PermissionSavedTable.project_id, input.projectID) : undefined
-      // SX2-A: a directory-scoped read also returns legacy rows (directory NULL)
-      // so grants saved before this change keep working; new rows carry the
-      // exact directory and never match another directory.
+      // SX2: owner decision -- legacy rows with a NULL directory are not applied
+      // in a non-git project; the user is asked once more and a new row is saved.
+      // The legacy row stays on disk (no migration, no rewrite); git is unchanged
+      // because it never supplies a directory here. Departs from opencode 1.19.6
+      // packages/core/src/permission/saved.ts:46,66, which has no directory key.
       const byDirectory =
-        input?.directory !== undefined
-          ? or(eq(PermissionSavedTable.directory, input.directory), isNull(PermissionSavedTable.directory))
-          : undefined
+        input?.directory !== undefined ? eq(PermissionSavedTable.directory, input.directory) : undefined
       const where = and(byProject, byDirectory)
       const rows = yield* db.select().from(PermissionSavedTable).where(where).all().pipe(Effect.orDie)
       return rows.map(

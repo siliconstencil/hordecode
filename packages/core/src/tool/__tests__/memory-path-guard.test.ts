@@ -14,6 +14,7 @@ import {
   assertMemoryWriteAllowed,
   checkpointWriterToolRefusal,
 } from "../memory-path-guard"
+import { projectMemoryKey } from "../../session/checkpoint-paths"
 
 const MEMORY_ROOT = "/home/user/.local/share/hordecode/memory"
 const WORKTREE = "/home/user/project"
@@ -395,6 +396,29 @@ describe("assertMemoryWriteAllowed", () => {
           writeEnabled: false,
         }),
       ).not.toThrow()
+    })
+  })
+
+  describe("non-git project memory hint", () => {
+    test("hint names the directory key, not projects/global", () => {
+      const directory = "/home/user/work/A"
+      const projectID = "global" as any
+      const key = projectMemoryKey({ projectID, directory })
+      let message = ""
+      try {
+        assertMemoryWriteAllowed({
+          target: `${MEMORY_ROOT}/invalid/scope/file.md`,
+          agentName: "build",
+          memoryRoot: MEMORY_ROOT,
+          projectID,
+          directory,
+          sessionID: SESSION_ID,
+        })
+      } catch (error) {
+        message = String(error)
+      }
+      expect(message).toContain(`projects/${key}/MEMORY.md`)
+      expect(message).not.toContain("projects/global/MEMORY.md")
     })
   })
 })

@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Security
 
 - Checkpoint writer: tools outside its read/write/edit/glob/grep/task contract are refused at execution, and a child it spawns cannot write outside the memory tree.
-- Saved permissions ("Allow always") are keyed by exact directory for non-git projects; git projects keep the project-wide key.
+- Saved permissions ("Allow always") are keyed by exact directory for non-git projects; git projects keep the project-wide key. Legacy grants saved without a directory are not applied in a non-git project (the user is asked once more); the rows are left in place.
 - Project memory (Tier 1) is keyed by a directory-derived id for non-git projects, so one directory no longer feeds another; legacy `projects/global` files stay readable.
 
 ## [0.1.6] - 2026-11-20
