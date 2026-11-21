@@ -24,6 +24,7 @@ import {
   notesPath,
   globalMemoryPath,
   memoryPath,
+  projectMemoryKey,
   migrateProjectMemory,
 } from "../../src/session/checkpoint-paths"
 import { SessionID } from "../../src/session/schema"
@@ -124,5 +125,54 @@ describe("checkpoint-paths", () => {
       if (!(await sameFile(lower, upper))) expect(await Bun.file(lower).exists()).toBe(false)
       await fs.rm(dir, { recursive: true, force: true })
     })
+  })
+})
+
+describe("projectMemoryKey (SX2-B)", () => {
+  const A = "/work/non-git/A"
+  const B = "/work/non-git/B"
+  const SUB = "/work/non-git/A/sub"
+
+  test("keys each non-git directory separately, including subdirectories", () => {
+    const keyA = projectMemoryKey({ projectID: ProjectID.global, directory: A })
+    const keyB = projectMemoryKey({ projectID: ProjectID.global, directory: B })
+    const keySub = projectMemoryKey({ projectID: ProjectID.global, directory: SUB })
+    const keyAAgain = projectMemoryKey({ projectID: ProjectID.global, directory: A })
+
+    expect(keyA).toBe(keyAAgain)
+    expect(keyA).not.toBe(keyB)
+    expect(keyA).not.toBe(keySub)
+    expect(keyB).not.toBe(keySub)
+    expect(keyA).not.toBe("global")
+  })
+
+  test("keeps the git project key unchanged", () => {
+    const git = ProjectID.make("git_project_id")
+    expect(projectMemoryKey({ projectID: git, directory: "/work/G" })).toBe(git)
+    expect(projectMemoryKey({ projectID: git, directory: "/work/G/sub" })).toBe(git)
+  })
+
+  test("project memory written in A is not visible in B", async () => {
+    const keyA = projectMemoryKey({ projectID: ProjectID.global, directory: A })
+    const keyB = projectMemoryKey({ projectID: ProjectID.global, directory: B })
+    await fs.mkdir(path.dirname(memoryPath(keyA)), { recursive: true })
+    await fs.writeFile(memoryPath(keyA), "A secret\n")
+
+    expect(await Bun.file(memoryPath(keyA)).text()).toBe("A secret\n")
+    expect(await Bun.file(memoryPath(keyB)).exists()).toBe(false)
+    await fs.rm(path.dirname(memoryPath(keyA)), { recursive: true, force: true })
+    await fs.rm(path.dirname(memoryPath(keyB)), { recursive: true, force: true })
+  })
+
+  test("legacy projects/global memory stays on disk and readable (read-forward)", async () => {
+    const legacy = memoryPath("global")
+    expect(legacy).toBe(path.join(Global.Path.memory, "projects", "global", "MEMORY.md"))
+    await fs.mkdir(path.dirname(legacy), { recursive: true })
+    await fs.writeFile(legacy, "legacy global\n")
+
+    const key = projectMemoryKey({ projectID: ProjectID.global, directory: A })
+    expect(key).not.toBe("global")
+    expect(await Bun.file(legacy).text()).toBe("legacy global\n")
+    await fs.rm(path.dirname(legacy), { recursive: true, force: true })
   })
 })

@@ -35,6 +35,7 @@ import {
   metaDir,
   checkpointPath,
   memoryPath,
+  projectMemoryKey,
   notesPath,
   globalMemoryPath,
   migrateProjectMemory,
@@ -880,15 +881,23 @@ export const layer = Layer.effect(
       // project (carries across sessions in the same repo), task narrative
       // under <sid>/tasks/<id>/. Resolve projectID once HERE -- Instance.current
       // is ALS-bound and lost once the writer subagent fiber detaches.
-      const projectID =
-        (yield* Effect.try({
-          try: () => Instance.current?.project?.id as ProjectID | undefined,
-          catch: () => undefined,
-        }).pipe(Effect.orElseSucceed(() => undefined))) ?? ProjectID.global
+      const resolved = yield* Effect.try({
+        try: () => ({
+          id: Instance.current?.project?.id as ProjectID | undefined,
+          directory: Instance.current?.directory as string | undefined,
+        }),
+        catch: () => ({ id: undefined, directory: undefined }),
+      }).pipe(Effect.orElseSucceed(() => ({ id: undefined, directory: undefined })))
+      const projectID = resolved.id ?? ProjectID.global
+      // SX2: git keeps the project id; a non-git project is keyed by its exact
+      // directory. Missing instance context keeps the legacy project key.
+      const memoryKey = resolved.directory
+        ? projectMemoryKey({ projectID, directory: resolved.directory })
+        : projectID
       const sessMemDir = metaDir(input.sessionID)
-      const projectMemDir = path.join(Global.Path.memory, "projects", projectID)
+      const projectMemDir = path.join(Global.Path.memory, "projects", memoryKey)
       const checkpointFile = checkpointPath(input.sessionID)
-      const memoryFile = memoryPath(projectID)
+      const memoryFile = memoryPath(memoryKey)
       const taskMemDir = path.join(sessMemDir, "tasks")
       const notesFile = notesPath(input.sessionID)
 
@@ -898,7 +907,7 @@ export const layer = Layer.effect(
       yield* Effect.promise(() => fs.mkdir(projectMemDir, { recursive: true }))
 
       // Migrate legacy lowercase memory.md -> MEMORY.md before templating/reading.
-      yield* Effect.promise(() => migrateProjectMemory(projectID))
+      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
 
       // Bootstrap checkpoint.md, memory.md, and notes.md from templates if missing.
       // Self-contained helpers also mkdir parent so they're safe in isolation.
@@ -1658,14 +1667,21 @@ export const layer = Layer.effect(
 
       const sessMemDir = path.join(memoryRoot, "sessions", sessionID)
 
-      // Resolve current project ID once. Used by Section 7 (project memory
+      // Resolve the project identity once. Used by Section 7 (project memory
       // read) and Section 8 (FTS scope filter). ALS-bound -- must be resolved
       // before any deferred work.
-      const currentProjectID = yield* Effect.try({
-        try: () => Instance.current?.project?.id as ProjectID | undefined,
-        catch: () => undefined as ProjectID | undefined,
-      }).pipe(Effect.catch(() => Effect.succeed<ProjectID | undefined>(undefined)))
-      const projectID = currentProjectID ?? ProjectID.global
+      const resolved = yield* Effect.try({
+        try: () => ({
+          id: Instance.current?.project?.id as ProjectID | undefined,
+          directory: Instance.current?.directory as string | undefined,
+        }),
+        catch: () => ({ id: undefined, directory: undefined }),
+      }).pipe(Effect.catch(() => Effect.succeed({ id: undefined, directory: undefined })))
+      const projectID = resolved.id ?? ProjectID.global
+      // SX2: same per-directory key as the writer; git keeps the project id.
+      const memoryKey = resolved.directory
+        ? projectMemoryKey({ projectID, directory: resolved.directory })
+        : projectID
 
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
@@ -1675,9 +1691,9 @@ export const layer = Layer.effect(
       )
       const checkpointText = checkpointResult?.text ?? ""
 
-      yield* Effect.promise(() => migrateProjectMemory(projectID))
+      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
       const memoryResult = yield* Effect.promise(() =>
-        readBudgetedSectionAware(memoryPath(projectID), caps.memory ?? 10_000),
+        readBudgetedSectionAware(memoryPath(memoryKey), caps.memory ?? 10_000),
       )
       const memoryText = memoryResult?.text ?? ""
 
@@ -1836,26 +1852,25 @@ export const layer = Layer.effect(
       }
 
       // Section 8: memory keys index (paths only, omit already-pushed).
-      // SQL-scoped to the current session/project + global so other
-      // sessions' files are not leaked. Falls back to skipping the projects
-      // scope when the current project is the global/non-git fallback.
+      // SX2: SQL-scoped to the current session, the per-directory/keyed project
+      // memory and global memory, so other directories' files are not leaked.
       // Reconcile first so files written off-tool (e.g. by the checkpoint
       // writer subagent) are visible in the FTS index here.
       yield* memory.reconcile().pipe(Effect.ignore)
       const pushedPaths = new Set(
         [
-          memoryPath(projectID),
+          memoryPath(memoryKey),
           checkpointPath(sessionID),
           globalMemoryPath(),
         ].filter((p) => p.length > 0),
       )
 
       const scopeFilter =
-        currentProjectID && currentProjectID !== ProjectID.global
+        memoryKey !== ProjectID.global
           ? or(
               eq(MemoryFtsTable.scope, "global"),
               and(eq(MemoryFtsTable.scope, "sessions"), eq(MemoryFtsTable.scope_id, sessionID as string)),
-              and(eq(MemoryFtsTable.scope, "projects"), eq(MemoryFtsTable.scope_id, currentProjectID)),
+              and(eq(MemoryFtsTable.scope, "projects"), eq(MemoryFtsTable.scope_id, memoryKey)),
             )
           : or(
               eq(MemoryFtsTable.scope, "global"),

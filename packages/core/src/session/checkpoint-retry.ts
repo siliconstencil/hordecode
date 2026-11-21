@@ -1,7 +1,6 @@
 import fs from "fs/promises"
 import path from "path"
 import { SessionID } from "./schema"
-import { ProjectID } from "@opencode-ai/project/schema"
 import {
   metaDir,
   checkpointPath,
@@ -46,12 +45,14 @@ export async function runValidatorsForCkpt(
   injected: {
     priorTitles: Set<string>
     expectedRevisions: { id: string; expectedText: string }[]
-    projectID: ProjectID
+    // SX2: resolved key from MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+    // (project id for git) plus the directory-derived non-git key.
+    projectKey: string
     budgets?: { checkpoint: number; memory: number; progress_per_task: number }
   },
 ): Promise<Violation[]> {
   const checkpointContent = await Bun.file(checkpointPath(sessionID)).text().catch(() => "")
-  const memoryContent = await Bun.file(memoryPath(injected.projectID)).text().catch(() => "")
+  const memoryContent = await Bun.file(memoryPath(injected.projectKey)).text().catch(() => "")
 
   const violations: Violation[] = []
 

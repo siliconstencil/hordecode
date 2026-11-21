@@ -98,7 +98,7 @@ describe("runValidatorsForCkpt", () => {
     const violations = await runValidatorsForCkpt(sessionID, {
       priorTitles: new Set(),
       expectedRevisions: [],
-      projectID: ProjectID.global,
+      projectKey: ProjectID.global,
     })
     const rules = new Set(violations.map((v) => v.rule))
     expect(rules.has("subsection-missing")).toBe(true)
@@ -152,7 +152,7 @@ describe("runValidatorsForCkpt budget", () => {
     const violations = await runValidatorsForCkpt(sessionID, {
       priorTitles: new Set(),
       expectedRevisions: [],
-      projectID: ProjectID.global,
+      projectKey: ProjectID.global,
       budgets: { checkpoint: 2000, memory: 8000, progress_per_task: 6000 },
     })
     expect(violations.some((v) => v.severity === "extract-required" && v.file === "checkpoint.md")).toBe(true)

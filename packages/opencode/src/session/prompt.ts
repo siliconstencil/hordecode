@@ -40,6 +40,7 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
+import { memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
 import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
@@ -2027,6 +2028,13 @@ const layer = Layer.effect(
               Effect.catch(() => Effect.succeed(false)),
             )
             if (dreamTrigger || distillTrigger) {
+              // SX2: pin dream/distill to the same per-project memory key the
+              // writer uses (MiMo keys `projects/<project_id>/`; non-git is
+              // directory-derived here). Without this they would glob the wrong
+              // directory's MEMORY.md once several non-git keys exist.
+              const dreamMemoryFile = memoryPath(
+                projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory }),
+              )
               const mdl = { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID }
               if (dreamTrigger) {
                 yield* Effect.gen(function* () {
@@ -2035,7 +2043,12 @@ const layer = Layer.effect(
                     sessionID: s.id,
                     agent: "dream",
                     model: mdl,
-                    parts: [{ type: "text", text: DREAM_TASK }],
+                    parts: [
+                      {
+                        type: "text",
+                        text: `Current project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DREAM_TASK}`,
+                      },
+                    ],
                   })
                 }).pipe(
                   Effect.catch((err: unknown) => Effect.logError("auto-dream prompt failed", { error: String(err) })),
@@ -2049,7 +2062,12 @@ const layer = Layer.effect(
                     sessionID: s.id,
                     agent: "distill",
                     model: mdl,
-                    parts: [{ type: "text", text: DISTILL_TASK }],
+                    parts: [
+                      {
+                        type: "text",
+                        text: `Current project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DISTILL_TASK}`,
+                      },
+                    ],
                   })
                 }).pipe(
                   Effect.catch((err: unknown) => Effect.logError("auto-distill prompt failed", { error: String(err) })),
