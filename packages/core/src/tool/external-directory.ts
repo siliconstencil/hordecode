@@ -10,6 +10,8 @@ import { assertAgentWriteSandbox, assertMemoryWriteAllowed } from "./memory-path
 import { AppFileSystem } from "@opencode-ai/shared/filesystem"
 import { PermissionV2 } from "../permission"
 import type { SessionSchema } from "../session/schema"
+import { Database, eq } from "@opencode-ai/core/storage"
+import { SessionTable } from "../session/sql"
 
 type Kind = "file" | "directory"
 
@@ -22,6 +24,34 @@ type ToolContext = {
   agent: AgentV2.ID
   sessionID: SessionSchema.ID
   taskId?: string
+}
+
+// CW1: MiMo external-directory.ts:145 passes only taskId; walking the parent
+// chain so writer-spawned children inherit the memory-only sandbox is the departure.
+/**
+ * True when this session, or a bounded parent chain above it, belongs to the
+ * checkpoint writer. A child the writer spawns inherits the writer's
+ * memory-only write boundary even though its own agent name is `general`.
+ */
+function isWriterDescendant(sessionID: SessionSchema.ID): boolean {
+  try {
+    let id: SessionSchema.ID | undefined = sessionID
+    for (let depth = 0; depth < 8 && id; depth++) {
+      const row = Database.use((db) =>
+        db
+          .select({ agent: SessionTable.agent, parent: SessionTable.parent_id })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, id!))
+          .get(),
+      )
+      if (!row) return false
+      if (row.agent === "checkpoint-writer") return true
+      id = row.parent ?? undefined
+    }
+  } catch {
+    return false
+  }
+  return false
 }
 
 export const assertExternalDirectoryEffect = Effect.fn("Tool.assertExternalDirectory")(function* (
@@ -91,6 +121,7 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     agentName: ctx.agent,
     memoryRoot: path.join(Global.Path.data, "memory"),
     worktree: ins.worktree,
+    writerDescendant: isWriterDescendant(ctx.sessionID),
   })
 
   assertMemoryWriteAllowed({

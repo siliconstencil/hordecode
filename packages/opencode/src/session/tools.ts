@@ -9,6 +9,7 @@ import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
+import { checkpointWriterToolRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
@@ -429,7 +430,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     })
   }
 
-  if (flags.experimentalCodeMode) return applyToolWhitelist(tools, input.toolWhitelist)
+  if (flags.experimentalCodeMode)
+    return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 
   for (const [key, entry] of Object.entries(yield* mcp.tools())) {
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
@@ -533,7 +535,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[key] = item
   }
 
-  return applyToolWhitelist(tools, input.toolWhitelist)
+  return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 })
 
 // Per-supervisor tool allowlist. Ported from MiMo prompt.ts:1234-1281 (whitelist and
@@ -553,6 +555,29 @@ function applyToolWhitelist(tools: Record<string, AITool>, whitelist: readonly s
         title: "Tool not permitted",
         metadata: { rejected: true, reason: "tool-whitelist" },
         output: `The "${key}" tool is not in this supervisor's whitelist. Allowed tools: ${[...allowed].join(", ") || "(none)"}.`,
+        attachments: [],
+      }),
+    }
+  }
+  return tools
+}
+
+// CW1: mirrors the execute-time rejection in core prompt.ts (opencode
+// prompt.ts:1234-1281 / fork prompt.ts); the tool stays in the schema.
+// Checkpoint-writer execution contract. The model still receives the parent's
+// identical tool schema (cache parity); only calls outside the writer contract
+// are refused at execute time with a model-visible error.
+function applyCheckpointWriterContract(tools: Record<string, AITool>, agentName: string) {
+  if (agentName !== "checkpoint-writer") return tools
+  for (const [key, item] of Object.entries(tools)) {
+    const refusal = checkpointWriterToolRefusal(agentName, key)
+    if (!refusal) continue
+    tools[key] = {
+      ...item,
+      execute: async () => ({
+        title: "Tool not permitted",
+        metadata: { rejected: true, reason: "checkpoint-writer-tool" },
+        output: refusal,
         attachments: [],
       }),
     }

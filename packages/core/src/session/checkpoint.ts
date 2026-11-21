@@ -1169,7 +1169,11 @@ export const layer = Layer.effect(
             description: `checkpoint writer for session ${input.sessionID} covering ${rangeDesc}`,
             task: promptText,
             context: "full",
-            tools: ["read", "write", "edit", "apply_patch", "glob", "grep", "task"],
+            // CW1: contract is read/write/edit/glob/grep/task; the schema
+            // stays the parent's for cache parity (execution refusal is separate).
+            // opencode/MiMo checkpoint.ts:1056 also lists apply_patch; departed
+            // because the writer prompt and owner decision C exclude it.
+            tools: ["read", "write", "edit", "glob", "grep", "task"],
             model: {
               providerID: input.model.providerID as ProviderID,
               modelID: input.model.modelID as ModelID,

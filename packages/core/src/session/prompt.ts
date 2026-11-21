@@ -117,6 +117,7 @@ import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { Inbox } from "@opencode-ai/inbox"
 import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
 import { Tool } from "../tool/tool"
+import { checkpointWriterToolRefusal } from "../tool/memory-path-guard"
 import { Permission } from "../permission/index"
 import { Rule as PermissionRule, Ruleset as PermissionRuleset } from "@opencode-ai/schema/permission"
 import { SessionStatus } from "./status"
@@ -759,6 +760,23 @@ export const layer = Layer.effect(
                   sessionID: input.session.id,
                 })
                 const ctx = context(args, options)
+                // CW1: execution-only refusal keeps the schema identical to the
+                // parent's (opencode prompt.ts:1234-1281 keeps the tool in the map).
+                const writerRefusal = checkpointWriterToolRefusal(input.agent.name, def.name)
+                if (writerRefusal) {
+                  const output = {
+                    title: "Tool not permitted",
+                    output: writerRefusal,
+                    metadata: { rejected: true, reason: "checkpoint-writer-tool" as const },
+                  }
+                  log.debug("tool execute rejected", {
+                    tool: def.name,
+                    callID,
+                    durationMs: Date.now() - startTs,
+                  })
+                  yield* input.processor.completeToolCall(options.toolCallId, output)
+                  return output
+                }
                 if (whitelist && !whitelist.has(def.name)) {
                   const output = rejectionFor(def.name)
                   log.debug("tool execute rejected", {

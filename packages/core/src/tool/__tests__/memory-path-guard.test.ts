@@ -12,6 +12,7 @@ import { describe, expect, test } from "bun:test"
 import {
   assertAgentWriteSandbox,
   assertMemoryWriteAllowed,
+  checkpointWriterToolRefusal,
 } from "../memory-path-guard"
 
 const MEMORY_ROOT = "/home/user/.local/share/hordecode/memory"
@@ -395,5 +396,64 @@ describe("assertMemoryWriteAllowed", () => {
         }),
       ).not.toThrow()
     })
+  })
+})
+
+describe("checkpointWriterToolRefusal", () => {
+  test("writer contract tools are permitted", () => {
+    for (const tool of ["read", "write", "edit", "glob", "grep", "task"]) {
+      expect(checkpointWriterToolRefusal("checkpoint-writer", tool)).toBeUndefined()
+    }
+  })
+
+  test("tools outside the contract are refused with a model-visible message", () => {
+    for (const tool of ["bash", "multiedit", "supervisor", "apply_patch", "webfetch", "notebook_edit"]) {
+      const message = checkpointWriterToolRefusal("checkpoint-writer", tool)
+      expect(message).toBeDefined()
+      expect(message).toContain(tool)
+      expect(message).toContain("read, write, edit, glob, grep, task")
+    }
+  })
+
+  test("other agents are not affected", () => {
+    expect(checkpointWriterToolRefusal("build", "bash")).toBeUndefined()
+    expect(checkpointWriterToolRefusal("general", "supervisor")).toBeUndefined()
+  })
+})
+
+describe("assertAgentWriteSandbox writer descendants", () => {
+  test("a task child descended from the writer cannot write outside the memory tree", () => {
+    expect(() =>
+      assertAgentWriteSandbox({
+        target: `${WORKTREE}/src/index.ts`,
+        agentName: "general",
+        memoryRoot: MEMORY_ROOT,
+        worktree: WORKTREE,
+        writerDescendant: true,
+      }),
+    ).toThrow(/may only write under the memory tree/)
+  })
+
+  test("a task child descended from the writer may write its own task narrative", () => {
+    expect(() =>
+      assertAgentWriteSandbox({
+        target: `${MEMORY_ROOT}/sessions/ses/tasks/T1/progress.md`,
+        agentName: "general",
+        memoryRoot: MEMORY_ROOT,
+        worktree: WORKTREE,
+        writerDescendant: true,
+      }),
+    ).not.toThrow()
+  })
+
+  test("an unrelated task child keeps its normal write boundary", () => {
+    expect(() =>
+      assertAgentWriteSandbox({
+        target: `${WORKTREE}/src/index.ts`,
+        agentName: "general",
+        memoryRoot: MEMORY_ROOT,
+        worktree: WORKTREE,
+      }),
+    ).not.toThrow()
   })
 })
