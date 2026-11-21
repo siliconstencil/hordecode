@@ -5,6 +5,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Slug } from "@opencode-ai/shared/util/slug"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { classifySessionListing } from "@opencode-ai/core/session/visibility"
 import { Log } from "@opencode-ai/core/util"
 import { Scheduler } from "@opencode-ai/cron"
 import { BusEvent } from "@opencode-ai/bus/bus-event"
@@ -70,7 +71,6 @@ import { gte } from "drizzle-orm"
 import { isNull } from "drizzle-orm"
 import { desc } from "drizzle-orm"
 import { like } from "drizzle-orm"
-import { sql } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
@@ -802,11 +802,19 @@ const layer = Layer.effect(
 
     const list = Effect.fn("Session.list")(function* (input?: ListInput) {
       const ctx = yield* InstanceState.context
-      return yield* listByProject(db, {
+      const rows = yield* listByProject(db, {
         projectID: ctx.project.id,
         experimentalWorkspaces: flags.experimentalWorkspaces,
         ...input,
+        // SX1: exact directory by default, following mimocode-v0.1.11
+        // packages/opencode/src/session/session.ts:868-871 (`eq(SessionTable.directory, ...)`).
+        // Upstream opencode 9209c04370 (#24849) made the project/path-prefix the boundary;
+        // Hordecode rejects that, so an omitted directory means the instance directory.
+        directory: input?.directory ?? ctx.directory,
       })
+      // SX1: one list admission for every surface; dream/distill roots and the
+      // checkpoint writer are machinery, not rows. They stay reachable by id.
+      return rows.filter((info) => classifySessionListing(info).renderable)
     })
 
     const listGlobal = Effect.fn("Session.listGlobal")(function* (input?: GlobalListInput) {
@@ -847,7 +855,10 @@ const layer = Layer.effect(
           })
         }
       }
-      return rows.map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
+      // SX1: the same list admission applies to the global list surface.
+      return rows
+        .map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
+        .filter((info) => classifySessionListing(info).renderable)
     })
 
     const children = Effect.fn("Session.children")(function* (parentID: SessionID) {
@@ -1250,21 +1261,17 @@ function listByProject(
   }
   if (input.path !== undefined) {
     if (input.path) {
-      const conds = [
-        eq(SessionTable.path, input.path),
-        like(SessionTable.path, sql.param(`${input.path}/%`, SessionTable.path)),
-      ]
-
+      // SX1: exact directory match only. The path-prefix widening (`path LIKE 'P/%'`)
+      // came from upstream opencode 9209c04370 (#24849); mimocode-v0.1.11
+      // packages/opencode/src/session/session.ts:868-871 keeps the match exact.
       conditions.push(
         input.directory
-          ? or(...conds, and(isNull(SessionTable.path), eq(SessionTable.directory, input.directory))!)!
-          : or(...conds)!,
+          ? or(eq(SessionTable.path, input.path), and(isNull(SessionTable.path), eq(SessionTable.directory, input.directory)))!
+          : eq(SessionTable.path, input.path),
       )
     }
-  } else if (input.scope !== "project") {
-    if (input.directory) {
-      conditions.push(eq(SessionTable.directory, input.directory))
-    }
+  } else if (input.directory) {
+    conditions.push(eq(SessionTable.directory, input.directory))
   }
   if (input.roots) {
     conditions.push(isNull(SessionTable.parent_id))

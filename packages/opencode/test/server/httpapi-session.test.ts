@@ -398,7 +398,12 @@ describe("session HttpApi", () => {
       const config = testProviderConfig(llm.url)
       const sessionDirectory = yield* tmpdirScoped({ git: true, config })
       const requestDirectory = yield* tmpdirScoped({ git: true, config })
-      const session = yield* createSession({ title: "directory regression" }).pipe(
+      // SX1: a cross-directory prompt is refused, so run the check on an in-scope
+      // child that lives in its own directory under a parent in the request directory.
+      const parent = yield* createSession({ title: "directory regression parent" }).pipe(
+        provideInstanceEffect(requestDirectory, { trust: true }),
+      )
+      const session = yield* createSession({ title: "directory regression", parentID: parent.id }).pipe(
         provideInstanceEffect(sessionDirectory, { trust: true }),
       )
 
@@ -848,20 +853,26 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
-    "uses project-scoped path and directory precedence",
+    "scopes project-scoped queries to the exact directory",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
         const currentDir = path.join(test.directory, "packages", "opencode", "src")
-        yield* Effect.promise(() => mkdir(currentDir, { recursive: true }))
+        const subDir = path.join(currentDir, "nested")
+        yield* Effect.promise(() => mkdir(subDir, { recursive: true }))
 
         const store = yield* InstanceStore.Service
-        const { pathSession, pathlessSession } = yield* store.provide(
+        const { pathSession, pathlessSession, nestedSession } = yield* store.provide(
           { directory: currentDir },
           Effect.gen(function* () {
+            const nested = yield* store.provide(
+              { directory: subDir },
+              createSession().pipe(Effect.provideService(TestInstance, { directory: subDir })),
+            )
             return {
               pathSession: yield* createSession(),
               pathlessSession: yield* createSession(),
+              nestedSession: nested,
             }
           }).pipe(Effect.provideService(TestInstance, { directory: currentDir })),
         )
@@ -877,8 +888,10 @@ describe("session HttpApi", () => {
           yield* request(`${SessionPaths.list}?${query}`, { headers }),
         )).map((item) => item.id)
 
+        // SX1: scope=project and path hints no longer widen; the exact directory wins.
         expect(sessions).toContain(pathSession.id)
-        expect(sessions).not.toContain(pathlessSession.id)
+        expect(sessions).toContain(pathlessSession.id)
+        expect(sessions).not.toContain(nestedSession.id)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

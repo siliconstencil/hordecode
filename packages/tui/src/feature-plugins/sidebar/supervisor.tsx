@@ -1,6 +1,7 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { createEffect, createMemo, For, Show, createSignal, onCleanup } from "solid-js"
+import { isSystemSpawnedAgent } from "@opencode-ai/core/session/visibility"
 
 const id = "internal:sidebar-supervisor"
 
@@ -70,6 +71,9 @@ export function filterSupervisorList(
 ): SidebarSupervisorRecord[] {
   return all.filter((s) => {
     if (s.mode === "main") return false
+    // SX1: runtime machinery (writer/dream/distill) is never a sidebar row; a peer
+    // remains a conversation. Same predicate as the session list.
+    if (s.mode !== "peer" && isSystemSpawnedAgent(s.agent)) return false
     if (s.session_id === currentSessionId) return true
     const parentID = sessionStore.get(s.session_id)?.parentID
     if (parentID === currentSessionId) return true

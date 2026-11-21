@@ -17,6 +17,8 @@ import { Todo } from "@/session/todo"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Effect, Option, Schema, Scope } from "effect"
+import * as path from "node:path"
+import { realpathSync } from "node:fs"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -36,8 +38,25 @@ import {
   SummarizePayload,
   UpdatePayload,
 } from "../groups/session"
-import { PermissionNotFoundError } from "../errors"
+import { PermissionNotFoundError, notFound } from "../errors"
 import * as SessionError from "./session-errors"
+
+// SX1: one directory comparison for every session route. Trailing separators and
+// Windows casing are normalized; mimocode-v0.1.11 session.ts:868-871 compares the
+// stored `SessionTable.directory` by exact equality, and Hordecode rejects the
+// upstream opencode 9209c04370 (#24849) prefix widening.
+const normalizeDirectory = (directory: string) => {
+  let resolved = path.resolve(directory)
+  // SX1: the isolation key is the normalized realpath, so a symlinked spelling of
+  // the same directory is one directory (RV1 rule 1).
+  try {
+    resolved = realpathSync.native(resolved)
+  } catch {}
+  const trimmed = resolved.length > 1 && resolved.endsWith(path.sep) ? resolved.slice(0, -1) : resolved
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed
+}
+
+const sameDirectory = (a: string, b: string) => normalizeDirectory(a) === normalizeDirectory(b)
 
 const tryParseJson = (text: string) =>
   Effect.try({
@@ -62,11 +81,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const scope = yield* Scope.Scope
 
     const list = Effect.fn("SessionHttpApi.list")(function* (ctx: { query: typeof ListQuery.Type }) {
-      const directory = ctx.query.directory ? yield* InstanceState.directory : undefined
+      // SX1: the instance directory is the only list boundary. Client `path`, `scope`
+      // and `directory` hints cannot widen it; the old kv toggle sent scope=project.
+      const directory = yield* InstanceState.directory
       return yield* session.list({
-        directory: ctx.query.scope === "project" ? undefined : directory,
-        scope: ctx.query.scope,
-        path: ctx.query.path,
+        directory,
         roots: ctx.query.roots,
         start: ctx.query.start,
         search: ctx.query.search,
@@ -78,8 +97,48 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return Object.fromEntries(yield* statusSvc.list())
     })
 
+    // SX1: the caller's directory is the header/query it addressed, not the routed
+    // instance directory. WorkspaceRoutingMiddleware re-targets a by-id request to
+    // the session's own directory, so the guard must read the original address.
+    // An explicit `workspace` selects that instance on purpose, so it follows the route.
+    const requestedDirectory = Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const url = new URL(request.url, "http://localhost")
+      if (url.searchParams.get("workspace")) return yield* InstanceState.directory
+      const header = request.headers["x-opencode-directory"]
+      if (!url.searchParams.get("directory") && header) {
+        // SDK clients URL-encode this header; InstanceContextMiddleware decodes it.
+        try {
+          return decodeURIComponent(header)
+        } catch {
+          return header
+        }
+      }
+      return url.searchParams.get("directory") || process.cwd()
+    })
+
+    // SX1: a session is in scope when its own directory is the requested directory,
+    // or when its root ancestor's directory is (subagent/worktree children may run
+    // in their own cwd). Everything else is a bare 404 so the id leaks nothing.
+    const inScope = Effect.fn("SessionHttpApi.inScope")(function* (info: Session.Info) {
+      const directory = yield* requestedDirectory
+      let current: Session.Info | undefined = info
+      let depth = 0
+      while (current && depth < 64) {
+        if (sameDirectory(current.directory, directory)) return true
+        if (!current.parentID) return false
+        const parent: Option.Option<Session.Info> = yield* session.get(current.parentID).pipe(Effect.option)
+        if (Option.isNone(parent)) return false
+        current = parent.value
+        depth++
+      }
+      return false
+    })
+
     const requireSession = Effect.fn("SessionHttpApi.requireSession")(function* (sessionID: SessionID) {
-      return yield* SessionError.mapStorageNotFound(session.get(sessionID))
+      const info = yield* SessionError.mapStorageNotFound(session.get(sessionID))
+      if (yield* inScope(info)) return info
+      return yield* Effect.fail(notFound(`Session not found: ${sessionID}`))
     })
 
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
@@ -143,6 +202,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       query: typeof DiffQuery.Type
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* summary.diff({ sessionID: ctx.params.sessionID, messageID: ctx.query.messageID })
     })
 
@@ -192,12 +252,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const message = Effect.fn("SessionHttpApi.message")(function* (ctx: {
       params: { sessionID: SessionID; messageID: MessageID }
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* SessionError.mapStorageNotFound(
         MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID }),
       )
     })
 
     const create = Effect.fn("SessionHttpApi.create")(function* (ctx: { payload?: Session.CreateInput }) {
+      if (ctx.payload?.parentID) yield* requireSession(ctx.payload.parentID)
       return yield* shareSvc.create(ctx.payload)
     })
 
@@ -221,6 +283,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const remove = Effect.fn("SessionHttpApi.remove")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
       yield* SessionError.mapStorageNotFound(session.remove(ctx.params.sessionID))
       return true
     })
@@ -252,6 +315,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload?: typeof ForkPayload.Type
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* SessionError.mapStorageNotFound(
         session.fork({
           sessionID: ctx.params.sessionID,
@@ -275,6 +339,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
+      // SX1: a missing id stays idempotent, but a present foreign session is refused.
+      const info = yield* session.get(ctx.params.sessionID).pipe(Effect.option)
+      if (Option.isSome(info) && !(yield* inScope(info.value))) {
+        return yield* Effect.fail(notFound(`Session not found: ${ctx.params.sessionID}`))
+      }
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true
     })

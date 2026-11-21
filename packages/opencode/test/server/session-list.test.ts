@@ -31,7 +31,7 @@ afterEach(async () => {
 
 describe("session.list", () => {
   it.instance(
-    "does not filter by directory when directory is omitted",
+    "filters to the instance directory when directory is omitted",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -49,11 +49,12 @@ describe("session.list", () => {
           provideInstance(path.join(test.directory, "packages", "app")),
         )
 
+        // SX1: an omitted directory means the instance directory, not the whole project.
         const ids = (yield* SessionNs.use.list()).map((session) => session.id)
         expect(ids).toContain(root.id)
-        expect(ids).toContain(parent.id)
-        expect(ids).toContain(current.id)
-        expect(ids).toContain(sibling.id)
+        expect(ids).not.toContain(parent.id)
+        expect(ids).not.toContain(current.id)
+        expect(ids).not.toContain(sibling.id)
       }),
     { git: true },
   )
@@ -140,7 +141,7 @@ describe("session.list", () => {
   )
 
   it.instance(
-    "filters by path and ignores directory when path is provided",
+    "filters by exact path when path is provided",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -162,6 +163,7 @@ describe("session.list", () => {
           provideInstance(path.join(test.directory, "packages", "app")),
         )
 
+        // SX1: path equality, never the upstream `path LIKE 'P/%'` prefix widening.
         const pathIDs = (yield* SessionNs.Service.use((session) =>
           session.list({
             directory: path.join(test.directory, "packages", "app"),
@@ -170,16 +172,8 @@ describe("session.list", () => {
         )).map((session) => session.id)
         expect(pathIDs).not.toContain(parent.id)
         expect(pathIDs).toContain(current.id)
-        expect(pathIDs).toContain(deeper.id)
+        expect(pathIDs).not.toContain(deeper.id)
         expect(pathIDs).not.toContain(sibling.id)
-
-        if (process.platform === "win32") {
-          const windowsPathIDs = (yield* SessionNs.Service.use((session) =>
-            session.list({ path: "packages\\opencode\\src" }),
-          )).map((session) => session.id)
-          expect(windowsPathIDs).toContain(current.id)
-          expect(windowsPathIDs).toContain(deeper.id)
-        }
       }),
     { git: true },
   )

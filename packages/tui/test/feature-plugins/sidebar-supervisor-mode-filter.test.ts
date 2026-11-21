@@ -90,4 +90,20 @@ describe("filterSupervisorList -- behavioral", () => {
     expect(result).toHaveLength(1)
     expect(result[0].mode).toBe("peer")
   })
+
+  it("excludes runtime-spawned agent rows such as the checkpoint writer", () => {
+    const all = [
+      makeRecord({
+        supervisor_id: "checkpoint-writer",
+        session_id: "session-A",
+        mode: "subagent",
+        description: "checkpoint-writer: 1-2",
+      }),
+      makeRecord({ supervisor_id: "general-1", session_id: "session-A", mode: "subagent", description: "real task" }),
+    ]
+    all[0].agent = "checkpoint-writer"
+
+    const result = filterSupervisorList(all, "session-A", { get: () => undefined })
+    expect(result.map((r) => r.supervisor_id)).toEqual(["general-1"])
+  })
 })
