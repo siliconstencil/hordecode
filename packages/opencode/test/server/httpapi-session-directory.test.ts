@@ -17,6 +17,8 @@ import { Project } from "../../src/project/project"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { ExperimentalPaths } from "../../src/server/routes/instance/httpapi/groups/experimental"
 import { SessionPaths } from "../../src/server/routes/instance/httpapi/groups/session"
+import { WorkflowPaths } from "../../src/server/routes/instance/httpapi/groups/workflow"
+import { TuiPaths } from "../../src/server/routes/instance/httpapi/groups/tui"
 import { Session } from "@/session/session"
 import { MessageID, SessionID, type SessionID as SessionIDType } from "../../src/session/schema"
 import { resetDatabase } from "../fixture/db"
@@ -296,6 +298,64 @@ describe("session directory isolation", () => {
           Effect.flatMap((response) => responseJson(response)),
         )) as Session.Info[]
         expect(listed.map((item) => item.id)).toContain(session.id)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "refuses to list workflows of a foreign session",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const sub = path.join(test.directory, "sub")
+        yield* Effect.promise(() => mkdir(sub, { recursive: true }))
+        const headers = { "x-opencode-directory": test.directory }
+
+        const own = yield* createSession({ title: "own" })
+        const foreign = yield* createSessionIn(sub, { title: "sub" })
+
+        const foreignResponse = yield* request(`${WorkflowPaths.list}?sessionID=${foreign.id}`, { headers })
+        expect(foreignResponse.status).toBe(404)
+        expect(yield* responseJson(foreignResponse)).toEqual({
+          name: "NotFoundError",
+          data: { message: `Session not found: ${foreign.id}` },
+        })
+
+        const ownResponse = yield* request(`${WorkflowPaths.list}?sessionID=${own.id}`, { headers })
+        expect(ownResponse.status).toBe(200)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "refuses to select a foreign session in the tui",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const sub = path.join(test.directory, "sub")
+        yield* Effect.promise(() => mkdir(sub, { recursive: true }))
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+
+        const own = yield* createSession({ title: "own" })
+        const foreign = yield* createSessionIn(sub, { title: "sub" })
+
+        const foreignResponse = yield* request(TuiPaths.selectSession, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sessionID: foreign.id }),
+        })
+        expect(foreignResponse.status).toBe(404)
+        expect(yield* responseJson(foreignResponse)).toEqual({
+          name: "NotFoundError",
+          data: { message: `Session not found: ${foreign.id}` },
+        })
+
+        const ownResponse = yield* request(TuiPaths.selectSession, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sessionID: own.id }),
+        })
+        expect(ownResponse.status).toBe(200)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

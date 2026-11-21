@@ -229,5 +229,52 @@ red evidence above is the new tests run against the unmodified code.
     the root guard in `classifySession` protects a real user root with a historical
     writer row. If the owner wants literally one function, that is a refactor decision.
 
-SX1 DONE
+## SX1b: workflow, sync and tui by-id routes
+
+Follow-up on the same branch after the coordinator audit of 9d951b4ac1.
+
+### Action
+
+- Extracted the SX1 guard to `handlers/session-access.ts` (new FORK_ONLY file) so
+  every handler uses one implementation: `requireSession`, `inScope`, realpath
+  normalization, decoded header/query directory. `handlers/session.ts` now imports it.
+- `handlers/workflow.ts`: `GET /workflows?sessionID=` calls `requireSession` before
+  the runtime lookup; `groups/workflow.ts` declares `ApiNotFoundError`.
+- `handlers/tui.ts`: `POST /tui/select-session` calls `requireSession` instead of a bare
+  `session.get`. This is a PARITY file; the one-line guard is a named deviation from
+  FORK-RULES "PARITY never hand-edited" (R3.4), required by the coordinator audit.
+- `GET /sync/history`, `POST /sync/replay`, `POST /sync/steal` are left unguarded:
+  they are the workspace replication/warp protocol, not user access. Proof:
+  `control-plane/workspace.ts:330` pulls history from a target for sessions owned by a
+  workspace; `:674` replays a session's events into a remote target; `:698` steals the
+  session into that target. A local target short-circuits without HTTP (`:646`). The
+  session being warped lives in the host's directory, so a directory guard would break
+  the warp. Open decision below.
+
+### Evidence
+
+Red before the fix (tests added first):
+
+- `session directory isolation > refuses to list workflows of a foreign session` fail
+- `session directory isolation > refuses to select a foreign session in the tui` fail
+
+Green after the fix:
+
+- packages/opencode: 5190 pass, 0 fail, 5216 tests / 486 files (`bun run test`).
+- packages/opencode typecheck: exit 0.
+- Updated `httpapi-workflow.test.ts` (the list test now creates a real session, because
+  a non-existent id is a 404 by contract).
+
+### Open decisions
+
+14. `GET /sync/history` with an empty payload still returns every aggregate's events, and
+    `POST /sync/replay`/`POST /sync/steal` accept a session from another directory. They
+    are the warp protocol (`control-plane/workspace.ts:330,674,698`) and carry workspace
+    context (`replay` uses `strictOwner`), but `history` has no workspace requirement.
+    Guarding them needs a workspace-identity contract, not a directory check.
+15. The `handlers/tui.ts` PARITY edit is a deliberate one-line deviation; if the parity
+    refresh regenerates that file, re-apply the `requireSession` call.
+
+SX1b DONE
+
 

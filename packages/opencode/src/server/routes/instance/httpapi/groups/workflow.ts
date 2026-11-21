@@ -2,6 +2,7 @@ import { SessionID } from "@/session/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
+import { ApiNotFoundError } from "../errors"
 import { described } from "./metadata"
 
 const root = "/workflows"
@@ -38,6 +39,8 @@ export const WorkflowApi = HttpApi.make("workflow")
         HttpApiEndpoint.get("list", WorkflowPaths.list, {
           query: Schema.Struct({ sessionID: SessionID }),
           success: described(Schema.Array(Schema.Any), "Workflow runs"),
+          // SX1b: a foreign session answers 404 like every other by-id route.
+          error: ApiNotFoundError,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "workflow.list",
