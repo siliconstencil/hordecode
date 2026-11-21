@@ -128,6 +128,10 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
       count() {
         return sync.data.session.length
       },
+      // TS1: expose the same server counts the sidebar reads.
+      counts(sessionID) {
+        return sync.session.counts(sessionID)
+      },
       get(sessionID) {
         return sync.session.get(sessionID)
       },

@@ -197,7 +197,8 @@ function ViewInternal(props: { api: TuiPluginApi; session_id: string }) {
   })
 
   const sessionElapsed = createMemo(() => {
-    const first = messages()[0]?.time?.created
+    // TS1: the server's first-message time covers the whole session, not the window.
+    const first = props.api.state.session.counts?.(props.session_id)?.createdAt
     if (!first) return undefined
     // `now` ticks only while a tool runs; when idle use the latest message
     // time so the value does not fall behind (it read "100ms" after a turn).
@@ -210,7 +211,8 @@ function ViewInternal(props: { api: TuiPluginApi; session_id: string }) {
   })
 
   const userMessageCount = createMemo(() => {
-    return messages().filter((m) => m.role === "user").length
+    // TS1: whole-session turns from the server; never substitute the window.
+    return props.api.state.session.counts?.(props.session_id)?.turns
   })
 
   const modelDuration = createMemo(() => {
@@ -279,7 +281,7 @@ function ViewInternal(props: { api: TuiPluginApi; session_id: string }) {
             </box>
             <box flexDirection="row" justifyContent="space-between">
               <text fg={theme().text}>{"Prompts ".padEnd(8)}</text>
-              <text fg={theme().textMuted}>{userMessageCount()}</text>
+              <text fg={theme().textMuted}>{userMessageCount() ?? "--"}</text>
             </box>
             <box flexDirection="row" justifyContent="space-between">
               <text fg={theme().text}>{"Model   ".padEnd(8)}</text>
