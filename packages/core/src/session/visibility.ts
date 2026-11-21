@@ -115,6 +115,29 @@ export type RenderVerdict = { readonly renderable: true } | { readonly renderabl
 
 const RENDERABLE: RenderVerdict = { renderable: true }
 
+/** SX1: the one predicate for "this agent is runtime machinery, not a conversation". */
+export function isSystemSpawnedAgent(agent: string | null | undefined): boolean {
+  return !!agent && SYSTEM_SPAWNED_AGENT_TYPES.has(agent)
+}
+
+/**
+ * SX1: admission for flat list surfaces (server list, CLI list, `-c`).
+ *
+ * `classifySession` returns RENDERABLE for every root before reading agents, which
+ * is deliberate (one historical root carries a writer supervisor row) but also lets
+ * the Auto Dream / Auto Distill roots through. Those roots record their system agent
+ * on the session row once the prompt runs, so the row's own agent is the right key
+ * here -- title matching is forbidden, and a null agent stays visible because it may
+ * be a user conversation.
+ */
+export function classifySessionListing(
+  info: SessionVisibilityInput & { readonly agent?: string | null },
+): RenderVerdict {
+  if (isSystemSpawnedAgent(info.agent))
+    return { renderable: false, reason: `${info.id} is the runtime-spawned ${info.agent} session` }
+  return RENDERABLE
+}
+
 /**
  * `supervisors` must be the session's OWN `SupervisorRegistry` rows
  * (`SupervisorRegistry.listBySession` / `GET /session/:id/supervisors`) -- the rows keyed by

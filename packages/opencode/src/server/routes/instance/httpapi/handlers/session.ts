@@ -36,8 +36,9 @@ import {
   SummarizePayload,
   UpdatePayload,
 } from "../groups/session"
-import { PermissionNotFoundError } from "../errors"
+import { PermissionNotFoundError, notFound } from "../errors"
 import * as SessionError from "./session-errors"
+import { inScope, requireSession } from "./session-access"
 
 const tryParseJson = (text: string) =>
   Effect.try({
@@ -62,11 +63,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const scope = yield* Scope.Scope
 
     const list = Effect.fn("SessionHttpApi.list")(function* (ctx: { query: typeof ListQuery.Type }) {
-      const directory = ctx.query.directory ? yield* InstanceState.directory : undefined
+      // SX1: the instance directory is the only list boundary. Client `path`, `scope`
+      // and `directory` hints cannot widen it; the old kv toggle sent scope=project.
+      const directory = yield* InstanceState.directory
       return yield* session.list({
-        directory: ctx.query.scope === "project" ? undefined : directory,
-        scope: ctx.query.scope,
-        path: ctx.query.path,
+        directory,
         roots: ctx.query.roots,
         start: ctx.query.start,
         search: ctx.query.search,
@@ -78,10 +79,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return Object.fromEntries(yield* statusSvc.list())
     })
 
-    const requireSession = Effect.fn("SessionHttpApi.requireSession")(function* (sessionID: SessionID) {
-      return yield* SessionError.mapStorageNotFound(session.get(sessionID))
-    })
-
+    // SX1: the by-id guard lives in ./session-access; it reads the caller's
+    // directory (header/query) rather than the routed instance directory.
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
       return yield* requireSession(ctx.params.sessionID)
     })
@@ -143,6 +142,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       query: typeof DiffQuery.Type
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* summary.diff({ sessionID: ctx.params.sessionID, messageID: ctx.query.messageID })
     })
 
@@ -192,12 +192,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const message = Effect.fn("SessionHttpApi.message")(function* (ctx: {
       params: { sessionID: SessionID; messageID: MessageID }
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* SessionError.mapStorageNotFound(
         MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID }),
       )
     })
 
     const create = Effect.fn("SessionHttpApi.create")(function* (ctx: { payload?: Session.CreateInput }) {
+      if (ctx.payload?.parentID) yield* requireSession(ctx.payload.parentID)
       return yield* shareSvc.create(ctx.payload)
     })
 
@@ -221,6 +223,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const remove = Effect.fn("SessionHttpApi.remove")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
       yield* SessionError.mapStorageNotFound(session.remove(ctx.params.sessionID))
       return true
     })
@@ -252,6 +255,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload?: typeof ForkPayload.Type
     }) {
+      yield* requireSession(ctx.params.sessionID)
       return yield* SessionError.mapStorageNotFound(
         session.fork({
           sessionID: ctx.params.sessionID,
@@ -275,6 +279,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
+      // SX1: a missing id stays idempotent, but a present foreign session is refused.
+      const info = yield* session.get(ctx.params.sessionID).pipe(Effect.option)
+      if (Option.isSome(info) && !(yield* inScope(info.value))) {
+        return yield* Effect.fail(notFound(`Session not found: ${ctx.params.sessionID}`))
+      }
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true
     })

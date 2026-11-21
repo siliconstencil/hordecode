@@ -51,8 +51,7 @@ type Task = {
   ended_at: number | null
 }
 import type { WorkflowNode } from "../component/workflow-tree"
-import path from "path"
-import { useKV } from "./kv"
+import { sessionListQuery } from "../util/session-directory"
 
 const BOOTSTRAP_TIMEOUT_MS = 15_000
 
@@ -124,7 +123,6 @@ export const {
   name: "Sync",
   init: () => {
     const startup = useTuiStartup()
-    const kv = useKV()
     const [store, setStore] = createStore<{
       status: "loading" | "partial" | "complete" | "error"
       bootstrapError: string | null
@@ -300,19 +298,17 @@ export const {
       )
     }
 
-    function sessionListQuery(): { scope?: "project"; path?: string } {
-      if (!kv.get("session_directory_filter_enabled", true)) return { scope: "project" }
-      if (!project.data.instance.path.worktree || !project.data.instance.path.directory) return { scope: "project" }
-      return {
-        path: path
-          .relative(path.resolve(project.data.instance.path.worktree), project.data.instance.path.directory)
-          .replaceAll("\\", "/"),
-      }
+    function listQuery() {
+      // SX1: never `scope: "project"`; the server scopes by instance directory.
+      return sessionListQuery({
+        worktree: project.data.instance.path.worktree,
+        directory: project.data.instance.path.directory,
+      })
     }
 
     function listSessions() {
       return sdk.client.session
-        .list({ start: Date.now() - 30 * 24 * 60 * 60 * 1000, ...sessionListQuery() })
+        .list({ start: Date.now() - 30 * 24 * 60 * 60 * 1000, ...listQuery() })
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
@@ -989,7 +985,7 @@ export const {
           return undefined
         },
         query() {
-          return sessionListQuery()
+          return listQuery()
         },
         async refresh() {
           const list = await listSessions()

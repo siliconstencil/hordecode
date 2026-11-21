@@ -100,7 +100,6 @@ afterEach(async () => {
 
 // Identifier mints "ses_" + 26 base62; "wf_" + 26 base62 for top-level runs, and
 // "wf_" + 64 hex for nested child workflows (see groups/workflow.ts READ_RUN_ID).
-const VALID_SESSION_ID = "ses_206f84f18ffeZ6hhD7pFYAiW5T"
 const VALID_RUN_ID = "wf_AbCdEfGhIjKlMnOpQrStUvWxYz"
 const CHILD_RUN_ID = `wf_${"ab".repeat(32)}`
 const TRAVERSAL_RUN_ID = "wf_../../../etc/passwd"
@@ -108,7 +107,10 @@ const TRAVERSAL_RUN_ID = "wf_../../../etc/passwd"
 describe("Workflow HttpApi", () => {
   it.live("lists workflow runs for a valid sessionID, empty when runtime is down", withProject(({ sdk }) =>
     Effect.gen(function* () {
-      const result = yield* capture(() => sdk.workflow.list({ sessionID: VALID_SESSION_ID }))
+      // SX1b: list takes the by-id guard, so the session must exist in this directory.
+      const created = yield* capture(() => sdk.session.create({ title: "workflow list" }))
+      const sessionID = (created.data as { id: string }).id
+      const result = yield* capture(() => sdk.workflow.list({ sessionID }))
       expect(result.status).toBe(200)
       expect(result.data).toEqual([])
     }),

@@ -2,6 +2,7 @@ import { DialogSelect } from "../../ui/dialog-select"
 import { useRoute } from "../../context/route"
 import { useSync } from "../../context/sync"
 import { createMemo } from "solid-js"
+import { isSystemSpawnedAgent } from "@opencode-ai/core/session/visibility"
 
 export function DialogSubagent(props: { sessionID: string }) {
   const route = useRoute()
@@ -9,7 +10,8 @@ export function DialogSubagent(props: { sessionID: string }) {
 
   const actors = createMemo(() =>
     (sync.data.supervisor[props.sessionID] ?? [])
-      .filter((a) => a.mode === "subagent" || a.mode === "peer")
+      // SX1: same admission as the sidebar and the list; peers stay conversations.
+      .filter((a) => (a.mode === "subagent" || a.mode === "peer") && (a.mode === "peer" || !isSystemSpawnedAgent(a.agent)))
       .toSorted((a, b) => a.time_created - b.time_created),
   )
 

@@ -156,7 +156,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
 
     const session = Effect.fn("ExperimentalHttpApi.session")(function* (ctx: { query: typeof SessionListQuery.Type }) {
       const limit = ctx.query.limit ?? 100
-      const directory = ctx.query.directory ? yield* InstanceState.directory : undefined
+      // SX1: the global session list is scoped to the instance directory, following
+      // mimocode-v0.1.11 packages/opencode/src/session/session.ts:868-871 (exact
+      // directory). Upstream opencode 9209c04370 (#24849) made this list project-wide.
+      const directory = yield* InstanceState.directory
       const all = yield* sessions.listGlobal({
         directory,
         roots: ctx.query.roots,
