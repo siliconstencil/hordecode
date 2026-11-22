@@ -115,6 +115,70 @@ describe("session.system", () => {
     }
   })
 
+  test("selects the deepseek prompt, which names memory and history", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "deepseek-v4.1-flash" } } as Provider.Model)[0]
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).toContain("memory")
+    expect(prompt).toContain("history")
+    expect(prompt).not.toContain("You are opencode")
+  })
+
+  test("selects the minimax prompt, which names memory and history", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "minimax-m2" } } as Provider.Model)[0]
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).toContain("memory")
+    expect(prompt).toContain("history")
+    expect(prompt).not.toContain("You are opencode")
+  })
+
+  test("every selected model prompt carries the Hordecode identity", () => {
+    const ids = [
+      "unknown-model",
+      "claude-sonnet-4",
+      "gemini-2.5-pro",
+      "gpt-5",
+      "gpt-5-codex",
+      "gpt-4o",
+      "trinity-mini",
+      "kimi-k3",
+      "meta/muse-spark-1.2",
+      "deepseek-v4.1-flash",
+      "minimax-m2",
+    ]
+    for (const id of ids) {
+      const prompt = SystemPrompt.provider({ api: { id } } as Provider.Model)[0]
+      expect(prompt).toContain("Hordecode")
+      expect(prompt).not.toMatch(/You are (opencode|OpenCode)/)
+      expect(prompt).not.toContain("Your name is opencode")
+    }
+  })
+
+  test("the Hordecode tools block is present, short, and names every product tool", () => {
+    expect(SystemPrompt.HORDECODE_TOOLS.split("\n").length).toBeLessThanOrEqual(25)
+    for (const name of [
+      "memory",
+      "memory_add",
+      "history",
+      "checkpoint",
+      "supervisor",
+      "task",
+      "todo",
+      "workflow",
+      "cron",
+      "skill",
+      "session send",
+    ])
+      expect(SystemPrompt.HORDECODE_TOOLS).toContain(name)
+  })
+
+  it.effect("environment output carries the Hordecode tools block", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const env = yield* prompt.environment({ api: { id: "deepseek-v4.1-flash" } } as Provider.Model)
+      expect(env.join("\n")).toContain("Hordecode tools and when to use them")
+    }),
+  )
+
   it.effect("skills output is sorted by name and stable across calls", () =>
     Effect.gen(function* () {
       const prompt = yield* SystemPrompt.Service

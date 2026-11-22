@@ -6,7 +6,9 @@ import { InstanceState } from "@/effect/instance-state"
 import PROMPT_ANTHROPIC from "./prompt/anthropic.txt"
 import PROMPT_DEFAULT from "./prompt/default.txt"
 import PROMPT_BEAST from "./prompt/beast.txt"
+import PROMPT_DEEPSEEK from "./prompt/deepseek.txt"
 import PROMPT_GEMINI from "./prompt/gemini.txt"
+import PROMPT_MINIMAX from "./prompt/minimax.txt"
 import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_ASTRA from "./prompt/gpt-astra.txt"
 import PROMPT_KIMI from "./prompt/kimi.txt"
@@ -48,11 +50,38 @@ export function provider(model: Provider.Model) {
     ["kimi-for-coding", "moonshotai", "moonshotai-cn"].includes(model.providerID)
   )
     return [PROMPT_KIMI]
+  // FORK_DELTA: opencode 1.19.6 packages/opencode/src/session/system.ts:24-51 has no
+  // deepseek/minimax branch; select the prompts core already ships
+  // (core/src/session/system.ts:36,38; core/src/session/prompt/deepseek.txt:1 names
+  // memory/history).
+  if (model.api.id.toLowerCase().includes("deepseek")) return [PROMPT_DEEPSEEK]
+  if (model.api.id.toLowerCase().includes("minimax")) return [PROMPT_MINIMAX]
   return [PROMPT_DEFAULT]
 }
 
 export const TOOL_PREFERENCE =
   "Read files with the Read, Glob and Grep tools and change them with the Edit and Write tools; do not use shell commands such as cat, sed, tee or heredocs for that."
+
+// FORK_DELTA: Hordecode-only block. Shape follows MiMo 0.1.16
+// packages/cli/src/session/prompt/deepseek.txt:22-30 (tool list with when-to-use) and
+// the memory/history teaching already in core/src/session/prompt/deepseek.txt:24-30.
+// Appended for every agent and model so the live prompt names the product tools.
+export const HORDECODE_TOOLS = [
+  "# Hordecode tools and when to use them",
+  "",
+  "You are running inside Hordecode. These product tools are part of your surface; use them instead of re-deriving their data with shell or files.",
+  "",
+  "- `memory`: search before answering any question about prior work, decisions, or project conventions. A hit is authoritative: if it returned a record, do not claim you have none. When scope is omitted it searches the current project and global memory.",
+  "- `memory_add`: persist a durable user fact or decision immediately. Scope defaults to the current project; use `global` only for cross-project preferences, `sessions` only for facts tied to this session.",
+  "- `history`: raw prior sessions, when memory lacks the exact wording, command, path, or error text.",
+  "- checkpoint/rebuild: the checkpoint carries recent work across compaction; `/rebuild` restores it. Keep durable facts in `memory_add`, because a checkpoint summarizes and does not keep every detail.",
+  "- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Not for trivial single-file lookups or answers already in context.",
+  "- `task`: the shared work board that subagents can read. `todo`: your own plan for this session. Use `task` for multi-step delegated work, `todo` for your own steps.",
+  "- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it.",
+  "- `cron`: schedule a prompt for later or on a cadence. Use it when the user asks for a reminder or recurring work.",
+  "- `skill`: load the matching skill before starting that kind of task, then follow it.",
+  "- `session send`: message another session or child; its reply arrives in your inbox. Use it for peer coordination, not instead of answering the user.",
+].join("\n")
 
 export interface Interface {
   readonly environment: (model: Provider.Model) => Effect.Effect<string[]>
@@ -89,6 +118,7 @@ const layer = Layer.effect(
           ].join("\n"),
           // Same guidance as the generic prompt (upstream session/prompt/anthropic.txt:85), stated for every model.
           TOOL_PREFERENCE,
+          HORDECODE_TOOLS,
           references.length === 0
             ? undefined
             : [
