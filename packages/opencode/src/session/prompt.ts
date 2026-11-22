@@ -312,6 +312,35 @@ export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsurin
   return "rebuild-insufficient" as const
 })
 
+// Manual /rebuild outcome. Ported from MiMo v0.1.16
+// packages/cli/src/session/prompt.ts:6546-6688, with the coordinator decision
+// (RB1 D1) that a failed writer does NOT compact: the context is left unchanged
+// and the cause is reported.
+export type ManualRebuildOutcome = RebuildAttempt | "writer-running"
+
+export function manualRebuildOutcome(attempt: RebuildAttempt, writerRunning: boolean): ManualRebuildOutcome {
+  return attempt === "writer-failed" && writerRunning ? "writer-running" : attempt
+}
+
+export function manualRebuildNotice(outcome: ManualRebuildOutcome): string | undefined {
+  switch (outcome) {
+    case "rebuilt":
+      return undefined
+    case "writer-running":
+      return "The checkpoint writer is still running and has not produced a checkpoint yet. Context is unchanged. Retry /rebuild in a few minutes."
+    case "writer-failed":
+      return "The checkpoint writer produced no checkpoint, so context was left unchanged. Retry /rebuild, or report this if it repeats."
+    case "memory-write-off":
+      return "Memory writing is off, so no checkpoint can be written and /rebuild cannot run. Context is unchanged. Set `memory.disable_write` to false in config to enable checkpoint rebuilds."
+    case "insert-failed":
+      return "A checkpoint exists but its rebuild boundary could not be inserted, so context is unchanged. Retry /rebuild, or report this if it repeats."
+    case "rebuild-insufficient":
+      return "The latest checkpoint does not cover enough of the current context to rebuild under the model window, so context is unchanged. Retry /rebuild after more turns."
+    default:
+      return undefined
+  }
+}
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -2897,6 +2926,84 @@ const layer = Layer.effect(
           })
         }
         yield* goal.set(input.sessionID, condition)
+      }
+
+      // /rebuild — manual checkpoint rebuild on the spot, with no model turn.
+      // Ported from MiMo v0.1.16 packages/cli/src/session/prompt.ts:6546-6688:
+      // the shared helper covers the existing/fresh/no-checkpoint cases; a
+      // manual rebuild inserts the boundary and returns to idle (no loop, no
+      // fabricated user turn). Unlike MiMo, a failed writer does not compact:
+      // the outcome is reported and the context is left unchanged (RB1 D1).
+      if (input.command === Command.Default.REBUILD) {
+        const msgs = yield* sessions
+          .messages({ sessionID: input.sessionID, agentID: "main" })
+          .pipe(Effect.catch(() => Effect.succeed([])))
+        const lastUser = msgs.findLast((m) => m.info.role === "user")
+        const ref = yield* currentModel(input.sessionID)
+        const model = yield* getModel(ref.providerID, ref.modelID, input.sessionID)
+        const cfg = yield* config.get()
+        const lastFinished = msgs.findLast(
+          (m) => m.info.role === "assistant" && m.info.time.completed && m.info.summary !== true,
+        )
+        yield* status
+          .set(input.sessionID, { type: "busy", message: "Rebuilding context\u2026" })
+          .pipe(Effect.catch(() => Effect.void))
+        const attempt = yield* attemptRebuild({
+          sessionID: input.sessionID,
+          msgs,
+          agentID: lastUser?.info.role === "user" ? lastUser.info.agentID : "main",
+          agent: agentName ?? input.agent ?? "build",
+          model: { providerID: model.providerID, id: model.id },
+          writerWaitMs: MANUAL_WRITER_WAIT_MS,
+          contextTokens:
+            lastFinished?.info.role === "assistant" ? overflowContextTokens(lastFinished.info.tokens) : 0,
+          usableLimit: overflowUsable({ cfg: cfg as never, model: model as never }),
+          onWaitingForWriter: status
+            .set(input.sessionID, { type: "busy", message: "Writing checkpoint\u2026" })
+            .pipe(Effect.catch(() => Effect.void)),
+        }).pipe(Effect.catch(() => Effect.succeed("insert-failed" as const)))
+        const writerRunning =
+          attempt === "writer-failed"
+            ? yield* checkpoint.isWriterRunning(input.sessionID).pipe(Effect.catch(() => Effect.succeed(false)))
+            : false
+        const outcome = manualRebuildOutcome(attempt, writerRunning)
+        const notice = manualRebuildNotice(outcome)
+        if (notice) {
+          const anchor = lastUser ?? msgs[msgs.length - 1]
+          if (anchor) {
+            const now = Date.now()
+            yield* sessions
+              .updatePart({
+                id: PartID.ascending(),
+                messageID: anchor.info.id,
+                sessionID: input.sessionID,
+                type: "text",
+                text: notice,
+                synthetic: true,
+                ignored: true,
+                time: { start: now, end: now },
+              })
+              .pipe(Effect.catch(() => Effect.void))
+          }
+        }
+        yield* status.set(input.sessionID, { type: "idle" }).pipe(Effect.catch(() => Effect.void))
+        const after =
+          outcome === "rebuilt"
+            ? yield* sessions
+                .messages({ sessionID: input.sessionID, agentID: "main" })
+                .pipe(Effect.catch(() => Effect.succeed([])))
+            : msgs
+        const boundary = after.findLast((m) => m.parts.some((p) => p.type === "checkpoint"))
+        const result = boundary ?? lastUser ?? after[after.length - 1]
+        if (result) {
+          yield* events.publish(Command.Event.Executed, {
+            name: input.command,
+            sessionID: input.sessionID,
+            arguments: input.arguments,
+            messageID: result.info.id,
+          })
+        }
+        return result!
       }
 
       // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1370-1372 (after `agentName`, before `raw`)

@@ -87,22 +87,51 @@ const ref = {
 // dependency trees (core Config -> Auth/Account/Npm -> Database) that these
 // prompt tests do not provide. Layer.mock throws UnimplementedError as a
 // DEFECT which .catch() cannot intercept, so Layer.succeed is used.
+//
+// Mutable checkpoint double: each test resets it, so the shipped command path
+// is asserted against the case it declares (rebuilt / writer failed / running).
+const cp = {
+  has: false,
+  boundary: undefined as MessageID | undefined,
+  insert: false,
+  render: "",
+  running: [] as boolean[],
+  inserted: 0,
+  started: 0,
+}
+const resetCP = () => {
+  cp.has = false
+  cp.boundary = undefined
+  cp.insert = false
+  cp.render = ""
+  cp.running = []
+  cp.inserted = 0
+  cp.started = 0
+}
 const checkpointStub = Layer.succeed(
   SessionCheckpoint.Service,
   SessionCheckpoint.Service.of({
-    hasCheckpoint: () => Effect.succeed(false),
-    lastBoundary: () => Effect.succeed(undefined),
-    insertRebuildBoundary: () => Effect.succeed(false),
-    isWriterRunning: () => Effect.succeed(false),
-    tryStartCheckpointWriter: () => Effect.succeed("skipped" as const),
-    waitForWriter: () => Effect.succeed("no-writer" as const),
-    waitForWriterSettlement: () => Effect.succeed({ outcome: "no-writer" } as const),
+    hasCheckpoint: () => Effect.sync(() => cp.has),
+    lastBoundary: () => Effect.sync(() => cp.boundary),
+    insertRebuildBoundary: () =>
+      Effect.sync(() => {
+        cp.inserted += 1
+        return cp.insert
+      }),
+    isWriterRunning: () => Effect.sync(() => cp.running.shift() ?? false),
+    tryStartCheckpointWriter: () =>
+      Effect.sync(() => {
+        cp.started += 1
+        return "started" as const
+      }),
+    waitForWriter: () => Effect.succeed("timeout" as const),
+    waitForWriterSettlement: () => Effect.succeed({ outcome: "timeout" } as const),
     drainWriters: () => Effect.succeed({ drained: 0, timedOut: 0 }),
     hasMemoryOrTasks: () => Effect.succeed(false),
     loadLatest: () => Effect.succeed(undefined),
     loadCheckpoints: () => Effect.succeed([]),
     renderIndex: () => Effect.succeed(""),
-    renderRebuildContext: () => Effect.succeed(""),
+    renderRebuildContext: () => Effect.succeed(cp.render),
     maybeCheckpointOnIdle: () => Effect.succeed("skipped" as const),
   }),
 )
@@ -378,8 +407,9 @@ const useServerConfig = Effect.fn("test.useServerConfig")(function* (config: (ur
 })
 
 
-// /rebuild is registered with template "$ARGUMENTS" (src/command/index.ts:167-176). These tests record the
-// exact text the model receives for /rebuild, from the request bodies the scripted LLM server saw.
+// /rebuild is a manual checkpoint rebuild (src/session/prompt.ts REBUILD branch).
+// It must never submit a model request, never fabricate a turn and never compact
+// as a fallback; the outcome is reported on the last user message.
 const requestText = (body: Record<string, unknown>) => {
   const messages = (body["messages"] as { role: string; content: unknown }[] | undefined) ?? []
   return messages.map((m) => ({
@@ -387,62 +417,143 @@ const requestText = (body: Record<string, unknown>) => {
     text: typeof m.content === "string" ? m.content : JSON.stringify(m.content),
   }))
 }
+const notices = (msgs: { parts: SessionV1.Part[] }[]) =>
+  msgs.flatMap((m) => m.parts).filter((p): p is SessionV1.TextPart => p.type === "text" && p.synthetic === true && p.ignored === true)
 
 describe("/rebuild", () => {
   it.instance(
-    "with no arguments the model request holds the system prompt and no user message",
+    "rebuilds from an existing checkpoint without a model turn",
     () =>
       Effect.gen(function* () {
+        resetCP()
+        cp.has = true
+        cp.boundary = MessageID.make("msg_boundary")
+        cp.insert = true
+        cp.render = "summary of earlier work"
         const { llm } = yield* useServerConfig(providerCfg)
         const prompt = yield* SessionPrompt.Service
         const sessions = yield* Session.Service
         const chat = yield* sessions.create({ title: "rebuild" })
-        yield* llm.text("done")
-        const result = yield* prompt
-          .command({ sessionID: chat.id, command: "rebuild", arguments: "", agent: "build" } as never)
-          .pipe(Effect.exit)
-        const requests = (yield* llm.inputs).map(requestText)
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          parts: [{ type: "text", text: "hello" }],
+          noReply: true,
+        } as never)
+        const before = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
+        const requests = (yield* llm.inputs).length
+        const result = yield* prompt.command({
+          sessionID: chat.id,
+          command: "rebuild",
+          arguments: "",
+          agent: "build",
+        } as never)
+        const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
 
-        expect(Exit.isSuccess(result)).toBe(true)
-        expect(requests).toHaveLength(1)
-        expect(requests[0]!.map((m) => m.role)).toEqual(["system"])
+        expect(result.info.role).toBe("user")
+        expect(cp.inserted).toBe(1)
+        expect(cp.started).toBe(0)
+        expect((yield* llm.inputs).length).toBe(requests)
+        expect(after.length).toBe(before.length)
+        expect(after.some((m) => m.info.role === "assistant")).toBe(false)
       }),
     30_000,
   )
 
   it.instance(
-    "with arguments the model receives exactly the arguments as the user message",
+    "reports a writer that is still running and writes no model turn",
     () =>
       Effect.gen(function* () {
+        resetCP()
+        cp.running = [false, true]
         const { llm } = yield* useServerConfig(providerCfg)
         const prompt = yield* SessionPrompt.Service
         const sessions = yield* Session.Service
-        const chat = yield* sessions.create({ title: "rebuild args" })
-        yield* llm.text("done")
-        yield* prompt.command({ sessionID: chat.id, command: "rebuild", arguments: "now please", agent: "build" } as never)
-        const requests = (yield* llm.inputs).map(requestText)
+        const chat = yield* sessions.create({ title: "rebuild running" })
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          parts: [{ type: "text", text: "hello" }],
+          noReply: true,
+        } as never)
+        const requests = (yield* llm.inputs).length
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "rebuild",
+          arguments: "",
+          agent: "build",
+        } as never)
+        const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
 
-        expect(requests).toHaveLength(1)
-        expect(requests[0]!.filter((m) => m.role === "user")).toEqual([{ role: "user", text: "now please" }])
+        expect(notices(after).some((p) => p.text.includes("still running"))).toBe(true)
+        expect((yield* llm.inputs).length).toBe(requests)
       }),
     30_000,
   )
 
   it.instance(
-    "does not run a checkpoint rebuild: no checkpoint or compaction message is written",
+    "reports a refused boundary insert and does not compact",
     () =>
       Effect.gen(function* () {
+        resetCP()
+        cp.has = true
+        cp.boundary = MessageID.make("msg_boundary")
+        cp.insert = false
+        cp.render = "summary of earlier work"
         const { llm } = yield* useServerConfig(providerCfg)
         const prompt = yield* SessionPrompt.Service
         const sessions = yield* Session.Service
-        const chat = yield* sessions.create({ title: "rebuild none" })
-        yield* llm.text("done")
-        yield* prompt.command({ sessionID: chat.id, command: "rebuild", arguments: "go", agent: "build" } as never)
-        const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
-        const parts = msgs.flatMap((m) => m.parts.map((p) => p.type))
+        const chat = yield* sessions.create({ title: "rebuild insert failed" })
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          parts: [{ type: "text", text: "hello" }],
+          noReply: true,
+        } as never)
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "rebuild",
+          arguments: "",
+          agent: "build",
+        } as never)
+        const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
 
-        expect(parts).not.toContain("compaction")
-        expect(msgs.some((m) => m.info.role === "assistant" && m.info.summary === true)).toBe(false)
+        expect(notices(after).some((p) => p.text.includes("could not be inserted"))).toBe(true)
+        expect(after.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
+        expect((yield* llm.inputs).length).toBe(0)
+      }),
+    30_000,
+  )
+
+  it.instance(
+    "reports memory writing off instead of submitting an empty prompt",
+    () =>
+      Effect.gen(function* () {
+        resetCP()
+        const { llm } = yield* useServerConfig((url) => ({
+          ...providerCfg(url),
+          memory: { disable_write: true },
+        }))
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "rebuild memory off" })
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          parts: [{ type: "text", text: "hello" }],
+          noReply: true,
+        } as never)
+        const requests = (yield* llm.inputs).length
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "rebuild",
+          arguments: "",
+          agent: "build",
+        } as never)
+        const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
+
+        expect(notices(after).some((p) => p.text.includes("Memory writing is off"))).toBe(true)
+        expect((yield* llm.inputs).length).toBe(requests)
       }),
     30_000,
   )
