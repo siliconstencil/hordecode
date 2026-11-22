@@ -1,5 +1,6 @@
 import { Effect, Layer, Context, Schedule, Option } from "effect"
 import { Database, inArray, eq, and, lte, sql, isNull } from "@opencode-ai/core/storage"
+import { waitIdle as waitWriterIdle } from "@opencode-ai/core/database/writer-gate"
 import { Bus } from "@opencode-ai/bus"
 import { EventV2 } from "@opencode-ai/core/event"
 import type { SessionID, MessageID } from "@opencode-ai/core/session/schema"
@@ -176,10 +177,15 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
             parent_supervisor_id: input.parentSupervisorID,
           },
           {
-            commit: () => Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run())),
+            commit: () =>
+              Effect.gen(function* () {
+                yield* waitWriterIdle
+        yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
+              }),
           },
         )
       } else {
+        yield* waitWriterIdle
         yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
       }
       const regPayload = {
@@ -612,9 +618,16 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
         yield* maybeEvents.value.publish(
           AdmittedDurable,
           { session_id: input.sessionID, supervisor_id: input.peerSupervisorID, peer_supervisor_id: input.peerSupervisorID, proof: input.proof },
-          { commit: () => Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run())) },
+          {
+            commit: () =>
+              Effect.gen(function* () {
+                yield* waitWriterIdle
+                yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
+              }),
+          },
         )
       } else {
+        yield* waitWriterIdle
         yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
       }
       yield* bus.publish(AgentLineageAdmissionV1, { sessionID: input.sessionID, supervisorID: input.peerSupervisorID, peerSupervisorID: input.peerSupervisorID, proof: input.proof }).pipe(

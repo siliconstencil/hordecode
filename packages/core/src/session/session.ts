@@ -10,6 +10,7 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 
 import { Database, NotFoundError, eq, and, gte, isNull, desc, like, inArray, lt } from "@opencode-ai/core/storage"
 import { SyncEvent } from "@opencode-ai/core/sync/index"
+import { waitIdle as waitWriterIdle } from "../database/writer-gate"
 import type { SQL } from "@opencode-ai/core/storage"
 import { PartTable, SessionTable, MessageTable } from "./session.sql"
 import { PermissionV1 } from "../v1/permission"
@@ -482,6 +483,9 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       }
       log.info("created", result)
 
+      // DBX: session create is a hot-path legacy write; yield until no Effect
+      // transaction holds the write lock.
+      yield* waitWriterIdle
       yield* Effect.sync(() => SyncEvent.run(Event.Created, { sessionID: result.id, info: result }))
 
       if (!Flag.HORDECODE_EXPERIMENTAL_WORKSPACES) {
@@ -529,6 +533,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
         Effect.catchCause(() => Effect.succeed(false)),
       )
 
+      yield* waitWriterIdle
       yield* Effect.sync(() => {
         SyncEvent.run(Event.Deleted, { sessionID, info: session }, { publish: hasInstance })
         SyncEvent.remove(sessionID)

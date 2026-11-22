@@ -12,7 +12,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { InstallationChannel } from "@opencode-ai/core/installation/version"
 import { InstanceState } from "@opencode-ai/core/effect"
 import { iife } from "@opencode-ai/core/util/iife"
-import { init, releaseOwner } from "#db"
+import { init } from "#db"
 
 // OPENCODE_MIGRATIONS removed -- dead code (was never called, retained OPENCODE branding)
 
@@ -179,9 +179,8 @@ export function bootstrapDatabase(db: SQLiteBunDatabase) {
 }
 
 export function close() {
-  // DBX: do not close a handle an Effect layer is still borrowing.
+  Client().$client.close()
   Client.reset()
-  releaseOwner(Path)
 }
 
 export type TxOrDb = Transaction | Client

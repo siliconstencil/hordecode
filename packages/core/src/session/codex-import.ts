@@ -1,4 +1,5 @@
 import path from "path"
+import { idle as waitWriterIdle } from "../database/writer-gate"
 import { existsSync } from "fs"
 import { readFile } from "fs/promises"
 import { Slug } from "@opencode-ai/shared/util/slug"
@@ -327,6 +328,8 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
         continue
       }
 
+      // DBX: import writes are legacy; yield while an Effect transaction is open.
+      await waitWriterIdle()
       const project = resolveProject(parsed.cwd)
       const now = Date.now()
       const messageIds = parsed.messages.map((m) => m.info.id)

@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { $ } from "bun"
 import fs from "fs"
 import path from "path"
 
-describe("DBX one native client per process", () => {
-  test("a legacy write during a sleeping Effect transaction does not block", async () => {
+describe("DBX transaction isolation and writer gate", () => {
+  test("legacy writes survive an unrelated failed Effect transaction", async () => {
     const dir = path.join(process.env.TMPDIR ?? process.cwd(), "dbx")
     fs.mkdirSync(dir, { recursive: true })
     const file = path.join(dir, `wedge-${Date.now()}.db`)
@@ -24,6 +23,10 @@ describe("DBX one native client per process", () => {
     ])
     if (code !== 0) throw new Error(err)
     const result = JSON.parse(out.trim().split("\n").at(-1)!)
-    expect(result.elapsed).toBeLessThan(100)
+    expect(result.rowsA).toContain("legacy-a")
+    expect(result.rowsA).not.toContain("tx-a")
+    expect(result.legacyTx).toBe("ok")
+    expect(result.rowsB).toEqual(expect.arrayContaining(["tx-b", "legacy-b"]))
+    expect(result.gatedElapsed).toBeLessThan(2000)
   }, 60000)
 })

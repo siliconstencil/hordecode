@@ -16,8 +16,6 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
-import { Path as StoragePath, Client as StorageClient } from "../storage/db"
-import { borrow as borrowShared } from "#db"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -75,7 +73,6 @@ const make = (options: Config) =>
       Effect.gen(function* () {
         // DBX: the test harness shares one pid-scoped file across isolated module
         // registries and keeps its fast-fail behavior; the product retries.
-        if (process.env.NODE_ENV === "test") return yield* once
         const started = Date.now()
         for (let attempt = 0; ; attempt++) {
           const exit = yield* Effect.exit(once)
@@ -92,8 +89,7 @@ const make = (options: Config) =>
         }
       })
     // DBX: tests keep the exact pre-retry execution path; the product wraps it.
-    const attempt = <A>(query: string, once: Effect.Effect<A, SqlError>) =>
-      process.env.NODE_ENV === "test" ? once : retry(query, once)
+    const attempt = <A>(query: string, once: Effect.Effect<A, SqlError>) => retry(query, once)
     const runOnce = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const statement = native.query(query)
@@ -196,29 +192,12 @@ const nativeLayer = (config: Config) =>
   Layer.effect(
     Sqlite.Native,
     Effect.gen(function* () {
-      // DBX (PARITY deviation): the driver is the only seam that can hand the
-      // Effect client the same handle as the legacy storage client. Two handles
-      // on one file let a sync legacy write busy-wait behind an Effect
-      // transaction for the full 5 s busy_timeout. The shared handle is owned
-      // by the storage singleton and is never closed here.
-      // DBX: the test harness resets connections per file and keeps its own
-      // handles; the product process shares one.
-      const shared =
-        process.env.NODE_ENV !== "test" &&
-        config.readonly !== true &&
-        config.filename !== ":memory:" &&
-        config.filename === StoragePath
-      if (shared) yield* Effect.sync(() => StorageClient())
-      const borrowed = shared ? borrowShared(config.filename) : undefined
-      const native =
-        borrowed?.db ??
-        new Database(config.filename, {
-          readonly: config.readonly,
-          readwrite: config.readwrite ?? true,
-          create: config.create ?? true,
-        })
-      if (borrowed) yield* Effect.addFinalizer(() => Effect.sync(() => borrowed.release()))
-      else yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      const native = new Database(config.filename, {
+        readonly: config.readonly,
+        readwrite: config.readwrite ?? true,
+        create: config.create ?? true,
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
       if (config.disableWAL !== true) native.run("PRAGMA journal_mode = WAL;")
       return native
     }),

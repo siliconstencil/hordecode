@@ -29,6 +29,7 @@ import { PluginV2 as Plugin, HookEvent } from "@opencode-ai/core/plugin"
 import { parseReturnHeader, resolveReportedStatus, type ReturnStatus } from "./return-header"
 import { Log } from "@opencode-ai/core/util"
 import { Database, eq } from "@opencode-ai/core/storage"
+import { waitIdle as waitWriterIdle } from "@opencode-ai/core/database/writer-gate"
 import { type SQLiteBunDatabase } from "drizzle-orm/bun-sqlite"
 import { SupervisorForkContextTable } from "./fork-context.sql"
 import { linkSupervisorTask } from "./task-link"
@@ -407,26 +408,14 @@ export const layer = Layer.effect(
       }
     }
     const persistForkContext = (supervisorID: string, ctx: ForkContext, sessionID: SessionID) =>
-      Effect.sync(() =>
-        Database.use((db) =>
-          (db as SQLiteBunDatabase)
-            .insert(SupervisorForkContextTable)
-            .values({
-              supervisor_id: supervisorID,
-              session_id: sessionID,
-              system: sanitizeJson(ctx.system) ?? null,
-              tools: sanitizeJson(ctx.tools) ?? null,
-              parent_permission: sanitizeJson(ctx.parentPermission) ?? null,
-              inherited_messages: sanitizeJson(ctx.inheritedMessages) ?? null,
-              watermark_msg_id: ctx.watermarkMsgID ?? null,
-              model_provider_id: ctx.model?.providerID ?? null,
-              model_id: ctx.model?.modelID ?? null,
-              time_created: Date.now(),
-              time_updated: Date.now(),
-            })
-            .onConflictDoUpdate({
-              target: SupervisorForkContextTable.supervisor_id,
-              set: {
+      Effect.gen(function* () {
+        yield* waitWriterIdle
+        yield* Effect.sync(() =>
+          Database.use((db) =>
+            (db as SQLiteBunDatabase)
+              .insert(SupervisorForkContextTable)
+              .values({
+                supervisor_id: supervisorID,
                 session_id: sessionID,
                 system: sanitizeJson(ctx.system) ?? null,
                 tools: sanitizeJson(ctx.tools) ?? null,
@@ -435,12 +424,27 @@ export const layer = Layer.effect(
                 watermark_msg_id: ctx.watermarkMsgID ?? null,
                 model_provider_id: ctx.model?.providerID ?? null,
                 model_id: ctx.model?.modelID ?? null,
+                time_created: Date.now(),
                 time_updated: Date.now(),
-              },
-            })
-            .run(),
-        ),
-      ).pipe(
+              })
+              .onConflictDoUpdate({
+                target: SupervisorForkContextTable.supervisor_id,
+                set: {
+                  session_id: sessionID,
+                  system: sanitizeJson(ctx.system) ?? null,
+                  tools: sanitizeJson(ctx.tools) ?? null,
+                  parent_permission: sanitizeJson(ctx.parentPermission) ?? null,
+                  inherited_messages: sanitizeJson(ctx.inheritedMessages) ?? null,
+                  watermark_msg_id: ctx.watermarkMsgID ?? null,
+                  model_provider_id: ctx.model?.providerID ?? null,
+                  model_id: ctx.model?.modelID ?? null,
+                  time_updated: Date.now(),
+                },
+              })
+              .run(),
+          ),
+        )
+      }).pipe(
         Effect.catchCause((cause: Cause.Cause<unknown>) =>
           Effect.sync(() => log.warn("persistForkContext failed", { supervisorID, cause: Cause.pretty(cause) })),
         ),
