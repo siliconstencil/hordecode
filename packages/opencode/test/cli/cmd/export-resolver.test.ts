@@ -14,13 +14,15 @@ import { resolveSessionByPrefix } from "../../../src/cli/cmd/export"
 // instance lifecycle, far more than a unit test for prefix resolution should
 // pull in. The helper only ever touches `get` and `listGlobal`.
 function makeStub(opts: {
-  exact?: { id: string; title?: string }
-  listed?: Array<{ id: string; title?: string }>
+  exact?: { id: string; title?: string; directory?: string; parentID?: string }
+  listed?: Array<{ id: string; title?: string; directory?: string; parentID?: string }>
 }) {
   const calls = { get: 0, listGlobal: 0 }
   const listed = (opts.listed ?? []).map((s) => ({
     id: SessionID.make(s.id),
     title: s.title ?? "",
+    directory: s.directory ?? "/work/A",
+    parentID: s.parentID ? SessionID.make(s.parentID) : undefined,
   }))
   // The helper only ever touches `get` and `listGlobal`. Cast the stub to the
   // helper's expected Service shape so generic inference flows through and
@@ -29,7 +31,12 @@ function makeStub(opts: {
     get: (id: SessionID) => {
       calls.get += 1
       if (opts.exact && opts.exact.id === id) {
-        return Effect.succeed({ id, title: opts.exact.title ?? "exact" })
+        return Effect.succeed({
+          id,
+          title: opts.exact.title ?? "exact",
+          directory: opts.exact.directory ?? "/work/A",
+          parentID: opts.exact.parentID ? SessionID.make(opts.exact.parentID) : undefined,
+        })
       }
       return Effect.fail(new NotFoundError({ message: `not found: ${id}` }))
     },
@@ -44,7 +51,7 @@ function makeStub(opts: {
 describe("resolveSessionByPrefix", () => {
   it("returns the full session info on an exact ID match without falling back to listGlobal", async () => {
     const stub = makeStub({ exact: { id: "ses_abc123" } })
-    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc123")))
+    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc123"), "/work/A"))
     expect((result as { id: string }).id).toBe("ses_abc123")
     expect(stub.calls.get).toBe(1)
     expect(stub.calls.listGlobal).toBe(0)
@@ -53,7 +60,7 @@ describe("resolveSessionByPrefix", () => {
   it("falls back to a listGlobal prefix scan and returns the unique match", async () => {
     // Single match in the list: "ses_abc" prefix matches only "ses_abc123".
     const stub = makeStub({ listed: [{ id: "ses_abc123" }, { id: "ses_def456" }] })
-    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc")))
+    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc"), "/work/A"))
     expect((result as { id: string }).id).toBe("ses_abc123")
     expect(stub.calls.get).toBe(1)
     expect(stub.calls.listGlobal).toBe(1)
@@ -62,7 +69,7 @@ describe("resolveSessionByPrefix", () => {
   it("fails with NotFoundError when the prefix matches multiple sessions (ambiguous)", async () => {
     // 2 matches: ambiguous prefix; helper must surface NotFoundError instead of guessing.
     const stub = makeStub({ listed: [{ id: "ses_abc111" }, { id: "ses_abc222" }] })
-    const exit = await Effect.runPromiseExit(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc")))
+    const exit = await Effect.runPromiseExit(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc"), "/work/A"))
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) {
       const failure = Cause.squash(exit.cause) as unknown as { _tag?: string; message?: string }
@@ -71,9 +78,29 @@ describe("resolveSessionByPrefix", () => {
     }
   })
 
+  it("fails with NotFoundError for an exact id in another directory", async () => {
+    const stub = makeStub({ exact: { id: "ses_foreign", directory: "/work/B" } })
+    const exit = await Effect.runPromiseExit(resolveSessionByPrefix(stub.svc, SessionID.make("ses_foreign"), "/work/A"))
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(stub.calls.listGlobal).toBe(0)
+  })
+
+  it("ignores a foreign prefix match and picks the match in this directory", async () => {
+    const stub = makeStub({
+      listed: [
+        { id: "ses_abc111", directory: "/work/B" },
+        { id: "ses_abc222", directory: "/work/A" },
+      ],
+    })
+    const result = await Effect.runPromise(
+      resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc"), "/work/A"),
+    )
+    expect((result as { id: string }).id).toBe("ses_abc222")
+  })
+
   it("fails with NotFoundError when the prefix matches nothing", async () => {
     const stub = makeStub({ listed: [{ id: "ses_xyz789" }] })
-    const exit = await Effect.runPromiseExit(resolveSessionByPrefix(stub.svc, SessionID.make("ses_zzz")))
+    const exit = await Effect.runPromiseExit(resolveSessionByPrefix(stub.svc, SessionID.make("ses_zzz"), "/work/A"))
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) {
       const failure = Cause.squash(exit.cause) as unknown as { _tag?: string; message?: string }

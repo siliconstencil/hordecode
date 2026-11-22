@@ -168,6 +168,7 @@ describe("session tool", () => {
 
   it.live("status derives terminal liveness for an idle child with a last outcome", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -181,12 +182,36 @@ describe("session tool", () => {
 
   it.live("status derives progressing liveness for a running child", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       registryRows = [supervisorRow("ses-child", { status: "running", lastTurnTime: Date.now() })]
       const info = yield* SessionTool
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
       const parsed = JSON.parse(result.output) as { liveness: string }
       expect(parsed.liveness).toBe("progressing")
+    }),
+  )
+
+  it.live("status hides a registered child with no session row", () =>
+    Effect.gen(function* () {
+      registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
+      const parsed = JSON.parse(result.output) as { status: string }
+      expect(parsed.status).toBe("unknown")
+    }),
+  )
+
+  it.live("status hides a session that lives in another directory", () =>
+    Effect.gen(function* () {
+      sessionGetDir = "/work/B"
+      registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
+      const parsed = JSON.parse(result.output) as { status: string }
+      expect(parsed.status).toBe("unknown")
     }),
   )
 

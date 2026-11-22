@@ -2,11 +2,12 @@ import * as Tool from "./tool"
 import type { ExecuteResult } from "./tool"
 import DESCRIPTION from "./session.txt"
 import SHELL_DESCRIPTION from "./session.shell.txt"
-import { Effect, Cause, Deferred, Exit, Schema } from "effect"
+import { Effect, Cause, Deferred, Exit, Option, Schema } from "effect"
 import { tokenize } from "./shell-tokenize"
 import { joinGroup } from "@opencode-ai/supervisor/group"
 import { Session } from "../session/session"
 import { InstanceState } from "../effect/instance-state"
+import { sessionInDirectory } from "../session/session-scope"
 import { Provider } from "../provider/provider"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import type { Supervisor } from "@opencode-ai/supervisor"
@@ -1057,6 +1058,23 @@ export const SessionTool = Tool.define<
 
         if (action === "status") {
           const sid = yield* requireSid("status")
+          // SX3: a foreign id answers like a missing one (MiMo 0.1.11
+          // packages/opencode/src/session/session.ts:868-871); the supervisor row
+          // is not an admission by itself.
+          const instance = yield* InstanceState.context
+          const target = yield* sessions.get(SessionID.make(sid)).pipe(Effect.option)
+          const parent = (id: SessionID) => sessions.get(id).pipe(Effect.orElseSucceed(() => undefined))
+          const scoped = Option.match(target, {
+            onNone: () => Effect.succeed(false),
+            onSome: (info) => sessionInDirectory(info, instance.directory, parent),
+          })
+          if (!(yield* scoped)) {
+            return {
+              title: `session status ${sid}`,
+              metadata: {} as Metadata,
+              output: JSON.stringify({ status: "unknown", session_id: sid }),
+            }
+          }
           const entry = yield* childSupervisorRow(SessionID.make(sid))
           if (!entry) {
             return {

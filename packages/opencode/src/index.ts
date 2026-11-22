@@ -23,7 +23,9 @@ import { StatsCommand } from "./cli/cmd/stats"
 import { McpCommand } from "./cli/cmd/mcp"
 import { GithubCommand } from "./cli/cmd/github"
 import { ExportCommand } from "./cli/cmd/export"
-import { ImportCommand } from "./cli/cmd/import"
+// SX3: PARITY cli/cmd/import.ts stays untouched; the preflight wrapper adds the
+// exact-directory refusal.
+import { ImportIsolatedCommand } from "./cli/cmd/import-guard"
 import { AttachCommand } from "./cli/cmd/attach"
 import { TuiThreadCommand } from "./cli/cmd/tui"
 import { AcpCommand } from "./cli/cmd/acp"
@@ -115,7 +117,7 @@ const cli = yargs(args)
   .command(ModelsCommand)
   .command(StatsCommand)
   .command(ExportCommand)
-  .command(ImportCommand)
+  .command(ImportIsolatedCommand)
   .command(GithubCommand)
   .command(PrCommand)
   .command(SessionCommand)
