@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import path from "path"
 import { afterEach, describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import type { Supervisor } from "@opencode-ai/supervisor"
 import { Inbox } from "@opencode-ai/inbox"
@@ -35,6 +35,7 @@ let lastSpawnInput: SpawnInput | undefined
 // cancel action can remove its isolated worktree. Capture both the resolved
 // child directory and the Worktree.Service.remove input to assert the fix.
 let sessionGetDir: string | undefined
+let sessionRows: Record<string, { directory: string; parentID?: string }> | undefined
 let worktreeRemoveCalls: string[] = []
 let worktreeListResult: { directory: string; branch?: string }[] = []
 
@@ -56,10 +57,18 @@ const layer = Layer.mergeAll(
   }),
   Layer.mock(Session.Service, {
     messages: () => Effect.succeed([]),
-    get: () =>
-      sessionGetDir
+    get: (id: SessionID) => {
+      const row = sessionRows?.[String(id)]
+      if (row)
+        return Effect.succeed({
+          id,
+          directory: row.directory,
+          parentID: row.parentID ? SessionID.make(row.parentID) : undefined,
+        } as unknown as Session.Info)
+      return sessionGetDir
         ? Effect.succeed({ id: "ses-child", directory: sessionGetDir } as unknown as Session.Info)
-        : Effect.fail(new Error("no sessionGetDir set in this test")),
+        : Effect.fail(new Error("no sessionGetDir set in this test"))
+    },
   } as unknown as Session.Interface),
   Layer.mock(Provider.Service, {
     resolveModelRef: () =>
@@ -125,6 +134,7 @@ afterEach(() => {
   lastSpawnInput = undefined
   spawnRef.current = undefined
   sessionGetDir = undefined
+  sessionRows = undefined
   worktreeRemoveCalls = []
   worktreeListResult = []
 })
@@ -146,6 +156,7 @@ function mockSpawn() {
 describe("session tool", () => {
   it.live("send enqueues a task into the child inbox and wakes it", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       const info = yield* SessionTool
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "send", sessionID: "ses-child", task: "continue the work" } }, ctx)
@@ -156,6 +167,7 @@ describe("session tool", () => {
 
   it.live("send reports a friendly not-found message when the inbox has no receiver", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       inboxSendResult = Effect.fail(
         new Inbox.InboxReceiverNotFound({ receiverSessionID: "ses-child", receiverSupervisorID: "ses-child" }),
       )
@@ -166,8 +178,18 @@ describe("session tool", () => {
     }),
   )
 
+  it.live("send answers a missing row exactly like a foreign row", () =>
+    Effect.gen(function* () {
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "send", sessionID: "ses-missing", task: "go" } }, ctx)
+      expect(result.output).toContain("not found or has no inbox receiver")
+    }),
+  )
+
   it.live("status derives terminal liveness for an idle child with a last outcome", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -181,12 +203,36 @@ describe("session tool", () => {
 
   it.live("status derives progressing liveness for a running child", () =>
     Effect.gen(function* () {
+      sessionGetDir = process.cwd()
       registryRows = [supervisorRow("ses-child", { status: "running", lastTurnTime: Date.now() })]
       const info = yield* SessionTool
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
       const parsed = JSON.parse(result.output) as { liveness: string }
       expect(parsed.liveness).toBe("progressing")
+    }),
+  )
+
+  it.live("status hides a registered child with no session row", () =>
+    Effect.gen(function* () {
+      registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
+      const parsed = JSON.parse(result.output) as { status: string }
+      expect(parsed.status).toBe("unknown")
+    }),
+  )
+
+  it.live("status hides a session that lives in another directory", () =>
+    Effect.gen(function* () {
+      sessionGetDir = "/work/B"
+      registryRows = [supervisorRow("ses-child", { status: "idle", lastOutcome: "success" })]
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", sessionID: "ses-child" } }, ctx)
+      const parsed = JSON.parse(result.output) as { status: string }
+      expect(parsed.status).toBe("unknown")
     }),
   )
 
@@ -200,12 +246,54 @@ describe("session tool", () => {
     }),
   )
 
+  it.live("foreign ids are refused like missing ids across actions", () =>
+    Effect.gen(function* () {
+      sessionGetDir = "/work/B"
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const send = yield* def.execute({ operation: { action: "send", sessionID: "ses-x", task: "go" } }, ctx)
+      expect(send.output).toContain("not found or has no inbox receiver")
+      const approve = yield* def.execute({ operation: { action: "approve", sessionID: "ses-x" } }, ctx)
+      expect(approve.output).toContain("no pending permission request")
+      const grant = yield* def.execute({ operation: { action: "grant-approval", target: "ses-x" } }, ctx)
+      expect(grant.output).toContain("no permission requests")
+      for (const operation of [
+        { action: "setmode", sessionID: "ses-x", mode: "plan" },
+        { action: "cancel", sessionID: "ses-x" },
+        { action: "merge", sessionID: "ses-x" },
+        { action: "ask", session_id: "ses-x", question: "why" },
+        { action: "join", sessionIDs: ["ses-x", "ses-y"] },
+      ] as const) {
+        const exit = yield* Effect.exit(def.execute({ operation: operation as never }, ctx))
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("unknown session")
+      }
+    }),
+  )
+
+  it.live("a --dir child under the caller root still works", () =>
+    Effect.gen(function* () {
+      sessionRows = {
+        "ses-child": { directory: `${process.cwd()}/nested`, parentID: "ses-root" },
+        "ses-root": { directory: process.cwd() },
+      }
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "send", sessionID: "ses-child", task: "go" } }, ctx)
+      expect(result.output).toContain("Enqueued")
+    }),
+  )
+
   it.live("join aggregates per-child summaries once all children are terminal", () =>
     Effect.gen(function* () {
       registryRows = [
         supervisorRow("ses-a", { status: "idle", lastOutcome: "success" }),
         supervisorRow("ses-b", { status: "idle", lastOutcome: "failure" }),
       ]
+      sessionRows = {
+        "ses-a": { directory: process.cwd() },
+        "ses-b": { directory: process.cwd() },
+      }
       const info = yield* SessionTool
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "join", sessionIDs: ["ses-a", "ses-b"] } }, ctx)
@@ -220,6 +308,7 @@ describe("session tool", () => {
   it.live("join returns the partial summary when the timeout elapses before completion", () =>
     Effect.gen(function* () {
       registryRows = [supervisorRow("ses-a", { status: "running", lastTurnTime: Date.now() })]
+      sessionRows = { "ses-a": { directory: process.cwd() } }
       const info = yield* SessionTool
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "join", sessionIDs: ["ses-a"], timeout: "100" } }, ctx)
@@ -313,12 +402,13 @@ describe("isolated child worktrees", () => {
 
   it.live("merge refuses a session that has no isolated worktree branch", () =>
     Effect.gen(function* () {
-      sessionGetDir = "/tmp/not-a-worktree"
+      sessionGetDir = process.cwd()
       const info = yield* SessionTool
       const def = yield* info.init()
       const exit = yield* def.execute({ operation: { action: "merge", sessionID: "ses-child" } }, ctx).pipe(Effect.exit)
 
       expect(exit._tag).toBe("Failure")
+      if (exit._tag === "Failure") expect(Cause.pretty(exit.cause)).toContain("no isolated worktree branch")
     }),
   )
 
@@ -350,7 +440,8 @@ describe("isolated child worktrees", () => {
 
   it.live("merge asks permission, then merges a clean branch into the checked-out target", () =>
     Effect.gen(function* () {
-      const { base, repo } = repoWithChild()
+      const { base, repo, wt } = repoWithChild()
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
       const asked: unknown[] = []
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -368,7 +459,8 @@ describe("isolated child worktrees", () => {
 
   it.live("a denied permission leaves the repository untouched", () =>
     Effect.gen(function* () {
-      const { base, repo } = repoWithChild()
+      const { base, repo, wt } = repoWithChild()
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
       const before = git(repo, "rev-parse", "HEAD")
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -387,7 +479,8 @@ describe("isolated child worktrees", () => {
 
   it.live("merge on a detached main checkout without a target is refused, with a target it proceeds", () =>
     Effect.gen(function* () {
-      const { base, repo } = repoWithChild()
+      const { base, repo, wt } = repoWithChild()
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
       git(repo, "checkout", "-q", "--detach")
       const info = yield* SessionTool
       const def = yield* info.init()

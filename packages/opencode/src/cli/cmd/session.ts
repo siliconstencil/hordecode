@@ -4,6 +4,8 @@ import { cmd } from "./cmd"
 import { effectCmd, fail } from "../effect-cmd"
 import { Session } from "@/session/session"
 import { SessionID } from "../../session/schema"
+import { removeInDirectory } from "../../session/session-scope"
+import { InstanceState } from "../../effect/instance-state"
 import { UI } from "../ui"
 import { Locale } from "@/util/locale"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -13,7 +15,6 @@ import { OpencodeImport } from "@opencode-ai/core/session/opencode-import"
 import { ExternalImport } from "@opencode-ai/core/session/external-import"
 import { Filesystem } from "@/util/filesystem"
 import { Process } from "@/util/process"
-import { NotFoundError } from "@/storage/storage"
 import { EOL } from "os"
 import path from "path"
 import { which } from "@opencode-ai/core/util/which"
@@ -72,9 +73,11 @@ export const SessionDeleteCommand = effectCmd({
   handler: Effect.fn("Cli.session.delete")(function* (args) {
     const svc = yield* Session.Service
     const sessionID = SessionID.make(args.sessionID)
-    yield* svc
-      .remove(sessionID)
-      .pipe(Effect.catchIf(NotFoundError.isInstance, () => fail(`Session not found: ${args.sessionID}`)))
+    // SX3: same admission as the server guard (MiMo 0.1.11
+    // packages/opencode/src/session/session.ts:868-871); a foreign id is not found.
+    const instance = yield* InstanceState.context
+    const removed = yield* removeInDirectory(svc, sessionID, instance.directory)
+    if (!removed) return yield* fail(`Session not found: ${args.sessionID}`)
     UI.println(UI.Style.TEXT_SUCCESS_BOLD + `Session ${args.sessionID} deleted` + UI.Style.TEXT_NORMAL)
   }),
 })

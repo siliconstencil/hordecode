@@ -1,4 +1,5 @@
 import { Session } from "@/session/session"
+import { sessionInDirectory } from "@/session/session-scope"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { MessageV2 } from "../../session/message-v2"
 import { SessionID } from "../../session/schema"
@@ -7,7 +8,8 @@ import { UI } from "../ui"
 import { NotFoundError } from "@/storage/storage"
 import * as prompts from "@clack/prompts"
 import { EOL } from "os"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
+import { InstanceState } from "../../effect/instance-state"
 
 function redact(kind: string, id: string, value: string) {
   return value.trim() ? `[redacted:${kind}:${id}]` : value
@@ -285,7 +287,8 @@ const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; 
     // Fix: accept a full OR partial session ID. Exact get() first, then
     // fall back to a bounded listGlobal scan so users can paste a short
     // suffix without copy-pasting the full ses_<rest> string.
-    const resolved = yield* resolveSessionByPrefix(svc, sessionID!)
+    const instance = yield* InstanceState.context
+    const resolved = yield* resolveSessionByPrefix(svc, sessionID!, instance.directory)
     const messages = yield* svc.messages({ sessionID: resolved.id })
 
     const exportData = { info: resolved, messages }
@@ -301,16 +304,29 @@ const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; 
 // bounded listGlobal scan and disambiguates by uniqueness. Zero or ambiguous
 // matches surface the typed NotFoundError so the caller can present a
 // user-friendly "Session not found" message via Effect.catchCause.
-export function resolveSessionByPrefix(svc: Session.Interface, sessionID: SessionID) {
+export function resolveSessionByPrefix(svc: Session.Interface, sessionID: SessionID, directory: string) {
+  // SX3: every resolve path is limited to the caller's exact directory (or a
+  // child whose root ancestor is there). A foreign exact id is not found, and a
+  // foreign prefix match is not a candidate. Row is MiMo 0.1.11
+  // packages/opencode/src/session/session.ts:868-871; the CLI had no check.
+  const parent = (id: SessionID) =>
+    svc.get(id).pipe(
+      Effect.option,
+      Effect.map(Option.getOrUndefined),
+    )
   return Effect.gen(function* () {
     const exact = yield* svc.get(sessionID).pipe(Effect.option)
-    if (exact._tag === "Some") return exact.value
+    if (exact._tag === "Some") {
+      if (yield* sessionInDirectory(exact.value, directory, parent)) return exact.value
+      return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${sessionID}` }))
+    }
 
     const needle = String(sessionID)
     const matches = yield* svc.listGlobal({ limit: 200 }).pipe(
       Effect.map((all) => all.filter((s) => String(s.id) === needle || String(s.id).startsWith(needle))),
     )
-    if (matches.length === 1) return matches[0]!
+    const scoped = yield* Effect.filter(matches, (s) => sessionInDirectory(s, directory, parent))
+    if (scoped.length === 1) return scoped[0]!
     return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${sessionID}` }))
   })
 }

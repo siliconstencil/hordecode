@@ -60,7 +60,9 @@ const layer = Layer.mergeAll(
   Layer.mock(Inbox.Service, {}),
   Layer.mock(Session.Service, {
     messages: () => Effect.succeed([]),
-    get: () => Effect.succeed({ id: CHILD, directory: "/tmp/session-tool-subagent" } as unknown as Session.Info),
+    // SX3b: the subagent child must be admitted like any other row, so it
+    // lives in the instance directory the tool runs in.
+    get: () => Effect.succeed({ id: CHILD, directory: process.cwd() } as unknown as Session.Info),
   } as unknown as Session.Interface),
   Layer.mock(Provider.Service, {}),
   Layer.mock(Agent.Service, {

@@ -11,6 +11,7 @@ import { ProjectID } from "@opencode-ai/project/schema"
 import { resolveMainGitDir, resolveProjectId } from "@opencode-ai/project/project-id"
 import { ProviderID, ModelID } from "@opencode-ai/core/provider/schema"
 import { SessionTable, MessageTable, PartTable } from "./sql"
+import { importDirectoryConflict } from "./import-scope"
 import { ExternalImportTable } from "./external-import.sql"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -290,9 +291,14 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
       }
 
       let existingUpdated: number | undefined
+      let existingDirectory: string | undefined
       if (existing) {
         const sess = Database.use((db) =>
-          db.select({ updated: SessionTable.time_updated }).from(SessionTable).where(eq(SessionTable.id, existing!.session_id)).get(),
+          db
+            .select({ updated: SessionTable.time_updated, directory: SessionTable.directory })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, existing!.session_id))
+            .get(),
         )
         if (!sess) {
           Database.use((db) =>
@@ -304,6 +310,7 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
           existing = undefined
         } else {
           existingUpdated = sess.updated
+          existingDirectory = sess.directory
         }
       }
 
@@ -311,6 +318,12 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
       const parsed = parse(await readFile(file, "utf-8"), sessionId)
       if (!parsed || parsed.messages.length === 0) {
         stats.skipped++
+        continue
+      }
+      // SX3b: refuse to move an existing id; the row is untouched.
+      if (existing && importDirectoryConflict(existingDirectory, parsed.cwd)) {
+        stats.skipped++
+        stats.errors.push(`Session ${existing.session_id} already exists in another directory; refusing to import`)
         continue
       }
 

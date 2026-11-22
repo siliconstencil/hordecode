@@ -2,11 +2,12 @@ import * as Tool from "./tool"
 import type { ExecuteResult } from "./tool"
 import DESCRIPTION from "./session.txt"
 import SHELL_DESCRIPTION from "./session.shell.txt"
-import { Effect, Cause, Deferred, Exit, Schema } from "effect"
+import { Effect, Cause, Deferred, Exit, Option, Schema } from "effect"
 import { tokenize } from "./shell-tokenize"
 import { joinGroup } from "@opencode-ai/supervisor/group"
 import { Session } from "../session/session"
 import { InstanceState } from "../effect/instance-state"
+import { sessionInDirectory } from "../session/session-scope"
 import { Provider } from "../provider/provider"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import type { Supervisor } from "@opencode-ai/supervisor"
@@ -716,6 +717,23 @@ export const SessionTool = Tool.define<
                   detail: `${act} requires sessionID (alias session_id accepted) — got neither`,
                 }),
               )
+        // SX3b: one admission for every by-id action, same rule as the server
+        // guard (MiMo 0.1.11 packages/opencode/src/session/session.ts:868-871).
+        // A foreign id and a missing id share the action's not-found answer.
+        const instance = yield* InstanceState.context
+        const admit = (raw: string | SessionID) =>
+          sessions.get(SessionID.make(String(raw))).pipe(
+            Effect.option,
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.succeed(undefined),
+                onSome: (info) =>
+                  sessionInDirectory(info, instance.directory, (id) =>
+                    sessions.get(id).pipe(Effect.orElseSucceed(() => undefined)),
+                  ).pipe(Effect.map((ok) => (ok ? info : undefined))),
+              }),
+            ),
+          )
 
         if (action === "create") {
           const createOp = op as Extract<Operation, { action: "create" }>
@@ -868,6 +886,8 @@ export const SessionTool = Tool.define<
 
         if (action === "switch") {
           const s = yield* requireSid("switch")
+          if (!(yield* admit(s)))
+            return { title: `Session not found: ${s}`, output: `Session not found: ${s}.`, metadata: {} as Metadata }
           yield* bus.publish(TuiEvent.SessionSelect, { sessionID: s as SessionID })
           return { title: `Switched to ${s}`, output: `Requested UI navigate to session ${s}.`, metadata: { sessionID: s } }
         }
@@ -902,6 +922,8 @@ export const SessionTool = Tool.define<
 
         if (action === "cancel") {
           const s = yield* requireSid("cancel")
+          if (!(yield* admit(s)))
+            return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `cancel: unknown session ${s}` }))
           const supervisor = yield* requireSupervisor()
           const cancelRow = yield* childSupervisorRow(s as SessionID)
           yield* supervisor.cancel(s as SessionID, cancelRow?.supervisorID ?? s, "graceful")
@@ -940,7 +962,7 @@ export const SessionTool = Tool.define<
         if (action === "merge") {
           const s = yield* requireSid("merge")
           const mergeOp = op as Extract<Operation, { action: "merge" }>
-          const child = yield* sessions.get(s as SessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          const child = yield* admit(s)
           if (!child) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `merge: unknown session ${s}` }))
           const wtSvc = yield* Worktree.Service
           const listed = yield* wtSvc.list().pipe(Effect.catch(() => Effect.succeed([] as { directory: string; branch?: string }[])))
@@ -973,6 +995,8 @@ export const SessionTool = Tool.define<
 
         if (action === "ask") {
           const s = yield* requireSid("ask")
+          if (!(yield* admit(s)))
+            return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `ask: unknown session ${s}` }))
           const supervisor = yield* requireSupervisor()
           const q = input.operation.question
           if (!q) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: "ask requires question" }))
@@ -992,6 +1016,8 @@ export const SessionTool = Tool.define<
 
         if (action === "setmode") {
           const s = yield* requireSid("setmode")
+          if (!(yield* admit(s)))
+            return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `setmode: unknown session ${s}` }))
           const childID = s as SessionID
           const mode = input.operation.mode ?? "build"
           const slice = yield* sessions.messages({ sessionID: childID })
@@ -1011,6 +1037,12 @@ export const SessionTool = Tool.define<
         if (action === "grant-approval") {
           const t = input.operation.target
           if (!t) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: "grant-approval requires target" }))
+          if (t !== "all" && !(yield* admit(t)))
+            return {
+              title: `Approval granted for ${t}`,
+              output: `Child ${t} has no permission requests to auto-approve.`,
+              metadata: {} as Metadata,
+            }
           forwardRef.setGrant(ctx.sessionID, t === "all" ? "*" : t)
           return {
             title: `Approval granted for ${t}`,
@@ -1021,6 +1053,12 @@ export const SessionTool = Tool.define<
 
         if (action === "approve") {
           const s = yield* requireSid("approve")
+          if (!(yield* admit(s)))
+            return {
+              title: `No pending approval for ${s}`,
+              output: `Child ${s} has no pending permission request.`,
+              metadata: { sessionID: s },
+            }
           const approved = forwardRef.resolve(s, "allow")
           return {
             title: approved ? `Approved ${s}` : `No pending approval for ${s}`,
@@ -1031,6 +1069,12 @@ export const SessionTool = Tool.define<
 
         if (action === "send") {
           const sid = yield* requireSid("send")
+          if (!(yield* admit(sid)))
+            return {
+              title: `Sent to ${sid}`,
+              output: `session ${sid} not found or has no inbox receiver -- nothing was enqueued.`,
+              metadata: { sessionID: sid } as Metadata,
+            }
           const sendResult = yield* inboxSvc
             .send({
               receiverSessionID: SessionID.make(sid),
@@ -1057,6 +1101,16 @@ export const SessionTool = Tool.define<
 
         if (action === "status") {
           const sid = yield* requireSid("status")
+          // SX3: a foreign id answers like a missing one (MiMo 0.1.11
+          // packages/opencode/src/session/session.ts:868-871); the supervisor row
+          // is not an admission by itself.
+          if (!(yield* admit(sid))) {
+            return {
+              title: `session status ${sid}`,
+              metadata: {} as Metadata,
+              output: JSON.stringify({ status: "unknown", session_id: sid }),
+            }
+          }
           const entry = yield* childSupervisorRow(SessionID.make(sid))
           if (!entry) {
             return {
@@ -1088,6 +1142,11 @@ export const SessionTool = Tool.define<
         if (action === "join") {
           const ids = input.operation.sessionIDs ?? []
           if (ids.length === 0) return yield* Effect.fail(new Error("session: join requires at least one sessionID"))
+          for (const sid of ids)
+            if (!(yield* admit(sid)))
+              return yield* Effect.fail(
+                new Tool.InvalidArgumentsError({ tool: id, detail: `join: unknown session ${sid}` }),
+              )
           const members = ids.map((sid: string) => ({ sessionID: sid as SessionID, supervisorID: sid }))
           const timeoutMs = input.operation.timeout !== undefined ? Number(input.operation.timeout) : undefined
           // opencode/src/tool/session.ts:858 (Session.Service) vs supervisor/group SessionMessages

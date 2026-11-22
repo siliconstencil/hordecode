@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 ### Security
 
 - Sessions are isolated per exact directory: the list, `-c` and every session route (including workflow and TUI select) show and open only sessions created in the directory the instance runs in; parent, subdirectory and other directories are refused by the server, and the old "disable session directory filtering" toggle no longer widens the list.
+- The CLI `export`, `import`, `session delete`, the external `import-claude|codex|opencode` commands and every session-tool action that names a session apply the same exact-directory rule: a foreign id is not found, a `--dir` child under the caller stays reachable, and importing an id that already lives in another directory is refused instead of moving that session.
 - Checkpoint writer: tools outside its read/write/edit/glob/grep/task contract are refused at execution, and a child it spawns cannot write outside the memory tree.
 - Saved permissions ("Allow always") are keyed by exact directory for non-git projects; git projects keep the project-wide key. Legacy grants saved without a directory are not applied in a non-git project (the user is asked once more); the rows are left in place.
 - Project memory (Tier 1) is keyed by a directory-derived id for non-git projects, so one directory no longer feeds another; legacy `projects/global` files stay readable.
