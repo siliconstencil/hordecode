@@ -4,8 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Dream and distill now receive a code-generated scope block: the exact instance directory, its
+  session ids, the exact checkpoint and notes paths, and the project plus global memory files.
+  Non-git directories no longer share the legacy `global` project id for these jobs.
+- Both prompts read Hordecode's own `anchor_trace`, `supervisor_stuck_event`, `workflow_run`,
+  `todo`, `inbox` and `session_context_epoch` records inside that scope; the memory index is read
+  through the `memory` tool, not raw SQL copies.
+- `dream.session_interval` (default 5), `distill.session_interval` (default 10),
+  `dream|distill.token_cap` (default 200000) and `dream|distill.wall_time_ms` (default 900000)
+  bound automatic runs. Automatic dream/distill now trigger at the end of a root session, per
+  project, instead of at the start of the next one.
+- Distill installs the skills it creates under `<project>/.hordecode/skills/<name>/SKILL.md` and
+  must extend an existing skill instead of replacing it.
+
 ### Fixed
 
+- Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
+  root (`worktree: "/"`), so a distill run can write its skills.
+- `dream.auto` documentation now says the default is false, matching the code.
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
 - The sidebar telemetry header and timing panel show whole-session user turns and completed assistant steps from a server count instead of the loaded 100-message window; the counter text cycles turns, steps or both and remembers the choice. The counts refresh as soon as a prompt is sent and a completion that lands during a load is not lost. The tools row is titled `Tools(100)` with a `/step` suffix so its 100-step scope is visible.
