@@ -69,6 +69,19 @@ rather than duplicate.
 Record what each asset already covers. A candidate that an existing asset
 already handles is an "extend existing" or "skip", not a new asset.
 
+## Hordecode Records (scoped)
+
+Every query must use the task's Scope block (`session.directory = <dir>` or the
+listed session ids). Use the `memory` tool for the memory index; do not copy
+`memory_fts` or `memory_entities` through SQL.
+
+- `anchor_trace`: why a claim or decision was anchored. Outcome: keep only supported durable facts.
+- `supervisor_stuck_event`: where a subagent stalled. Outcome: record repeatable failure patterns.
+- `workflow_run`: which workflows ran and whether they succeeded. Outcome: find repeated workflow candidates.
+- `todo`: open and closed work. Outcome: promote only durable decisions, not task chatter.
+- `inbox`: cross-session messages. Outcome: capture user preferences and owner decisions.
+- `session_context_epoch`: context resets. Outcome: mark gaps and avoid duplicate entries.
+
 ## Phase 2 - Discover Repeated Workflows From Memory
 
 Scan recent memory artifacts for repeated procedures:
@@ -183,6 +196,11 @@ source-aware, and easy to validate.
   function/class names with Grep.
 - Do not create accounts, send messages, change permissions, or take any
   irreversible external action; assets only describe procedures.
+
+Write skills to `<project>/.hordecode/skills/<name>/SKILL.md` and verify the
+path with Glob. If the skill already exists, read it and extend it; never
+replace it wholesale. Report every created or extended asset as a path plus a
+one-line purpose. If nothing meets the bar, create nothing.
 
 ## Output Format
 

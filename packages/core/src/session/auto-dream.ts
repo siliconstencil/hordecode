@@ -33,6 +33,9 @@ export function __resetDebounceForTest() {
   lastDistillSpawnTime = 0
 }
 
+// The caller must prepend the code-generated dream scope block (exact
+// directory, session ids, checkpoint paths, memory allowlist). The prompt
+// files treat that block as binding.
 export const DREAM_TASK = [
   "Run one automatic dream memory consolidation pass for the current project.",
   "",
