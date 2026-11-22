@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import DESCRIPTION from "./memory.txt"
 import { Memory } from "@opencode-ai/memory"
+import { currentProjectKey } from "./memory-scope"
 
 export const Parameters = Schema.Struct({
   operation: Schema.optional(Schema.Literals(["search"])).annotate({
@@ -9,7 +10,7 @@ export const Parameters = Schema.Struct({
   }),
   query: Schema.String.annotate({ description: "Search query (BM25 over markdown bodies)" }),
   scope: Schema.optional(Schema.Literals(["global", "projects", "sessions", "cc", "episodic"])).annotate({
-    description: "Filter by memory scope",
+    description: "Filter by memory scope; when omitted, searches the current project and global memory",
   }),
   scope_id: Schema.optional(Schema.String).annotate({
     description: "Filter by scope id (e.g., session id, task id, project id hash)",
@@ -36,6 +37,7 @@ export const MemoryTool = Tool.define(
             query: input.query,
             scope: input.scope,
             scope_id: input.scope_id,
+            defaultProjectId: yield* currentProjectKey,
             type: input.type,
             limit: input.limit,
           })

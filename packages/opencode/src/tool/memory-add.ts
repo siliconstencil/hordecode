@@ -1,10 +1,15 @@
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
+import { currentProjectKey, resolveAddScope, WRITE_SCOPES } from "./memory-scope"
 
 export const Parameters = Schema.Struct({
-  scope: Schema.String.annotate({ description: "Memory scope (global, projects, sessions, cc)" }),
-  scope_id: Schema.optional(Schema.String).annotate({ description: "Scope id (e.g., project hash, session id)" }),
+  scope: Schema.optional(Schema.Literals(WRITE_SCOPES)).annotate({
+    description: "Memory scope; defaults to the current project. Use global only for cross-project preferences.",
+  }),
+  scope_id: Schema.optional(Schema.String).annotate({
+    description: "Scope id; defaults to the current project id (current session id for scope=sessions)",
+  }),
   type: Schema.String.annotate({ description: "Memory type (concept, decision, free, ...)" }),
   body: Schema.String.annotate({ description: "Markdown body to persist" }),
   fingerprint: Schema.optional(Schema.String).annotate({ description: "Optional fingerprint; auto sha256(body) if omitted" }),
@@ -16,13 +21,19 @@ export const MemoryAddTool = Tool.define(
     const memory = yield* Memory.Service
     return {
       description:
-        "Agent direct write to memory (ADD-only, gated by memory.disable_write). Persists a fact/decision immediately, mid-phase — not gated behind checkpoint close. Generates fingerprint via sha256(body) if omitted. Second insert with same fingerprint creates a second row (never overwrites). Syncs to FTS5 and optionally embeds async.",
+        "Agent direct write to memory (ADD-only, gated by memory.disable_write). Persists a fact/decision immediately, mid-phase — not gated behind checkpoint close. Scope defaults to the current project; use global only for cross-project preferences and sessions only for facts tied to this session. Generates fingerprint via sha256(body) if omitted. Second insert with same fingerprint creates a second row (never overwrites). Syncs to FTS5 and optionally embeds async.",
       parameters: Parameters,
-      execute: (input: Schema.Schema.Type<typeof Parameters>) =>
+      execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
-          const result = yield* memory.add({
+          const resolved = resolveAddScope({
             scope: input.scope,
             scope_id: input.scope_id,
+            sessionID: ctx.sessionID,
+            projectKey: yield* currentProjectKey,
+          })
+          const result = yield* memory.add({
+            scope: resolved.scope,
+            scope_id: resolved.scope_id,
             type: input.type,
             body: input.body,
             fingerprint: input.fingerprint,
