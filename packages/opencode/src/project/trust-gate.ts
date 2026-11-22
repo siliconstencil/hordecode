@@ -3,6 +3,8 @@ import { Global } from "@opencode-ai/core/global"
 import { checkTrust, listTrustedSync, markTrusted } from "@opencode-ai/project/workspace-trust"
 import { Filesystem } from "@/util/filesystem"
 import { Log } from "@opencode-ai/core/util"
+import { GlobalBus } from "@/bus/global"
+import { TuiEvent } from "@/server/tui-event"
 
 // K2: upstream opencode 1.19.5 has no project trust gate
 // (packages/opencode/src/project/bootstrap.ts:62-63 loads project code before any
@@ -19,14 +21,37 @@ export function _setWarnSink(next?: WarnSink): void {
   warnSink = next
 }
 
+// TG1c: the TUI main thread has no GlobalBus consumer; replay buffered notices
+// once the TUI can show them.
+export function _drainWarnings(): { once: string[]; denied: string[] } {
+  const once = [...warnedMessages]
+  const denied = [...deniedMessages]
+  warnedMessages.length = 0
+  deniedMessages.length = 0
+  return { once, denied }
+}
+
 function warn(message: string, extra: Record<string, unknown>): void {
   if (warnSink) {
     warnSink(message, extra)
     return
   }
-  // Before Log.init the default sink is stderr; never use it under the TUI.
-  if (!Log.file() && !Log.printing()) return
-  log.warn(message, extra)
+  if (Log.file() || Log.printing()) log.warn(message, extra)
+  // TG1c: the TUI command sets HORDECODE_TUI before spawning the worker. In that
+  // mode the worker's stderr paints over the screen, so carry the notice to the
+  // TUI thread on the existing toast event instead.
+  if (process.env["HORDECODE_TUI"] === "1") {
+    GlobalBus.emit("event", {
+      directory: process.cwd(),
+      payload: {
+        type: TuiEvent.ToastShow.type,
+        properties: { title: "Trust", message, variant: "warning", duration: 8000 },
+      },
+    })
+    return
+  }
+  // Non-TUI CLI: this line is the visible warning (K3).
+  process.stderr.write(`warning: ${message}\n`)
 }
 
 export type Level = "trusted" | "untrusted" | "exempt"

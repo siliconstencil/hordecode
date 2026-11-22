@@ -283,6 +283,7 @@ export const TuiThreadCommand = cmd({
         return
       }
 
+      TrustGate._setWarnSink((message) => console.warn(`warning: ${message}`))
       const { runMini } = await import("./run")
       await runMini({
         directory: resolveThreadDirectory(args.project),
@@ -347,6 +348,12 @@ export const TuiThreadCommand = cmd({
       const gateAccepted = await ensureWorkspaceTrusted(cwd, args.trust)
       if (!gateAccepted) return
 
+      // TG1c: explicit TUI signal for server-side notices (trust warnings).
+      process.env["HORDECODE_TUI"] = "1"
+      // TG1c: warnings produced on the TUI main thread (validateSession, the
+      // local plugin host) cannot reach the worker's GlobalBus forwarder; the
+      // opentui console captures main-thread console output.
+      TrustGate._setWarnSink((message) => console.warn(`warning: ${message}`))
       const worker = new Worker(file, {
         env: Object.fromEntries(
           Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -380,6 +387,9 @@ export const TuiThreadCommand = cmd({
       }
 
       await withTimeout(ready, 10_000).catch(() => {})
+      const buffered = await client.call("trustWarnings", undefined).catch(() => undefined)
+      if (buffered)
+        for (const message of [...buffered.once, ...buffered.denied]) console.warn(`warning: ${message}`)
       const prompt = await input(args.prompt)
       const config = await TuiConfig.get()
 

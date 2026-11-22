@@ -51,7 +51,10 @@ const inside = (directory: string, body: () => Effect.Effect<void>) =>
 
 const marker = (name: string) => Effect.promise(() => markerExists(markerDir, name))
 
-const warnings = () => TrustGate._warnOnceMessages().filter((line) => line.includes("is not trusted"))
+const warnings = () =>
+  stderr.mock.calls
+    .map((call: unknown[]) => String(call[0]))
+    .filter((line: string) => line.includes("is not trusted"))
 
 describe("non-interactive project trust", () => {
   it.live("run without --trust in an untrusted project warns once and runs no project code", () =>

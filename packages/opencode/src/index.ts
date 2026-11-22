@@ -94,6 +94,8 @@ const cli = yargs(args)
     })
     Heap.start()
 
+    // TG1c: the TUI marker is process-local; a nested CLI must not inherit it.
+    delete process.env.HORDECODE_TUI
     process.env.AGENT = "1"
     process.env.OPENCODE = "1"
     process.env.OPENCODE_PID = String(process.pid)

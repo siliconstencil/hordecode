@@ -3,6 +3,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import { revokeTrust } from "@opencode-ai/project/workspace-trust"
+import { GlobalBus } from "../../src/bus/global"
 import { TrustGate } from "../../src/project/trust-gate"
 import { testTmpRoot, trackTmpdir } from "../fixture/fixture"
 
@@ -246,13 +247,51 @@ describe("warnDenied", () => {
     }
   })
 
-  test("does not write raw stderr", () => {
+  test("drains buffered warnings once for TUI replay", () => {
+    const seen: string[] = []
+    TrustGate._setWarnSink((message) => seen.push(message))
+    try {
+      const target = path.join(testTmpRoot(), `tg1-drain-${Date.now()}`)
+      TrustGate.warnDenied(target)
+      const first = TrustGate._drainWarnings()
+      expect(first.denied.some((line) => line.includes(target))).toBe(true)
+      expect(TrustGate._drainWarnings().denied).toEqual([])
+    } finally {
+      TrustGate._setWarnSink(undefined)
+    }
+    expect(seen.length).toBeGreaterThan(0)
+  })
+
+  test("writes the warning to stderr outside the TUI", () => {
+    delete process.env["HORDECODE_TUI"]
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     try {
-      TrustGate.warnDenied(path.join(testTmpRoot(), `tg1-warn-${Date.now()}`))
-      expect(stderr).not.toHaveBeenCalled()
+      const target = path.join(testTmpRoot(), `tg1-warn-${Date.now()}`)
+      TrustGate.warnDenied(target)
+      const lines = stderr.mock.calls.map((call) => String(call[0]))
+      expect(lines.some((line) => line.startsWith("warning: ") && line.includes(target) && line.includes("--trust"))).toBe(true)
     } finally {
       stderr.mockRestore()
+    }
+  })
+
+  test("TUI mode publishes a toast and writes no stderr", () => {
+    process.env["HORDECODE_TUI"] = "1"
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const publish = spyOn(GlobalBus, "emit")
+    try {
+      const target = path.join(testTmpRoot(), `tg1-tui-${Date.now()}`)
+      TrustGate.warnDenied(target)
+      expect(stderr).not.toHaveBeenCalled()
+      expect(publish).toHaveBeenCalled()
+      const first = publish.mock.calls[0] as unknown[]
+      expect(first[0]).toBe("event")
+      expect((first[1] as { payload: { type: string } }).payload.type).toBe("tui.toast.show")
+      expect(JSON.stringify(first[1])).toContain(target)
+    } finally {
+      publish.mockRestore()
+      stderr.mockRestore()
+      delete process.env["HORDECODE_TUI"]
     }
   })
 })

@@ -98,6 +98,8 @@ export const AttachCommand = cmd({
     }
 
     if (args.mini) {
+      const { TrustGate } = await import("@/project/trust-gate")
+      TrustGate._setWarnSink((message) => console.warn(`warning: ${message}`))
       const { runMini } = await import("./run")
       await runMini({
         attach: args.url,
