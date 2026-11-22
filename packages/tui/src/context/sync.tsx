@@ -30,6 +30,12 @@ import { useExit } from "./exit"
 import { useArgs } from "./args"
 import { batch, onMount } from "solid-js"
 import { useToast } from "../ui/toast"
+import {
+  countsRefreshReason,
+  createCountsRefresher,
+  parseSessionCounts,
+  type SessionCounts,
+} from "../util/session-counts"
 
 type TuiSidebarGoalSync = {
   condition?: string
@@ -144,6 +150,10 @@ export const {
       session_status: {
         [sessionID: string]: SessionStatus
       }
+      // TS1: whole-session counters, independent of the 100-message window.
+      session_counts: {
+        [sessionID: string]: SessionCounts
+      }
       session_diff: {
         [sessionID: string]: SnapshotFileDiff[]
       }
@@ -232,6 +242,7 @@ export const {
       provider_default: {},
       session: [],
       session_status: {},
+      session_counts: {},
       session_diff: {},
       task: {},
       todo: {},
@@ -263,6 +274,25 @@ export const {
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
+    // TS1: counts come from the server aggregate, never from the windowed store.
+    const countedCompletions = new Set<string>()
+    const countsRefresher = createCountsRefresher({
+      load: async (sessionID) => {
+        const directory = sdk.directory
+        const sp = new URLSearchParams()
+        if (directory) sp.set("directory", directory)
+        const qs = sp.toString() ? `?${sp.toString()}` : ""
+        const url = `${sdk.url.replace(/\/$/, "")}/session/${encodeURIComponent(sessionID)}/counts${qs}`
+        const res = await sdk.fetch(url, {
+          headers: directory ? { "x-opencode-directory": encodeURIComponent(directory) } : undefined,
+        })
+        if (!res.ok) throw new Error(`session counts failed: ${res.status}`)
+        const value = parseSessionCounts(await res.json())
+        if (!value) throw new Error("session counts malformed")
+        return value
+      },
+      onValue: (sessionID, value) => setStore("session_counts", sessionID, value),
+    })
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
@@ -691,6 +721,22 @@ export const {
           touchMessage(event.properties.info.sessionID, event.properties.info.id)
           const sid = event.properties.info.sessionID
           const aid = event.properties.info.agentID ?? "main"
+          const info = event.properties.info
+          // TS1b: a new user message moves the turn count immediately; an
+          // assistant completion moves the step count. Later updates of either
+          // do not, and both share the refresher's coalescing.
+          const existed =
+            store.message[sid] !== undefined &&
+            Object.values(store.message[sid]).some((bucket) => bucket.some((message) => message.id === info.id))
+          const completed = "completed" in info.time && info.time.completed !== undefined
+          if (
+            countsRefreshReason(
+              { id: info.id, role: info.role, completed, existed },
+              countedCompletions,
+            )
+          ) {
+            void countsRefresher.refresh(sid)
+          }
           if (!store.message[sid]) {
             setStore("message", sid, { [aid]: [event.properties.info] })
             break
@@ -984,6 +1030,10 @@ export const {
           if (match.found) return store.session[match.index]
           return undefined
         },
+        // TS1: read the server aggregate; refresh is coalesced per session.
+        counts(sessionID: string) {
+          return store.session_counts[sessionID]
+        },
         query() {
           return listQuery()
         },
@@ -1041,6 +1091,8 @@ export const {
                 console.warn("tui supervisor fetch failed", { sessionID, error })
                 return { data: [] }
               }),
+              // TS1: on session load, before the first completed assistant event.
+              countsRefresher.refresh(sessionID),
             ])
             const diffData = diff.data ?? []
             setStore(

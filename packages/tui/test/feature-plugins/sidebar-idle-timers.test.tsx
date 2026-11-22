@@ -37,6 +37,7 @@ function api(input: {
   messages?: unknown[]
   providers?: unknown[]
   parts?: Record<string, unknown[]>
+  counts?: { turns: number; steps: number; createdAt: number | null }
 }): TuiPluginApi {
   return {
     theme: { current: RGBA.fromInts(200, 200, 200) as never },
@@ -55,6 +56,7 @@ function api(input: {
         goal: () => undefined,
         task: () => [],
         instructions: () => undefined,
+        counts: () => input.counts,
       },
       part: (messageID: string) => input.parts?.[messageID] ?? [],
       provider: input.providers ?? [],
@@ -65,6 +67,7 @@ function api(input: {
       cron: () => [],
       supervisor: () => input.supervisor ?? [],
     },
+    kv: { get: (_key: string, fallback: unknown) => fallback, set: () => {}, ready: true },
   } as unknown as TuiPluginApi
 }
 
@@ -184,15 +187,16 @@ describe("telemetry step label", () => {
           api={api({
             messages: [assistant(now - 60_000, "a1"), assistant(now - 30_000, "a2")],
             parts: { a2: [toolPart] },
+            counts: { turns: 0, steps: 2, createdAt: now - 60_000 },
           })}
           session_id="s1"
         /> as never
       ),
       { width: 60, height: 20 },
     )
-    expect(frame).toContain("2 steps")
+    expect(frame).toContain("0 turns · 2 steps")
     expect(frame).not.toContain("replies")
-    // One tool on one of the two steps: the tools row divides the tools by the steps.
+    // One tool on one of the two windowed steps: the label says the window, not the session.
     expect(frame).toContain("0.5/step")
     expect(frame).not.toContain("/turn")
   })

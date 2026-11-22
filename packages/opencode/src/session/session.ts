@@ -66,6 +66,7 @@ import * as SessionExecutionLocal from "@opencode-ai/core/session/execution/loca
 
 import { NotFoundError } from "@/storage/storage"
 import { eq } from "drizzle-orm"
+import { sql } from "drizzle-orm"
 import { and } from "drizzle-orm"
 import { gte } from "drizzle-orm"
 import { isNull } from "drizzle-orm"
@@ -535,6 +536,12 @@ export interface Interface {
   readonly setShare: (input: { sessionID: SessionID; share: Info["share"] }) => Effect.Effect<void>
   readonly setWorkspace: (input: { sessionID: SessionID; workspaceID: Info["workspaceID"] }) => Effect.Effect<void>
   readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
+  // TS1: whole-session counts from one aggregate, independent of the TUI's 100-message window.
+  readonly counts: (sessionID: SessionID) => Effect.Effect<{
+    turns: number
+    steps: number
+    createdAt: number | null
+  }>
   readonly messages: (input: { sessionID: SessionID; limit?: number; agentID?: string }) => Effect.Effect<SessionV1.WithParts[], NotFound>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
@@ -1126,6 +1133,28 @@ const layer = Layer.effect(
       return result.reverse()
     })
 
+    // TS1: one aggregate over the whole session; role and completion live in the
+    // message JSON, so json_extract avoids loading rows. opencode 1.19.6 has no
+    // equivalent counter (Hordecode-own feature).
+    const counts: Interface["counts"] = Effect.fn("Session.counts")(function* (sessionID) {
+      const rows = yield* db
+        .select({
+          turns: sql<number>`sum(case when json_extract(${MessageTable.data}, '$.role') = 'user' then 1 else 0 end)`,
+          steps: sql<number>`sum(case when json_extract(${MessageTable.data}, '$.role') = 'assistant' and json_extract(${MessageTable.data}, '$.time.completed') is not null then 1 else 0 end)`,
+          createdAt: sql<number | null>`min(${MessageTable.time_created})`,
+        })
+        .from(MessageTable)
+        .where(eq(MessageTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      const row = rows[0]
+      return {
+        turns: Number(row?.turns ?? 0),
+        steps: Number(row?.steps ?? 0),
+        createdAt: row?.createdAt ?? null,
+      }
+    })
+
     const removeMessage = Effect.fn("Session.removeMessage")(function* (input: {
       sessionID: SessionID
       messageID: MessageID
@@ -1215,6 +1244,8 @@ const layer = Layer.effect(
       setShare,
       setWorkspace,
       diff,
+      // TS1: expose the aggregate beside the windowed message reads.
+      counts,
       messages,
       children,
       remove,

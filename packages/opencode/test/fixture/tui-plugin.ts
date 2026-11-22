@@ -316,6 +316,7 @@ export function createTuiPluginApi(opts: Opts = {}): HostPluginApi {
       },
       session: {
         count: opts.state?.session?.count ?? (() => 0),
+        counts: opts.state?.session?.counts ?? (() => undefined),
         get: opts.state?.session?.get ?? (() => undefined),
         children: opts.state?.session?.children ?? (() => []),
         diff: opts.state?.session?.diff ?? (() => []),

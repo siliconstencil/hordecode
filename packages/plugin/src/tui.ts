@@ -385,6 +385,8 @@ export type TuiState = {
   readonly vcs: { branch?: string; default_branch?: string } | undefined
   session: {
     count: () => number
+    // TS1: whole-session counters (server aggregate); opencode 1.19.6 has none.
+    counts: (sessionID: string) => { turns: number; steps: number; createdAt: number | null } | undefined
     get: (sessionID: string) => Session | undefined
     // Hordecode: child sessions of this session, used to attribute the
     // checkpoint writer's spend to the parent (r6 A3).

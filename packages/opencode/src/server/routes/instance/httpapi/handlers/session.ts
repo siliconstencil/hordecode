@@ -90,6 +90,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* session.children(ctx.params.sessionID)
     })
 
+    // TS1: same SX1 by-id guard, so a foreign directory gets the bare 404.
+    const counts = Effect.fn("SessionHttpApi.counts")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
+      return yield* session.counts(ctx.params.sessionID)
+    })
+
     const todo = Effect.fn("SessionHttpApi.todo")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
       return yield* todoSvc.get(ctx.params.sessionID)
@@ -469,6 +475,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("status", status)
       .handle("get", get)
       .handle("children", children)
+      // TS1: guarded whole-session counters.
+      .handle("counts", counts)
       .handle("todo", todo)
       .handle("task", task)
       .handle("supervisor", supervisor)

@@ -10,6 +10,39 @@ import { memoryWriterCost } from "../../util/session-spend"
 
 const id = "internal:sidebar-telemetry"
 
+// TS1: Hordecode-own counter mode. opencode 1.19.6 has no equivalent, so the
+// wire format and persistence key are decided here and judged by this suite.
+export type CounterMode = "both" | "turns" | "steps"
+export const COUNTER_KV_KEY = "sidebar_telemetry_counter"
+
+export function parseCounterMode(value: unknown): CounterMode {
+  if (value === "turns" || value === "steps") return value
+  return "both"
+}
+
+export function nextCounterMode(mode: CounterMode): CounterMode {
+  if (mode === "both") return "turns"
+  if (mode === "turns") return "steps"
+  return "both"
+}
+
+export function counterLabel(counts: { turns: number; steps: number }, mode: CounterMode): string {
+  if (mode === "turns") return `${counts.turns} turns`
+  if (mode === "steps") return `${counts.steps} steps`
+  return `${counts.turns} turns · ${counts.steps} steps`
+}
+
+type CounterKv = {
+  get: (key: string, fallback: CounterMode) => CounterMode
+  set: (key: string, value: CounterMode) => unknown
+}
+
+export function cycleCounter(kv: CounterKv, current: CounterMode): CounterMode {
+  const next = nextCounterMode(current)
+  kv.set(COUNTER_KV_KEY, next)
+  return next
+}
+
 function formatLatency(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`
   return `${(ms / 1000).toFixed(1)}s`
@@ -69,6 +102,21 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
   const lastAssistant = createMemo(() =>
     messages().findLast((item): item is AssistantMessage => item.role === "assistant"),
   )
+
+  // TS1: server counts only. The windowed message list is exactly what this
+  // change exists to stop showing as a session total, so it is not a fallback.
+  const counts = createMemo(() => props.api.state.session.counts?.(props.session_id))
+  const [counterMode, setCounterMode] = createSignal<CounterMode>(
+    parseCounterMode(props.api.kv.get(COUNTER_KV_KEY, "both")),
+  )
+  const counterText = createMemo(() => {
+    const value = counts()
+    return value ? counterLabel(value, counterMode()) : "--"
+  })
+  const cycleMode = (event: { stopPropagation(): void }) => {
+    event.stopPropagation()
+    setCounterMode(cycleCounter(props.api.kv, counterMode()))
+  }
 
   const costModel = createMemo(() => {
     const l = lastAssistant()
@@ -218,7 +266,11 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
             {open() ? "▼ " : "▶ "}Telemetry
           </b>
         </text>
-        <text fg={theme().textMuted}> {stats()?.steps ?? 0} steps</text>
+        {/* TS1: own handler stops propagation, so only the title toggles the panel. */}
+        <text fg={theme().textMuted} onMouseDown={cycleMode}>
+          {" "}
+          {counterText()}
+        </text>
       </box>
 
       {/* Collapsible key-value grid -- title left, value right */}
@@ -280,7 +332,9 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
           </box>
 
           <box flexDirection="row" justifyContent="space-between">
-            <text fg={theme().text}>{"Tools   ".padEnd(8)}</text>
+            {/* TS1b: "/step, last 100" needs 47 columns at 42 wide, so the
+                suffix stays short and the row title carries the scope. */}
+            <text fg={theme().text}>{"Tools(100)"}</text>
             <text fg={theme().textMuted} wrapMode="none">
               {toolStats().total === 0 ? (
                 "--"

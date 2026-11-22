@@ -49,6 +49,13 @@ export const MessagesQuery = Schema.Struct({
   agent_id: Schema.optional(Schema.String),
 })
 export const StatusMap = Schema.Record(Schema.String, SessionStatus.Info)
+// TS1: whole-session counters; the TUI's 100-message window is not enough.
+export const SessionCounts = Schema.Struct({
+  turns: Schema.Number,
+  steps: Schema.Number,
+  createdAt: Schema.NullOr(Schema.Number),
+}).annotate({ identifier: "SessionCounts" })
+export type SessionCounts = typeof SessionCounts.Type
 export const UpdatePayload = Schema.Struct({
   title: Schema.optional(Schema.String),
   metadata: Schema.optional(Session.Metadata),
@@ -97,6 +104,8 @@ export const SessionPaths = {
   list: root,
   status: `${root}/status`,
   get: `${root}/:sessionID`,
+  // TS1: whole-session counters beside the other by-id read routes.
+  counts: `${root}/:sessionID/counts`,
   children: `${root}/:sessionID/children`,
   todo: `${root}/:sessionID/todo`,
   task: `${root}/:sessionID/task`,
@@ -171,6 +180,19 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.children",
             summary: "Get session children",
             description: "Retrieve all child sessions that were forked from the specified parent session.",
+          }),
+        ),
+        // TS1: separate small route keeps Session.Info unchanged for every list row.
+        HttpApiEndpoint.get("counts", SessionPaths.counts, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(SessionCounts, "Whole-session turn and step counts"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.counts",
+            summary: "Get session counts",
+            description: "Count user turns and completed assistant steps over the whole session.",
           }),
         ),
         HttpApiEndpoint.get("todo", SessionPaths.todo, {
