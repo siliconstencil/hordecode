@@ -15,6 +15,7 @@ import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
+import { databaseErrorInfo } from "@opencode-ai/core/database/error"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
 import type { SessionID } from "./schema"
@@ -1064,6 +1065,8 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
           error: errorMessage(e),
           stack: e instanceof Error ? e.stack : undefined,
+          // DBX: name the native lock cause and the operation in the log too.
+          database: databaseErrorInfo(e),
         })
         const error = parse(e)
         if (SessionV1.ContextOverflowError.isInstance(error)) {

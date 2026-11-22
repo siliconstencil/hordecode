@@ -67,3 +67,15 @@ export const ContextOverflowError = NamedError.create("ContextOverflowError", {
   responseBody: Schema.optional(Schema.String),
 })
 export const ContentFilterError = NamedError.create("ContentFilterError", { message: Schema.String })
+// DBX: typed database failure; opencode 1.19.6 keeps only UnknownError, so this
+// named error is a fork delta. The payload carries the native cause fields so
+// the stored session error and the log name the same reason and operation.
+export const DatabaseError = NamedError.create("DatabaseError", {
+  message: Schema.String,
+  reason: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
+  nativeMessage: Schema.optional(Schema.String),
+  operation: Schema.optional(Schema.String),
+  duration: Schema.optional(Schema.Number),
+  instance: Schema.optional(Schema.String),
+})

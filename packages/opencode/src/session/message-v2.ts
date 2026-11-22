@@ -17,6 +17,8 @@ import {
 } from "@opencode-ai/core/v1/session"
 
 import { NamedError } from "@opencode-ai/core/util/error"
+import { DatabaseError } from "@opencode-ai/core/v1/session"
+import { databaseErrorInfo } from "@opencode-ai/core/database/error"
 import { APICallError, convertToModelMessages, LoadAPIKeyError, type ModelMessage, type UIMessage } from "ai"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -709,6 +711,9 @@ export function fromError(
   e: unknown,
   ctx: { providerID: ProviderV2.ID; aborted?: boolean },
 ): NonNullable<Assistant["error"]> {
+  // DBX: map a native lock/constraint failure before the generic fallbacks.
+  const database = databaseErrorInfo(e)
+  if (database) return new DatabaseError(database, { cause: e }).toObject()
   switch (true) {
     case e instanceof DOMException && e.name === "AbortError":
       return new AbortedError(
