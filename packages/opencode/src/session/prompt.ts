@@ -2951,7 +2951,10 @@ const layer = Layer.effect(
         const attempt = yield* attemptRebuild({
           sessionID: input.sessionID,
           msgs,
-          agentID: lastUser?.info.role === "user" ? lastUser.info.agentID : "main",
+          // The boundary must live in the main message stream: the loop's
+          // filterCompacted reads agent_id "main", so tagging it with the
+          // session agent ("build") hides it and the prefix is never dropped.
+          agentID: "main",
           agent: agentName ?? input.agent ?? "build",
           model: { providerID: model.providerID, id: model.id },
           writerWaitMs: MANUAL_WRITER_WAIT_MS,

@@ -98,6 +98,7 @@ const cp = {
   running: [] as boolean[],
   inserted: 0,
   started: 0,
+  lastInsert: undefined as { agentID?: string } | undefined,
 }
 const resetCP = () => {
   cp.has = false
@@ -107,15 +108,17 @@ const resetCP = () => {
   cp.running = []
   cp.inserted = 0
   cp.started = 0
+  cp.lastInsert = undefined
 }
 const checkpointStub = Layer.succeed(
   SessionCheckpoint.Service,
   SessionCheckpoint.Service.of({
     hasCheckpoint: () => Effect.sync(() => cp.has),
     lastBoundary: () => Effect.sync(() => cp.boundary),
-    insertRebuildBoundary: () =>
+    insertRebuildBoundary: (input) =>
       Effect.sync(() => {
         cp.inserted += 1
+        cp.lastInsert = input
         return cp.insert
       }),
     isWriterRunning: () => Effect.sync(() => cp.running.shift() ?? false),
@@ -453,6 +456,9 @@ describe("/rebuild", () => {
         expect(result.info.role).toBe("user")
         expect(cp.inserted).toBe(1)
         expect(cp.started).toBe(0)
+        // The loop filters the main stream; a boundary tagged with another
+        // agent id is invisible and the next request keeps the whole prefix.
+        expect(cp.lastInsert?.agentID).toBe("main")
         expect((yield* llm.inputs).length).toBe(requests)
         expect(after.length).toBe(before.length)
         expect(after.some((m) => m.info.role === "assistant")).toBe(false)
