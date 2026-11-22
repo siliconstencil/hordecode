@@ -6,6 +6,7 @@ import { ProjectTable } from "@opencode-ai/project/project.sql"
 import { ProjectID } from "@opencode-ai/project/schema"
 import { resolveMainGitDir, resolveProjectId } from "@opencode-ai/project/project-id"
 import { SessionTable, MessageTable, PartTable } from "./sql"
+import { importDirectoryConflict } from "./import-scope"
 import { ExternalImportTable } from "./external-import.sql"
 import type { SessionID, MessageID, PartID } from "./schema"
 
@@ -113,7 +114,11 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
         let existingUpdated: number | undefined
         if (existing) {
           const localSess = Database.use((db) =>
-            db.select({ updated: SessionTable.time_updated }).from(SessionTable).where(eq(SessionTable.id, existing!.session_id)).get(),
+            db
+              .select({ updated: SessionTable.time_updated, directory: SessionTable.directory })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, existing!.session_id))
+              .get(),
           )
           if (!localSess) {
             Database.use((db) =>
@@ -125,6 +130,17 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
           }
         }
 
+        // SX3b: the SessionTable id is authoritative, not the external link.
+        // JSON import preserves the source id and writes no link row, so a
+        // later import-opencode must still see that session as foreign.
+        const stored = Database.use((db) =>
+          db.select({ directory: SessionTable.directory }).from(SessionTable).where(eq(SessionTable.id, sess.id as SessionID)).get(),
+        )
+        if (importDirectoryConflict(stored?.directory, sess.directory)) {
+          stats.skipped++
+          stats.errors.push(`Session ${sess.id} already exists in another directory; refusing to import`)
+          continue
+        }
         const project = resolveProject(sess.directory)
         const now = Date.now()
 
@@ -195,8 +211,7 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
               .onConflictDoUpdate({
                 target: SessionTable.id,
                 set: {
-                  project_id: project.id,
-                  directory: sess.directory,
+                  version: sess.version,
                   time_updated: sess.time_updated,
                 },
               })
