@@ -22,7 +22,13 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
-  root (`worktree: "/"`), so a distill run can write its skills.
+  root (`worktree: "/"`), so a distill run can write its skills; a root worktree without an
+  instance directory is refused instead of writing `/.hordecode`.
+- Automatic dream/distill skip their own sessions, so `interval_days: 0` cannot spawn an unbounded
+  chain. Token and wall caps use their documented defaults even when unset, and the wall cap now
+  stops the loop instead of timing out only the waiter.
+- The generated scope is windowed (7 days for dream, 30 for distill) and lists only checkpoint
+  files that exist.
 - `dream.auto` documentation now says the default is false, matching the code.
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.

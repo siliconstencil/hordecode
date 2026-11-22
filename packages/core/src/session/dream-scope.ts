@@ -1,11 +1,11 @@
 import fs from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
-import { desc, eq } from "drizzle-orm"
+import { and, desc, eq, gte } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/storage"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import { SessionTable } from "./sql"
-import { checkpointPath, globalMemoryPath, memoryPath, metaDir, notesPath, projectMemoryKey } from "./checkpoint-paths"
+import { globalMemoryPath, memoryPath, metaDir, notesPath, projectMemoryKey } from "./checkpoint-paths"
 
 const SYSTEM_TITLES: ReadonlySet<string> = new Set(["Auto Dream", "Auto Distill"])
 
@@ -27,14 +27,16 @@ export type DreamScope = {
  * unrelated projects. This block is the only session list and memory allowlist
  * the agent is told to use.
  */
-export function buildDreamScope(input: { directory: string; projectID: ProjectID }) {
+export function buildDreamScope(input: { directory: string; projectID: ProjectID; windowDays?: number }) {
   return Effect.gen(function* () {
     const directory = path.resolve(input.directory)
+    const windowDays = input.windowDays ?? 7
+    const cutoff = Date.now() - windowDays * 24 * 60 * 60 * 1000
     const rows = Database.use((db) =>
       db
         .select({ id: SessionTable.id, title: SessionTable.title })
         .from(SessionTable)
-        .where(eq(SessionTable.directory, directory))
+        .where(and(eq(SessionTable.directory, directory), gte(SessionTable.time_created, cutoff)))
         .orderBy(desc(SessionTable.time_created))
         .all(),
     ).filter((row) => !SYSTEM_TITLES.has(row.title))
@@ -51,8 +53,6 @@ export function buildDreamScope(input: { directory: string; projectID: ProjectID
         if (file === "checkpoint.md" || file.startsWith("checkpoint-")) checkpointFiles.push(path.join(sessionDir, file))
         if (file === "notes.md") notesFiles.push(notesPath(sid as never))
       }
-      const canonical = checkpointPath(sid as never)
-      if (!checkpointFiles.includes(canonical)) checkpointFiles.push(canonical)
     }
 
     const memoryFiles = [memoryPath(projectKey), globalMemoryPath()]
@@ -62,7 +62,8 @@ export function buildDreamScope(input: { directory: string; projectID: ProjectID
       `Project directory: ${directory}`,
       `Project memory key: ${projectKey}`,
       `Session SQL: session.directory = '${quoted}'`,
-      `Session-id SQL: session_id IN (SELECT id FROM session WHERE directory = '${quoted}')`,
+      `Session-id SQL: session_id IN (${sessionIDs.map((id) => `'${String(id).replaceAll("'", "''")}'`).join(", ") || "NULL"})`,
+      "For inbox use receiver_session_id with the same id list.",
       `Allowed session ids: ${sessionIDs.join(", ") || "(none)"}`,
       `Allowed checkpoint files: ${checkpointFiles.join(", ") || "(none)"}`,
       `Allowed notes files: ${notesFiles.join(", ") || "(none)"}`,

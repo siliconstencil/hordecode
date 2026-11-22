@@ -40,7 +40,7 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath } from "@opencode-ai/core/session/checkpoint-paths"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
@@ -66,7 +66,7 @@ import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@opencode-ai/core/util/data-url"
 import { Process } from "@/util/process"
-import { Cause, Duration, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import type { TaskPromptOps } from "@/tool/task"
 import { SupervisorTool } from "@/tool/supervisor"
@@ -100,6 +100,11 @@ import {
   AUTO_DREAM_TITLE,
   AUTO_DISTILL_TITLE,
 } from "@opencode-ai/core/session/auto-dream"
+
+const DREAM_TOKEN_CAP_DEFAULT = 200_000
+const DREAM_WALL_MS_DEFAULT = 900_000
+const DISTILL_TOKEN_CAP_DEFAULT = 200_000
+const DISTILL_WALL_MS_DEFAULT = 900_000
 import { Bus } from "@opencode-ai/bus"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
@@ -1640,6 +1645,7 @@ const layer = Layer.effect(
       task_id?: string,
       steps?: number,
       token_cap?: number,
+      wall_time_ms?: number,
     ) => Effect.Effect<SessionV1.WithParts> =
       Effect.fn("SessionPrompt.run")(function* (
         sessionID: SessionID,
@@ -1647,8 +1653,10 @@ const layer = Layer.effect(
         task_id?: string,
         steps?: number,
         token_cap?: number,
+        wall_time_ms?: number,
       ) {
         const ctx = yield* InstanceState.context
+        const startedAt = Date.now()
         let structured: unknown
         let step = 0
         let textToolCallRetries = 0
@@ -1729,6 +1737,14 @@ const layer = Layer.effect(
               yield* Effect.logWarning("prompt token cap reached", { "session.id": sessionID, used, token_cap })
               break
             }
+          }
+          if (wall_time_ms && Date.now() - startedAt >= wall_time_ms) {
+            yield* Effect.logWarning("prompt wall time cap reached", {
+              "session.id": sessionID,
+              elapsed: Date.now() - startedAt,
+              wall_time_ms,
+            })
+            break
           }
 
           // Drain inbox rows (e.g. supervisor/session sends) into a synthetic user
@@ -2020,8 +2036,14 @@ const layer = Layer.effect(
 
             // Auto-dream/distill at the end of a root session. The trigger is
             // per exact directory and requires N completed sessions since the
-            // last run; the prompt carries the code-generated scope.
-            if (!session.parentID) {
+            // last run; the prompt carries the code-generated scope. Skip the
+            // auto sessions themselves: they are roots too, and interval 0
+            // would otherwise spawn an unbounded chain.
+            if (
+              !session.parentID &&
+              session.title !== AUTO_DREAM_TITLE &&
+              session.title !== AUTO_DISTILL_TITLE
+            ) {
               const cfg = yield* config.get()
               const dreamTrigger = yield* shouldAutoDream(cfg, { directory: ctx.directory }).pipe(
                 Effect.catch(() => Effect.succeed(false)),
@@ -2030,8 +2052,13 @@ const layer = Layer.effect(
                 Effect.catch(() => Effect.succeed(false)),
               )
               if (dreamTrigger || distillTrigger) {
-                const dreamScope = yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id })
-                const dreamMemoryFile = memoryPath(dreamScope.projectKey)
+                const dreamScope = dreamTrigger
+                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 7 })
+                  : undefined
+                const distillScope = distillTrigger
+                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 30 })
+                  : undefined
+                const dreamMemoryFile = memoryPath((dreamScope ?? distillScope)!.projectKey)
                 const mdl = { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID }
                 if (dreamTrigger) {
                   yield* Effect.gen(function* () {
@@ -2040,12 +2067,12 @@ const layer = Layer.effect(
                       sessionID: s.id,
                       agent: "dream",
                       model: mdl,
-                      token_cap: cfg.dream?.token_cap,
-                      wall_time_ms: cfg.dream?.wall_time_ms,
+                      token_cap: cfg.dream?.token_cap ?? DREAM_TOKEN_CAP_DEFAULT,
+                      wall_time_ms: cfg.dream?.wall_time_ms ?? DREAM_WALL_MS_DEFAULT,
                       parts: [
                         {
                           type: "text",
-                          text: `${dreamScope.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DREAM_TASK}`,
+                          text: `${dreamScope!.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DREAM_TASK}`,
                         },
                       ],
                     })
@@ -2061,12 +2088,12 @@ const layer = Layer.effect(
                       sessionID: s.id,
                       agent: "distill",
                       model: mdl,
-                      token_cap: cfg.distill?.token_cap,
-                      wall_time_ms: cfg.distill?.wall_time_ms,
+                      token_cap: cfg.distill?.token_cap ?? DISTILL_TOKEN_CAP_DEFAULT,
+                      wall_time_ms: cfg.distill?.wall_time_ms ?? DISTILL_WALL_MS_DEFAULT,
                       parts: [
                         {
                           type: "text",
-                          text: `${dreamScope.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DISTILL_TASK}`,
+                          text: `${distillScope!.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DISTILL_TASK}`,
                         },
                       ],
                     })
@@ -2889,12 +2916,12 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap)
+      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms)
       return yield* state.ensureRunning(
         input.sessionID,
         input.agentID ?? "main",
         lastAssistant(input.sessionID),
-        input.wall_time_ms ? run.pipe(Effect.timeout(Duration.millis(input.wall_time_ms)), Effect.orDie) : run,
+        run,
       )
     })
 
@@ -3042,7 +3069,11 @@ const layer = Layer.effect(
       const templateParts = yield* resolvePromptParts(template)
       if (input.command === "dream" || input.command === "distill") {
         const scoped = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-        const scope = yield* buildDreamScope({ directory: scoped.directory, projectID: scoped.projectID })
+        const scope = yield* buildDreamScope({
+          directory: scoped.directory,
+          projectID: scoped.projectID,
+          windowDays: input.command === "distill" ? 30 : 7,
+        })
         templateParts.unshift({
           type: "text",
           text: `${scope.block}\n\nCurrent project memory file (edit exactly this file): ${memoryPath(scope.projectKey)}`,

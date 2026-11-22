@@ -4,13 +4,13 @@ import { Database } from "@opencode-ai/core/storage"
 import { Effect } from "effect"
 import { buildDreamScope } from "../../src/session/dream-scope"
 
-const seed = (id: string, directory: string, title = "work") => {
+const seed = (id: string, directory: string, title = "work", time = Date.now()) => {
   Database.use((db) => {
     db.run(
       sql`INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 1, 1, '[]')`,
     )
     db.run(
-      sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES (${id}, 'global', ${id}, ${directory}, ${title}, 'test', 1, 1)`,
+      sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES (${id}, 'global', ${id}, ${directory}, ${title}, 'test', ${time}, ${time})`,
     )
   })
 }
@@ -39,5 +39,15 @@ describe("buildDreamScope", () => {
     expect(scope.block).toContain("/work/a")
     expect(scope.block).not.toContain("/work/b")
     expect(scope.block).not.toContain("- Glob `memory/sessions/*/checkpoint.md`")
+  })
+
+  it("excludes sessions older than the window", async () => {
+    const now = Date.now()
+    seed("ses_recent", "/work/a", "work", now - 1 * 24 * 60 * 60 * 1000)
+    seed("ses_old", "/work/a", "work", now - 10 * 24 * 60 * 60 * 1000)
+    const scope = await Effect.runPromise(
+      buildDreamScope({ directory: "/work/a", projectID: "global" as never, windowDays: 7 }),
+    )
+    expect(scope.sessionIDs.map(String)).toEqual(["ses_recent"])
   })
 })

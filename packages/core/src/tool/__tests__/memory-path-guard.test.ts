@@ -114,6 +114,17 @@ describe("assertAgentWriteSandbox", () => {
       ).not.toThrow()
     })
 
+    test("non-git worktree without an instance directory denies .hordecode", () => {
+      expect(() =>
+        assertAgentWriteSandbox({
+          target: "/.hordecode/skills/s/SKILL.md",
+          agentName: "distill",
+          memoryRoot: MEMORY_ROOT,
+          worktree: "/",
+        }),
+      ).toThrow(/cannot resolve a project directory/)
+    })
+
     test("distill has same sandbox as dream", () => {
       expect(() =>
         assertAgentWriteSandbox({
