@@ -121,6 +121,7 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     agentName: ctx.agent,
     memoryRoot: path.join(Global.Path.data, "memory"),
     worktree: ins.worktree,
+    directory: ins.directory,
     writerDescendant: isWriterDescendant(ctx.sessionID),
   })
 

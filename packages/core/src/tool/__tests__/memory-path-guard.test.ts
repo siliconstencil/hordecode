@@ -102,6 +102,18 @@ describe("assertAgentWriteSandbox", () => {
       ).toThrow(/may only write under the memory tree or/)
     })
 
+    test("non-git worktree uses the instance directory for .hordecode", () => {
+      expect(() =>
+        assertAgentWriteSandbox({
+          target: "/home/u/proj/.hordecode/skills/s/SKILL.md",
+          agentName: "distill",
+          memoryRoot: MEMORY_ROOT,
+          worktree: "/",
+          directory: "/home/u/proj",
+        }),
+      ).not.toThrow()
+    })
+
     test("distill has same sandbox as dream", () => {
       expect(() =>
         assertAgentWriteSandbox({
