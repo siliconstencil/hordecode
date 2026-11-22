@@ -30,7 +30,12 @@ import { useExit } from "./exit"
 import { useArgs } from "./args"
 import { batch, onMount } from "solid-js"
 import { useToast } from "../ui/toast"
-import { createCountsRefresher, parseSessionCounts, type SessionCounts } from "../util/session-counts"
+import {
+  countsRefreshReason,
+  createCountsRefresher,
+  parseSessionCounts,
+  type SessionCounts,
+} from "../util/session-counts"
 
 type TuiSidebarGoalSync = {
   condition?: string
@@ -717,10 +722,19 @@ export const {
           const sid = event.properties.info.sessionID
           const aid = event.properties.info.agentID ?? "main"
           const info = event.properties.info
-          // TS1: refresh only when an assistant message first reports completion,
-          // never on the streaming updates before it.
-          if (info.role === "assistant" && info.time.completed && !countedCompletions.has(info.id)) {
-            countedCompletions.add(info.id)
+          // TS1b: a new user message moves the turn count immediately; an
+          // assistant completion moves the step count. Later updates of either
+          // do not, and both share the refresher's coalescing.
+          const existed =
+            store.message[sid] !== undefined &&
+            Object.values(store.message[sid]).some((bucket) => bucket.some((message) => message.id === info.id))
+          const completed = "completed" in info.time && info.time.completed !== undefined
+          if (
+            countsRefreshReason(
+              { id: info.id, role: info.role, completed, existed },
+              countedCompletions,
+            )
+          ) {
             void countsRefresher.refresh(sid)
           }
           if (!store.message[sid]) {

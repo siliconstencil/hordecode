@@ -8,7 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
-- The sidebar telemetry header and timing panel show whole-session user turns and completed assistant steps from a server count instead of the loaded 100-message window; the counter text cycles turns, steps or both and remembers the choice.
+- The sidebar telemetry header and timing panel show whole-session user turns and completed assistant steps from a server count instead of the loaded 100-message window; the counter text cycles turns, steps or both and remembers the choice. The counts refresh as soon as a prompt is sent and a completion that lands during a load is not lost. The tools row is titled `Tools(100)` with a `/step` suffix so its 100-step scope is visible.
 
 ### Security
 

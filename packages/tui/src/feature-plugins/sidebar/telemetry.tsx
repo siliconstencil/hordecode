@@ -332,7 +332,9 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
           </box>
 
           <box flexDirection="row" justifyContent="space-between">
-            <text fg={theme().text}>{"Tools   ".padEnd(8)}</text>
+            {/* TS1b: "/step, last 100" needs 47 columns at 42 wide, so the
+                suffix stays short and the row title carries the scope. */}
+            <text fg={theme().text}>{"Tools(100)"}</text>
             <text fg={theme().textMuted} wrapMode="none">
               {toolStats().total === 0 ? (
                 "--"
@@ -343,7 +345,7 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
                   <Show when={toolStats().errors > 0}>
                     <span style={{ fg: theme().error }}> · {toolStats().errors} err</span>
                   </Show>{" "}
-                  · {toolStats().perStep}/win
+                  · {toolStats().perStep}/step
                 </>
               )}
             </text>

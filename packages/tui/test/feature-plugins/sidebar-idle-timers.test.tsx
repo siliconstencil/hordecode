@@ -197,7 +197,7 @@ describe("telemetry step label", () => {
     expect(frame).toContain("0 turns · 2 steps")
     expect(frame).not.toContain("replies")
     // One tool on one of the two windowed steps: the label says the window, not the session.
-    expect(frame).toContain("0.5/win")
+    expect(frame).toContain("0.5/step")
     expect(frame).not.toContain("/turn")
   })
 })
