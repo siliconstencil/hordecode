@@ -3040,6 +3040,15 @@ const layer = Layer.effect(
       }
 
       const templateParts = yield* resolvePromptParts(template)
+      if (input.command === "dream" || input.command === "distill") {
+        const scoped = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        const scope = yield* buildDreamScope({ directory: scoped.directory, projectID: scoped.projectID })
+        templateParts.unshift({
+          type: "text",
+          text: `${scope.block}\n\nCurrent project memory file (edit exactly this file): ${memoryPath(scope.projectKey)}`,
+          synthetic: true,
+        })
+      }
       const inputFiles = new Set(
         input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
       )
