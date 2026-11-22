@@ -1,4 +1,5 @@
-Search session/project/global memory using BM25 over markdown
+Search session/project/global memory using hybrid ranking (BM25 keyword
+plus semantic ranking when embeddings are enabled) over markdown
 bodies. Use this to recall content the agent or writer subagent
 persisted previously: project memory, session checkpoints, task
 narratives (under sessions/<sid>/tasks/), project notes, global
@@ -8,7 +9,8 @@ Memory layout: <data>/memory/<scope>/<scope_id>/<key>.md
 Scopes: global | projects | sessions | cc (opt-in, see below)
 
 QUERY GUIDELINES:
-- Queries are OR'd and BM25-ranked: a document matches if it contains
+- Queries are OR'd and ranked (BM25; plus semantic and RRF when embeddings
+  are enabled): a document matches if it contains
   ANY query word, ordered by relevance (how many / how rare the matched
   words are). Low-relevance common-word-only matches are dropped by a
   score floor.
