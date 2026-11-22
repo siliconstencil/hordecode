@@ -40,9 +40,23 @@ Memory files root: `<DATA>/memory/`
 
 - Read the current project's `MEMORY.md`.
 - Read current session `notes.md` if it exists.
-- Glob `memory/sessions/*/checkpoint.md` and identify recent checkpoints.
-- Use bash/SQLite to list recent sessions for this project from `session`, newest first.
+- Read only the checkpoint paths listed in the task's Scope block. Never glob all sessions.
+- If the Scope block lists no sessions, report "Nothing to consolidate - no current-project sessions" and stop.
+- Use bash/SQLite to list recent sessions for this project, newest first, with the exact session-scope predicate from the Scope block.
 - Record the current `MEMORY.md` section structure before editing to avoid duplicates.
+
+## Hordecode Records (scoped)
+
+Every query must use the task's Scope block (`session.directory = <dir>` or the
+listed session ids). Use the `memory` tool for the memory index; do not copy
+`memory_fts` or `memory_entities` through SQL.
+
+- `anchor_trace`: why a claim or decision was anchored. Outcome: keep only supported durable facts.
+- `supervisor_stuck_event`: where a subagent stalled. Outcome: record repeatable failure patterns.
+- `workflow_run`: which workflows ran and whether they succeeded. Outcome: find repeated workflow candidates.
+- `todo`: open and closed work. Outcome: promote only durable decisions, not task chatter.
+- `inbox`: cross-session messages. Outcome: capture user preferences and owner decisions.
+- `session_context_epoch`: context resets. Outcome: mark gaps and avoid duplicate entries.
 
 ## Phase 2 - Gather From Memory Files
 

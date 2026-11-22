@@ -40,7 +40,8 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath } from "@opencode-ai/core/session/checkpoint-paths"
+import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
 import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
@@ -65,7 +66,7 @@ import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@opencode-ai/core/util/data-url"
 import { Process } from "@/util/process"
-import { Cause, Duration, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import type { TaskPromptOps } from "@/tool/task"
 import { SupervisorTool } from "@/tool/supervisor"
@@ -99,6 +100,11 @@ import {
   AUTO_DREAM_TITLE,
   AUTO_DISTILL_TITLE,
 } from "@opencode-ai/core/session/auto-dream"
+
+const DREAM_TOKEN_CAP_DEFAULT = 200_000
+const DREAM_WALL_MS_DEFAULT = 900_000
+const DISTILL_TOKEN_CAP_DEFAULT = 200_000
+const DISTILL_WALL_MS_DEFAULT = 900_000
 import { Bus } from "@opencode-ai/bus"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
@@ -1483,7 +1489,14 @@ const layer = Layer.effect(
 
       if (input.noReply === true) return message
       // Ported from MiMo prompt.ts:4776-4777 and :4842 (task_id passed to the loop).
-      return yield* loop({ sessionID: input.sessionID, agentID: input.agentID, task_id: input.task_id, steps: input.steps })
+      return yield* loop({
+        sessionID: input.sessionID,
+        agentID: input.agentID,
+        task_id: input.task_id,
+        steps: input.steps,
+        token_cap: input.token_cap,
+        wall_time_ms: input.wall_time_ms,
+      })
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -1655,9 +1668,24 @@ const layer = Layer.effect(
     })
 
     // task_id: Ported from MiMo prompt.ts:2675 (runLoop task_id parameter).
-    const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?: number) => Effect.Effect<SessionV1.WithParts> =
-      Effect.fn("SessionPrompt.run")(function* (sessionID: SessionID, agentID?: string, task_id?: string, steps?: number) {
+    const runLoop: (
+      sessionID: SessionID,
+      agentID?: string,
+      task_id?: string,
+      steps?: number,
+      token_cap?: number,
+      wall_time_ms?: number,
+    ) => Effect.Effect<SessionV1.WithParts> =
+      Effect.fn("SessionPrompt.run")(function* (
+        sessionID: SessionID,
+        agentID?: string,
+        task_id?: string,
+        steps?: number,
+        token_cap?: number,
+        wall_time_ms?: number,
+      ) {
         const ctx = yield* InstanceState.context
+        const startedAt = Date.now()
         let structured: unknown
         let step = 0
         let textToolCallRetries = 0
@@ -1722,6 +1750,31 @@ const layer = Layer.effect(
         while (true) {
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
+          if (token_cap) {
+            const usage = yield* database.db
+              .select({
+                input: SessionTable.tokens_input,
+                output: SessionTable.tokens_output,
+                reasoning: SessionTable.tokens_reasoning,
+              })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, sessionID))
+              .get()
+              .pipe(Effect.orDie)
+            const used = (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.reasoning ?? 0)
+            if (used >= token_cap) {
+              yield* Effect.logWarning("prompt token cap reached", { "session.id": sessionID, used, token_cap })
+              break
+            }
+          }
+          if (wall_time_ms && Date.now() - startedAt >= wall_time_ms) {
+            yield* Effect.logWarning("prompt wall time cap reached", {
+              "session.id": sessionID,
+              elapsed: Date.now() - startedAt,
+              wall_time_ms,
+            })
+            break
+          }
 
           // Drain inbox rows (e.g. supervisor/session sends) into a synthetic user
           // message so this iteration's finish-gate sees a new unanswered user
@@ -2009,6 +2062,78 @@ const layer = Layer.effect(
             }
             // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1128 ("exiting loop" before `break`)
             if (lastUser && (yield* contract.stop(lastUser))) continue
+
+            // Auto-dream/distill at the end of a root session. The trigger is
+            // per exact directory and requires N completed sessions since the
+            // last run; the prompt carries the code-generated scope. Skip the
+            // auto sessions themselves: they are roots too, and interval 0
+            // would otherwise spawn an unbounded chain.
+            if (
+              !session.parentID &&
+              session.title !== AUTO_DREAM_TITLE &&
+              session.title !== AUTO_DISTILL_TITLE
+            ) {
+              const cfg = yield* config.get()
+              const dreamTrigger = yield* shouldAutoDream(cfg, { directory: ctx.directory }).pipe(
+                Effect.catch(() => Effect.succeed(false)),
+              )
+              const distillTrigger = yield* shouldAutoDistill(cfg, { directory: ctx.directory }).pipe(
+                Effect.catch(() => Effect.succeed(false)),
+              )
+              if (dreamTrigger || distillTrigger) {
+                const dreamScope = dreamTrigger
+                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 7 })
+                  : undefined
+                const distillScope = distillTrigger
+                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 30 })
+                  : undefined
+                const dreamMemoryFile = memoryPath((dreamScope ?? distillScope)!.projectKey)
+                const mdl = { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID }
+                if (dreamTrigger) {
+                  yield* Effect.gen(function* () {
+                    const s = yield* sessions.create({ title: AUTO_DREAM_TITLE })
+                    yield* prompt({
+                      sessionID: s.id,
+                      agent: "dream",
+                      model: mdl,
+                      token_cap: cfg.dream?.token_cap ?? DREAM_TOKEN_CAP_DEFAULT,
+                      wall_time_ms: cfg.dream?.wall_time_ms ?? DREAM_WALL_MS_DEFAULT,
+                      parts: [
+                        {
+                          type: "text",
+                          text: `${dreamScope!.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DREAM_TASK}`,
+                        },
+                      ],
+                    })
+                  }).pipe(
+                    Effect.catch((err: unknown) => Effect.logError("auto-dream prompt failed", { error: String(err) })),
+                    Effect.forkIn(scope),
+                  )
+                }
+                if (distillTrigger) {
+                  yield* Effect.gen(function* () {
+                    const s = yield* sessions.create({ title: AUTO_DISTILL_TITLE })
+                    yield* prompt({
+                      sessionID: s.id,
+                      agent: "distill",
+                      model: mdl,
+                      token_cap: cfg.distill?.token_cap ?? DISTILL_TOKEN_CAP_DEFAULT,
+                      wall_time_ms: cfg.distill?.wall_time_ms ?? DISTILL_WALL_MS_DEFAULT,
+                      parts: [
+                        {
+                          type: "text",
+                          text: `${distillScope!.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DISTILL_TASK}`,
+                        },
+                      ],
+                    })
+                  }).pipe(
+                    Effect.catch((err: unknown) => Effect.logError("auto-distill prompt failed", { error: String(err) })),
+                    Effect.forkIn(scope),
+                  )
+                }
+              }
+            }
+
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             yield* Effect.logInfo("rl:exit", { "session.id": sessionID, step, site: "finish-gate" })
             break
@@ -2042,67 +2167,6 @@ const layer = Layer.effect(
                 ),
                 Effect.forkIn(scope),
               )
-            }
-          }
-
-          // Auto-dream/distill at step 1 — ported from core's prompt.ts:2280-2312
-          // Fires a background session for dream memory consolidation or distill
-          // workflow packaging when the interval has elapsed since last run.
-          if (step === 1 && !session.parentID) {
-            const cfg = yield* config.get()
-            const dreamTrigger = yield* shouldAutoDream(cfg).pipe(
-              Effect.catch(() => Effect.succeed(false)),
-            )
-            const distillTrigger = yield* shouldAutoDistill(cfg).pipe(
-              Effect.catch(() => Effect.succeed(false)),
-            )
-            if (dreamTrigger || distillTrigger) {
-              // SX2: pin dream/distill to the same per-project memory key the
-              // writer uses (MiMo keys `projects/<project_id>/`; non-git is
-              // directory-derived here). Without this they would glob the wrong
-              // directory's MEMORY.md once several non-git keys exist.
-              const dreamMemoryFile = memoryPath(
-                projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory }),
-              )
-              const mdl = { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID }
-              if (dreamTrigger) {
-                yield* Effect.gen(function* () {
-                  const s = yield* sessions.create({ title: AUTO_DREAM_TITLE })
-                  yield* prompt({
-                    sessionID: s.id,
-                    agent: "dream",
-                    model: mdl,
-                    parts: [
-                      {
-                        type: "text",
-                        text: `Current project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DREAM_TASK}`,
-                      },
-                    ],
-                  })
-                }).pipe(
-                  Effect.catch((err: unknown) => Effect.logError("auto-dream prompt failed", { error: String(err) })),
-                  Effect.forkIn(scope),
-                )
-              }
-              if (distillTrigger) {
-                yield* Effect.gen(function* () {
-                  const s = yield* sessions.create({ title: AUTO_DISTILL_TITLE })
-                  yield* prompt({
-                    sessionID: s.id,
-                    agent: "distill",
-                    model: mdl,
-                    parts: [
-                      {
-                        type: "text",
-                        text: `Current project memory file (edit exactly this file): ${dreamMemoryFile}\n\n${DISTILL_TASK}`,
-                      },
-                    ],
-                  })
-                }).pipe(
-                  Effect.catch((err: unknown) => Effect.logError("auto-distill prompt failed", { error: String(err) })),
-                  Effect.forkIn(scope),
-                )
-              }
             }
           }
 
@@ -2881,11 +2945,12 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
+      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms)
       return yield* state.ensureRunning(
         input.sessionID,
         input.agentID ?? "main",
         lastAssistant(input.sessionID),
-        runLoop(input.sessionID, input.agentID, input.task_id, input.steps),
+        run,
       )
     })
 
@@ -3115,6 +3180,19 @@ const layer = Layer.effect(
       }
 
       const templateParts = yield* resolvePromptParts(template)
+      if (input.command === "dream" || input.command === "distill") {
+        const scoped = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+        const scope = yield* buildDreamScope({
+          directory: scoped.directory,
+          projectID: scoped.projectID,
+          windowDays: input.command === "distill" ? 30 : 7,
+        })
+        templateParts.unshift({
+          type: "text",
+          text: `${scope.block}\n\nCurrent project memory file (edit exactly this file): ${memoryPath(scope.projectKey)}`,
+          synthetic: true,
+        })
+      }
       const inputFiles = new Set(
         input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
       )
@@ -3208,6 +3286,9 @@ export const PromptInput = Schema.Struct({
   // Step cap for this loop; overrides agent.steps and the global `steps` config key.
   // Mirrors core/src/session/prompt.ts PromptInput.steps.
   steps: Schema.optional(Schema.Number),
+  // Resource caps for background system jobs (dream/distill).
+  token_cap: Schema.optional(Schema.Number),
+  wall_time_ms: Schema.optional(Schema.Number),
   noReply: Schema.optional(Schema.Boolean),
   source: Schema.optional(Schema.Literals(["user", "spawn", "hook"])),
   tools: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)).annotate({
@@ -3235,6 +3316,8 @@ export class LoopInput extends Schema.Class<LoopInput>("SessionPrompt.LoopInput"
   task_id: Schema.optional(Schema.String),
   // Mirrors core/src/session/prompt.ts LoopInput.steps.
   steps: Schema.optional(Schema.Number),
+  token_cap: Schema.optional(Schema.Number),
+  wall_time_ms: Schema.optional(Schema.Number),
 }) {}
 
 export const ShellInput = Schema.Struct({

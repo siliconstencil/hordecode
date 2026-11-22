@@ -4,10 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Dream and distill now receive a code-generated scope block: the exact instance directory, its
+  session ids, the exact checkpoint and notes paths, and the project plus global memory files.
+  Non-git directories no longer share the legacy `global` project id for these jobs.
+- Both prompts read Hordecode's own `anchor_trace`, `supervisor_stuck_event`, `workflow_run`,
+  `todo`, `inbox` and `session_context_epoch` records inside that scope; the memory index is read
+  through the `memory` tool, not raw SQL copies.
+- `dream.session_interval` (default 5), `distill.session_interval` (default 10),
+  `dream|distill.token_cap` (default 200000) and `dream|distill.wall_time_ms` (default 900000)
+  bound automatic runs. Automatic dream/distill now trigger at the end of a root session, per
+  project, instead of at the start of the next one.
+- Distill installs the skills it creates under `<project>/.hordecode/skills/<name>/SKILL.md` and
+  must extend an existing skill instead of replacing it.
+
 ### Fixed
 
 - Trust gate: a project command runs when its lexical location or its real location is inside a trusted root, so a venv symlink in a trusted project is no longer denied; an absolute project command in an untrusted root is now denied like its relative spelling. Trust warnings stay on stderr in non-TUI CLI paths, go to the log, and appear as a toast in the TUI instead of painting over the screen.
 - `/rebuild` now performs a manual checkpoint rebuild: it calls the checkpoint writer with the manual wait, inserts the rebuild boundary, reports the outcome (rebuilt, writer still running, no checkpoint, memory writing off, insert refused, insufficient checkpoint) and returns to idle without a model turn. Memory docs now list the seven shipped tools and describe hybrid ranking.
+- Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
+  root (`worktree: "/"`), so a distill run can write its skills; a root worktree without an
+  instance directory is refused instead of writing `/.hordecode`.
+- Automatic dream/distill skip their own sessions, so `interval_days: 0` cannot spawn an unbounded
+  chain. Token and wall caps use their documented defaults even when unset, and the wall cap now
+  stops the loop instead of timing out only the waiter.
+- The generated scope is windowed (7 days for dream, 30 for distill) and lists only checkpoint
+  files that exist.
+- `dream.auto` documentation now says the default is false, matching the code.
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
 - The sidebar telemetry header and timing panel show whole-session user turns and completed assistant steps from a server count instead of the loaded 100-message window; the counter text cycles turns, steps or both and remembers the choice. The counts refresh as soon as a prompt is sent and a completion that lands during a load is not lost. The tools row is titled `Tools(100)` with a `/step` suffix so its 100-step scope is visible.

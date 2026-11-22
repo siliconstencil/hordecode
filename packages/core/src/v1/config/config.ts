@@ -390,10 +390,20 @@ export const Info = Schema.Struct({
     Schema.Struct({
       auto: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Auto-trigger dream memory consolidation on new session start. Default: false (no background work without opting in).",
+          "Auto-trigger dream memory consolidation at the end of a project session. Default: false (no background work without opting in).",
       }),
       interval_days: Schema.optional(NonNegativeInt).annotate({
-        description: "Minimum days between automatic dream runs. Set to 0 to trigger on every new session. Default: 7.",
+        description: "Minimum days between automatic dream runs. Set to 0 to trigger on every eligible session. Default: 7.",
+      }),
+      session_interval: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Minimum completed root sessions in this project before the next automatic dream. Default: 5.",
+      }),
+      token_cap: Schema.optional(NonNegativeInt).annotate({
+        description: "Maximum input+output tokens for one automatic dream run. Default: 200000.",
+      }),
+      wall_time_ms: Schema.optional(NonNegativeInt).annotate({
+        description: "Maximum wall time for one automatic dream run. Default: 900000 (15 minutes).",
       }),
     }),
   ),
@@ -401,10 +411,20 @@ export const Info = Schema.Struct({
     Schema.Struct({
       auto: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Auto-trigger distill workflow packaging on new session start. Default: false (off unless set to true; no background work without opting in).",
+          "Auto-trigger distill workflow packaging at the end of a project session. Default: false (off unless set to true; no background work without opting in).",
       }),
       interval_days: Schema.optional(NonNegativeInt).annotate({
         description: "Minimum days between automatic distill runs. Default: 30.",
+      }),
+      session_interval: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Minimum completed root sessions in this project before the next automatic distill. Default: 10.",
+      }),
+      token_cap: Schema.optional(NonNegativeInt).annotate({
+        description: "Maximum input+output tokens for one automatic distill run. Default: 200000.",
+      }),
+      wall_time_ms: Schema.optional(NonNegativeInt).annotate({
+        description: "Maximum wall time for one automatic distill run. Default: 900000 (15 minutes).",
       }),
     }),
   ),

@@ -55,6 +55,9 @@ export function assertAgentWriteSandbox(input: {
   agentName: string
   memoryRoot: string
   worktree: string
+  /** Exact instance directory. Required to resolve `.hordecode` when a non-git
+   *  project reports the filesystem root as its worktree (DS1). */
+  directory?: string
   /** True when the writing session descends from a checkpoint-writer session. */
   writerDescendant?: boolean
 }): void {
@@ -79,7 +82,20 @@ export function assertAgentWriteSandbox(input: {
 
   if (!WRITE_SANDBOXED_AGENTS.has(input.agentName)) return
 
-  const dotDir = path.resolve(input.worktree, ".hordecode")
+  // DS1: non-git projects report worktree "/". Resolving `.hordecode` against
+  // the filesystem root writes outside the project. Use the instance directory
+  // when the worktree is only a root; without one, deny rather than write to
+  // the filesystem-wide `/.hordecode`.
+  if (input.worktree === path.parse(input.worktree).root && !input.directory) {
+    throw new Error(
+      `Agent '${input.agentName}' cannot resolve a project directory for .hordecode writes.\n` +
+        `  worktree: ${input.worktree}\n` +
+        `You attempted: ${input.target}.`,
+    )
+  }
+  const configRoot =
+    input.worktree === path.parse(input.worktree).root ? input.directory! : input.worktree
+  const dotDir = path.resolve(configRoot, ".hordecode")
   if (pathContains(memoryRoot, target) || pathContains(dotDir, target)) return
 
   throw new Error(

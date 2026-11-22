@@ -76,10 +76,16 @@ const bootstrapTables = () => {
   })
 }
 
-const seedSession = (opts: { id: string; title: string; time_created: number; parent_id?: string | null }) => {
+const seedSession = (opts: {
+  id: string
+  title: string
+  time_created: number
+  parent_id?: string | null
+  directory?: string
+}) => {
   StorageDatabase.use((db) => {
     db.run(
-      sql`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES (${opts.id}, 'global', ${opts.parent_id ?? null}, ${opts.id}, '/tmp/p792-autodream', ${opts.title}, 'test', ${opts.time_created}, ${opts.time_created})`,
+      sql`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES (${opts.id}, 'global', ${opts.parent_id ?? null}, ${opts.id}, ${opts.directory ?? "/tmp/p792-autodream"}, ${opts.title}, 'test', ${opts.time_created}, ${opts.time_created})`,
     )
   })
 }
@@ -180,6 +186,42 @@ describe("auto-dream behavioral", () => {
     seedSession({ id: "ses_distill_recent", title: AUTO_DISTILL_TITLE, time_created: now - 1 * DAY_MS })
     const recent = await Effect.runPromise(shouldAutoDistill({ distill: { auto: true } }))
     expect(recent).toBe(false)
+  })
+
+  it("counts root sessions in the exact directory and ignores another directory", async () => {
+    const now = Date.now()
+    seedSession({ id: "ses_a1", title: "work", time_created: now - 1 * DAY_MS, directory: "/p/a" })
+    seedSession({ id: "ses_b1", title: "work", time_created: now - 1 * DAY_MS, directory: "/p/b" })
+    const out = await Effect.runPromise(
+      shouldAutoDream({ dream: { auto: true, interval_days: 0, session_interval: 1 } }, { directory: "/p/a" }),
+    )
+    expect(out).toBe(true)
+  })
+
+  it("does not count another directory's sessions toward the N-session threshold", async () => {
+    const now = Date.now()
+    seedSession({ id: "ses_a_old", title: "work", time_created: now - 2 * DAY_MS, directory: "/p/a" })
+    seedSession({ id: "ses_b2", title: "work", time_created: now - 1 * DAY_MS, directory: "/p/b" })
+    const out = await Effect.runPromise(
+      shouldAutoDream({ dream: { auto: true, interval_days: 0, session_interval: 2 } }, { directory: "/p/a" }),
+    )
+    expect(out).toBe(false)
+  })
+
+  it("applies the default session interval of 5 for dream", async () => {
+    const now = Date.now()
+    for (let i = 0; i < 4; i++) {
+      seedSession({ id: `ses_default_${i}`, title: "work", time_created: now - 1 * DAY_MS, directory: "/p/a" })
+    }
+    const below = await Effect.runPromise(
+      shouldAutoDream({ dream: { auto: true, interval_days: 0 } }, { directory: "/p/a" }),
+    )
+    expect(below).toBe(false)
+
+    seedSession({ id: "ses_default_4", title: "work", time_created: now - 1 * DAY_MS, directory: "/p/a" })
+    __resetDebounceForTest()
+    const at = await Effect.runPromise(shouldAutoDream({ dream: { auto: true, interval_days: 0 } }, { directory: "/p/a" }))
+    expect(at).toBe(true)
   })
 
   // Debounce test runs LAST. Module-level lastDreamSpawnTime / lastDistillSpawnTime

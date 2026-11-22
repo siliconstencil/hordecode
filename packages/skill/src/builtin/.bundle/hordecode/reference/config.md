@@ -125,8 +125,8 @@ Prefer a markdown file (`.hordecode/agent/<name>.md`, body = system prompt) for 
 ### Autonomous / self-improvement
 | Key | Purpose |
 |-----|---------|
-| `dream.auto` / `dream.interval_days` | Auto memory consolidation on session start (default true / 7 days) |
-| `distill.auto` / `distill.interval_days` | Auto workflow packaging (default true / 30 days) |
+| `dream.auto` / `dream.interval_days` | Auto memory consolidation at root-session end (default false / 7 days; also `session_interval` 5, `token_cap` 200000, `wall_time_ms` 900000) |
+| `distill.auto` / `distill.interval_days` | Auto workflow packaging at root-session end (default false / 30 days; also `session_interval` 10, `token_cap` 200000, `wall_time_ms` 900000) |
 | `harness` | Harness mode config (`docs` dir default `docs/harness`, `docs_absolute`, `triage` default false: a mechanical edit (typo, version bump, unused import, comment) skips brainstorm/plan/tdd; anything else keeps the full pipeline) |
 | `workflow.maxConcurrentAgents` | Process-wide subagent concurrency ceiling (default min(16, 2×cores)) |
 | `workflow.maxDepth` | Max workflow nesting depth (default 8) |
