@@ -2,11 +2,32 @@ import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import { checkTrust, listTrustedSync, markTrusted } from "@opencode-ai/project/workspace-trust"
 import { Filesystem } from "@/util/filesystem"
+import { Log } from "@opencode-ai/core/util"
 
 // K2: upstream opencode 1.19.5 has no project trust gate
 // (packages/opencode/src/project/bootstrap.ts:62-63 loads project code before any
 // decision); the gate departs here. One reader of the existing workspace-trust
 // store (packages/project/src/workspace-trust.ts) shared with the TUI prompt.
+
+const log = Log.create({ service: "trust-gate" })
+type WarnSink = (message: string, extra: Record<string, unknown>) => void
+let warnSink: WarnSink | undefined
+
+// TG1b: tests can observe the emission decision without initializing the real
+// log file (Log.init rotates and prunes files, which a test must not do).
+export function _setWarnSink(next?: WarnSink): void {
+  warnSink = next
+}
+
+function warn(message: string, extra: Record<string, unknown>): void {
+  if (warnSink) {
+    warnSink(message, extra)
+    return
+  }
+  // Before Log.init the default sink is stderr; never use it under the TUI.
+  if (!Log.file() && !Log.printing()) return
+  log.warn(message, extra)
+}
 
 export type Level = "trusted" | "untrusted" | "exempt"
 export type Origin = "global" | "local"
@@ -108,6 +129,13 @@ function sourceDir(source: string): string {
   return path.dirname(resolved)
 }
 
+// TG1: the lexical directory must stay lexical; realpath is the other arm.
+function lexicalDir(source: string): string {
+  const resolved = path.resolve(source)
+  if (Filesystem.stat(resolved)?.isDirectory()) return resolved
+  return path.dirname(resolved)
+}
+
 function within(root: string, target: string): boolean {
   return target === root || target.startsWith(root + path.sep)
 }
@@ -125,6 +153,16 @@ export function mayRunFrom(source: string | undefined): boolean {
   const value = isUserOwned(dir) || listTrustedSync().some((root) => within(realPath(root), dir))
   mayRun.set(dir, { value, at: now })
   return value
+}
+
+// TG1: the shell command rule. A project command is accepted by either location:
+// its lexical directory (a venv symlink inside the trusted project) or its real
+// directory (a symlink whose target is trusted). Project code in an untrusted root
+// has neither arm. mayRunBinary keeps the real-only rule so a managed LSP binary
+// resolution is unchanged.
+function mayRunLexical(source: string): boolean {
+  const dir = lexicalDir(source)
+  return isUserOwned(dir) || listTrustedSync().some((root) => within(realPath(root), dir))
 }
 
 // K6: a binary resolved from the project (node_modules/.bin, vendor/bin, .venv) is
@@ -153,10 +191,25 @@ export function isRelativeCommand(command: string | undefined): boolean {
   return command.startsWith(".") || command.includes("/") || command.includes("\\")
 }
 
-export function mayRunCommand(cwd: string, command: string | undefined): boolean {
-  if (!isRelativeCommand(command)) return true
-  const origin = path.resolve(cwd, command!)
-  if (mayRunFrom(origin)) return true
+export function mayRunCommand(cwd: string, command: string | undefined, projectRoot?: string): boolean {
+  if (command === undefined || command === "") return true
+  const absolute = path.isAbsolute(command)
+  // TG1: an absolute command is project code only when it points inside the
+  // project; a system path (/usr/bin/...) keeps its existing authority. Without a
+  // project root the old relative-only contract is unchanged for LSP/MCP callers.
+  if (!absolute && !isRelativeCommand(command)) return true
+  // Without a project root the old contract is unchanged: absolute commands are
+  // managed/global paths (LSP, MCP). The shell passes a root and opts in.
+  if (absolute && projectRoot === undefined) return true
+  const origin = path.resolve(cwd, command)
+  if (absolute && projectRoot !== undefined && projectRoot !== "") {
+    const scope = realPath(projectRoot)
+    if (scope === path.parse(scope).root) return true
+    // TG1: scope by either location so a project symlink to an outside target is
+    // still project code when spelled absolutely.
+    if (!within(scope, origin) && !within(scope, realPath(origin))) return true
+  }
+  if (mayRunFrom(origin) || mayRunLexical(origin)) return true
   warnDenied(origin)
   return false
 }
@@ -232,28 +285,46 @@ export async function trust(worktree: string): Promise<TrustOutcome> {
 }
 
 const warned = new Set<string>()
+const warnedMessages: string[] = []
+
+export function _warnOnceMessages(): readonly string[] {
+  return warnedMessages
+}
 
 export function warnOnce(project: ProjectRef): void {
   const key = trustKey(project)
   if (warned.has(key)) return
   warned.add(key)
-  process.stderr.write(
-    `warning: project ${key} is not trusted; project code from its config directories is skipped. Run with --trust to allow it.\n`,
-  )
+  // TG1b: the TUI owns the terminal; stderr text paints over the screen. Before
+  // Log.init the default sink is stderr, so only write once a real sink exists.
+  const message = `project ${key} is not trusted; project code from its config directories is skipped. Run with --trust to allow it.`
+  warnedMessages.push(message)
+  if (warnedMessages.length > 200) warnedMessages.shift()
+  warn(message, { trust: key })
 }
 
 // K5: one warning line per denied source, not per entry: a denied config file or
 // directory can name several plugin/tool/command keys. Keyed by the real path so a
 // symlinked spelling of the same source warns once.
 const deniedWarned = new Set<string>()
+const deniedMessages: string[] = []
+
+// TG1b: the warning no longer goes to stderr; tests and the TUI diagnostic can
+// read what was denied without parsing the terminal.
+export function _deniedWarnings(): readonly string[] {
+  return deniedMessages
+}
 
 export function warnDenied(source: string): void {
   const key = realPath(source)
   if (deniedWarned.has(key)) return
   deniedWarned.add(key)
-  process.stderr.write(
-    `warning: ${key} is outside every trusted root; its code is not loaded. Run with --trust in that project to allow it.\n`,
-  )
+  // TG1b: see warnOnce. The shell tool already returns the denial to the model
+  // and the conversation, so a raw stderr line is redundant and destructive.
+  const message = `${key} is outside every trusted root; its code is not loaded. Run with --trust in that project to allow it.`
+  deniedMessages.push(message)
+  if (deniedMessages.length > 200) deniedMessages.shift()
+  warn(message, { source: key })
 }
 
 // Resolve the project root the way the product does for a git checkout, without

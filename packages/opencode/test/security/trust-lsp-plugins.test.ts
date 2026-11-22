@@ -100,10 +100,7 @@ const markerSoon = (name: string) =>
 const recordedInit = (name: string) => Effect.promise(() => readRecorded(markerDir, name))
 
 const warned = (dir: string) =>
-  stderr.mock.calls.some((call: unknown[]) => {
-    const line = String(call[0])
-    return line.includes(dir) && line.includes("outside every trusted root")
-  })
+  TrustGate._deniedWarnings().some((line) => line.includes(dir) && line.includes("outside every trusted root"))
 
 type Case = {
   readonly name: string

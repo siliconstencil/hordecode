@@ -64,8 +64,7 @@ const command = (name: string, marker: string) => ({
   [name]: { template: `Probe: !\`touch ${marker}\`` },
 })
 
-const deniedWarning = () =>
-  (stderr.mock.calls as unknown[][]).some((call) => String(call[0]).includes("outside every trusted root"))
+const deniedWarning = () => TrustGate._deniedWarnings().some((line) => line.includes("outside every trusted root"))
 
 it.instance(
   "a project command's shell snippet does not run in an untrusted project",

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
@@ -146,5 +146,148 @@ describe("mayRunFrom", () => {
     // No InstanceStore.boot ran for either directory: the memo has no decision.
     expect(await TrustGate.allowed({ directory: subdir, worktree: subdir })).toBe(true)
     expect(await TrustGate.allowed({ directory: sibling, worktree: sibling })).toBe(false)
+  })
+})
+
+describe("mayRunFrom location rule", () => {
+  test("a symlinked command inside a trusted root is allowed though its real target is outside", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const outside = path.join(base, "tools")
+    await fs.mkdir(path.join(root, ".venv", "bin"), { recursive: true })
+    await fs.mkdir(outside)
+    const real = path.join(outside, "python")
+    await Bun.write(real, "")
+    const link = path.join(root, ".venv", "bin", "python")
+    await fs.symlink(real, link)
+    await trust(root)
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, "./.venv/bin/python", root)).toBe(true)
+  })
+
+  test("a symlink in an untrusted project is allowed only by its real trusted target", async () => {
+    const base = await scratch()
+    const untrusted = path.join(base, "untrusted")
+    const trusted = path.join(base, "trusted")
+    await fs.mkdir(untrusted)
+    await fs.mkdir(trusted)
+    const real = path.join(trusted, "tool")
+    await Bun.write(real, "")
+    const link = path.join(untrusted, "tool")
+    await fs.symlink(real, link)
+    await trust(trusted)
+    reset()
+
+    // Rule: lexical OR real location inside a trusted root; here only the real
+    // location is trusted, so the untrusted symlink runs the trusted code.
+    expect(TrustGate.mayRunFrom(link)).toBe(true)
+  })
+})
+
+describe("mayRunCommand with a project root", () => {
+  test("denies an absolute project command in an untrusted root", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const bin = path.join(root, "bin", "tool")
+    await fs.mkdir(path.dirname(bin), { recursive: true })
+    await Bun.write(bin, "")
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, bin, root)).toBe(false)
+    expect(TrustGate.mayRunCommand(root, "./bin/tool", root)).toBe(false)
+  })
+
+  test("allows an absolute project command in a trusted root", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const bin = path.join(root, "bin", "tool")
+    await fs.mkdir(path.dirname(bin), { recursive: true })
+    await Bun.write(bin, "")
+    await trust(root)
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, bin, root)).toBe(true)
+    expect(TrustGate.mayRunCommand(root, "./bin/tool", root)).toBe(true)
+  })
+
+  test("leaves an absolute command outside the project alone", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    await fs.mkdir(root)
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, "/usr/bin/env", root)).toBe(true)
+  })
+
+  test("denies a relative command outside the project in an untrusted root", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const outside = path.join(base, "outside")
+    await fs.mkdir(root)
+    await fs.mkdir(outside)
+    await Bun.write(path.join(outside, "tool"), "")
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, "../outside/tool", root)).toBe(false)
+  })
+})
+
+describe("warnDenied", () => {
+  test("emits the warning through the log sink", () => {
+    const seen: string[] = []
+    TrustGate._setWarnSink?.((message) => seen.push(message))
+    try {
+      const target = path.join(testTmpRoot(), `tg1-sink-${Date.now()}`)
+      TrustGate.warnDenied(target)
+      expect(seen.some((line) => line.includes(target) && line.includes("--trust"))).toBe(true)
+    } finally {
+      TrustGate._setWarnSink?.(undefined)
+    }
+  })
+
+  test("does not write raw stderr", () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      TrustGate.warnDenied(path.join(testTmpRoot(), `tg1-warn-${Date.now()}`))
+      expect(stderr).not.toHaveBeenCalled()
+    } finally {
+      stderr.mockRestore()
+    }
+  })
+})
+
+describe("mayRunCommand absolute symlinks", () => {
+  test("denies an absolute symlink in an untrusted project whose target is outside", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const outside = path.join(base, "outside")
+    await fs.mkdir(root)
+    await fs.mkdir(outside)
+    const real = path.join(outside, "tool")
+    await Bun.write(real, "")
+    const link = path.join(root, "tool")
+    await fs.symlink(real, link)
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, link, root)).toBe(false)
+    expect(TrustGate.mayRunCommand(root, "./tool", root)).toBe(false)
+  })
+
+  test("allows the same symlink inside a trusted root", async () => {
+    const base = await scratch()
+    const root = path.join(base, "project")
+    const outside = path.join(base, "outside")
+    await fs.mkdir(root)
+    await fs.mkdir(outside)
+    const real = path.join(outside, "tool")
+    await Bun.write(real, "")
+    const link = path.join(root, "tool")
+    await fs.symlink(real, link)
+    await trust(root)
+    reset()
+
+    expect(TrustGate.mayRunCommand(root, link, root)).toBe(true)
+    expect(TrustGate.mayRunCommand(root, "./tool", root)).toBe(true)
   })
 })

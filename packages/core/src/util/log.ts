@@ -57,8 +57,15 @@ export interface Options {
 }
 
 let logpath = ""
+let printMode = false
 export function file() {
   return logpath
+}
+
+// TG1b: callers that must never paint over a TUI can ask whether the log has a
+// real sink (a file, or the explicit --print-logs request) before writing.
+export function printing() {
+  return printMode
 }
 let stream: ReturnType<typeof createWriteStream> | undefined
 let written = 0
@@ -75,6 +82,7 @@ function stamp() {
 export async function init(options: Options) {
   if (options.level) level = options.level
   rotation = options.rotate ?? !Flag.HORDECODE_DISABLE_LOG_ROTATION
+  printMode = options.print === true
   void cleanup(Global.Path.log)
   if (options.print) return
   logpath = path.join(Global.Path.log, options.dev ? "dev.log" : stamp() + ".log")
