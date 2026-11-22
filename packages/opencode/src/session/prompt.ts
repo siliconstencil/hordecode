@@ -2939,6 +2939,9 @@ const layer = Layer.effect(
           .messages({ sessionID: input.sessionID, agentID: "main" })
           .pipe(Effect.catch(() => Effect.succeed([])))
         const lastUser = msgs.findLast((m) => m.info.role === "user")
+        // Nothing to rebuild and nothing to return: fail instead of returning
+        // an undefined message behind the WithParts contract.
+        if (msgs.length === 0) return yield* Effect.die(new Error("Cannot rebuild a session with no messages"))
         const ref = yield* currentModel(input.sessionID)
         const model = yield* getModel(ref.providerID, ref.modelID, input.sessionID)
         const cfg = yield* config.get()

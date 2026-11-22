@@ -563,4 +563,23 @@ describe("/rebuild", () => {
       }),
     30_000,
   )
+
+  it.instance(
+    "fails on a session with no messages instead of returning undefined",
+    () =>
+      Effect.gen(function* () {
+        resetCP()
+        const { llm } = yield* useServerConfig(providerCfg)
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "rebuild empty" })
+        const result = yield* prompt
+          .command({ sessionID: chat.id, command: "rebuild", arguments: "", agent: "build" } as never)
+          .pipe(Effect.exit)
+
+        expect(Exit.isFailure(result)).toBe(true)
+        expect((yield* llm.inputs).length).toBe(0)
+      }),
+    30_000,
+  )
 })
