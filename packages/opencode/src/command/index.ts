@@ -175,8 +175,9 @@ const layer = Layer.effect(
         },
         hints: ["$ARGUMENTS"],
       }
-      // Surface only: the underlying rebuild behavior depends on the
-      // checkpoint-to-main-loop wiring not yet implemented.
+      // FORK_DELTA: manual behavior is wired in
+      // packages/opencode/src/session/prompt.ts (REBUILD branch). Ported from
+      // MiMo v0.1.16 packages/cli/src/session/prompt.ts:6546-6688.
       commands[Default.REBUILD] = {
         name: Default.REBUILD,
         description: "rebuild the conversation context now from the latest checkpoint (frees context; keeps recent messages)",
