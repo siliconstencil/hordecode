@@ -60,18 +60,20 @@ describe("non-interactive project trust", () => {
   it.live("run without --trust in an untrusted project warns once and runs no project code", () =>
     Effect.gen(function* () {
       const dir = yield* project()
+      const before = warnings().length
 
       // InstanceStore.provide is the boot boundary effectCmd hands the run handler.
       yield* inside(dir, () => Effect.void)
 
       expect(yield* marker("cli-plugin.txt")).toBe(false)
-      expect(warnings().length).toBe(1)
-      expect(warnings()[0]).toContain(dir)
-      expect(warnings()[0]).toContain("--trust")
+      expect(warnings().length).toBe(before + 1)
+      expect(warnings().at(-1)).toContain(dir)
+      expect(warnings().at(-1)).toContain("--trust")
 
       // A second ask for the same worktree does not print again.
+      const after = warnings().length
       yield* Effect.sync(() => TrustGate.warnOnce({ directory: dir, worktree: dir }))
-      expect(warnings().length).toBe(1)
+      expect(warnings().length).toBe(after)
     }),
   )
 

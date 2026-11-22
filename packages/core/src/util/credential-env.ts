@@ -31,7 +31,9 @@ const CREDENTIAL_ENV = new Set([
  * environment at all.
  */
 export function withoutCredentials(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !CREDENTIAL_ENV.has(key)))
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !CREDENTIAL_ENV.has(key) && key !== "HORDECODE_TUI"),
+  )
 }
 
 /** Credential var names, for tests and diagnostics that must not hardcode the list. */

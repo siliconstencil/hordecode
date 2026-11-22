@@ -665,11 +665,11 @@ export const ShellTool = Tool.define(
 
         // K6: a path-like relative command resolves against the cwd it runs in; that
         // resolved path is the origin, not the shell's own path.
+        // TG1: an absolute command inside the project is the same origin; a system
+        // path outside the project keeps its existing authority.
         const first = tokens[0] && unquote(tokens[0])
-        if (TrustGate.isRelativeCommand(first)) {
-          const origin = path.resolve(current, first!)
-          if (!TrustGate.mayRunFrom(origin)) scan.denied.add(origin)
-        }
+        const projectRoot = instance.worktree !== "/" ? instance.worktree : instance.directory
+        if (first && !TrustGate.mayRunCommand(current, first, projectRoot)) scan.denied.add(path.resolve(current, first))
 
         if (sequential(node)) {
           const sep = separator(node)
