@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "opencode",
+    "title": "hordecode",
     "version": "1.0.0",
-    "description": "opencode api"
+    "description": "hordecode api"
   },
   "paths": {
     "/auth/{providerID}": {
@@ -811,6 +811,175 @@
         ]
       }
     },
+    "/hordecode/diagnostics": {
+      "get": {
+        "tags": ["diagnostics"],
+        "operationId": "diagnostics.get",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hordecode diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HordecodeDiagnostics"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Unknown configuration keys found while loading config, and the OpenTelemetry export URLs in use (credentials and query strings removed).",
+        "summary": "Get Hordecode diagnostics",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.diagnostics.get({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/hordecode/advisor": {
+      "get": {
+        "tags": ["diagnostics"],
+        "operationId": "advisor.get",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Advisor runtime state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HordecodeAdvisorState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "The advisor on/off set for this server process; unset means the config value applies.",
+        "summary": "Get the advisor runtime toggle",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.advisor.get({\n  ...\n})"
+          }
+        ]
+      },
+      "put": {
+        "tags": ["diagnostics"],
+        "operationId": "advisor.set",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Advisor runtime state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HordecodeAdvisorState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Turns the advisor on or off for this server process without writing config.",
+        "summary": "Set the advisor runtime toggle",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HordecodeAdvisorSet"
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.advisor.set({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/experimental/capabilities": {
       "get": {
         "tags": ["experimental"],
@@ -1224,6 +1393,64 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.tool.ids({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/experimental/peer/instances": {
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "peer.instances",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Peer instances admitted by the local policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PeerInstanceInfo"
+                  },
+                  "description": "Peer instances admitted by the local policy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List the Hordecode instances this instance may exchange peer-db/1 messages with. The local peer.accept policy filters the result before any name or directory is returned.",
+        "summary": "List peer instances",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.peer.instances({\n  ...\n})"
           }
         ]
       }
@@ -1858,11 +2085,18 @@
             }
           },
           "400": {
-            "description": "Bad request",
+            "description": "BadRequest | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BadRequestError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
                 }
               }
             }
@@ -2146,11 +2380,18 @@
             }
           },
           "400": {
-            "description": "Bad request",
+            "description": "BadRequest | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BadRequestError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
                 }
               }
             }
@@ -2813,6 +3054,15 @@
                       },
                       "description": {
                         "type": "string"
+                      },
+                      "aliases": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "bundled": {
+                        "type": "boolean"
                       },
                       "location": {
                         "type": "string"
@@ -4809,6 +5059,130 @@
         ]
       }
     },
+    "/question/never-ask": {
+      "get": {
+        "tags": ["question"],
+        "operationId": "question.neverAsk",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current never-ask state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Current never-ask state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Get current never-ask state.",
+        "summary": "Get never-ask state",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.question.neverAsk({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["question"],
+        "operationId": "question.setNeverAsk",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated never-ask state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Updated never-ask state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Enable or disable never-ask: the question tool stays visible but returns a [Never-Ask] directive so the model resolves decisions itself.",
+        "summary": "Set never-ask state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["enabled"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.question.setNeverAsk({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/permission": {
       "get": {
         "tags": ["permission"],
@@ -4964,6 +5338,254 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.permission.reply({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/permission/skip-all": {
+      "get": {
+        "tags": ["permission-runtime"],
+        "operationId": "permission.skipAll",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current skip-all state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Current skip-all state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Whether permission asks are auto-allowed at runtime. Explicit deny rules and forced-ask permissions are unaffected.",
+        "summary": "Get skip-all state",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.permission.skipAll({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["permission-runtime"],
+        "operationId": "permission.setSkipAll",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated skip-all state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Updated skip-all state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Enable or disable runtime auto-allow for permission asks. Applies instance-wide, so subagents inherit it. Explicit deny rules and forced-ask permissions (e.g. bash_delete) still apply.",
+        "summary": "Set skip-all state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["enabled"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.permission.setSkipAll({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/permission/careful": {
+      "get": {
+        "tags": ["permission-runtime"],
+        "operationId": "permission.careful",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current careful state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Current careful state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Whether the careful guardrail is on: edit, bash and webfetch ask even when a rule allows them, unless the session approved them. Explicit deny rules still apply.",
+        "summary": "Get careful state",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.permission.careful({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["permission-runtime"],
+        "operationId": "permission.setCareful",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated careful state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Updated careful state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Enable or disable the careful guardrail. Mutually exclusive with skip-all: enabling careful disables skip-all and enabling skip-all disables careful.",
+        "summary": "Set careful state",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["enabled"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.permission.setCareful({\n  ...\n})"
           }
         ]
       }
@@ -5450,6 +6072,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
           }
         },
         "description": "Create a new OpenCode session for interacting with AI assistants and managing conversations.",
@@ -5926,6 +6558,86 @@
         ]
       }
     },
+    "/session/{sessionID}/counts": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.counts",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whole-session turn and step counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCounts"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Count user turns and completed assistant steps over the whole session.",
+        "summary": "Get session counts",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.counts({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/session/{sessionID}/todo": {
       "get": {
         "tags": ["session"],
@@ -6010,6 +6722,174 @@
         ]
       }
     },
+    "/session/{sessionID}/task": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.task",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Task"
+                  },
+                  "description": "Task list"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List tasks registered for a session (the work-item registry).",
+        "summary": "List session tasks",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.task({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/supervisor": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.supervisor",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Supervisor list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SupervisorInfo"
+                  },
+                  "description": "Supervisor list"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List supervisors/subagents registered for a session, hydrated on TUI cold start.",
+        "summary": "List session supervisors",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.supervisor({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/session/{sessionID}/diff": {
       "get": {
         "tags": ["session"],
@@ -6074,6 +6954,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
           }
         },
         "description": "Get the file changes (diff) that resulted from a specific user message in the session.",
@@ -6128,6 +7018,14 @@
           },
           {
             "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "agent_id",
             "in": "query",
             "schema": {
               "type": "string"
@@ -6308,6 +7206,81 @@
                   },
                   "agent": {
                     "type": "string"
+                  },
+                  "agentID": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "type": "string"
+                  },
+                  "steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "token_cap": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "wall_time_ms": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
                   },
                   "noReply": {
                     "type": "boolean"
@@ -6717,6 +7690,16 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
           }
         },
         "description": "Abort an active session and stop any ongoing AI processing or command execution.",
@@ -7100,6 +8083,118 @@
         ]
       }
     },
+    "/session/{sessionID}/ask": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.ask",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Side question answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionAskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Ask the session a one-shot, read-only side question over a frozen snapshot of its history and return the answer text. Does not inject a message into the conversation or disturb the session's turn.",
+        "summary": "Ask a side question",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "question": {
+                    "type": "string"
+                  },
+                  "providerID": {
+                    "type": "string"
+                  },
+                  "modelID": {
+                    "type": "string"
+                  }
+                },
+                "required": ["question"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.ask({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/session/{sessionID}/prompt_async": {
       "post": {
         "tags": ["session"],
@@ -7190,6 +8285,81 @@
                   },
                   "agent": {
                     "type": "string"
+                  },
+                  "agentID": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "type": "string"
+                  },
+                  "steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "token_cap": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "wall_time_ms": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
                   },
                   "noReply": {
                     "type": "boolean"
@@ -9276,6 +10446,270 @@
         ]
       }
     },
+    "/workflows": {
+      "get": {
+        "tags": ["workflow"],
+        "operationId": "workflow.list",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Workflow runs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "description": "Workflow runs"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List dynamic-workflow runs for a session. sessionID is REQUIRED — there is no per-user identity, so the session is the access boundary and an omitted/invalid sessionID is a 400 (never an unfiltered all-session listing). Empty when the workflow runtime is not running.",
+        "summary": "List workflow runs",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.workflow.list({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/workflows/{runID}/resume": {
+      "post": {
+        "tags": ["workflow"],
+        "operationId": "workflow.resume",
+        "parameters": [
+          {
+            "name": "runID",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resume result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "runID": {
+                      "type": "string"
+                    },
+                    "resumed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["runID", "resumed"],
+                  "additionalProperties": false,
+                  "description": "Resume result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Re-launch a persisted workflow run by id. Returns { runID, resumed }; resumed is false if the run is unknown, still running, or has no persisted script.",
+        "summary": "Resume a workflow run",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.workflow.resume({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/workflows/{runID}/transcript": {
+      "get": {
+        "tags": ["workflow"],
+        "operationId": "workflow.transcript",
+        "parameters": [
+          {
+            "name": "runID",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full transcript",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "runID": {
+                      "type": "string"
+                    },
+                    "transcript": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": ["phase", "log"]
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["kind", "text"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["runID", "transcript"],
+                  "additionalProperties": false,
+                  "description": "Full transcript"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Return the complete ordered phase/log transcript for one run, straight from the runtime's in-memory buffer (uncapped, unlike the tool-part metadata copy). Empty when the runtime is down or the run is unknown.",
+        "summary": "Get a workflow run's full transcript",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.workflow.transcript({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/workflows/{runID}/structure": {
+      "get": {
+        "tags": ["workflow"],
+        "operationId": "workflow.structure",
+        "parameters": [
+          {
+            "name": "runID",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Structure tree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "runID": {
+                      "type": "string"
+                    },
+                    "nodes": {
+                      "type": "array"
+                    }
+                  },
+                  "required": ["runID", "nodes"],
+                  "additionalProperties": false,
+                  "description": "Structure tree"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Return the observability-only structure tree (phase/agent/workflow nodes with live status) for one run. Empty when the runtime is down or the run is unknown.",
+        "summary": "Get a workflow run's structure tree",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.workflow.structure({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/experimental/workspace/adapter": {
       "get": {
         "tags": ["workspace"],
@@ -9764,7 +11198,7 @@
                     "type": "boolean"
                   }
                 },
-                "required": ["id", "sessionID"],
+                "required": ["sessionID"],
                 "additionalProperties": false
               }
             }
@@ -10603,6 +12037,10 @@
                   },
                   "resume": {
                     "type": "boolean"
+                  },
+                  "steps": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
                   }
                 },
                 "required": ["prompt"],
@@ -11578,6 +13016,14 @@
             "schema": {
               "type": "string",
               "description": "Opaque pagination cursor returned as cursor.previous or cursor.next in the previous response. Do not combine with order."
+            },
+            "required": false
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
             },
             "required": false
           }
@@ -15471,6 +16917,15 @@
             "$ref": "#/components/schemas/Event.tui.session.select"
           },
           {
+            "$ref": "#/components/schemas/EventTuiInstructionsLoaded"
+          },
+          {
+            "$ref": "#/components/schemas/EventSessionTry_bestDetected"
+          },
+          {
+            "$ref": "#/components/schemas/EventSupervisorStuck"
+          },
+          {
             "$ref": "#/components/schemas/EventMcpToolsChanged"
           },
           {
@@ -15965,6 +17420,9 @@
             "type": "string",
             "pattern": "^ses"
           },
+          "agentID": {
+            "type": "string"
+          },
           "role": {
             "type": "string",
             "enum": ["user"]
@@ -16188,6 +17646,65 @@
         "required": ["name", "data"],
         "additionalProperties": false
       },
+      "DatabaseError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["DatabaseError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "nativeMessage": {
+                "type": "string"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "duration": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["NaN"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["-Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ]
+              },
+              "instance": {
+                "type": "string"
+              }
+            },
+            "required": ["message"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
       "APIError": {
         "type": "object",
         "properties": {
@@ -16242,6 +17759,9 @@
             "type": "string",
             "pattern": "^ses"
           },
+          "agentID": {
+            "type": "string"
+          },
           "role": {
             "type": "string",
             "enum": ["assistant"]
@@ -16283,6 +17803,9 @@
               },
               {
                 "$ref": "#/components/schemas/ContentFilterError"
+              },
+              {
+                "$ref": "#/components/schemas/DatabaseError"
               },
               {
                 "$ref": "#/components/schemas/APIError"
@@ -16346,6 +17869,12 @@
                     "type": "number"
                   },
                   "write": {
+                    "type": "number"
+                  },
+                  "write5m": {
+                    "type": "number"
+                  },
+                  "write1h": {
                     "type": "number"
                   }
                 },
@@ -16956,6 +18485,12 @@
                   },
                   "write": {
                     "type": "number"
+                  },
+                  "write5m": {
+                    "type": "number"
+                  },
+                  "write1h": {
+                    "type": "number"
                   }
                 },
                 "required": ["read", "write"],
@@ -17145,6 +18680,59 @@
         "required": ["id", "sessionID", "messageID", "type", "auto"],
         "additionalProperties": false
       },
+      "CheckpointPart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^prt"
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "messageID": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["checkpoint"]
+          },
+          "checkpointDir": {
+            "type": "string"
+          },
+          "checkpointNumber": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "coveredUpTo": {
+            "type": "string",
+            "pattern": "^msg"
+          }
+        },
+        "required": ["id", "sessionID", "messageID", "type", "checkpointDir", "checkpointNumber", "coveredUpTo"],
+        "additionalProperties": false
+      },
       "Part": {
         "anyOf": [
           {
@@ -17182,6 +18770,9 @@
           },
           {
             "$ref": "#/components/schemas/CompactionPart"
+          },
+          {
+            "$ref": "#/components/schemas/CheckpointPart"
           }
         ]
       },
@@ -17330,6 +18921,9 @@
               "type": {
                 "type": "string",
                 "enum": ["busy"]
+              },
+              "message": {
+                "type": "string"
               }
             },
             "required": ["type"],
@@ -19132,6 +20726,9 @@
                             "$ref": "#/components/schemas/ContentFilterError"
                           },
                           {
+                            "$ref": "#/components/schemas/DatabaseError"
+                          },
+                          {
                             "$ref": "#/components/schemas/APIError"
                           }
                         ]
@@ -19890,6 +21487,159 @@
                       }
                     },
                     "required": ["sessionID"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["tui.instructions.loaded"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "files": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Display labels of loaded instruction files: worktree-relative path, ~-path, or absolute"
+                      }
+                    },
+                    "required": ["files"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["session.try_best.detected"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "agentID": {
+                        "type": "string"
+                      },
+                      "providerID": {
+                        "type": "string"
+                      },
+                      "modelID": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": ["edit_repeat", "bash_retry", "action_streak"]
+                      },
+                      "evidence": {
+                        "type": "object",
+                        "properties": {
+                          "tool": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "command": {
+                            "type": "string"
+                          },
+                          "count": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          },
+                          "similarity": {
+                            "anyOf": [
+                              {
+                                "type": "number"
+                              },
+                              {
+                                "type": "string",
+                                "enum": ["NaN"]
+                              },
+                              {
+                                "type": "string",
+                                "enum": ["Infinity"]
+                              },
+                              {
+                                "type": "string",
+                                "enum": ["-Infinity"]
+                              },
+                              {
+                                "type": "string",
+                                "enum": ["Infinity", "-Infinity", "NaN"]
+                              }
+                            ]
+                          },
+                          "action": {
+                            "type": "string",
+                            "enum": ["edit", "verify"]
+                          }
+                        },
+                        "required": ["tool", "count"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["sessionID", "providerID", "modelID", "reason", "evidence"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["supervisor.stuck"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "supervisorID": {
+                        "type": "string"
+                      },
+                      "description": {
+                        "type": "string"
+                      },
+                      "lastTurnTime": {
+                        "type": "integer"
+                      },
+                      "stuckDuration": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": ["sessionID", "supervisorID", "description", "lastTurnTime", "stuckDuration"],
                     "additionalProperties": false
                   }
                 },
@@ -20708,6 +22458,25 @@
         },
         "additionalProperties": {}
       },
+      "PeerConfig": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "accept": {
+            "type": "string",
+            "enum": ["off", "same-directory", "allowlist"]
+          },
+          "allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "ProviderConfig": {
         "type": "object",
         "properties": {
@@ -20992,6 +22761,10 @@
                 "status": {
                   "type": "string",
                   "enum": ["alpha", "beta", "deprecated", "active"]
+                },
+                "cachePromptTTL": {
+                  "type": "string",
+                  "enum": ["5m", "1h"]
                 },
                 "provider": {
                   "type": "object",
@@ -21316,7 +23089,7 @@
                 "enum": ["notify"]
               }
             ],
-            "description": "Automatically update to the latest version. Set to true to auto-update, false to disable, or 'notify' to show update notifications"
+            "description": "Check for new versions and show an update notice. Updates are never installed automatically; confirm the notice or run `horde upgrade`. Set to false to disable update checks. true and 'notify' behave the same"
           },
           "disabled_providers": {
             "type": "array",
@@ -21335,6 +23108,35 @@
           },
           "small_model": {
             "type": "string"
+          },
+          "vision_model": {
+            "type": "string"
+          },
+          "model_groups": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "default": {
+                      "type": "string"
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": ["default"],
+                  "additionalProperties": false
+                }
+              ]
+            }
           },
           "default_agent": {
             "type": "string"
@@ -21388,6 +23190,96 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/AgentConfig"
             }
+          },
+          "steps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "harness": {
+            "type": "object",
+            "properties": {
+              "docs": {
+                "type": "string"
+              },
+              "docs_absolute": {
+                "type": "boolean"
+              },
+              "triage": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "maxConcurrentAgents": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["NaN"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["-Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ],
+                "description": "Process-wide ceiling on subagents running concurrently across ALL workflow runs."
+              },
+              "scriptDeadlineMs": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["NaN"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["-Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ],
+                "description": "Wall-clock budget for a whole workflow script, in milliseconds."
+              }
+            },
+            "additionalProperties": false
+          },
+          "peer": {
+            "$ref": "#/components/schemas/PeerConfig"
+          },
+          "supervisor": {
+            "type": "object",
+            "properties": {
+              "max_subagents": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "allow_cross_provider_models": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "provider": {
             "type": "object",
@@ -21531,6 +23423,23 @@
               "type": "boolean"
             }
           },
+          "tool": {
+            "type": "object",
+            "properties": {
+              "invocation_style": {
+                "type": "string",
+                "enum": ["json", "shell"]
+              },
+              "invocation_style_by_tool": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": ["json", "shell"]
+                }
+              }
+            },
+            "additionalProperties": false
+          },
           "attachment": {
             "$ref": "#/components/schemas/AttachmentConfig"
           },
@@ -21577,6 +23486,290 @@
               "reserved": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "max_context": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "description": "Compact earlier than the model window. A token count (300000), a shorthand string (\"300K\", \"1M\", \"50%\"), or a map keyed by \"<providerID>/<modelID>\" with wildcards (\"openai/gpt-5*\"). Always clamped to the model's real window — it can only lower the compaction trigger, never raise it. 0 means no budget."
+              }
+            },
+            "additionalProperties": false
+          },
+          "contract": {
+            "type": "object",
+            "properties": {
+              "max_wall_ms": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "max_tool_calls": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "max_cost_usd": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "checkpoint": {
+                "type": "boolean"
+              },
+              "baseline": {
+                "type": "boolean"
+              },
+              "unattended": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "checkpoint": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "thresholds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "reserved": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_writer_failures": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "fork": {
+                "type": "boolean"
+              },
+              "push_caps": {
+                "type": "object",
+                "properties": {
+                  "tasks_ledger": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "focus_task": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "supervisor_ledger": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "memory_titles": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "global": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "checkpoint": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "memory": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "notes": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "design_decisions": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "open_notes": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "recent_user": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "recent_user_per_msg": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
+              "task_archive_days": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "task_cleanup_days": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "memory_reconcile_on_search": {
+                "type": "boolean"
+              },
+              "memory_search_score_floor": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["NaN"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["-Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ],
+                "description": "Relative BM25 floor for memory.search (OR-joined query): keep results scoring >= this fraction of the top hit, dropping common-word-only noise. The #1 result is always kept. Default: 0.15. Set 0 to keep all matches."
+              }
+            },
+            "additionalProperties": false
+          },
+          "memory": {
+            "type": "object",
+            "properties": {
+              "disable_write": {
+                "type": "boolean"
+              },
+              "cc_index": {
+                "type": "boolean"
+              },
+              "embedding": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "history": {
+            "type": "object",
+            "properties": {
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": ["user_text", "assistant_text", "tool_input", "tool_error", "reasoning", "tool_output"]
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "db": {
+            "type": "object",
+            "properties": {
+              "upkeep": {
+                "type": "boolean"
+              },
+              "idle_minutes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "batch_size": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "cycle_budget_ms": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "min_size_mb": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "vacuum": {
+                "type": "string",
+                "enum": ["manual", "auto"]
+              }
+            },
+            "additionalProperties": false
+          },
+          "dream": {
+            "type": "object",
+            "properties": {
+              "auto": {
+                "type": "boolean"
+              },
+              "interval_days": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "session_interval": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "token_cap": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "wall_time_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "distill": {
+            "type": "object",
+            "properties": {
+              "auto": {
+                "type": "boolean"
+              },
+              "interval_days": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "session_interval": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "token_cap": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "wall_time_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "cron": {
+            "type": "object",
+            "properties": {
+              "timezone": {
+                "type": "string"
               }
             },
             "additionalProperties": false
@@ -21593,11 +23786,41 @@
               "openTelemetry": {
                 "type": "boolean"
               },
+              "openTelemetryContent": {
+                "type": "boolean"
+              },
               "primary_tools": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
+              },
+              "switches": {
+                "type": "object",
+                "properties": {
+                  "workspaces": {
+                    "type": "boolean"
+                  },
+                  "orchestrator": {
+                    "type": "boolean"
+                  },
+                  "workflow_tool": {
+                    "type": "boolean"
+                  },
+                  "cron": {
+                    "type": "boolean"
+                  },
+                  "permission_audit": {
+                    "type": "boolean"
+                  },
+                  "sandbox": {
+                    "type": "boolean"
+                  },
+                  "hashline": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
               },
               "continue_loop_on_deny": {
                 "type": "boolean"
@@ -21606,11 +23829,335 @@
                 "type": "integer",
                 "exclusiveMinimum": 0
               },
+              "predict_next_prompt": {
+                "type": "boolean"
+              },
               "policies": {
                 "type": "array",
                 "items": {
                   "$ref": "#/components/schemas/ConfigV2ExperimentalPolicy"
                 }
+              },
+              "maxMode": {
+                "type": "object",
+                "properties": {
+                  "candidates": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
+              "try_best": {
+                "type": "object",
+                "properties": {
+                  "edit_window": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "edit_similarity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "edit_matches": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "action_streak": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "bash_retries": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "advisor": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "triggers": {
+                    "type": "object",
+                    "properties": {
+                      "files_touched": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["NaN"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["-Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity", "-Infinity", "NaN"]
+                          }
+                        ]
+                      },
+                      "tool_failures": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["NaN"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["-Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity", "-Infinity", "NaN"]
+                          }
+                        ]
+                      },
+                      "same_error": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["NaN"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["-Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity", "-Infinity", "NaN"]
+                          }
+                        ]
+                      },
+                      "context_percent": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["NaN"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["-Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity", "-Infinity", "NaN"]
+                          }
+                        ]
+                      },
+                      "no_progress": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["NaN"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["-Infinity"]
+                          },
+                          {
+                            "type": "string",
+                            "enum": ["Infinity", "-Infinity", "NaN"]
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "rearm": {
+                    "type": "boolean"
+                  },
+                  "sensitivity": {
+                    "type": "string",
+                    "enum": ["low", "default", "high"]
+                  },
+                  "min_severity": {
+                    "type": "string",
+                    "enum": ["nit", "concern", "blocker"]
+                  },
+                  "max_notes": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
+                  "cooldown_steps": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -21712,6 +24259,13 @@
                 "anyOf": [
                   {
                     "type": "boolean"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["reasoning", "reasoning_content", "reasoning_text"]
+                  },
+                  {
+                    "type": "string"
                   },
                   {
                     "type": "object",
@@ -21869,6 +24423,10 @@
             "additionalProperties": {
               "type": "object"
             }
+          },
+          "cachePromptTTL": {
+            "type": "string",
+            "enum": ["5m", "1h"]
           }
         },
         "required": [
@@ -21919,6 +24477,66 @@
           }
         },
         "required": ["id", "name", "source", "env", "options", "models"],
+        "additionalProperties": false
+      },
+      "HordecodeDiagnostics": {
+        "type": "object",
+        "properties": {
+          "unknownConfigKeys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "suggestion": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                }
+              },
+              "required": ["path", "source"],
+              "additionalProperties": false
+            }
+          },
+          "otel": {
+            "type": "object",
+            "properties": {
+              "traces": {
+                "type": "string"
+              },
+              "logs": {
+                "type": "string"
+              },
+              "metrics": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["unknownConfigKeys", "otel"],
+        "additionalProperties": false
+      },
+      "HordecodeAdvisorState": {
+        "type": "object",
+        "properties": {
+          "override": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "HordecodeAdvisorSet": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": ["enabled"],
         "additionalProperties": false
       },
       "ExperimentalCapabilities": {
@@ -21987,6 +24605,97 @@
         "items": {
           "type": "string"
         }
+      },
+      "PeerInstanceInfo": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "directory": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "startedAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "heartbeatAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "pid", "directory", "version", "startedAt", "heartbeatAt", "state", "stale"],
+        "additionalProperties": false
       },
       "WorktreeError": {
         "type": "object",
@@ -22601,6 +25310,9 @@
           "permission": {
             "$ref": "#/components/schemas/PermissionRuleset"
           },
+          "hardPermission": {
+            "$ref": "#/components/schemas/PermissionRuleset"
+          },
           "model": {
             "type": "object",
             "properties": {
@@ -22614,17 +25326,26 @@
             "required": ["modelID", "providerID"],
             "additionalProperties": false
           },
+          "modelRef": {
+            "type": "string"
+          },
           "variant": {
             "type": "string"
           },
           "prompt": {
             "type": "string"
           },
+          "completionGate": {
+            "type": "boolean"
+          },
           "options": {
             "type": "object"
           },
           "steps": {
             "type": "number"
+          },
+          "skillPipeline": {
+            "type": "string"
           }
         },
         "required": ["name", "mode", "permission", "options"],
@@ -23144,6 +25865,344 @@
             }
           }
         }
+      },
+      "SessionCounts": {
+        "type": "object",
+        "properties": {
+          "turns": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": ["turns", "steps", "createdAt"],
+        "additionalProperties": false
+      },
+      "Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "parent_task_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["open", "in_progress", "blocked", "done", "abandoned"]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "last_event_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "cleanup_after": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": ["id", "session_id", "status", "summary", "created_at", "last_event_at"],
+        "additionalProperties": false
+      },
+      "SupervisorInfo": {
+        "type": "object",
+        "properties": {
+          "supervisor_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["subagent", "peer", "main"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "running", "completed", "failed", "cancelled", "stuck", "unknown"]
+          },
+          "agent": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "parent_supervisor_id": {
+            "type": "string"
+          },
+          "time_created": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "time_updated": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "turn_count": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "last_turn_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": [
+          "supervisor_id",
+          "session_id",
+          "mode",
+          "status",
+          "agent",
+          "description",
+          "parent_supervisor_id",
+          "time_created",
+          "time_updated",
+          "turn_count",
+          "last_turn_time"
+        ],
+        "additionalProperties": false
+      },
+      "SessionAskResponse": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": ["answer"],
+        "additionalProperties": false
       },
       "TextPartInput": {
         "type": "object",
@@ -23869,38 +26928,109 @@
         "required": ["_tag", "providerID", "message"],
         "additionalProperties": false
       },
-      "OutputFormat1": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "enum": ["text"]
-              }
-            },
-            "required": ["type"],
-            "additionalProperties": false
+      "DatabaseError1": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["DatabaseError"]
           },
-          {
+          "data": {
             "type": "object",
             "properties": {
-              "type": {
-                "type": "string",
-                "enum": ["json_schema"]
+              "message": {
+                "type": "string"
               },
-              "schema": {
-                "$ref": "#/components/schemas/JSONSchema"
+              "reason": {
+                "type": "string"
               },
-              "retryCount": {
-                "type": "integer",
-                "minimum": 0
+              "code": {
+                "type": "string"
+              },
+              "nativeMessage": {
+                "type": "string"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "duration": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["NaN"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity"]
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["-Infinity"]
+                  }
+                ]
+              },
+              "instance": {
+                "type": "string"
               }
             },
-            "required": ["type", "schema"],
+            "required": ["message"],
             "additionalProperties": false
           }
-        ]
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
+      "CheckpointPart1": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^prt"
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "messageID": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["checkpoint"]
+          },
+          "checkpointDir": {
+            "type": "string"
+          },
+          "checkpointNumber": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              }
+            ]
+          },
+          "coveredUpTo": {
+            "type": "string",
+            "pattern": "^msg"
+          }
+        },
+        "required": ["id", "sessionID", "messageID", "type", "checkpointDir", "checkpointNumber", "coveredUpTo"],
+        "additionalProperties": false
       },
       "session.status": {
         "type": "object",
@@ -24274,6 +27404,15 @@
           },
           {
             "$ref": "#/components/schemas/TuiSessionSelect"
+          },
+          {
+            "$ref": "#/components/schemas/TuiInstructionsLoaded"
+          },
+          {
+            "$ref": "#/components/schemas/SessionTry_bestDetected"
+          },
+          {
+            "$ref": "#/components/schemas/SupervisorStuck"
           },
           {
             "$ref": "#/components/schemas/McpToolsChanged"
@@ -30754,6 +33893,15 @@
           },
           "content": {
             "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "bundled": {
+            "type": "boolean"
           }
         },
         "required": ["name", "location", "content"],
@@ -31714,6 +34862,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/ContentFilterError"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DatabaseError1"
                   },
                   {
                     "$ref": "#/components/schemas/APIError"
@@ -33002,6 +36153,221 @@
               }
             },
             "required": ["sessionID"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "TuiInstructionsLoaded": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["tui.instructions.loaded"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Display labels of loaded instruction files: worktree-relative path, ~-path, or absolute"
+              }
+            },
+            "required": ["files"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "SessionTry_bestDetected": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.try_best.detected"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "agentID": {
+                "type": "string"
+              },
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["edit_repeat", "bash_retry", "action_streak"]
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "similarity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      }
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": ["edit", "verify"]
+                  }
+                },
+                "required": ["tool", "count"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["sessionID", "providerID", "modelID", "reason", "evidence"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "SupervisorStuck": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["supervisor.stuck"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "supervisorID": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "lastTurnTime": {
+                "type": "integer"
+              },
+              "stuckDuration": {
+                "type": "integer"
+              }
+            },
+            "required": ["sessionID", "supervisorID", "description", "lastTurnTime", "stuckDuration"],
             "additionalProperties": false
           }
         },
@@ -35597,6 +38963,9 @@
                     "$ref": "#/components/schemas/ContentFilterError"
                   },
                   {
+                    "$ref": "#/components/schemas/DatabaseError1"
+                  },
+                  {
                     "$ref": "#/components/schemas/APIError"
                   }
                 ]
@@ -36217,6 +39586,155 @@
               }
             },
             "required": ["sessionID", "requestID", "reply"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventTuiInstructionsLoaded": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["tui.instructions.loaded"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Display labels of loaded instruction files: worktree-relative path, ~-path, or absolute"
+              }
+            },
+            "required": ["files"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventSessionTry_bestDetected": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.try_best.detected"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "agentID": {
+                "type": "string"
+              },
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["edit_repeat", "bash_retry", "action_streak"]
+              },
+              "evidence": {
+                "type": "object",
+                "properties": {
+                  "tool": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "similarity": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      }
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": ["edit", "verify"]
+                  }
+                },
+                "required": ["tool", "count"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["sessionID", "providerID", "modelID", "reason", "evidence"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventSupervisorStuck": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["supervisor.stuck"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "supervisorID": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "lastTurnTime": {
+                "type": "integer"
+              },
+              "stuckDuration": {
+                "type": "integer"
+              }
+            },
+            "required": ["sessionID", "supervisorID", "description", "lastTurnTime", "stuckDuration"],
             "additionalProperties": false
           }
         },
@@ -36877,6 +40395,10 @@
       "description": "Experimental HttpApi config routes."
     },
     {
+      "name": "diagnostics",
+      "description": "Hordecode runtime diagnostics."
+    },
+    {
       "name": "experimental",
       "description": "Experimental HttpApi read-only routes."
     },
@@ -36913,6 +40435,10 @@
       "description": "Experimental HttpApi permission routes."
     },
     {
+      "name": "permission-runtime",
+      "description": "Runtime permission switches."
+    },
+    {
       "name": "provider",
       "description": "Experimental HttpApi provider routes."
     },
@@ -36927,6 +40453,10 @@
     {
       "name": "tui",
       "description": "Experimental HttpApi TUI routes."
+    },
+    {
+      "name": "workflow",
+      "description": "Workflow run observability and control routes."
     },
     {
       "name": "workspace",
