@@ -18,9 +18,24 @@ All notable changes to this project will be documented in this file.
   project, instead of at the start of the next one.
 - Distill installs the skills it creates under `<project>/.hordecode/skills/<name>/SKILL.md` and
   must extend an existing skill instead of replacing it.
+- Autonomous database upkeep: when no turn is running and every session has been idle for the
+  configured window, a single lease holder deletes superseded snapshots from the `event` log
+  (newest row per part, message, session and tool call is kept; tombstones, `session.created` and
+  v2 boundaries are never touched; `event_sequence.seq` never moves). Deletes run in 5,000-row
+  transactions with a 10 ms pause and a PASSIVE checkpoint between them, under a per-cycle budget.
+  Configure with `db.upkeep` (default on), `db.idle_minutes`, `db.batch_size`,
+  `db.cycle_budget_ms`, `db.min_size_mb` and `db.vacuum`.
+- `horde db status [--json] [--dbstat]`: read-only health for the database file, pages, freelist,
+  event and estimated superseded rows, the last upkeep and VACUUM results, the upkeep lease and a
+  process-local busy counter. It never prints prompts, titles or project paths.
+- `horde db vacuum`: explicit rewrite that reports its duration, refuses while a turn is running,
+  and needs 2x the file size in free disk. `db.vacuum: "auto"` lets an idle upkeep cycle run it.
+  `auto_vacuum` is never changed.
 
 ### Fixed
 
+- Session delete now removes that session's `history_fts` rows (and optimizes the index after a
+  large delete); memory files and `memory_fts` are knowledge and stay.
 - Trust gate: a project command runs when its lexical location or its real location is inside a trusted root, so a venv symlink in a trusted project is no longer denied; an absolute project command in an untrusted root is now denied like its relative spelling. Trust warnings stay on stderr in non-TUI CLI paths, go to the log, and appear as a toast in the TUI instead of painting over the screen.
 - `/rebuild` now performs a manual checkpoint rebuild: it calls the checkpoint writer with the manual wait, inserts the rebuild boundary, reports the outcome (rebuilt, writer still running, no checkpoint, memory writing off, insert refused, insufficient checkpoint) and returns to idle without a model turn. Memory docs now list the seven shipped tools and describe hybrid ranking.
 - Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
