@@ -367,7 +367,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       yield* requireSession(ctx.params.sessionID)
       const question = ctx.payload.question.trim()
-      if (!question) return yield* new HttpApiError.BadRequest({})
+      // BTW: an empty question and the bare slash token are not questions; a
+      // caller that forwards the literal "/btw" gets 400 instead of a model turn.
+      if (!question || question === "/btw") return yield* new HttpApiError.BadRequest({})
       const supervisor = spawnRef.current
       if (!supervisor) return yield* new HttpApiError.InternalServerError({})
       const selectedModel =

@@ -56,9 +56,12 @@ All notable changes to this project will be documented in this file.
 - The live system prompt names Hordecode in every model prompt, selects the smaller deepseek and minimax prompts (which name memory and history), and appends a 14-line when-to-use block for memory, `memory_add`, history, checkpoint/rebuild, supervisor, task/todo, workflow, cron, skill and session inbox.
 - After a user turn, a session that has memory or tasks gets a synthetic recall reminder naming `memory`, `task`, `supervisor` and the session memory directory, ported from the core V2 loop.
 - Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
+- The README lists the seven tools that stay off by default (`search`, `execute`, `hashline_read`, `hashline_edit`, `lsp`, `plan`, `plan_enter`) and the exact flag or switch that enables each. A TUI test fails when an i18n key can no longer be produced by a static reference or a known composer.
 
 ### Fixed
 
+- `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.
+- Removed 350 unreachable i18n keys from every locale that carried them (503 to 167 in the English table), plus the unused `BashInteractive` import and the zero-consumer GPT model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
 - `memory_add` defaults its scope to the current project (or the current session when asked) and rejects an unknown scope value, so an agent can no longer write rows to guessed scopes like `free` or `decision` or to another project.
 - `memory` search with no scope now covers the current project plus global memory instead of every project on the machine; an explicit `scope: "projects"` without a `scope_id` means the current project, and another project needs its explicit `scope_id`.
 - `memory_add` rejects an explicit `scope_id` that is not the current project key, accepts `sessions` only for the current session or its parent chain, and rejects `cc` because CC memory is read-only.
