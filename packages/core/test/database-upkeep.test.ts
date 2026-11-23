@@ -15,9 +15,11 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS event_sequence (aggregate_id text PRIMARY KEY, seq integer NOT NULL, owner_id text)",
   "CREATE TABLE IF NOT EXISTS event (id text PRIMARY KEY, aggregate_id text NOT NULL, seq integer NOT NULL, type text NOT NULL, data text NOT NULL)",
   "CREATE UNIQUE INDEX IF NOT EXISTS event_aggregate_seq_idx ON event (aggregate_id, seq)",
+  "CREATE INDEX IF NOT EXISTS event_aggregate_type_seq_idx ON event (aggregate_id, type, seq)",
   "CREATE TABLE IF NOT EXISTS session (id text PRIMARY KEY, workspace_id text, time_updated integer NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS session_time_updated_id_idx ON session (time_updated, id)",
   "CREATE TABLE IF NOT EXISTS session_run_state (session_id text NOT NULL, agent_id text NOT NULL, status text NOT NULL, PRIMARY KEY (session_id, agent_id))",
-  "CREATE TABLE IF NOT EXISTS db_upkeep (id integer PRIMARY KEY, owner text NOT NULL, expires_at integer NOT NULL, heartbeat_at integer, last_run_at integer, last_status text, last_duration_ms integer, last_rows_removed integer, last_error text, vacuum_at integer, vacuum_duration_ms integer, busy_count integer DEFAULT 0 NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS db_upkeep (id integer PRIMARY KEY, owner text NOT NULL, expires_at integer NOT NULL, heartbeat_at integer, last_run_at integer, last_status text, last_duration_ms integer, last_rows_removed integer, last_error text, vacuum_at integer, vacuum_duration_ms integer, busy_count integer DEFAULT 0 NOT NULL, cursor_time integer, cursor_id text, last_estimated_rows integer, last_rows_remaining integer)",
 ]
 
 const withDb = <A>(filename: string, body: (db: Db) => Effect.Effect<A, unknown, any>) =>
@@ -101,6 +103,190 @@ describe("DatabaseUpkeep.runCycle", () => {
     ])
     expect(result.sequence).toBe(8)
     expect(result.cycle.seqMismatch).toBe(0)
+  })
+
+  test("resumes after the stored cursor and resets it when the cycle completes", async () => {
+    await using dir = await tmpdir()
+    const filename = path.join(dir.path, "cursor.db")
+    const result = await withDb(filename, (db) =>
+      Effect.gen(function* () {
+        const now = Date.now()
+        const old = now - 20 * 60 * 1000
+        yield* db.run(
+          sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${old}), ('s2', NULL, ${old + 1000}), ('s3', NULL, ${old + 2000})`,
+        )
+        const rows: Row[] = []
+        for (const aggregate of ["s1", "s2", "s3"]) {
+          rows.push({ aggregate, seq: 0, type: "message.part.updated.1", entity: "prt_1" })
+          rows.push({ aggregate, seq: 1, type: "message.part.updated.1", entity: "prt_1" })
+          rows.push({ aggregate, seq: 2, type: "message.updated.1", entity: "msg_1" })
+          rows.push({ aggregate, seq: 3, type: "message.updated.1", entity: "msg_1" })
+        }
+        yield* seed(db, rows)
+        yield* db.run(
+          sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('s1', 3, NULL), ('s2', 3, NULL), ('s3', 3, NULL)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO db_upkeep (id, owner, expires_at, cursor_time, cursor_id) VALUES (1, 'previous', 0, ${old}, 's1')`,
+        )
+        const cycle = yield* DatabaseUpkeep.runCycle(db, {
+          filename,
+          options: { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 10_000 },
+          owner: "me",
+        })
+        const counts = yield* db.all<{ aggregate_id: string; n: number }>(
+          sql`SELECT aggregate_id, COUNT(*) AS n FROM event GROUP BY aggregate_id ORDER BY aggregate_id`,
+        )
+        const cursor = yield* db.get<{ cursor_time: number | null; cursor_id: string | null }>(
+          sql`SELECT cursor_time, cursor_id FROM db_upkeep WHERE id = 1`,
+        )
+        return { cycle, counts, cursor }
+      }),
+    )
+    expect(result.cycle.rowsRemoved).toBe(4)
+    expect(result.counts).toEqual([
+      { aggregate_id: "s1", n: 4 },
+      { aggregate_id: "s2", n: 2 },
+      { aggregate_id: "s3", n: 2 },
+    ])
+    expect(result.cursor).toEqual({ cursor_time: null, cursor_id: null })
+  })
+
+  test("keeps the cursor when the budget stops before any group", async () => {
+    await using dir = await tmpdir()
+    const filename = path.join(dir.path, "budget.db")
+    const result = await withDb(filename, (db) =>
+      Effect.gen(function* () {
+        const now = Date.now()
+        const old = now - 20 * 60 * 1000
+        yield* db.run(
+          sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${old}), ('s2', NULL, ${old + 1000})`,
+        )
+        yield* seed(db, [
+          { aggregate: "s1", seq: 0, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s1", seq: 1, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s2", seq: 0, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s2", seq: 1, type: "message.part.updated.1", entity: "prt_1" },
+        ])
+        yield* db.run(
+          sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('s1', 1, NULL), ('s2', 1, NULL)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO db_upkeep (id, owner, expires_at, cursor_time, cursor_id) VALUES (1, 'previous', 0, ${old}, 's1')`,
+        )
+        const stopped = yield* DatabaseUpkeep.runCycle(db, {
+          filename,
+          options: { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 0 },
+          owner: "me",
+        })
+        const cursor = yield* db.get<{ cursor_time: number | null; cursor_id: string | null }>(
+          sql`SELECT cursor_time, cursor_id FROM db_upkeep WHERE id = 1`,
+        )
+        const resumed = yield* DatabaseUpkeep.runCycle(db, {
+          filename,
+          options: { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 10_000 },
+          owner: "me",
+        })
+        return { old, stopped, cursor, resumed }
+      }),
+    )
+    expect(result.stopped.status).toBe("partial")
+    expect(result.stopped.rowsRemoved).toBe(0)
+    expect(result.cursor).toEqual({ cursor_time: result.old, cursor_id: "s1" })
+    expect(result.resumed.status).toBe("ok")
+    expect(result.resumed.rowsRemoved).toBe(1)
+  })
+
+  test("reports sequence mismatches only for aggregates it touched", async () => {
+    await using dir = await tmpdir()
+    const filename = path.join(dir.path, "touched.db")
+    const result = await withDb(filename, (db) =>
+      Effect.gen(function* () {
+        const now = Date.now()
+        const old = now - 20 * 60 * 1000
+        yield* db.run(
+          sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${old}), ('s2', NULL, ${old + 1000})`,
+        )
+        yield* seed(db, [
+          { aggregate: "s1", seq: 0, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s1", seq: 1, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s2", seq: 0, type: "message.part.updated.1", entity: "prt_1" },
+          { aggregate: "s2", seq: 1, type: "message.part.updated.1", entity: "prt_1" },
+        ])
+        yield* db.run(
+          sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('s1', 0, NULL), ('s2', 1, NULL)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO db_upkeep (id, owner, expires_at, cursor_time, cursor_id) VALUES (1, 'previous', 0, ${old}, 's1')`,
+        )
+        const options = { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 10_000 }
+        const scoped = yield* DatabaseUpkeep.runCycle(db, { filename, options, owner: "me" })
+        const full = yield* DatabaseUpkeep.runCycle(db, { filename, options, owner: "me" })
+        return { scoped, full }
+      }),
+    )
+    expect(result.scoped.rowsRemoved).toBe(1)
+    expect(result.scoped.seqMismatch).toBe(0)
+    expect(result.full.rowsRemoved).toBe(1)
+    expect(result.full.seqMismatch).toBe(1)
+  })
+
+  test("chunks one aggregate newest-first through the aggregate seq index", async () => {
+    await using dir = await tmpdir()
+    const result = await withDb(path.join(dir.path, "plan.db"), (db) =>
+      Effect.gen(function* () {
+        yield* db.run(sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${Date.now() - IDLE - 1000})`)
+        yield* seed(db, supersededFixture())
+        const plan = yield* db.all<{ detail: string }>(
+          sql`EXPLAIN QUERY PLAN ${DatabaseUpkeep.candidateChunk("s1", Number.MAX_SAFE_INTEGER)}`,
+        )
+        return plan.map((row) => row.detail).join("\n")
+      }),
+    )
+    expect(result).toContain("event_aggregate_seq_idx")
+  })
+
+
+  test("picks idle sessions in cursor order through the session time index", async () => {
+    await using dir = await tmpdir()
+    const result = await withDb(path.join(dir.path, "page-plan.db"), (db) =>
+      Effect.gen(function* () {
+        const plan = yield* db.all<{ detail: string }>(
+          sql`EXPLAIN QUERY PLAN ${DatabaseUpkeep.idleSessionsSelect(Date.now(), { time: 0, id: "" }, 50)}`,
+        )
+        return plan.map((row) => row.detail).join("\n")
+      }),
+    )
+    expect(result).toContain("session_time_updated_id_idx")
+  })
+
+  test("keeps the newest snapshot of every entity, not one per kind", async () => {
+    await using dir = await tmpdir()
+    const result = await withDb(path.join(dir.path, "entities.db"), (db) =>
+      Effect.gen(function* () {
+        const now = Date.now()
+        yield* db.run(sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${now - 20 * 60 * 1000})`)
+        yield* seed(db, [
+          { aggregate: "s1", seq: 0, type: "message.part.updated.1", entity: "prt_a" },
+          { aggregate: "s1", seq: 1, type: "message.part.updated.1", entity: "prt_a" },
+          { aggregate: "s1", seq: 2, type: "message.part.updated.1", entity: "prt_b" },
+          { aggregate: "s1", seq: 3, type: "message.part.updated.1", entity: "prt_b" },
+          { aggregate: "s1", seq: 4, type: "message.updated.1", entity: "msg_x" },
+          { aggregate: "s1", seq: 5, type: "message.updated.1", entity: "msg_x" },
+          { aggregate: "s1", seq: 6, type: "message.updated.1", entity: "msg_y" },
+          { aggregate: "s1", seq: 7, type: "message.updated.1", entity: "msg_y" },
+        ])
+        yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('s1', 7, NULL)`)
+        const cycle = yield* DatabaseUpkeep.runCycle(db, {
+          filename: path.join(dir.path, "entities.db"),
+          options: { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 10_000 },
+        })
+        const left = yield* db.all<{ seq: number }>(sql`SELECT seq FROM event ORDER BY seq`)
+        return { cycle, left: left.map((row) => row.seq) }
+      }),
+    )
+    expect(result.cycle.rowsRemoved).toBe(4)
+    expect(result.left).toEqual([1, 3, 5, 7])
   })
 
   test("respects owner, workspace, running turn and idle gates", async () => {
@@ -312,11 +498,13 @@ describe("DatabaseUpkeep.vacuum", () => {
     expect(result.ran.ran).toBe(true)
     expect(result.ran.durationMs).toBeGreaterThanOrEqual(0)
     expect(result.ran.afterFreePages).toBeLessThanOrEqual(result.ran.beforeFreePages)
+    expect(result.ran.walBeforeBytes).toBeGreaterThanOrEqual(0)
+    expect(result.ran.walAfterBytes).toBeLessThanOrEqual(result.ran.walBeforeBytes)
   })
 })
 
 describe("DatabaseUpkeep.status", () => {
-  test("is read-only and reports rows, the superseded estimate and the last run", async () => {
+  test("is read-only, shows the cached estimate and counts fresh only on request", async () => {
     await using dir = await tmpdir()
     const filename = path.join(dir.path, "g.db")
     const result = await withDb(filename, (db) =>
@@ -325,23 +513,31 @@ describe("DatabaseUpkeep.status", () => {
         yield* db.run(sql`INSERT INTO session (id, workspace_id, time_updated) VALUES ('s1', NULL, ${now - 20 * 60 * 1000})`)
         yield* seed(db, supersededFixture())
         yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('s1', 8, NULL)`)
-        const before = yield* DatabaseUpkeep.status(db, filename, IDLE)
+        const before = yield* DatabaseUpkeep.status(db, filename, IDLE, now)
+        const beforeFresh = yield* DatabaseUpkeep.status(db, filename, IDLE, now, true)
         yield* DatabaseUpkeep.runCycle(db, {
           filename,
           options: { minSizeBytes: 0, idleMs: IDLE, batchSize: 100, cycleBudgetMs: 10_000 },
         })
-        const after = yield* DatabaseUpkeep.status(db, filename, IDLE)
-        return { before, after }
+        const after = yield* DatabaseUpkeep.status(db, filename, IDLE, now)
+        const afterFresh = yield* DatabaseUpkeep.status(db, filename, IDLE, now, true)
+        return { before, beforeFresh, after, afterFresh }
       }),
     )
     expect(result.before.eventRows).toBe(9)
-    expect(result.before.estimatedSupersededRows).toBe(4)
+    expect(result.before.estimatedSupersededRows).toBeNull()
     expect(result.before.last).toBeNull()
     expect(result.before.lease).toBeNull()
+    expect(result.beforeFresh.freshEstimate).toBe(4)
     expect(result.after.eventRows).toBe(5)
     expect(result.after.estimatedSupersededRows).toBe(0)
+    expect(result.after.freshEstimate).toBeUndefined()
+    expect(result.after.estimate).toEqual({ rowsRemoved: 4, remaining: 0, at: expect.any(Number) })
     expect(result.after.last?.status).toBe("ok")
     expect(result.after.last?.rowsRemoved).toBe(4)
+    expect(result.after.last?.estimatedRows).toBe(4)
+    expect(result.after.last?.remainingRows).toBe(0)
+    expect(result.afterFresh.freshEstimate).toBe(0)
     expect(typeof result.after.vacuumRecommended).toBe("boolean")
     expect(typeof result.after.busyErrors).toBe("number")
   })

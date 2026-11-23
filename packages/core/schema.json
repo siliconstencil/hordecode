@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "358c6694-f8d7-4fec-9e0b-c4210fd23a8c",
+  "id": "d7838989-aed3-4531-91d9-ab195317ca46",
   "prevIds": [
-    "30509c04-96d2-4112-835c-bc7d309de00a"
+    "08c697cf-0cbb-4fdc-9787-e52b629a670f"
   ],
   "ddl": [
     {
@@ -489,6 +489,46 @@
       "default": "0",
       "generated": null,
       "name": "busy_count",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cursor_time",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cursor_id",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_estimated_rows",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_rows_remaining",
       "entityType": "columns",
       "table": "db_upkeep"
     },
@@ -3953,6 +3993,24 @@
       "where": null,
       "origin": "manual",
       "name": "session_context_from_idx",
+      "entityType": "indexes",
+      "table": "session"
+    },
+    {
+      "columns": [
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_time_updated_id_idx",
       "entityType": "indexes",
       "table": "session"
     },

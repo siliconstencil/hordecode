@@ -66,6 +66,8 @@ export const SessionTable = sqliteTable(
     index("session_workspace_idx").on(table.workspace_id),
     index("session_parent_idx").on(table.parent_id),
     index("session_context_from_idx").on(table.context_from),
+    // Fork addition: ordered, resumable upkeep scans pick idle sessions by time.
+    index("session_time_updated_id_idx").on(table.time_updated, table.id),
   ],
 )
 

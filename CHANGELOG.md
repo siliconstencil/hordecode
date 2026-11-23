@@ -55,6 +55,16 @@ All notable changes to this project will be documented in this file.
   and needs 2x the file size in free disk. `db.vacuum: "auto"` lets an idle upkeep cycle run it.
   `auto_vacuum` is never changed.
 
+### Changed
+
+- Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable
+  cursor, so no single statement blocks the event loop (worst 82 ms on the 1.2M-row store, down
+  from a 48.5 s full-table window); a budget-limited cycle resumes where it stopped. Sequence
+  checks now cover only the aggregates scanned in that cycle.
+- `horde db status` shows the cached estimate from the last cycle; `--estimate` runs a fresh full
+  count and warns that it may take a minute. `horde db vacuum` truncates the WAL after VACUUM and
+  reports WAL bytes before and after.
+
 ### Fixed
 
 - Session delete now removes that session's `history_fts` rows (and optimizes the index after a

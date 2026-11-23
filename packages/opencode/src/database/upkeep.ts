@@ -6,17 +6,24 @@ import { Duration, Effect, Schedule } from "effect"
 
 const log = Log.create({ service: "db.upkeep" })
 const INTERVAL = Duration.seconds(60)
+export const STARTUP_GRACE_MS = 2 * 60 * 1000
 
 let started = false
 
+export function inStartupGrace(startedAt: number, now = Date.now()) {
+  return now - startedAt < STARTUP_GRACE_MS
+}
+
 // One scheduler per process. The DB lease makes it one runner per data home
-// even when several processes start this at once. The first attempt is the
-// open-time trigger; every later attempt waits for the idle window.
+// even when several processes start this at once. No cycle runs in the first
+// two minutes after start; after that, every attempt still waits for the idle
+// window.
 export function start(config: Config.Interface, database: Database.Interface) {
   if (started) return Effect.void
   if (process.env.NODE_ENV === "test") return Effect.void
   if ((process.env.HORDECODE_DB_UPKEEP ?? process.env.OPENCODE_DB_UPKEEP) === "0") return Effect.void
   started = true
+  const startedAt = Date.now()
   return Effect.gen(function* () {
     const policy = DatabaseUpkeep.fromConfig((yield* config.get()).db)
     if (!policy.enabled) {
@@ -25,6 +32,7 @@ export function start(config: Config.Interface, database: Database.Interface) {
     }
     const filename = Database.path()
     const cycle = Effect.gen(function* () {
+      if (inStartupGrace(startedAt)) return
       const state = yield* DatabaseUpkeep.idle(database.db, policy.options.idleMs)
       if (!state.idle) return
       const result = yield* DatabaseUpkeep.runCycle(database.db, { filename, options: policy.options })
@@ -34,6 +42,7 @@ export function start(config: Config.Interface, database: Database.Interface) {
         rowsRemoved: result.rowsRemoved,
         batches: result.batches,
         maxBatchMs: result.maxBatchMs,
+        maxStatementMs: result.maxStatementMs,
         durationMs: result.durationMs,
         bytesBefore: result.bytesBefore,
         bytesAfter: result.bytesAfter,
