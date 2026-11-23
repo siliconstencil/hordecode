@@ -5,6 +5,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventTable } from "@opencode-ai/core/event/sql"
+import { sameDirectory } from "@/session/session-scope"
 import { and } from "drizzle-orm"
 import { eq } from "drizzle-orm"
 import { lte } from "drizzle-orm"
@@ -70,13 +71,19 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
     })
 
     const history = Effect.fn("SyncHttpApi.history")(function* (ctx: { payload: typeof HistoryPayload.Type }) {
-      // The directory admission in SQL: descending from the directory's
-      // sessions admits exactly the sessions with an ancestor there.
-      // Reference: packages/opencode/src/session/session-scope.ts:27.
+      // Seed the descent with the SX3 comparison on the distinct stored
+      // spellings; the matched set is one JSON parameter (json_each), not an
+      // unbounded IN list. Reference: packages/opencode/src/session/session-scope.ts:12-41.
       const directory = yield* InstanceState.directory
+      const spellings = yield* db
+        .all<{ directory: string }>(sql`SELECT DISTINCT directory FROM session WHERE directory IS NOT NULL`)
+        .pipe(Effect.orDie)
+      const matched = spellings.map((row) => row.directory).filter((value) => sameDirectory(value, directory))
+      if (matched.length === 0) return []
       const scoped = sql`${EventTable.aggregate_id} IN (
         WITH RECURSIVE admitted(id, depth) AS (
-          SELECT id, 0 FROM session WHERE directory = ${directory}
+          SELECT id, 0 FROM session
+          WHERE directory IN (SELECT value FROM json_each(${JSON.stringify(matched)}))
           UNION
           SELECT child.id, parent.depth + 1
           FROM session child JOIN admitted parent ON child.parent_id = parent.id
