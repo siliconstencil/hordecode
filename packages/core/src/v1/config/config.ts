@@ -11,6 +11,7 @@ import { ConfigFormatterV1 } from "./formatter"
 import { ConfigLayoutV1 } from "./layout"
 import { ConfigLSPV1 } from "./lsp"
 import { ConfigMCPV1 } from "./mcp"
+import { ConfigPeerV1 } from "./peer"
 import { ConfigPermissionV1 } from "./permission"
 import { ConfigPluginV1 } from "./plugin"
 import { ConfigProviderV1 } from "./provider"
@@ -152,6 +153,10 @@ export const Info = Schema.Struct({
       }),
     }),
   ).annotate({ description: "Dynamic workflow runtime settings." }),
+  peer: Schema.optional(ConfigPeerV1.Info).annotate({
+    description:
+      "Same-machine peer-db/1 channel between Hordecode instances that share one data home. Off by default.",
+  }),
   supervisor: Schema.optional(
     Schema.Struct({
       max_subagents: Schema.optional(PositiveInt).annotate({

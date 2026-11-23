@@ -23,7 +23,7 @@ afterEach(async () => {
 
 describe("sync HttpApi", () => {
   it.instance(
-    "serves sync routes",
+    "serves start and history; refuses replay without a credential",
     () =>
       Effect.gen(function* () {
         Flag.OPENCODE_EXPERIMENTAL_WORKSPACES = true
@@ -66,14 +66,15 @@ describe("sync HttpApi", () => {
               })),
           }),
         })
-        expect(replayed.status).toBe(200)
-        expect(yield* replayed.json).toEqual({ sessionID: session.id })
+        // AT-9: replay mutates session ownership across directories, so it
+        // refuses by default when the server has no password to validate.
+        expect(replayed.status).toBe(401)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
 
   it.instance(
-    "steal returns 400 when the workspace is not set",
+    "refuses steal without a credential",
     () =>
       Effect.gen(function* () {
         const tmp = yield* TestInstance
@@ -86,9 +87,9 @@ describe("sync HttpApi", () => {
           body: JSON.stringify({ sessionID: session.id }),
         })
 
-        // Handler returns HttpApiError.BadRequest when InstanceState.workspaceID
-        // is unset. Confirms the short-circuit, not the setWorkspace call path.
-        expect(response.status).toBe(400)
+        // Strict auth runs before the handler: a no-password server cannot
+        // prove the caller may move a session, so the route answers 401.
+        expect(response.status).toBe(401)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
@@ -103,17 +104,22 @@ describe("sync HttpApi", () => {
           {
             path: SyncPaths.history,
             body: { aggregate: -1 },
+            status: 400,
           },
           {
             path: SyncPaths.history,
             body: { aggregate: 1.5 },
+            status: 400,
           },
+          // Replay validates its payload only after strict auth, which has no
+          // credential to check on a no-password server.
           {
             path: SyncPaths.replay,
             body: {
               directory: tmp.directory,
               events: [{ id: "event", aggregateID: "session", seq: -1, type: "session.created", data: {} }],
             },
+            status: 401,
           },
           {
             path: SyncPaths.replay,
@@ -121,6 +127,7 @@ describe("sync HttpApi", () => {
               directory: tmp.directory,
               events: [{ id: "event", aggregateID: "session", seq: 1.5, type: "session.created", data: {} }],
             },
+            status: 401,
           },
           {
             path: SyncPaths.replay,
@@ -128,6 +135,7 @@ describe("sync HttpApi", () => {
               directory: tmp.directory,
               events: [{ id: "event", aggregateID: "session", seq: 0, type: "session.created", data: {} }],
             },
+            status: 401,
           },
         ]
 
@@ -137,7 +145,7 @@ describe("sync HttpApi", () => {
             headers,
             body: JSON.stringify(item.body),
           })
-          expect(response.status).toBe(400)
+          expect(response.status).toBe(item.status)
         }
       }),
     { git: true, config: { formatter: false, lsp: false } },

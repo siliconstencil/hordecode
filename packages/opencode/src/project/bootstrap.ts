@@ -14,6 +14,7 @@ import { Bus } from "@opencode-ai/bus"
 import { Service as BackfillService, layer as backfillLayer } from "@opencode-ai/core/history/backfill"
 import { Service as WriterService, layer as writerLayer } from "@opencode-ai/core/history/writer"
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
+import { PeerInstance } from "@/peer/instance"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -56,6 +57,7 @@ const layer = Layer.effect(
     const backfill = yield* BackfillService
     const writer = yield* WriterService
     const bus = yield* Bus.Service
+    const peerInstance = yield* PeerInstance.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -68,6 +70,11 @@ const layer = Layer.effect(
       yield* Effect.sync(() => TrustGate.remember(ctx, trust))
       if (trust === "untrusted") yield* Effect.sync(() => TrustGate.warnOnce(ctx))
       yield* config.get()
+      // XH slice 0: register this process in peer_instance and heartbeat while
+      // it runs. The row is the discovery and liveness signal the DB channel
+      // needs; it is also what run-state uses to tell a live owner from a
+      // dead one. Always on: peer.enabled only gates message exchange.
+      yield* peerInstance.init().pipe(Effect.catchCause((cause) => Effect.logWarning("peer instance init failed", { cause })))
       // K5: plugin code is decided per origin by the plugin host, so boot runs the
       // same loader path a lazy trigger() would; user-owned entries keep loading here.
       yield* plugin.init()
@@ -98,7 +105,19 @@ const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer: layer,
-  deps: [Config.node, Format.node, LSP.node, Plugin.node, Project.node, Snapshot.node, Vcs.node, BusNode, WriterNode, BackfillNode],
+  deps: [
+    Config.node,
+    Format.node,
+    LSP.node,
+    Plugin.node,
+    Project.node,
+    Snapshot.node,
+    Vcs.node,
+    BusNode,
+    WriterNode,
+    BackfillNode,
+    PeerInstance.node,
+  ],
 })
 
 export * as InstanceBootstrap from "./bootstrap"

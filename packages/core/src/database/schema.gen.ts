@@ -373,9 +373,22 @@ export default {
           \`session_id\` text NOT NULL,
           \`agent_id\` text NOT NULL,
           \`status\` text NOT NULL,
+          \`owner\` text DEFAULT '' NOT NULL,
           \`time_created\` integer NOT NULL,
           \`time_updated\` integer NOT NULL,
           CONSTRAINT \`session_run_state_pk\` PRIMARY KEY(\`session_id\`, \`agent_id\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`peer_instance\` (
+          \`id\` text PRIMARY KEY,
+          \`pid\` integer NOT NULL,
+          \`directory\` text NOT NULL,
+          \`protocol\` text NOT NULL,
+          \`version\` text NOT NULL,
+          \`started_at\` integer NOT NULL,
+          \`heartbeat_at\` integer NOT NULL,
+          \`state\` text NOT NULL
         );
       `)
       yield* tx.run(`
@@ -464,6 +477,12 @@ export default {
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`inbox_created_idx\` ON \`inbox\` (\`created_at\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`workflow_run_session_idx\` ON \`workflow_run\` (\`session_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`workflow_run_status_idx\` ON \`workflow_run\` (\`status\`);`)
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_instance_heartbeat_idx\` ON \`peer_instance\` (\`heartbeat_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_instance_directory_idx\` ON \`peer_instance\` (\`directory\`,\`state\`);`,
+      )
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`memory_fts_scope_idx\` ON \`memory_fts\` (\`scope\`,\`scope_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`memory_fts_type_idx\` ON \`memory_fts\` (\`type\`);`)
     })

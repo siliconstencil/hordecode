@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "7e8e8168-a4a5-4e59-bafa-d9e66274b6f1",
+  "id": "30509c04-96d2-4112-835c-bc7d309de00a",
   "prevIds": [
-    "a78adbc8-b898-4fe4-97d6-808ec2b4bbff"
+    "7e8e8168-a4a5-4e59-bafa-d9e66274b6f1"
   ],
   "ddl": [
     {
@@ -120,6 +120,10 @@
     },
     {
       "name": "session_run_state",
+      "entityType": "tables"
+    },
+    {
+      "name": "peer_instance",
       "entityType": "tables"
     },
     {
@@ -2427,6 +2431,16 @@
       "table": "session_run_state"
     },
     {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "''",
+      "generated": null,
+      "name": "owner",
+      "entityType": "columns",
+      "table": "session_run_state"
+    },
+    {
       "type": "integer",
       "notNull": true,
       "autoincrement": false,
@@ -2445,6 +2459,86 @@
       "name": "time_updated",
       "entityType": "columns",
       "table": "session_run_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pid",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "directory",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "protocol",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "version",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "started_at",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "heartbeat_at",
+      "entityType": "columns",
+      "table": "peer_instance"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "peer_instance"
     },
     {
       "type": "integer",
@@ -3110,6 +3204,15 @@
         "id"
       ],
       "nameExplicit": false,
+      "name": "peer_instance_pk",
+      "table": "peer_instance",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
       "name": "memory_fts_pk",
       "table": "memory_fts",
       "entityType": "pks"
@@ -3739,6 +3842,38 @@
       "name": "workflow_run_status_idx",
       "entityType": "indexes",
       "table": "workflow_run"
+    },
+    {
+      "columns": [
+        {
+          "value": "heartbeat_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_instance_heartbeat_idx",
+      "entityType": "indexes",
+      "table": "peer_instance"
+    },
+    {
+      "columns": [
+        {
+          "value": "directory",
+          "isExpression": false
+        },
+        {
+          "value": "state",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_instance_directory_idx",
+      "entityType": "indexes",
+      "table": "peer_instance"
     },
     {
       "columns": [
