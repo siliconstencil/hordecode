@@ -8,7 +8,13 @@ import { onCleanup, onMount } from "solid-js"
 import { tmpdir } from "../../fixture/fixture"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import { TestTuiContexts } from "../../fixture/tui-environment"
-import { askSideQuestion, BTW_NO_SESSION, matchBtwInput, type SideQuestionClient } from "../../../src/component/btw"
+import {
+  askSideQuestion,
+  BTW_NO_SESSION,
+  isBtwQuestionRefused,
+  matchBtwInput,
+  type SideQuestionClient,
+} from "../../../src/component/btw"
 import { useDialog, type DialogContext } from "../../../src/ui/dialog"
 
 async function waitFor(frame: () => string, needle: string, timeout = 3000) {
@@ -150,4 +156,33 @@ test("matchBtwInput accepts only the bare token or an argument-bearing form", ()
   expect(matchBtwInput("/btwfoo")).toBeUndefined()
   expect(matchBtwInput("btw why?")).toBeUndefined()
   expect(matchBtwInput("/compact")).toBeUndefined()
+})
+
+test("empty text and the bare /btw token are refused", () => {
+  expect(isBtwQuestionRefused("")).toBe(true)
+  expect(isBtwQuestionRefused("   ")).toBe(true)
+  expect(isBtwQuestionRefused("/btw")).toBe(true)
+  expect(isBtwQuestionRefused(" /btw ")).toBe(true)
+  expect(isBtwQuestionRefused("/btw why?")).toBe(false)
+})
+
+test("inline /btw /btw asks for a real question instead of sending the token", async () => {
+  await using tmp = await tmpdir()
+  const calls: string[] = []
+  const mounted = await mount({
+    root: tmp.path,
+    run: (dialog) =>
+      void askSideQuestion({
+        dialog,
+        client: client(calls),
+        sessionID: "ses_test",
+        question: "/btw",
+      }),
+  })
+  try {
+    await waitFor(mounted.frame, "Ask a side question...")
+    expect(calls).toEqual([])
+  } finally {
+    await mounted.cleanup()
+  }
 })

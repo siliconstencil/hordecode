@@ -150,6 +150,19 @@ The upstream tool set (read, edit, bash, grep, glob, lsp, MCP, plan, question, .
 and the built-in **build**, **plan** and **general** agents are unchanged. Hordecode adds
 two primary agents, **harness** and **research**. Switch agents with `Tab`.
 
+### Tools that are off by default
+
+Seven defined tools are not offered to the model until their gate is on. The
+per-agent `tools` map can still disable any of them afterwards.
+
+| Tool | Gate |
+| --- | --- |
+| `search` | Runs on the `opencode` and `opencode-go` providers, or when `HORDECODE_ENABLE_EXA` / `HORDECODE_ENABLE_PARALLEL` is set (`OPENCODE_*` spellings are accepted; `HORDECODE_EXPERIMENTAL=1` also enables the Exa path). |
+| `execute` | `HORDECODE_EXPERIMENTAL_CODE_MODE=1` (`OPENCODE_EXPERIMENTAL_CODE_MODE` or `HORDECODE_EXPERIMENTAL=1` also work) and at least one MCP tool the agent may see. |
+| `hashline_read`, `hashline_edit` | `HORDECODE_HASHLINE=1` (or `true`), or `experimental.switches.hashline` in the global config. `HORDECODE_EXPERIMENTAL` does not enable these. |
+| `lsp` | `HORDECODE_EXPERIMENTAL_LSP_TOOL=1` (or `OPENCODE_EXPERIMENTAL_LSP_TOOL`), or `HORDECODE_EXPERIMENTAL=1`. |
+| `plan`, `plan_enter` | `HORDECODE_EXPERIMENTAL_PLAN_MODE=1` (or `OPENCODE_EXPERIMENTAL_PLAN_MODE`), or `HORDECODE_EXPERIMENTAL=1`, in the `cli` client (the default). |
+
 ### Harness and research pipelines
 
 Pick **build** for a direct change, **harness** for build work that should go through a

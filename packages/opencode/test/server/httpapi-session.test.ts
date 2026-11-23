@@ -756,6 +756,33 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
+  // BTW hardening: the literal slash token is not a question. It used to reach
+  // the fork as a model question when a caller forwarded it unchanged.
+  it.instance(
+    "rejects an empty or bare /btw side question with 400",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const created = yield* requestJson<Session.Info>(SessionPaths.create, { method: "POST", headers })
+
+        for (const question of ["", "   ", "/btw", " /btw "]) {
+          const response = yield* request(pathFor(SessionPaths.ask, { sessionID: created.id }), {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ question }),
+          })
+          expect(response.status).toBe(400)
+        }
+
+        const messages = yield* requestJson<unknown[]>(pathFor(SessionPaths.messages, { sessionID: created.id }), {
+          headers,
+        })
+        expect(messages).toEqual([])
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
   it.instance(
     "serves lifecycle mutation routes",
     () =>

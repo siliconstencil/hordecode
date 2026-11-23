@@ -35,6 +35,12 @@ export function matchBtwInput(input: string): { question: string } | undefined {
   return { question: (match[1] ?? "").trim() }
 }
 
+/** Empty text and the bare slash token are not questions; never send them. */
+export function isBtwQuestionRefused(question: string) {
+  const value = question.trim()
+  return value.length === 0 || value === BTW_SLASH
+}
+
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
   if (typeof error === "object" && error !== null && "message" in error) {
@@ -95,7 +101,7 @@ async function finish(input: SideQuestionInput, result: AskResult, active: () =>
 export function askSideQuestion(input: SideQuestionInput & { question: string }): Promise<void> {
   const question = input.question.trim()
   if (!input.sessionID) return unavailable(input)
-  if (!question) return openSideQuestion(input)
+  if (isBtwQuestionRefused(question)) return openSideQuestion(input)
   return new Promise<void>((resolve) => {
     let dismissed = false
     const active = () => !dismissed
@@ -131,7 +137,7 @@ export function openSideQuestion(input: SideQuestionInput): Promise<void> {
           busyText={input.busyText ?? BTW_DEFAULT_BUSY}
           onConfirm={(value) => {
             const question = value.trim()
-            if (!question) {
+            if (isBtwQuestionRefused(question)) {
               input.dialog.clear()
               resolve()
               return
