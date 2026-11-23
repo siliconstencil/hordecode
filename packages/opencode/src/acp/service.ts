@@ -129,8 +129,10 @@ export function make(input: {
         },
       },
       authMethods: [authMethod],
+      // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/acp/service.ts:133 advertises
+      // itself to ACP clients as "OpenCode".
       agentInfo: {
-        name: "OpenCode",
+        name: "Hordecode",
         version: InstallationVersion,
       },
     }

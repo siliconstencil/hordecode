@@ -65,7 +65,8 @@ export function createAzureAuthHooks(
             headers.delete("api-key")
             headers.delete("x-api-key")
             headers.set("authorization", `Bearer ${await token(scopeForRequest(input))}`)
-            headers.set("User-Agent", `opencode/${InstallationVersion}`)
+            // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/azure.ts:68 sends opencode/<v>.
+            headers.set("User-Agent", `hordecode/${InstallationVersion}`)
             return request(input, { ...init, headers })
           },
         }

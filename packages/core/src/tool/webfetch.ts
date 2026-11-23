@@ -164,7 +164,8 @@ const layer = Layer.effectDiscard(
 
               const { body, contentType } = yield* Effect.gen(function* () {
                 const response = yield* execute(http, input.url, input.format).pipe(
-                  Effect.catchIf(isCloudflareChallenge, () => execute(http, input.url, input.format, "opencode")),
+                  // FORK_DELTA: upstream opencode 1.19.6 packages/core/src/tool/webfetch.ts:150 uses "opencode" as the honest fallback UA.
+                  Effect.catchIf(isCloudflareChallenge, () => execute(http, input.url, input.format, "hordecode")),
                 )
                 const finalUrl = (response as unknown as { url?: string }).url
                 if (finalUrl && finalUrl !== input.url) {

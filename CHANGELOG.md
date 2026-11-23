@@ -33,6 +33,7 @@ All notable changes to this project will be documented in this file.
   must extend an existing skill instead of replacing it.
 - The live system prompt names Hordecode in every model prompt, selects the smaller deepseek and minimax prompts (which name memory and history), and appends a 14-line when-to-use block for memory, `memory_add`, history, checkpoint/rebuild, supervisor, task/todo, workflow, cron, skill and session inbox.
 - After a user turn, a session that has memory or tasks gets a synthetic recall reminder naming `memory`, `task`, `supervisor` and the session memory directory, ported from the core V2 loop.
+- Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
 
 ### Fixed
 
@@ -69,6 +70,8 @@ All notable changes to this project will be documented in this file.
 - The generated scope is windowed (7 days for dream, 30 for distill) and lists only checkpoint
   files that exist.
 - `dream.auto` documentation now says the default is false, matching the code.
+- Provider guides say OpenCode Console and link to the Console API keys page instead of OpenCode Zen.
+- LLM refusal messages such as "model isn't included in your plan" or "model is not available" are classified non-retryable instead of being retried with backoff; temporarily unavailable, overloaded and 5xx responses still retry.
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
 - SQLite: the legacy client and the Effect client share one native handle per process, so a session create or spawn during a turn no longer busy-waits behind an open transaction for the 5 s timeout. BUSY/LOCKED statements retry with bounded backoff (0, 250, 500, 1000, 2000 ms; never COMMIT, never a non-lock error). A lock failure now surfaces as a `DatabaseError` carrying the native reason, code, operation, duration and instance instead of a bare "Failed to execute statement".

@@ -3,6 +3,7 @@ import { HttpClient } from "effect/unstable/http"
 import * as Tool from "../tool"
 import * as McpWebSearch from "../mcp-websearch"
 import { RuntimeFlags } from "../../effect/runtime-flags"
+import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import DESCRIPTION from "../websearch.txt"
 
 const WEBFETCH_FALLBACK =
@@ -84,7 +85,9 @@ export const WebSearchTool = Tool.define(
                     session_id: ctx.sessionID,
                   },
                   "25 seconds",
-                  { "User-Agent": "opencode/1.0" },
+                  // FORK_ONLY: upstream 1.19.6 has no tool/websearch/index.ts; UA follows
+                  // packages/opencode/src/tool/websearch.ts:55.
+                  { "User-Agent": `hordecode/${InstallationVersion}` },
                 )
               : undefined
 

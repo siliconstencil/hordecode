@@ -80,7 +80,8 @@ function authHeaders() {
   return {
     "Content-Type": "application/x-www-form-urlencoded",
     Accept: "application/json",
-    "User-Agent": `opencode/${InstallationVersion}`,
+    // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/snowflake-cortex.ts:83,383 send opencode/<v>.
+    "User-Agent": `hordecode/${InstallationVersion}`,
   }
 }
 
@@ -380,7 +381,7 @@ export async function SnowflakeCortexAuthPlugin(_input: PluginInput): Promise<Ho
                 }
               }
               headers.set("authorization", `Bearer ${currentOauth.access}`)
-              headers.set("User-Agent", `opencode/${InstallationVersion}`)
+              headers.set("User-Agent", `hordecode/${InstallationVersion}`)
 
               let body = init?.body
               if (body && typeof body === "string") {

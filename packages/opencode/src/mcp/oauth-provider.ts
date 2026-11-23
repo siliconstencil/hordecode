@@ -41,10 +41,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   get clientMetadata(): OAuthClientMetadata {
+    // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/mcp/oauth-provider.ts:46 shows
+    // "OpenCode" on the MCP OAuth consent screen.
     return {
       redirect_uris: [this.redirectUrl],
-      client_name: "OpenCode",
-      client_uri: "https://opencode.ai",
+      client_name: "Hordecode",
+      // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/mcp/oauth-provider.ts:47 points client_uri at opencode.ai.
+      client_uri: "https://hordecode.com",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: this.config.clientSecret ? "client_secret_post" : "none",

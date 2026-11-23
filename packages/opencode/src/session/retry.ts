@@ -39,6 +39,20 @@ const RETRYABLE_MESSAGE_PATTERNS = [
   /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
 ]
 
+// A plan or catalog refusal is permanent. Providers return it with 4xx or 5xx and
+// sometimes with isRetryable set, so this check runs before the retry conditions.
+const NON_RETRYABLE_MESSAGE_PATTERNS = [
+  /isn't included in|is not included in|not included in/i,
+  /\bmodel\b[^\n]{0,80}\b(?:isn't|is not|not)\s+(?:available|found)\b/i,
+  /(?:plan|subscription|tier)[^\n]{0,60}\b(?:does not|doesn't)\s+include\b/i,
+]
+
+function matchesNonRetryableMessage(value: unknown) {
+  if (typeof value !== "string") return false
+  if (/temporarily|try again|overloaded|at capacity/i.test(value)) return false
+  return NON_RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(value))
+}
+
 function cap(ms: number) {
   return Math.min(ms, RETRY_MAX_DELAY)
 }
@@ -85,6 +99,10 @@ export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
   if (SessionV1.APIError.isInstance(error)) {
+    // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/session/retry.ts:84 retries a
+    // 5xx even when the body is a permanent plan refusal; RT1 showed that loop.
+    if (matchesNonRetryableMessage(error.data.message) || matchesNonRetryableMessage(error.data.responseBody))
+      return undefined
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,
     // even when the provider SDK doesn't explicitly mark them as retryable.
@@ -146,6 +164,7 @@ export function retryable(error: Err, provider: string) {
 
   const message = isRecord(error.data) ? error.data.message : undefined
   if (typeof message !== "string") return undefined
+  if (matchesNonRetryableMessage(message)) return undefined
   const lower = message.toLowerCase()
   if (lower.includes("too_many_requests")) return { message: "Too Many Requests" }
   if (lower.includes("exhausted") || lower.includes("unavailable")) return { message: "Provider is overloaded" }

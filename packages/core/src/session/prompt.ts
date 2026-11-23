@@ -577,7 +577,8 @@ export const layer = Layer.effect(
           providerOptions: ProviderTransform.providerOptions(mdl, ProviderTransform.smallOptions(mdl)),
           headers: {
             ...mdl.headers,
-            "User-Agent": `opencode/${InstallationVersion}`,
+            // FORK_ONLY: no upstream opencode 1.19.6 equivalent (predict nudge).
+            "User-Agent": `hordecode/${InstallationVersion}`,
           },
           maxRetries: 1,
         }),
