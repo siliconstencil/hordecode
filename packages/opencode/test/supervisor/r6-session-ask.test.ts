@@ -61,7 +61,7 @@ describe("session ask (R6-1 item 4)", () => {
   )
 
   it.instance(
-    "model: the fork uses the project default model, not the model the target ran on",
+    "model: the fork uses the model the main session ran on, not the project default",
     () =>
       Effect.gen(function* () {
         yield* useConfig()
@@ -71,9 +71,10 @@ describe("session ask (R6-1 item 4)", () => {
         const result = yield* ask(target.id, "QUESTION-Q")
         expect(result.forkRequests).toHaveLength(1)
         const used = result.forkRequests[0]!["model"]
-        // OPEN DECISION: MiMo 0.1.11 takes `selectedModel ?? defaultModel()`; the tool path has no selection, so it uses the
-        // default. This pins that. Whether the target's own model would be better is the owner's call.
-        expect(used).toBe("test-model")
+        // BTW decision (2026-11-22): the side question runs on the main session's model.
+        // The previous pin (project default) followed MiMo 0.1.11's tool path; MiMo 0.1.16
+        // passes the selected model and the owner chose the main-session model here.
+        expect(used).toBe("other-model")
       }),
     60_000,
   )

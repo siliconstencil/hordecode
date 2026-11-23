@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `/btw` side question: a `session.ask` palette command, the inline `/btw <question>` form, and
+  `POST /session/{sessionID}/ask` over the existing fork query. The answer appears in a dismissible
+  dialog and never enters the conversation; the side ask runs on the main session's model with
+  read-only tools, keeps the main history and turn counters unchanged, and records its cost on its
+  own `ask:` child session. `/btw` before the first prompt explains that a conversation is required.
+
 - Peer channel foundation (`peer-db/1`): a `peer_instance` table with a 30 s heartbeat and a 90 s
   stale window registers every process that shares a data home; `peer` config
   (`enabled`, `accept`, `allowlist`) is declared in the schema and off by default; and
