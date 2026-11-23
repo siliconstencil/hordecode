@@ -16,6 +16,7 @@ import { validateSession } from "../tui/validate-session"
 import { win32InstallCtrlCGuard } from "@opencode-ai/tui/terminal-win32"
 import { checkTrust, type TrustLevel } from "@opencode-ai/project/workspace-trust"
 import { TrustGate } from "@/project/trust-gate"
+import { Global } from "@opencode-ai/core/global"
 
 declare global {
   const OPENCODE_WORKER_PATH: string
@@ -437,7 +438,10 @@ export const TuiThreadCommand = cmd({
           run({
             url: transport.url,
             async onSnapshot() {
-              const tui = writeHeapSnapshot("tui.heapsnapshot")
+              // FORK_DELTA (SF-D2): snapshots belong under the horde log dir, not
+              // the launch cwd, and each run gets its own name instead of overwriting.
+              const stamp = new Date().toISOString().replace(/[:.]/g, "")
+              const tui = writeHeapSnapshot(path.join(Global.Path.log, `tui-${stamp}.heapsnapshot`))
               const server = await client.call("snapshot", undefined)
               return [tui, server]
             },

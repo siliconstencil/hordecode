@@ -448,7 +448,7 @@ export const dict: Record<string, string> = {
   "tui.command.docs.open.title": "Open docs",
   "tui.command.app.exit.title": "Exit the app",
   "tui.command.app.debug.title": "Toggle debug panel",
-  "tui.command.app.console.title": "Toggle console",
+  "tui.command.app.console.title": "Toggle developer log",
   "tui.command.app.heap_snapshot.title": "Write heap snapshot",
   "tui.command.terminal.suspend.title": "Suspend terminal",
   "tui.command.terminal.title.disable": "Disable terminal title",

@@ -2,6 +2,8 @@ import { Server } from "@/server/server"
 import { InstanceRuntime } from "@/project/instance-runtime"
 import { TrustGate } from "@/project/trust-gate"
 import { Rpc } from "@/util/rpc"
+import path from "path"
+import { Global } from "@opencode-ai/core/global"
 import { upgrade } from "@/cli/upgrade"
 import { Config } from "@/config/config"
 import { GlobalBus } from "@/bus/global"
@@ -73,8 +75,9 @@ export const rpc = {
     }
   },
   snapshot() {
-    const result = writeHeapSnapshot("server.heapsnapshot")
-    return result
+    // FORK_DELTA (SF-D2): write under the horde log dir, not the launch cwd.
+    const stamp = new Date().toISOString().replace(/[:.]/g, "")
+    return writeHeapSnapshot(path.join(Global.Path.log, `server-${stamp}.heapsnapshot`))
   },
   async server(input: { port: number; hostname: string; mdns?: boolean; cors?: string[] }) {
     if (server) await server.stop(true)

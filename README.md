@@ -135,7 +135,7 @@ Fork features surface as tools the agent can call, not as extra CLI commands:
 - **supervisor**: runs delegated work as supervised child sessions with spawn
   references, task links and waiters, so multi-step work is tracked past one turn.
 - **task** and **workflow**: units of work, and declared multi-step workflows.
-- **memory-add / memory-recall / memory-update / memory-session / memory-status /
+- **memory / memory-add / memory-update / memory-session / memory-status /
   memory-dump / memory-gc**: persistent project memory. With `memory.embedding`
   enabled recall uses an on-device embedding index where the package ships one; otherwise BM25.
 - **skill** and **skill-search**: discover and load skills from the user and project
