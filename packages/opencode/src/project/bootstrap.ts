@@ -15,6 +15,7 @@ import { Service as BackfillService, layer as backfillLayer } from "@opencode-ai
 import { Service as WriterService, layer as writerLayer } from "@opencode-ai/core/history/writer"
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
 import { PeerInstance } from "@/peer/instance"
+import { PeerMessage } from "@/peer/message"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -58,6 +59,7 @@ const layer = Layer.effect(
     const writer = yield* WriterService
     const bus = yield* Bus.Service
     const peerInstance = yield* PeerInstance.Service
+    const peerMessage = yield* PeerMessage.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -75,6 +77,9 @@ const layer = Layer.effect(
       // needs; it is also what run-state uses to tell a live owner from a
       // dead one. Always on: peer.enabled only gates message exchange.
       yield* peerInstance.init().pipe(Effect.catchCause((cause) => Effect.logWarning("peer instance init failed", { cause })))
+      // XH slice 1: requeue claims left delivering by a crashed process and
+      // expire rows past their TTL before any send or drain can see them.
+      yield* peerMessage.init().pipe(Effect.catchCause((cause) => Effect.logWarning("peer message init failed", { cause })))
       // K5: plugin code is decided per origin by the plugin host, so boot runs the
       // same loader path a lazy trigger() would; user-owned entries keep loading here.
       yield* plugin.init()
@@ -117,6 +122,7 @@ export const node = makeGlobalNode({
     WriterNode,
     BackfillNode,
     PeerInstance.node,
+    PeerMessage.node,
   ],
 })
 

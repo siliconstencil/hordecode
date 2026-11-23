@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "30509c04-96d2-4112-835c-bc7d309de00a",
+  "id": "358c6694-f8d7-4fec-9e0b-c4210fd23a8c",
   "prevIds": [
-    "7e8e8168-a4a5-4e59-bafa-d9e66274b6f1"
+    "30509c04-96d2-4112-835c-bc7d309de00a"
   ],
   "ddl": [
     {
@@ -123,7 +123,15 @@
       "entityType": "tables"
     },
     {
+      "name": "peer_audit",
+      "entityType": "tables"
+    },
+    {
       "name": "peer_instance",
+      "entityType": "tables"
+    },
+    {
+      "name": "peer_message",
       "entityType": "tables"
     },
     {
@@ -2468,6 +2476,76 @@
       "generated": null,
       "name": "id",
       "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "at",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "instance_id",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "peer_id",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "action",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "directory",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reason",
+      "entityType": "columns",
+      "table": "peer_audit"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
       "table": "peer_instance"
     },
     {
@@ -2539,6 +2617,196 @@
       "name": "state",
       "entityType": "columns",
       "table": "peer_instance"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "conversation_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reply_to",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receiver_session_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receiver_instance_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receiver_directory",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "sender_instance_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "sender_directory",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "sender_session_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "sender_name",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "body",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_id",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claimed_at",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "delivered_at",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "hop",
+      "entityType": "columns",
+      "table": "peer_message"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "peer_message"
     },
     {
       "type": "integer",
@@ -3204,8 +3472,26 @@
         "id"
       ],
       "nameExplicit": false,
+      "name": "peer_audit_pk",
+      "table": "peer_audit",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
       "name": "peer_instance_pk",
       "table": "peer_instance",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "peer_message_pk",
+      "table": "peer_message",
       "entityType": "pks"
     },
     {
@@ -3846,6 +4132,38 @@
     {
       "columns": [
         {
+          "value": "at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_audit_at_idx",
+      "entityType": "indexes",
+      "table": "peer_audit"
+    },
+    {
+      "columns": [
+        {
+          "value": "instance_id",
+          "isExpression": false
+        },
+        {
+          "value": "at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_audit_instance_idx",
+      "entityType": "indexes",
+      "table": "peer_audit"
+    },
+    {
+      "columns": [
+        {
           "value": "heartbeat_at",
           "isExpression": false
         }
@@ -3874,6 +4192,82 @@
       "name": "peer_instance_directory_idx",
       "entityType": "indexes",
       "table": "peer_instance"
+    },
+    {
+      "columns": [
+        {
+          "value": "receiver_session_id",
+          "isExpression": false
+        },
+        {
+          "value": "sender_instance_id",
+          "isExpression": false
+        },
+        {
+          "value": "message_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "state <> 'failed'",
+      "origin": "manual",
+      "name": "peer_message_dedup_idx",
+      "entityType": "indexes",
+      "table": "peer_message"
+    },
+    {
+      "columns": [
+        {
+          "value": "receiver_session_id",
+          "isExpression": false
+        },
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_message_receiver_state_idx",
+      "entityType": "indexes",
+      "table": "peer_message"
+    },
+    {
+      "columns": [
+        {
+          "value": "receiver_directory",
+          "isExpression": false
+        },
+        {
+          "value": "state",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_message_directory_state_idx",
+      "entityType": "indexes",
+      "table": "peer_message"
+    },
+    {
+      "columns": [
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "peer_message_created_idx",
+      "entityType": "indexes",
+      "table": "peer_message"
     },
     {
       "columns": [

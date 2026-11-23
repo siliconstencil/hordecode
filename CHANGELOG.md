@@ -12,6 +12,13 @@ All notable changes to this project will be documented in this file.
   `session_run_state` gains an `owner` column so an instance removes only its own running markers
   and sweeps owners whose heartbeat is stale.
 
+- Peer messages: `peer_message` and `peer_audit` tables (additive migration), a `peer_send` /
+  `peer_receipt` tool pair and `horde peer send|receipt|list|sweep` CLI. Sends enforce the OD7
+  limits (16 KiB text, hop 3, 10/min with burst 20, 100 queued, 24 h TTL) and a partial unique
+  index makes `(receiver session, sender instance, message_id)` accepted once. Drain claims
+  mark-first, writes message and part with deterministic ids so a crash redelivers without
+  duplicating the effect, and a boot sweep requeues stale claims and expires overdue rows.
+
 - Dream and distill now receive a code-generated scope block: the exact instance directory, its
   session ids, the exact checkpoint and notes paths, and the project plus global memory files.
   Non-git directories no longer share the legacy `global` project id for these jobs.
