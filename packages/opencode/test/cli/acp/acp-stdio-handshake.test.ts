@@ -57,7 +57,7 @@ describe("opencode acp stdio handshake", () => {
         const init = yield* initialize(acp).pipe(Effect.timeout(Duration.seconds(20)))
 
         expect(init.protocolVersion).toBe(1)
-        expect(init.agentInfo?.name).toBe("OpenCode")
+        expect(init.agentInfo?.name).toBe("Hordecode")
         // The handshake must advertise at least one prompt capability --
         // an initialize response with all capabilities false is a real
         // regression even though the JSON parse would succeed.

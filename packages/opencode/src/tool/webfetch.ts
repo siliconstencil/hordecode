@@ -88,7 +88,9 @@ export const WebFetchTool = Tool.define(
               () =>
                 httpOk.execute(
                   HttpClientRequest.get(params.url).pipe(
-                    HttpClientRequest.setHeaders({ ...headers, "User-Agent": "opencode" }),
+                    // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/tool/webfetch.ts:88
+                    // uses the same honest fallback with the product name.
+                    HttpClientRequest.setHeaders({ ...headers, "User-Agent": "hordecode" }),
                   ),
                 ),
             ),

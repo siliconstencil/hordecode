@@ -77,7 +77,8 @@ function gatewayOptions(options: Record<string, unknown>, metadata: unknown) {
     skipCache: options.skipCache,
     collectLog: options.collectLog,
     headers: {
-      "User-Agent": `opencode/${InstallationVersion} cloudflare-ai-gateway (${os.platform()} ${os.release()}; ${os.arch()})`,
+      // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/provider/cloudflare-ai-gateway.ts:80 sends opencode/<v>.
+      "User-Agent": `hordecode/${InstallationVersion} cloudflare-ai-gateway (${os.platform()} ${os.release()}; ${os.arch()})`,
     },
   }
 }

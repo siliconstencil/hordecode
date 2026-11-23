@@ -189,7 +189,8 @@ export const OpenAIPlugin = define({
 } satisfies PluginInternal.Plugin<PluginInternal.Requirements | Scope.Scope>)
 
 function headers(contentType: string) {
-  return { "Content-Type": contentType, "User-Agent": `opencode/${InstallationVersion}` }
+  // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/provider/openai.ts:192 sends opencode/<v>.
+  return { "Content-Type": contentType, "User-Agent": `hordecode/${InstallationVersion}` }
 }
 
 function exchange(code: string, redirect: string, pkce: Pkce) {

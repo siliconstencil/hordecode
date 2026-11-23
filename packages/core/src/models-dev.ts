@@ -20,7 +20,8 @@ const InterleavedField = Schema.Union([
   Schema.String,
 ])
 
-const USER_AGENT = `opencode/${InstallationChannel}/${InstallationVersion}/${Flag.HORDECODE_CLIENT ?? Flag.OPENCODE_CLIENT}`
+// FORK_DELTA: upstream opencode 1.19.6 packages/core/src/models-dev.ts:23 sends opencode/<channel>/<v>/<client>; models.dev needs no particular name.
+const USER_AGENT = `hordecode/${InstallationChannel}/${InstallationVersion}/${Flag.HORDECODE_CLIENT ?? Flag.OPENCODE_CLIENT}`
 
 const CostTier = Schema.Struct({
   input: Schema.Finite,

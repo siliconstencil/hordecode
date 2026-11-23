@@ -47,7 +47,8 @@ function authHeaders() {
   return {
     "Content-Type": "application/x-www-form-urlencoded",
     Accept: "application/json",
-    "User-Agent": `opencode/${InstallationVersion}`,
+    // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/xai.ts:50,291 send opencode/<v>.
+    "User-Agent": `hordecode/${InstallationVersion}`,
   }
 }
 
@@ -112,7 +113,8 @@ export async function requestDeviceCode(options: XaiAuthPluginOptions = {}): Pro
     body: new URLSearchParams({
       client_id: CLIENT_ID,
       scope: SCOPE,
-      referrer: "opencode",
+      // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/xai.ts:115 sends referrer opencode.
+      referrer: "hordecode",
     }).toString(),
   })
   if (!response.ok) {
@@ -288,7 +290,7 @@ export async function XaiAuthPlugin(input: PluginInput, options: XaiAuthPluginOp
               }
             }
             headers.set("authorization", `Bearer ${currentAuth.access}`)
-            headers.set("User-Agent", `opencode/${InstallationVersion}`)
+            headers.set("User-Agent", `hordecode/${InstallationVersion}`)
 
             return fetch(requestInput, { ...init, headers })
           },

@@ -52,7 +52,8 @@ export function webSearchModelName(extra: Tool.Context["extra"]) {
 }
 
 function parallelAuthHeaders() {
-  const headers = { "User-Agent": `opencode/${InstallationVersion}` }
+  // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/tool/websearch.ts:55 sends opencode/<v>.
+  const headers = { "User-Agent": `hordecode/${InstallationVersion}` }
   if (!process.env.PARALLEL_API_KEY) return headers
   return { ...headers, Authorization: `Bearer ${process.env.PARALLEL_API_KEY}` }
 }

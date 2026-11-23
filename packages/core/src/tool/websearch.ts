@@ -236,7 +236,8 @@ const layer = Layer.effectDiscard(
                         // V2 invocation context does not safely expose the model yet.
                       },
                       {
-                        "User-Agent": `opencode/${InstallationVersion}`,
+                        // FORK_DELTA: upstream opencode 1.19.6 packages/core/src/tool/websearch.ts:240 sends opencode/<v>.
+                        "User-Agent": `hordecode/${InstallationVersion}`,
                         ...(config.parallelApiKey ? { Authorization: `Bearer ${config.parallelApiKey}` } : {}),
                       },
                     )

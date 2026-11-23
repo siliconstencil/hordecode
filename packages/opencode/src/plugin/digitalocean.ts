@@ -171,7 +171,8 @@ async function listRouters(
     headers: {
       Authorization: `Bearer ${bearer}`,
       Accept: "application/json",
-      "User-Agent": `opencode/${InstallationVersion}`,
+      // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/digitalocean.ts:174 sends opencode/<v>.
+      "User-Agent": `hordecode/${InstallationVersion}`,
     },
     signal: AbortSignal.timeout(10_000),
   }).catch(() => undefined)

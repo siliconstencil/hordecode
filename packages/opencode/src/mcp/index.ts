@@ -75,7 +75,9 @@ export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("MCP
 type MCPClient = Client
 
 function createClient(directory: string) {
-  const client = new Client({ name: "opencode", version: InstallationVersion }, CLIENT_OPTIONS)
+  // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/mcp/index.ts:76 names the client
+  // "opencode"; MCP servers see this name.
+  const client = new Client({ name: "hordecode", version: InstallationVersion }, CLIENT_OPTIONS)
   client.setRequestHandler(ListRootsRequestSchema, () =>
     Promise.resolve({ roots: [{ uri: pathToFileURL(directory).href }] }),
   )

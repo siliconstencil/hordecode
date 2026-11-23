@@ -14,8 +14,9 @@ import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
 import type { Plugin } from "@/plugin"
 import { mergeDeep } from "remeda"
 
-// opencode-hosted providers keep upstream's client identity; every other provider sees Hordecode.
-const OPENCODE_USER_AGENT = `opencode/${InstallationVersion}`
+// FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/session/llm/request.ts:17 sends
+// opencode/<v> to every provider. Hordecode sends its own identity to all providers, including
+// opencode.ai (Console and Go), after a live Go probe accepted hordecode/0.1.6.
 const USER_AGENT = `hordecode/${InstallationVersion}`
 
 type PrepareInput = {
@@ -202,7 +203,8 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
             "x-opencode-session": input.sessionID,
             "x-opencode-request": input.user.id,
             "x-opencode-client": input.flags.client,
-            "User-Agent": OPENCODE_USER_AGENT,
+            "x-hordecode-client": input.flags.client,
+            "User-Agent": USER_AGENT,
           }
         : {
             "x-session-affinity": input.sessionID,
