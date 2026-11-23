@@ -5,11 +5,12 @@
 set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 SNAP_FILE="${REPO_ROOT}/.marker-snapshot"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 snapshot() {
   local deep handoff deliberate grill
   deep=$(grep -R "Deep-Module\|deep-module\|glossary" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
   handoff=$(grep -R "handoff.*redaction\|redaction.*checklist" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
-  deliberate=$(grep -R "deliberate trigger\|seqthink-evidence" --include="*.sh" "${REPO_ROOT}/research/pipeline/scripts" 2>/dev/null | wc -l || echo 0)
+  deliberate=$(grep -R "deliberate trigger\|seqthink-evidence" --include="*.sh" "${SCRIPT_DIR}" 2>/dev/null | wc -l || echo 0)
   grill=$(grep -R "CONFIRMED:" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
   cat > "${SNAP_FILE}" <<EOF
 deep=${deep}
@@ -29,7 +30,7 @@ verify() {
   local cur_deep cur_handoff cur_deliberate cur_grill
   cur_deep=$(grep -R "Deep-Module\|deep-module\|glossary" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
   cur_handoff=$(grep -R "handoff.*redaction\|redaction.*checklist" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
-  cur_deliberate=$(grep -R "deliberate trigger\|seqthink-evidence" --include="*.sh" "${REPO_ROOT}/research/pipeline/scripts" 2>/dev/null | wc -l || echo 0)
+  cur_deliberate=$(grep -R "deliberate trigger\|seqthink-evidence" --include="*.sh" "${SCRIPT_DIR}" 2>/dev/null | wc -l || echo 0)
   cur_grill=$(grep -R "CONFIRMED:" --include="*.md" "${REPO_ROOT}/research/pipeline/templates" 2>/dev/null | wc -l || echo 0)
   local fail=0
   if [[ ${cur_deep} -lt ${deep} ]]; then echo "FAIL: deep-module marker regressed ${deep} -> ${cur_deep}" >&2; fail=1; fi
