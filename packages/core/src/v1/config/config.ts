@@ -391,6 +391,31 @@ export const Info = Schema.Struct({
   ).annotate({
     description: "Trajectory (conversation history) FTS index configuration.",
   }),
+  // Fork addition: database upkeep and vacuum policy.
+  db: Schema.optional(
+    Schema.Struct({
+      upkeep: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Autonomous database upkeep: delete superseded event snapshots in bounded batches when every session is idle. Default: true. Set false to disable.",
+      }),
+      idle_minutes: Schema.optional(NonNegativeInt).annotate({
+        description: "Minutes without a session update before autonomous upkeep may run. Default: 10.",
+      }),
+      batch_size: Schema.optional(PositiveInt).annotate({
+        description: "Rows deleted per upkeep transaction. Default: 5000.",
+      }),
+      cycle_budget_ms: Schema.optional(PositiveInt).annotate({
+        description: "Wall-clock budget for one upkeep cycle's delete batches. Default: 60000.",
+      }),
+      min_size_mb: Schema.optional(NonNegativeInt).annotate({
+        description: "Skip upkeep until the main database file reaches this size. Default: 128.",
+      }),
+      vacuum: Schema.optional(Schema.Literals(["manual", "auto"])).annotate({
+        description:
+          "VACUUM policy. 'manual' (default) only runs it through `horde db vacuum`; 'auto' lets an idle upkeep cycle VACUUM when free pages reach 25% and free disk is at least 2x the file. auto_vacuum is never changed.",
+      }),
+    }),
+  ).annotate({ description: "Database growth, compaction and VACUUM policy." }),
   dream: Schema.optional(
     Schema.Struct({
       auto: Schema.optional(Schema.Boolean).annotate({

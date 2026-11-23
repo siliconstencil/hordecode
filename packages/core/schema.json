@@ -27,6 +27,10 @@
       "entityType": "tables"
     },
     {
+      "name": "db_upkeep",
+      "entityType": "tables"
+    },
+    {
       "name": "history_fts",
       "entityType": "tables"
     },
@@ -367,6 +371,126 @@
       "name": "minimum_version",
       "entityType": "columns",
       "table": "runtime_schema_version"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "heartbeat_at",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_run_at",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_status",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_duration_ms",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_rows_removed",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_error",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "vacuum_at",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "vacuum_duration_ms",
+      "entityType": "columns",
+      "table": "db_upkeep"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "busy_count",
+      "entityType": "columns",
+      "table": "db_upkeep"
     },
     {
       "type": "text",
@@ -3294,6 +3418,15 @@
       "nameExplicit": false,
       "name": "runtime_schema_version_pk",
       "table": "runtime_schema_version",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "db_upkeep_pk",
+      "table": "db_upkeep",
       "entityType": "pks"
     },
     {

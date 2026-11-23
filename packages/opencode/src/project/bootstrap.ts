@@ -16,6 +16,8 @@ import { Service as WriterService, layer as writerLayer } from "@opencode-ai/cor
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
 import { PeerInstance } from "@/peer/instance"
 import { PeerMessage } from "@/peer/message"
+import { UpkeepScheduler } from "@/database/upkeep"
+import { Database } from "@opencode-ai/core/database/database"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -60,6 +62,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const peerInstance = yield* PeerInstance.Service
     const peerMessage = yield* PeerMessage.Service
+    const database = yield* Database.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -96,6 +99,8 @@ const layer = Layer.effect(
       yield* wireMetricsSubscriber()
         .pipe(Effect.provideService(Bus.Service, bus))
         .pipe(Effect.catchCause((cause) => Effect.logWarning("metrics subscriber init failed", { cause })))
+      // Fork addition: no upstream or MiMo counterpart schedules database upkeep.
+      yield* UpkeepScheduler.start(config, database)
       yield* Effect.forEach(
         [lsp, format, vcs, snapshot, project],
         (s) => s.init().pipe(Effect.catchCause((cause) => Effect.logWarning("init failed", { cause }))),
@@ -123,6 +128,7 @@ export const node = makeGlobalNode({
     BackfillNode,
     PeerInstance.node,
     PeerMessage.node,
+    Database.node,
   ],
 })
 

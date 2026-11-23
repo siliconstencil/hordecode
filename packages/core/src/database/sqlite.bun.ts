@@ -16,6 +16,7 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
+import { DatabaseHealth } from "./health"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -78,6 +79,8 @@ const make = (options: Config) =>
           const exit = yield* Effect.exit(once)
           if (Exit.isSuccess(exit)) return exit.value
           const error = Cause.squash(exit.cause)
+          // PARITY deviation: count BUSY/LOCKED observations for `db status`.
+          if (busy(error)) DatabaseHealth.recordBusy()
           if (
             ambiguous(query) ||
             !busy(error) ||
