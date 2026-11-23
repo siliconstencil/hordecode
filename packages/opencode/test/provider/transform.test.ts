@@ -6523,7 +6523,7 @@ describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
       status: "active",
       options: {},
       headers: {},
-    }
+    } as any
     return Effect.runPromise(
       LLMRequestPrep.prepare({
         user: {
@@ -6555,16 +6555,18 @@ describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
 
   test("hosted providers send the Hordecode user agent and client header", async () => {
     const result = await prepare("opencode-go", "tui")
-    expect(result.headers["User-Agent"]).toStartWith("hordecode/")
-    expect(result.headers["x-hordecode-client"]).toBe("tui")
-    expect(result.headers["x-opencode-client"]).toBe("tui")
-    expect(result.headers["x-opencode-session"]).toBe(sessionID)
+    const headers = result.headers as Record<string, string | undefined>
+    expect(headers["User-Agent"]).toStartWith("hordecode/")
+    expect(headers["x-hordecode-client"]).toBe("tui")
+    expect(headers["x-opencode-client"]).toBe("tui")
+    expect(headers["x-opencode-session"]).toBe(sessionID)
   })
 
   test("other providers send the Hordecode user agent without the hosted client header", async () => {
     const result = await prepare("anthropic", "tui")
-    expect(result.headers["User-Agent"]).toStartWith("hordecode/")
-    expect(result.headers["x-hordecode-client"]).toBeUndefined()
-    expect(result.headers["x-opencode-client"]).toBeUndefined()
+    const headers = result.headers as Record<string, string | undefined>
+    expect(headers["User-Agent"]).toStartWith("hordecode/")
+    expect(headers["x-hordecode-client"]).toBeUndefined()
+    expect(headers["x-opencode-client"]).toBeUndefined()
   })
 })
