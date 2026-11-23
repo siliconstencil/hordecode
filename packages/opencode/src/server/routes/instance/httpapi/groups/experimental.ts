@@ -61,6 +61,16 @@ export const ToolListQuery = Schema.Struct({
 })
 
 const WorktreeList = Schema.Array(Schema.String)
+const PeerInstanceInfo = Schema.Struct({
+  id: Schema.String,
+  pid: Schema.Number,
+  directory: Schema.String,
+  version: Schema.String,
+  startedAt: Schema.Number,
+  heartbeatAt: Schema.Number,
+  state: Schema.String,
+  stale: Schema.Boolean,
+}).annotate({ identifier: "PeerInstanceInfo" })
 const WorktreeErrorName = Schema.Union([
   Schema.Literal("WorktreeNotGitError"),
   Schema.Literal("WorktreeNameGenerationFailedError"),
@@ -96,6 +106,7 @@ export const ExperimentalPaths = {
   toolIDs: "/experimental/tool/ids",
   worktree: "/experimental/worktree",
   worktreeReset: "/experimental/worktree/reset",
+  peerInstances: "/experimental/peer/instances",
   session: "/experimental/session",
   sessionBackground: "/experimental/session/:sessionID/background",
   resource: "/experimental/resource",
@@ -171,6 +182,17 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "List tool IDs",
             description:
               "Get a list of all available tool IDs, including both built-in tools and dynamically registered tools.",
+          }),
+        ),
+        HttpApiEndpoint.get("peerInstances", ExperimentalPaths.peerInstances, {
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(PeerInstanceInfo), "Peer instances admitted by the local policy"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "peer.instances",
+            summary: "List peer instances",
+            description:
+              "List the Hordecode instances this instance may exchange peer-db/1 messages with. The local peer.accept policy filters the result before any name or directory is returned.",
           }),
         ),
         HttpApiEndpoint.get("worktree", ExperimentalPaths.worktree, {

@@ -9,17 +9,21 @@ import { PeerMessage } from "@/peer/message"
 
 const ListCommand = effectCmd({
   command: "list",
-  describe: "list active instances that advertise peer-db/1",
+  describe: "list instances admitted by this instance's peer.accept policy",
   instance: false,
   builder: (yargs: Argv) =>
     yargs.option("directory", { type: "string", describe: "only instances in this directory" }),
   handler: Effect.fn("Cli.peer.list")(function* (args: { directory?: string }) {
     const messages = yield* PeerMessage.Service
-    const rows = yield* messages.list({ directory: args.directory })
+    const rows = (yield* messages.listPeers()).filter((row) => !args.directory || row.directory === args.directory)
     if (rows.length === 0) return
-    console.log(["id", "pid", "directory", "version", "heartbeat_age_ms"].join("\t"))
+    console.log(["id", "pid", "directory", "version", "heartbeat_age_ms", "state"].join("\t"))
     for (const row of rows)
-      console.log([row.id, row.pid, row.directory, row.version, Date.now() - row.heartbeatAt].join("\t"))
+      console.log(
+        [row.id, row.pid, row.directory, row.version, Date.now() - row.heartbeatAt, row.stale ? "stale" : "active"].join(
+          "\t",
+        ),
+      )
   }),
 })
 

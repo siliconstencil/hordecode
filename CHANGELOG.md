@@ -25,6 +25,16 @@ All notable changes to this project will be documented in this file.
   through the existing prompt loop. The poller idles at 250 ms without touching the database while
   `peer.enabled` is false, so enabling it takes effect without a restart.
 
+- Peer trust boundary: inbound text is HTML-escaped inside a fixed untrusted-data envelope, slash
+  commands stay inert, and the transcript labels the part as a peer message. `peer.accept` now
+  gates delivery (`off` refuses everything; `same-directory` admits the instance's own directory;
+  `allowlist` admits listed instance ids and directories, and holds the first message from a newly
+  seen instance in a listed directory for five minutes). Refusals and holds are durable states with
+  audit rows and sender-visible receipts. A turn triggered by a peer message runs with no in-session
+  approvals, ignores skip-all and parent inheritance, cannot write configuration or agent
+  instruction files, and needs human approval to send a further peer message. New `/peers` in the
+  TUI lists instances admitted by the local policy.
+
 - Dream and distill now receive a code-generated scope block: the exact instance directory, its
   session ids, the exact checkpoint and notes paths, and the project plus global memory files.
   Non-git directories no longer share the legacy `global` project id for these jobs.

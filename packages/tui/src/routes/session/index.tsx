@@ -2052,9 +2052,16 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   // Hordecode: the advisor's review of a step is an ignored part with metadata.advisor (upstream
   // TextPart, index.tsx:1621, renders every text part as markdown).
   if (props.part.metadata?.advisor) return <AdvisorNote metadata={props.part.metadata} />
+  // XH slice 3: a peer-db/1 row arrives as a synthetic text part carrying
+  // metadata.peer. The envelope in the body already names it untrusted; this
+  // one-line label keeps the provenance visible while scrolling.
+  const peer = createMemo(() => props.part.metadata?.peer === "peer-db/1")
   return (
     <Show when={content().trim()}>
       <box id={`text-${props.part.messageID}-${props.part.id}`} paddingLeft={3} marginTop={1} flexShrink={0}>
+        <Show when={peer()}>
+          <text fg={theme.textMuted}>peer message (untrusted)</text>
+        </Show>
         <markdown
           syntaxStyle={syntax()}
           streaming={true}

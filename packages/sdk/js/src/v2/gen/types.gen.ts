@@ -318,6 +318,19 @@ export type ContentFilterError = {
   }
 }
 
+export type DatabaseError = {
+  name: "DatabaseError"
+  data: {
+    message: string
+    reason?: string
+    code?: string
+    nativeMessage?: string
+    operation?: string
+    duration?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    instance?: string
+  }
+}
+
 export type ApiError = {
   name: "APIError"
   data: {
@@ -351,6 +364,7 @@ export type AssistantMessage = {
     | StructuredOutputError
     | ContextOverflowError
     | ContentFilterError
+    | DatabaseError
     | ApiError
   parentID: string
   modelID: string
@@ -1243,6 +1257,7 @@ export type GlobalEvent = {
             | StructuredOutputError
             | ContextOverflowError
             | ContentFilterError
+            | DatabaseError
             | ApiError
         }
       }
@@ -1794,6 +1809,12 @@ export type AgentConfig = {
     | undefined
 }
 
+export type PeerConfig = {
+  enabled?: boolean
+  accept?: "off" | "same-directory" | "allowlist"
+  allowlist?: Array<string>
+}
+
 export type ProviderConfig = {
   api?: string
   name?: string
@@ -2040,6 +2061,7 @@ export type Config = {
     compaction?: AgentConfig
     [key: string]: AgentConfig | undefined
   }
+  steps?: number
   harness?: {
     docs?: string
     docs_absolute?: boolean
@@ -2055,8 +2077,10 @@ export type Config = {
      */
     scriptDeadlineMs?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
   }
+  peer?: PeerConfig
   supervisor?: {
     max_subagents?: number
+    allow_cross_provider_models?: boolean
   }
   provider?: {
     [key: string]: ProviderConfig
@@ -2188,10 +2212,16 @@ export type Config = {
   dream?: {
     auto?: boolean
     interval_days?: number
+    session_interval?: number
+    token_cap?: number
+    wall_time_ms?: number
   }
   distill?: {
     auto?: boolean
     interval_days?: number
+    session_interval?: number
+    token_cap?: number
+    wall_time_ms?: number
   }
   cron?: {
     timezone?: string
@@ -2390,6 +2420,17 @@ export type ToolListItem = {
 export type ToolList = Array<ToolListItem>
 
 export type ToolIds = Array<string>
+
+export type PeerInstanceInfo = {
+  id: string
+  pid: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  directory: string
+  version: string
+  startedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  heartbeatAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  state: string
+  stale: boolean
+}
 
 export type WorktreeError = {
   name:
@@ -2792,6 +2833,12 @@ export type NotFoundError = {
   }
 }
 
+export type SessionCounts = {
+  turns: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  steps: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  createdAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
 export type Task = {
   id: string
   session_id: string
@@ -3057,6 +3104,19 @@ export type ProviderNotFoundError = {
   _tag: "ProviderNotFoundError"
   providerID: string
   message: string
+}
+
+export type DatabaseError1 = {
+  name: "DatabaseError"
+  data: {
+    message: string
+    reason?: string
+    code?: string
+    nativeMessage?: string
+    operation?: string
+    duration?: number | "NaN" | "Infinity" | "-Infinity"
+    instance?: string
+  }
 }
 
 export type SessionStatus2 = {
@@ -5628,6 +5688,7 @@ export type SessionError = {
       | StructuredOutputError
       | ContextOverflowError
       | ContentFilterError
+      | DatabaseError1
       | ApiError
   }
 }
@@ -7023,6 +7084,7 @@ export type EventSessionError = {
       | StructuredOutputError
       | ContextOverflowError
       | ContentFilterError
+      | DatabaseError1
       | ApiError
   }
 }
@@ -8143,6 +8205,34 @@ export type ToolIdsResponses = {
 }
 
 export type ToolIdsResponse = ToolIdsResponses[keyof ToolIdsResponses]
+
+export type PeerInstancesData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/peer/instances"
+}
+
+export type PeerInstancesErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PeerInstancesError = PeerInstancesErrors[keyof PeerInstancesErrors]
+
+export type PeerInstancesResponses = {
+  /**
+   * Peer instances admitted by the local policy
+   */
+  200: Array<PeerInstanceInfo>
+}
+
+export type PeerInstancesResponse = PeerInstancesResponses[keyof PeerInstancesResponses]
 
 export type WorktreeRemoveData = {
   body?: WorktreeRemoveInput
@@ -10139,6 +10229,10 @@ export type SessionCreateErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
 }
 
 export type SessionCreateError = SessionCreateErrors[keyof SessionCreateErrors]
@@ -10327,6 +10421,40 @@ export type SessionChildrenResponses = {
 
 export type SessionChildrenResponse = SessionChildrenResponses[keyof SessionChildrenResponses]
 
+export type SessionCountsData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/counts"
+}
+
+export type SessionCountsErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionCountsError = SessionCountsErrors[keyof SessionCountsErrors]
+
+export type SessionCountsResponses = {
+  /**
+   * Whole-session turn and step counts
+   */
+  200: SessionCounts
+}
+
+export type SessionCountsResponse = SessionCountsResponses[keyof SessionCountsResponses]
+
 export type SessionTodoData = {
   body?: never
   path: {
@@ -10447,6 +10575,10 @@ export type SessionDiffErrors = {
    * Bad request
    */
   400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
 }
 
 export type SessionDiffError = SessionDiffErrors[keyof SessionDiffErrors]
@@ -10511,6 +10643,8 @@ export type SessionPromptData = {
     agentID?: string
     task_id?: string
     steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    token_cap?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    wall_time_ms?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
     noReply?: boolean
     tools?: {
       [key: string]: boolean
@@ -10685,6 +10819,10 @@ export type SessionAbortErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
 }
 
 export type SessionAbortError = SessionAbortErrors[keyof SessionAbortErrors]
@@ -10861,6 +10999,8 @@ export type SessionPromptAsyncData = {
     agentID?: string
     task_id?: string
     steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    token_cap?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    wall_time_ms?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
     noReply?: boolean
     tools?: {
       [key: string]: boolean
@@ -11729,6 +11869,10 @@ export type WorkflowListErrors = {
    * Bad request
    */
   400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
 }
 
 export type WorkflowListError = WorkflowListErrors[keyof WorkflowListErrors]

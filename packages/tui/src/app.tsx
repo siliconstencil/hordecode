@@ -90,6 +90,7 @@ import type { EventSource } from "./context/sdk"
 import { DialogVariant } from "./component/dialog-variant"
 import { DialogWorkflows } from "./component/dialog-workflows"
 import { DialogWorktree } from "./component/dialog-worktree"
+import { DialogPeer } from "./component/dialog-peer"
 import { DialogImageList } from "./component/dialog-image-list"
 import { DialogContextLimit } from "./component/dialog-context-limit"
 import { DialogSwitches } from "./component/dialog-switches"
@@ -1014,6 +1015,15 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         slashName: "debug",
         run: () => {
           dialog.replace(() => <DialogDebug />)
+        },
+        category: "System",
+      },
+      {
+        name: "peer.list",
+        title: "Peers",
+        slashName: "peers",
+        run: () => {
+          dialog.replace(() => <DialogPeer />)
         },
         category: "System",
       },

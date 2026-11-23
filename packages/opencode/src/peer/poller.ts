@@ -14,12 +14,17 @@ import { Context, Effect, Layer } from "effect"
 // table signature at the same cadence as the disabled-state idle probe.
 export const POLL_MS = 100
 export const FALLBACK_MS = 250
+// XH slice 3: held first-contact rows are released by sweep, and claim-stale
+// rows are requeued there. Once a minute is enough for a five-minute hold and
+// keeps the idle path at one small transaction per 600 probes.
+export const SWEEP_EVERY = Math.round(60_000 / POLL_MS)
 
 export interface Stats {
   probes: number
   drains: number
   delivered: number
   wakeups: number
+  sweeps: number
   dataVersion: number | null
   fallback: boolean
 }
@@ -59,6 +64,7 @@ export const layer = Layer.effect(
       drains: 0,
       delivered: 0,
       wakeups: 0,
+      sweeps: 0,
       dataVersion: null,
       fallback: false,
     }
@@ -107,6 +113,12 @@ export const layer = Layer.effect(
 
     const probe = Effect.fn("PeerPoller.probe")(function* () {
       counters.probes += 1
+      if (counters.probes % SWEEP_EVERY === 0) {
+        counters.sweeps += 1
+        yield* messages.sweep().pipe(
+          Effect.catchCause((cause) => Effect.logWarning("peer sweep failed", { cause })),
+        )
+      }
       const read = yield* readVersion.pipe(
         Effect.map((value) => ({ ok: true as const, key: String(value) })),
         Effect.catchCause(() => Effect.map(readSignature, (value) => ({ ok: false as const, key: value }))),

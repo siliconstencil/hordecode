@@ -10,6 +10,7 @@ import { Question } from "@/question"
 import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
 import { PermissionAudit } from "./audit"
 import { PermissionHook } from "./hook"
+import { isPeerOrigin } from "@/peer/origin"
 
 export const Event = PermissionV1.Event
 
@@ -129,6 +130,15 @@ const layer = Layer.effect(
       let needsAsk = false
       const forced = FORCED_ASK.has(request.permission)
 
+      // XH slice 3 (authority): a peer message never counts as consent. A turn
+      // triggered by one starts with no in-session approvals, so an "always
+      // allow" the human clicked in an earlier turn cannot be spent by peer
+      // text. The human's own ruleset still applies -- it is explicit consent
+      // authored outside the conversation -- and skip-all/inheritance are
+      // disabled below so nothing auto-approves on the peer's behalf.
+      const peerOrigin = isPeerOrigin(request.sessionID, request.tool?.messageID)
+      const approvals = peerOrigin ? [] : approved
+
       // Publish this session's effective grant snapshot so background children
       // in another Instance can inherit it. Kept as two ordered phases.
       // The careful flag travels with the snapshot: a child in another instance has its own state.
@@ -137,7 +147,7 @@ const layer = Layer.effect(
       forwardRef.setParentGrants(request.sessionID, { ruleset: [...ruleset], approved: [...approved], careful })
 
       for (const pattern of request.patterns) {
-        const rule = evaluate(request.permission, pattern, ruleset, approved)
+        const rule = evaluate(request.permission, pattern, ruleset, approvals)
         yield* Effect.logInfo("evaluated", { permission: request.permission, pattern, action: rule })
         if (rule.action === "deny") {
           return yield* new PermissionV1.DeniedError({
@@ -157,7 +167,7 @@ const layer = Layer.effect(
           careful &&
           CAREFUL.has(request.permission) &&
           rule.action === "allow" &&
-          evaluate(request.permission, pattern, approved).action !== "allow"
+          evaluate(request.permission, pattern, approvals).action !== "allow"
         ) {
           needsAsk = true
           continue
@@ -173,7 +183,7 @@ const layer = Layer.effect(
       // the deny loop (explicit deny still wins) and EXCLUDES forced-ask permissions
       // (bash_delete etc.), the same containment as a wildcard allow rule, which forced-ask is
       // designed to resist. Ported from MiMo Code 0.1.11 permission/index.ts:262-272.
-      if (needsAsk && s.skipAll && !forced) {
+      if (needsAsk && s.skipAll && !forced && !peerOrigin) {
         yield* Effect.logInfo("skip-all active, auto-allowing", {
           permission: request.permission,
           patterns: request.patterns,
@@ -186,7 +196,7 @@ const layer = Layer.effect(
       // published grant snapshot; auto-allow ONLY when the parent already grants
       // every requested pattern. Ordered AFTER the deny loop (explicit deny still
       // wins). A path the parent doesn't hold fails closed — no human wait.
-      if (needsAsk && input.inherit) {
+      if (needsAsk && input.inherit && !peerOrigin) {
         // An explicit `session grant-approval <child|all>` pre-authorizes this child. The grant
         // is checked here as well as in the forward path because decideAskRouting routes an
         // ordinary background subagent to `inherit`, never to `forward`; without this the
