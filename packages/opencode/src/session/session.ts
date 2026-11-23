@@ -373,6 +373,11 @@ export type GlobalListInput = {
   archived?: boolean
 }
 
+export type IDPrefixInput = {
+  prefix: string
+  limit?: number
+}
+
 export const Event = {
   Created: SessionV1.Event.Created,
   Updated: SessionV1.Event.Updated,
@@ -501,6 +506,7 @@ export type NotFound = NotFoundError
 export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>
   readonly listGlobal: (input?: GlobalListInput) => Effect.Effect<GlobalInfo[]>
+  readonly listByIDPrefix: (input: IDPrefixInput) => Effect.Effect<Info[]>
   readonly create: (input?: {
     parentID?: SessionID
     title?: string
@@ -867,6 +873,31 @@ const layer = Layer.effect(
       return rows
         .map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
         .filter((info) => classifySessionListing(info).renderable)
+    })
+
+    // SX3: CLI prefix resolution looks the id up in SQL, then admits candidates
+    // through sessionInDirectory (MiMo 0.1.11 session.ts:868-871 exact-directory
+    // rule, plus the root-ancestor walk). No page: a directory with more rows
+    // than the old bound must not hide an older session.
+    const listByIDPrefix = Effect.fn("Session.listByIDPrefix")(function* (input: IDPrefixInput) {
+      const escaped = input.prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+      const rows = yield* db
+        .select()
+        .from(SessionTable)
+        .where(
+          and(
+            isNull(SessionTable.time_archived),
+            or(
+              eq(SessionTable.id, input.prefix as SessionID),
+              sql`${SessionTable.id} LIKE ${escaped + "%"} ESCAPE '\\'`,
+            ),
+          ),
+        )
+        .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
+        .limit(input.limit ?? 50)
+        .all()
+        .pipe(Effect.orDie)
+      return rows.map(fromRow).filter((info) => classifySessionListing(info).renderable)
     })
 
     const children = Effect.fn("Session.children")(function* (parentID: SessionID) {
@@ -1242,6 +1273,7 @@ const layer = Layer.effect(
     return Service.of({
       list,
       listGlobal,
+      listByIDPrefix,
       create,
       fork,
       touch,

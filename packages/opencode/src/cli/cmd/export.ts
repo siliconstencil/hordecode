@@ -322,22 +322,12 @@ export function resolveSessionByPrefix(svc: Session.Interface, sessionID: Sessio
     }
 
     const needle = String(sessionID)
-    const prefix = (rows: Session.Info[]) =>
-      rows.filter((s) => String(s.id) === needle || String(s.id).startsWith(needle))
-    // SX3: query the instance directory first, the same scoped list the session
-    // list route uses (experimental.ts:165). A global page ordered by update
-    // time can bury an older in-directory row under newer rows from elsewhere.
-    const local = yield* svc.listGlobal({ directory, limit: 200 }).pipe(Effect.map(prefix))
-    const localScoped = yield* Effect.filter(local, (s) => sessionInDirectory(s, directory, parent))
-    if (localScoped.length === 1) return localScoped[0]!
-    if (localScoped.length === 0) {
-      // SX3: a child whose root ancestor is here may run in another cwd, so the
-      // directory query cannot return it. Keep the bounded global probe only
-      // for that case.
-      const matches = yield* svc.listGlobal({ limit: 200 }).pipe(Effect.map(prefix))
-      const scoped = yield* Effect.filter(matches, (s) => sessionInDirectory(s, directory, parent))
-      if (scoped.length === 1) return scoped[0]!
-    }
+    // SX3: the id lookup runs in SQL, so no row page can hide a candidate. The
+    // shared scope helper admits it, including the root-ancestor and
+    // symlinked-directory cases.
+    const candidates = yield* svc.listByIDPrefix({ prefix: needle, limit: 50 })
+    const scoped = yield* Effect.filter(candidates, (s) => sessionInDirectory(s, directory, parent))
+    if (scoped.length === 1) return scoped[0]!
     return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${sessionID}` }))
   })
 }
