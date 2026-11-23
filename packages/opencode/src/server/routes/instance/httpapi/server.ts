@@ -48,6 +48,7 @@ import { Storage } from "@/storage/storage"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { Worktree } from "@/worktree"
+import { PeerMessage } from "@/peer/message"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { SupervisorNode, SupervisorRegistryNode, TaskRegistryNode } from "@/effect/supervisor-node"
 import { MoveSession } from "@opencode-ai/core/control-plane/move-session"
@@ -282,6 +283,7 @@ const app = LayerNode.group([
   CoreGit.node,
   Workspace.node,
   Worktree.node,
+  PeerMessage.node,
   Installation.node,
   SessionShare.node,
   InstanceStore.node,

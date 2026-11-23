@@ -128,6 +128,8 @@ import type {
   PartUpdateResponses,
   PathGetErrors,
   PathGetResponses,
+  PeerInstancesErrors,
+  PeerInstancesResponses,
   PermissionCarefulErrors,
   PermissionCarefulResponses,
   PermissionListErrors,
@@ -200,6 +202,8 @@ import type {
   SessionChildrenResponses,
   SessionCommandErrors,
   SessionCommandResponses,
+  SessionCountsErrors,
+  SessionCountsResponses,
   SessionCreateErrors,
   SessionCreateResponses,
   SessionDeleteErrors,
@@ -1705,6 +1709,38 @@ export class Tool extends HeyApiClient {
     )
     return (options?.client ?? this.client).get<ToolIdsResponses, ToolIdsErrors, ThrowOnError>({
       url: "/experimental/tool/ids",
+      ...options,
+      ...params,
+    })
+  }
+}
+
+export class Peer extends HeyApiClient {
+  /**
+   * List peer instances
+   *
+   * List the Hordecode instances this instance may exchange peer-db/1 messages with. The local peer.accept policy filters the result before any name or directory is returned.
+   */
+  public instances<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<PeerInstancesResponses, PeerInstancesErrors, ThrowOnError>({
+      url: "/experimental/peer/instances",
       ...options,
       ...params,
     })
@@ -3976,6 +4012,38 @@ export class Session2 extends HeyApiClient {
   }
 
   /**
+   * Get session counts
+   *
+   * Count user turns and completed assistant steps over the whole session.
+   */
+  public counts<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionCountsResponses, SessionCountsErrors, ThrowOnError>({
+      url: "/session/{sessionID}/counts",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
    * Get session todos
    *
    * Retrieve the todo list associated with a specific session, showing tasks and action items.
@@ -4162,6 +4230,8 @@ export class Session2 extends HeyApiClient {
       agentID?: string
       task_id?: string
       steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      token_cap?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      wall_time_ms?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       noReply?: boolean
       tools?: {
         [key: string]: boolean
@@ -4187,6 +4257,8 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "agentID" },
             { in: "body", key: "task_id" },
             { in: "body", key: "steps" },
+            { in: "body", key: "token_cap" },
+            { in: "body", key: "wall_time_ms" },
             { in: "body", key: "noReply" },
             { in: "body", key: "tools" },
             { in: "body", key: "format" },
@@ -4521,6 +4593,8 @@ export class Session2 extends HeyApiClient {
       agentID?: string
       task_id?: string
       steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      token_cap?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      wall_time_ms?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       noReply?: boolean
       tools?: {
         [key: string]: boolean
@@ -4546,6 +4620,8 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "agentID" },
             { in: "body", key: "task_id" },
             { in: "body", key: "steps" },
+            { in: "body", key: "token_cap" },
+            { in: "body", key: "wall_time_ms" },
             { in: "body", key: "noReply" },
             { in: "body", key: "tools" },
             { in: "body", key: "format" },
@@ -7628,6 +7704,11 @@ export class OpencodeClient extends HeyApiClient {
   private _tool?: Tool
   get tool(): Tool {
     return (this._tool ??= new Tool({ client: this.client }))
+  }
+
+  private _peer?: Peer
+  get peer(): Peer {
+    return (this._peer ??= new Peer({ client: this.client }))
   }
 
   private _worktree?: Worktree

@@ -116,6 +116,7 @@ import { prefixCaptureRef } from "./prefix-capture-ref"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { Inbox } from "@opencode-ai/inbox"
 import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
+import { peerDrainRef } from "../session/peer-ref"
 import { Tool } from "../tool/tool"
 import { checkpointWriterToolRefusal } from "../tool/memory-path-guard"
 import { Permission } from "../permission/index"
@@ -2159,6 +2160,10 @@ const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?
       while (true) {
         if (!agentID || agentID === "main") yield* status.set(sessionID, { type: "busy" })
         yield* inbox.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
+        // XH slice 2: the shadowed core loop drains peer rows too, so a future
+        // single-loop mount does not lose the wiring.
+        const peer = peerDrainRef.current
+        if (peer) yield* peer.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
         yield* slog.debug("loop", { step })
 
         let msgs = yield* MessageV2.filterCompactedEffect(sessionID, {

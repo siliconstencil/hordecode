@@ -290,8 +290,12 @@ const layer = Layer.effect(
           }
         }
 
-        yield* config.get()
+        const cfg = yield* config.get()
         const questionEnabled = ["app", "cli", "desktop"].includes(flags.client) || flags.enableQuestionTool
+        const peerEnabled = cfg.peer?.enabled === true
+        const peerTools = peerEnabled
+          ? yield* Effect.all({ send: Tool.init(peersend), receipt: Tool.init(peerreceipt) })
+          : undefined
 
         const tool = yield* Effect.all({
           invalid: Tool.init(invalid),
@@ -324,8 +328,6 @@ const layer = Layer.effect(
           memory_update: Tool.init(memoryupdate),
           memory_session: Tool.init(memorysessiontool),
           changedir: Tool.init(changedirtool),
-          peer_send: Tool.init(peersend),
-          peer_receipt: Tool.init(peerreceipt),
           notebookedit: Tool.init(notebookedittool),
           supervisor: Tool.init(supervisorTool),
           cron: Tool.init(crontool),
@@ -371,8 +373,9 @@ const layer = Layer.effect(
             tool.memory_update,
             tool.memory_session,
             tool.changedir,
-            tool.peer_send,
-            tool.peer_receipt,
+            // Coordinator finding: the peer schemas cost request tokens, so they
+            // exist only when the channel is enabled (default off, OD8).
+            ...(peerTools ? [peerTools.send, peerTools.receipt] : []),
             tool.notebookedit,
             tool.supervisor,
             tool.cron,

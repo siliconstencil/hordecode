@@ -5,9 +5,10 @@ import { PeerIdentity } from "@/peer/identity"
 import { PeerMessage } from "@/peer/message"
 import { ulid } from "ulid"
 import { Effect, Schema } from "effect"
+import { isPeerOrigin } from "@/peer/origin"
 
 const instanceDescription =
-  "Id of the receiving instance from peer_list. Omit when to_directory resolves exactly one instance."
+  "Id of the receiving instance from `peer list` or `/peers`. Omit when to_directory resolves exactly one instance."
 const directoryDescription = "Directory of the receiving instance. Used to resolve to_instance when it is omitted."
 
 export const SendParameters = Schema.Struct({
@@ -67,6 +68,21 @@ export const PeerSendTool = Tool.define(
               }
             }
             receiver = peers[0].id
+          }
+          // XH slice 3 (authority): a peer-triggered turn may start a new peer
+          // conversation only with a human decision. A turn the human started
+          // sends under the receiver's normal permission rules.
+          if (isPeerOrigin(ctx.sessionID, ctx.messageID)) {
+            yield* ctx.ask({
+              permission: "peer_send",
+              patterns: [receiver],
+              always: [],
+              metadata: {
+                receiverInstanceID: receiver,
+                receiverSessionID: input.session,
+                receiverDirectory: input.to_directory ?? "",
+              },
+            })
           }
           const result = yield* messages
             .send({

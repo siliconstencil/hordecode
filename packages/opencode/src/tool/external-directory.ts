@@ -11,6 +11,8 @@ import { ProtectedPath } from "@/permission/protected-path"
 import { InstalledSkill } from "@/permission/installed-skill"
 import { Config } from "@/config/config"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
+import { isPeerOrigin } from "@/peer/origin"
+import { isAuthorityPath } from "@/peer/authority"
 import { assertAgentWriteSandbox, assertMemoryWriteAllowed } from "@opencode-ai/core/tool/memory-path-guard"
 import { Database, eq } from "@opencode-ai/core/storage"
 import { SessionTable } from "@opencode-ai/core/session/sql"
@@ -159,6 +161,17 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
 
   const ins = yield* InstanceState.context
   const full = process.platform === "win32" ? FSUtil.normalizePath(target) : target
+
+  // XH slice 3 (authority): a turn triggered by a peer message may not rewrite
+  // the configuration or agent instructions it runs under. Hard deny, no ask:
+  // the human can make the same change from their own turn.
+  if (isAuthorityPath(full) && isPeerOrigin(ctx.sessionID, ctx.messageID)) {
+    yield* Effect.die(
+      new Error(
+        "peer-origin turn cannot modify configuration or agent instruction files; ask the user to make this change",
+      ),
+    )
+  }
 
   assertAgentWriteSandbox({
     target: full,
