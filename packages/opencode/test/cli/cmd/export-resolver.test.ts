@@ -38,11 +38,14 @@ function makeStub(opts: {
           parentID: opts.exact.parentID ? SessionID.make(opts.exact.parentID) : undefined,
         })
       }
+      const row = listed.find((s) => s.id === id)
+      if (row) return Effect.succeed(row)
       return Effect.fail(new NotFoundError({ message: `not found: ${id}` }))
     },
-    listGlobal: (input?: { limit?: number }) => {
+    listGlobal: (input?: { directory?: string; limit?: number }) => {
       calls.listGlobal += 1
-      return Effect.succeed(listed.slice(0, input?.limit ?? 200))
+      const rows = input?.directory ? listed.filter((s) => s.directory === input.directory) : listed
+      return Effect.succeed(rows.slice(0, input?.limit ?? 200))
     },
   } as unknown as Parameters<typeof resolveSessionByPrefix>[0]
   return { calls, svc }
@@ -64,6 +67,31 @@ describe("resolveSessionByPrefix", () => {
     expect((result as { id: string }).id).toBe("ses_abc123")
     expect(stub.calls.get).toBe(1)
     expect(stub.calls.listGlobal).toBe(1)
+  })
+
+  it("finds an in-directory session older than 200 newer sessions in other directories", async () => {
+    // The global page is ordered newest-first: 250 sessions in /work/B bury the
+    // one /work/A session. A directory-scoped query must still return it.
+    const foreign = Array.from({ length: 250 }, (_, i) => ({
+      id: `ses_b${String(i).padStart(4, "0")}`,
+      directory: "/work/B",
+    }))
+    const stub = makeStub({ listed: [...foreign, { id: "ses_abc123", directory: "/work/A" }] })
+    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc"), "/work/A"))
+    expect((result as { id: string }).id).toBe("ses_abc123")
+  })
+
+  it("resolves a child whose root ancestor is in this directory", async () => {
+    // The child row carries its own cwd. Only the ancestor walk admits it, so a
+    // directory-scoped first query alone cannot replace the scoped filter.
+    const stub = makeStub({
+      listed: [
+        { id: "ses_abc999", directory: "/work/B", parentID: "ses_root" },
+        { id: "ses_root", directory: "/work/A" },
+      ],
+    })
+    const result = await Effect.runPromise(resolveSessionByPrefix(stub.svc, SessionID.make("ses_abc"), "/work/A"))
+    expect((result as { id: string }).id).toBe("ses_abc999")
   })
 
   it("fails with NotFoundError when the prefix matches multiple sessions (ambiguous)", async () => {
