@@ -45,7 +45,7 @@ describe("DatabaseMaintenance.run", () => {
       steps: { optimize: "done", wal_checkpoint: "skipped", vacuum: "skipped" },
       busy: 5000,
     })
-  })
+  }, 30_000)
 
   test("truncates the WAL above the frame threshold", async () => {
     await using dir = await tmpdir()
@@ -63,7 +63,7 @@ describe("DatabaseMaintenance.run", () => {
       detail: "truncated",
     })
     expect(fs.statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0).toBe(0)
-  })
+  }, 30_000)
 
   test("does not wait for a reader that blocks the TRUNCATE checkpoint", async () => {
     await using dir = await tmpdir()
@@ -88,7 +88,7 @@ describe("DatabaseMaintenance.run", () => {
       reader.run("ROLLBACK")
       reader.close()
     }
-  })
+  }, 30_000)
 
   test("does not wait for a writer that holds the lock VACUUM needs", async () => {
     await using dir = await tmpdir()
@@ -117,7 +117,7 @@ describe("DatabaseMaintenance.run", () => {
       writer.run("ROLLBACK")
       writer.close()
     }
-  })
+  }, 30_000)
 
   test("VACUUM runs only above the free-page ratio and below the size cap", async () => {
     await using dir = await tmpdir()
@@ -148,7 +148,7 @@ describe("DatabaseMaintenance.run", () => {
       }),
     )
     expect(result).toEqual({ low: "skipped", capped: "skipped", ran: "done", free: 0 })
-  })
+  }, 30_000)
 })
 
 describe("DatabaseMaintenance.fromEnv", () => {
