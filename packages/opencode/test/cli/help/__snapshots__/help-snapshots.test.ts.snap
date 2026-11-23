@@ -281,17 +281,20 @@ exports[`horde CLI help-text snapshots every documented command emits stable hel
 show token usage and cost statistics
 
 Options:
-  -h, --help        show help                                                              [boolean]
-  -v, --version     show version number                                                    [boolean]
-      --print-logs  print logs to stderr                                                   [boolean]
-      --log-level   log level                   [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
-      --pure        run without external plugins                                           [boolean]
-      --days        show stats for the last N days (default: all time)                      [number]
-      --tools       number of tools to show (default: all)                                  [number]
-      --models      show model statistics (default: hidden). Pass a number to show top N, otherwise
-                    shows all
-      --project     filter by project (default: all projects, empty string: current project)[string]
-      --html        write a self-contained HTML page (optionally to PATH)                   [string]"
+  -h, --help          show help                                                            [boolean]
+  -v, --version       show version number                                                  [boolean]
+      --print-logs    print logs to stderr                                                 [boolean]
+      --log-level     log level                 [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure          run without external plugins                                         [boolean]
+      --days          show stats for the last N days (default: all time)                    [number]
+      --tools         number of tools to show (default: all)                                [number]
+      --models        show model statistics (default: hidden). Pass a number to show top N,
+                      otherwise shows all
+      --project       filter by project (default: all projects in this directory, empty string:
+                      current project)                                                      [string]
+      --all-sessions  include sessions from every directory (admin view; default: this directory
+                      only)                                                                [boolean]
+      --html          write a self-contained HTML page (optionally to PATH)                 [string]"
 `;
 
 exports[`horde CLI help-text snapshots every documented command emits stable help text: horde export --help 1`] = `

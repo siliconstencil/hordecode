@@ -11,6 +11,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { Project } from "@/project/project"
 import type { ID as ProjectID } from "@opencode-ai/core/project/schema"
 import { InstanceRef } from "@/effect/instance-ref"
+import { sessionInDirectory } from "@/session/session-scope"
 
 export interface SessionStats {
   totalSessions: number
@@ -62,10 +63,19 @@ export const statsHandler = Effect.fn("Cli.stats")(function* (args: {
   models?: unknown
   project?: string
   html?: string
+  allSessions?: boolean
 }) {
   const ctx = yield* InstanceRef
   if (!ctx) return
-  const stats = yield* aggregateSessionStats(args.days, args.project, ctx.project)
+  // SCP: default to the instance directory, same admission rule as SX3. The
+  // explicit --all-sessions flag is the admin view; SX1 proposed that name but
+  // the mode was not built (reports/0.1.7/sx1-session-isolation.md:199-201).
+  const stats = yield* aggregateSessionStats(
+    args.days,
+    args.project,
+    ctx.project,
+    args.allSessions ? undefined : ctx.directory,
+  )
   let modelLimit: number | undefined
   if (args.models === true) {
     modelLimit = Infinity
@@ -98,8 +108,14 @@ export const StatsCommand = effectCmd({
         describe: "show model statistics (default: hidden). Pass a number to show top N, otherwise shows all",
       })
       .option("project", {
-        describe: "filter by project (default: all projects, empty string: current project)",
+        describe: "filter by project (default: all projects in this directory, empty string: current project)",
         type: "string",
+      })
+      // SCP: the cross-directory view is explicit. The default scope is the
+      // instance directory; this flag keeps the pre-SCP global aggregate.
+      .option("all-sessions", {
+        describe: "include sessions from every directory (admin view; default: this directory only)",
+        type: "boolean",
       })
       // FORK_ONLY: neither reference has a page renderer (opencode 1.19.3
       // displayStats :292, MiMo 0.1.11 :312); this option and the handler
@@ -123,10 +139,20 @@ export const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* 
   days?: number,
   projectFilter?: string,
   currentProject?: Project.Info,
+  directory?: string,
 ) {
   const svc = yield* Session.Service
   const db = yield* Database.Service
-  const sessions = yield* getAllSessions()
+  // SCP: `directory` undefined keeps the old global aggregate for the explicit
+  // admin path; otherwise the SX3 by-id admission (own directory or a root
+  // ancestor) filters first, so messages are only read for in-scope sessions.
+  let sessions = yield* getAllSessions()
+  if (directory !== undefined) {
+    const byID = new Map(sessions.map((session) => [session.id, session]))
+    sessions = yield* Effect.filter(sessions, (session) =>
+      sessionInDirectory(session, directory, (id) => Effect.succeed(byID.get(id))),
+    )
+  }
   const MS_IN_DAY = 24 * 60 * 60 * 1000
 
   const cutoffTime = (() => {
