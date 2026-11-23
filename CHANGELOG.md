@@ -65,6 +65,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The research bundle's `marker-snapshot.sh` counts markers in its own script directory instead of the retired `research/pipeline/scripts` path.
 - `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.
 - Removed 336 unreachable i18n keys from every locale that carried them (503 to 181 in the English table), plus the unused `BashInteractive` import and the zero-consumer GPT model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
 - `memory_add` defaults its scope to the current project (or the current session when asked) and rejects an unknown scope value, so an agent can no longer write rows to guessed scopes like `free` or `decision` or to another project.
