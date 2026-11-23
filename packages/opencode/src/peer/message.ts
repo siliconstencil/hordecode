@@ -13,6 +13,8 @@ import { ulid } from "ulid"
 import { PeerAuditTable, PeerInstanceTable, PeerMessageTable } from "./sql"
 import type { PeerAuditAction, PeerMessageRow, PeerMessageState } from "./sql"
 import { PROTOCOL, STALE_MS } from "./identity"
+import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
+import { PeerIdentity } from "./identity"
 
 const log = Log.create({ service: "peer-message" })
 
@@ -103,6 +105,8 @@ export interface Interface {
   readonly send: (input: SendInput) => Effect.Effect<SendResult, PeerRejected>
   readonly receipt: (input: { instanceId: string; messageId: string }) => Effect.Effect<ReceiptRow[]>
   readonly drain: (input: DrainInput) => Effect.Effect<DrainResult>
+  // Sessions with at least one queued, unexpired row for this instance.
+  readonly pending: (input: { instanceId: string }) => Effect.Effect<string[]>
   readonly sweep: () => Effect.Effect<SweepResult>
   readonly list: (input?: { directory?: string }) => Effect.Effect<
     { id: string; pid: number; directory: string; version: string; startedAt: number; heartbeatAt: number }[]
@@ -252,6 +256,23 @@ export const layer = Layer.effect(
         startedAt: row.started_at,
         heartbeatAt: row.heartbeat_at,
       }))
+    })
+
+    const pending = Effect.fn("PeerMessage.pending")(function* (input: { instanceId: string }) {
+      const now = Date.now()
+      const rows = yield* db
+        .selectDistinct({ session: PeerMessageTable.receiver_session_id })
+        .from(PeerMessageTable)
+        .where(
+          and(
+            eq(PeerMessageTable.receiver_instance_id, input.instanceId),
+            eq(PeerMessageTable.state, "queued"),
+            gte(PeerMessageTable.expires_at, now),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      return rows.map((row) => row.session)
     })
 
     const receipt = Effect.fn("PeerMessage.receipt")(function* (input: { instanceId: string; messageId: string }) {
@@ -550,7 +571,18 @@ export const layer = Layer.effect(
       return { claimed: rows.length, delivered, deferred: false } satisfies DrainResult
     })
 
-    return Service.of({ init, send, receipt, drain, sweep, list })
+    const implementation = Service.of({ init, send, receipt, pending, drain, sweep, list })
+    const drainRef = {
+      drain: (sessionID: string, agentID: string) =>
+        drain({ instanceId: PeerIdentity.id, sessionId: sessionID, agentID }).pipe(Effect.map((result) => result.delivered)),
+    }
+    peerDrainRef.current = drainRef
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (peerDrainRef.current === drainRef) peerDrainRef.current = undefined
+      }),
+    )
+    return implementation
   }),
 )
 

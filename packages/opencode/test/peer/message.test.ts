@@ -5,6 +5,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Session } from "../../src/session/session"
 import { PeerInstanceTable, PeerMessageTable, PeerAuditTable } from "../../src/peer/sql"
 import { PeerMessage, resetRateLimits, textBytes } from "../../src/peer/message"
+import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
 
 type Db = any
 type Part = { id: string; text: string; metadata?: Record<string, unknown> }
@@ -412,5 +413,15 @@ describe("peer message listing and receipt", () => {
     expect(result.asSender).toHaveLength(1)
     expect(result.asReceiver).toHaveLength(1)
     expect(result.stranger).toHaveLength(0)
+  })
+
+  test("registers the runLoop drain ref while the layer is live", async () => {
+    const kind = await run(
+      program(function* ({ db }) {
+        yield* insertInstance(db, "B", "/work")
+        return typeof peerDrainRef.current?.drain
+      }),
+    )
+    expect(kind).toBe("function")
   })
 })

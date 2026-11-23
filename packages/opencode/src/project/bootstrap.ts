@@ -16,6 +16,7 @@ import { Service as WriterService, layer as writerLayer } from "@opencode-ai/cor
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
 import { PeerInstance } from "@/peer/instance"
 import { PeerMessage } from "@/peer/message"
+import { PeerPoller } from "@/peer/poller"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -60,6 +61,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const peerInstance = yield* PeerInstance.Service
     const peerMessage = yield* PeerMessage.Service
+    const peerPoller = yield* PeerPoller.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -80,6 +82,9 @@ const layer = Layer.effect(
       // XH slice 1: requeue claims left delivering by a crashed process and
       // expire rows past their TTL before any send or drain can see them.
       yield* peerMessage.init().pipe(Effect.catchCause((cause) => Effect.logWarning("peer message init failed", { cause })))
+      // XH slice 2: one PRAGMA data_version loop for the process. It idles at
+      // 250 ms while peer.enabled is false, so runtime enable/disable needs no restart.
+      yield* peerPoller.init().pipe(Effect.catchCause((cause) => Effect.logWarning("peer poller init failed", { cause })))
       // K5: plugin code is decided per origin by the plugin host, so boot runs the
       // same loader path a lazy trigger() would; user-owned entries keep loading here.
       yield* plugin.init()
@@ -123,6 +128,7 @@ export const node = makeGlobalNode({
     BackfillNode,
     PeerInstance.node,
     PeerMessage.node,
+    PeerPoller.node,
   ],
 })
 

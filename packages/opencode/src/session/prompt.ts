@@ -109,6 +109,7 @@ import { Bus } from "@opencode-ai/bus"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { sessionPromptRef, inboxServiceRef, defaultModelRef } from "@opencode-ai/inbox/inbox-ref"
+import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { prefixCaptureRef } from "@opencode-ai/core/session/prefix-capture-ref"
 import { parseDsmlToolCalls } from "@opencode-ai/core/session/dsml"
@@ -1783,6 +1784,10 @@ const layer = Layer.effect(
           // yielding it here corrupts runLoop's Effect type (see note above).
           const inbox = inboxServiceRef.current
           if (inbox) yield* inbox.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
+          // XH slice 2: peer rows use the same synthetic-user path. The ref keeps
+          // PeerMessage out of runLoop's Effect type; the poller wakes idle sessions.
+          const peer = peerDrainRef.current
+          if (peer) yield* peer.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
 
           let msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
             Effect.provideService(Database.Service, database),

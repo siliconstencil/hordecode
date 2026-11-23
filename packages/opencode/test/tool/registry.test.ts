@@ -149,6 +149,16 @@ const withHashline = testEffect(
   ]),
 )
 
+const peerConfigLayer = TestConfig.layer({ get: () => Effect.succeed({ peer: { enabled: true } }) })
+const withPeer = testEffect(
+  AppNodeBuilder.build(root, [
+    [Config.node, peerConfigLayer],
+    [RuntimeFlags.node, RuntimeFlags.layer()],
+    [Database.node, databaseLayer],
+    [InstanceStore.bootstrapNode, noopBootstrap],
+  ]),
+)
+
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -197,6 +207,38 @@ describe("tool.registry", () => {
       expect(ids).toContain("hashline_edit")
       expect(tools.map((tool) => tool.id)).toContain("hashline_read")
       expect(tools.map((tool) => tool.id)).toContain("hashline_edit")
+    }),
+  )
+
+  it.instance("does not expose peer tools by default", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const ids = yield* registry.ids()
+
+      expect(ids).not.toContain("peer_send")
+      expect(ids).not.toContain("peer_receipt")
+    }),
+  )
+
+  withPeer.instance("exposes exactly two peer tools when peer.enabled is true", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const ids = yield* registry.ids()
+      const tools = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ModelV2.ID.make("test"),
+        agent: yield* agents.defaultInfo(),
+      })
+
+      expect(ids).toContain("peer_send")
+      expect(ids).toContain("peer_receipt")
+      const withoutPeer = tools.filter((tool) => tool.id !== "peer_send" && tool.id !== "peer_receipt")
+      expect(tools.length - withoutPeer.length).toBe(2)
+      const bytes = tools
+        .filter((tool) => tool.id === "peer_send" || tool.id === "peer_receipt")
+        .reduce((total, tool) => total + tool.description.length + JSON.stringify(ToolJsonSchema.fromTool(tool)).length, 0)
+      console.log(`peer tool schema bytes=${bytes}`)
     }),
   )
 

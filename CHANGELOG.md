@@ -19,6 +19,12 @@ All notable changes to this project will be documented in this file.
   mark-first, writes message and part with deterministic ids so a crash redelivers without
   duplicating the effect, and a boot sweep requeues stale claims and expires overdue rows.
 
+- Peer wake and drain wiring: one process-wide `PRAGMA data_version` poll every 100 ms (250 ms
+  table-signature fallback) starts a drain only when another connection committed; both runLoop
+  drain sites also consume queued rows at the start of an iteration, and an idle session is woken
+  through the existing prompt loop. The poller idles at 250 ms without touching the database while
+  `peer.enabled` is false, so enabling it takes effect without a restart.
+
 - Dream and distill now receive a code-generated scope block: the exact instance directory, its
   session ids, the exact checkpoint and notes paths, and the project plus global memory files.
   Non-git directories no longer share the legacy `global` project id for these jobs.
