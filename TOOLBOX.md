@@ -60,6 +60,22 @@ Flags:
 - `--sourcemaps`: Emit sourcemaps (default: none)
 - `--skip-embed-web-ui`: Skip web UI embedding
 
+## Multi-Directory E2E Gate
+
+The multi-directory isolation gate runs the built binary against two project directories (one git, one non-git) and a
+symlinked spelling of one. It asserts that session list, session get by id, export, import of a
+foreign id, stats (default and `--all-sessions`) and `/sync/history` see only their own directory.
+
+```bash
+TMPDIR=/home/hank/Desktop/developer/build-worktrees/tmp script/e2e/multi-directory.sh
+```
+
+The script builds its own `HORDECODE_HOME` and XDG directories under `TMPDIR`, so it has no model
+credentials and cannot call a model. It starts one loopback `serve` on a free port and kills it by
+captured PID. `HORDECODE_BIN=<path>` runs a different binary for a red check; the v0.1.6 release
+binary fails at `get B session in A` because by-id admission was not yet in place. The green run
+takes about 12 s.
+
 ## Development Server
 
 Run from repo root:
