@@ -2824,7 +2824,7 @@ FORK_DELTA	packages/opencode/src/server/routes/instance/httpapi/handlers/pty.ts
 FORK_DELTA	packages/opencode/src/server/routes/instance/httpapi/handlers/question.ts
 PARITY	packages/opencode/src/server/routes/instance/httpapi/handlers/session-errors.ts
 FORK_DELTA	packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts
-PARITY	packages/opencode/src/server/routes/instance/httpapi/handlers/sync.ts
+FORK_DELTA	packages/opencode/src/server/routes/instance/httpapi/handlers/sync.ts
 PARITY	packages/opencode/src/server/routes/instance/httpapi/handlers/tui.ts
 FORK_ONLY	packages/opencode/src/server/routes/instance/httpapi/handlers/workflow.ts
 FORK_DELTA	packages/opencode/src/server/routes/instance/httpapi/handlers/workspace.ts
