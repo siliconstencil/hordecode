@@ -2,7 +2,9 @@ import { Effect } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 
-export const WRITE_SCOPES = ["global", "projects", "sessions", "cc"] as const
+// cc is read-only: reconcile indexes the CC store, but a write through this tool
+// lands under the memory root and is not parsed as a CC file. Reject it at the tool.
+export const WRITE_SCOPES = ["global", "projects", "sessions"] as const
 export type WriteScope = (typeof WRITE_SCOPES)[number]
 
 // Same project key the checkpoint writer uses (core/src/session/checkpoint.ts:895),
@@ -17,10 +19,23 @@ export function resolveAddScope(input: {
   scope_id?: string
   sessionID: string
   projectKey: string
+  sessionIDs?: readonly string[]
 }): { scope: WriteScope; scope_id?: string } {
   const scope = input.scope ?? "projects"
   if (scope === "global") return { scope }
-  if (scope === "cc") return { scope, scope_id: input.scope_id }
-  const fallback = scope === "sessions" ? input.sessionID : input.projectKey
-  return { scope, scope_id: input.scope_id ?? fallback }
+  if (scope === "projects") {
+    if (input.scope_id && input.scope_id !== input.projectKey)
+      throw new Error(
+        `memory_add scope=projects accepts only the current project scope_id "${input.projectKey}"; ` +
+          "omit scope_id to use it, or use global for a cross-project fact.",
+      )
+    return { scope, scope_id: input.projectKey }
+  }
+  const allowed = input.sessionIDs ?? [input.sessionID]
+  if (input.scope_id && !allowed.includes(input.scope_id))
+    throw new Error(
+      `memory_add scope=sessions accepts only the current session or its parent chain (${allowed.join(", ")}); ` +
+        "use another scope for a fact from a different session.",
+    )
+  return { scope, scope_id: input.scope_id ?? input.sessionID }
 }

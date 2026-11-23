@@ -345,7 +345,9 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       // No explicit scope: default to the current project plus global memory, so an
       // unscoped search cannot return another project's rows (AG1 scope fix, 0.1.7).
       const scopeFilter = input.scope
-        ? sql`${MemoryFtsTable.scope} = ${input.scope}`
+        ? input.scope === "projects" && !input.scope_id && input.defaultProjectId
+          ? sql`(${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId})`
+          : sql`${MemoryFtsTable.scope} = ${input.scope}`
         : !input.scope_id && input.defaultProjectId
           ? sql`(${MemoryFtsTable.scope} = 'global' OR (${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId}))`
           : undefined

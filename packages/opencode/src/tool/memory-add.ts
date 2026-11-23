@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
+import { Session } from "@/session/session"
 import { currentProjectKey, resolveAddScope, WRITE_SCOPES } from "./memory-scope"
 
 export const Parameters = Schema.Struct({
@@ -19,17 +20,35 @@ export const MemoryAddTool = Tool.define(
   "memory_add",
   Effect.gen(function* () {
     const memory = yield* Memory.Service
+    const sessions = yield* Session.Service
     return {
       description:
         "Agent direct write to memory (ADD-only, gated by memory.disable_write). Persists a fact/decision immediately, mid-phase — not gated behind checkpoint close. Scope defaults to the current project; use global only for cross-project preferences and sessions only for facts tied to this session. Generates fingerprint via sha256(body) if omitted. Second insert with same fingerprint creates a second row (never overwrites). Syncs to FTS5 and optionally embeds async.",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const sessionIDs =
+            input.scope === "sessions" && input.scope_id
+              ? yield* Effect.gen(function* () {
+                  const ids = new Set<string>([ctx.sessionID])
+                  let cursor = ctx.sessionID
+                  for (let i = 0; i < 32; i++) {
+                    const info = yield* sessions
+                      .get(cursor)
+                      .pipe(Effect.catch(() => Effect.succeed(undefined)))
+                    if (!info?.parentID || ids.has(info.parentID)) break
+                    ids.add(info.parentID)
+                    cursor = info.parentID
+                  }
+                  return [...ids]
+                })
+              : undefined
           const resolved = resolveAddScope({
             scope: input.scope,
             scope_id: input.scope_id,
             sessionID: ctx.sessionID,
             projectKey: yield* currentProjectKey,
+            sessionIDs,
           })
           const result = yield* memory.add({
             scope: resolved.scope,

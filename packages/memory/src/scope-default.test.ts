@@ -73,7 +73,20 @@ describe("memory search default scope", () => {
     expect(seen).not.toContain(`projects/${PROJECT_A}`)
   })
 
-  test("an explicit scope still reaches another project", async () => {
+  test("explicit scope=projects without a scope_id uses the current project", async () => {
+    const rows = await withMemoryService((memory) =>
+      Effect.gen(function* () {
+        yield* seed(memory)
+        return yield* memory.search({ query: "bluefalcon", scope: "projects", defaultProjectId: PROJECT_A })
+      }),
+    )
+    const seen = rows.map((r) => `${r.scope}/${r.scope_id}`)
+    expect(seen).toContain(`projects/${PROJECT_A}`)
+    expect(seen).not.toContain(`projects/${PROJECT_B}`)
+    expect(seen.every((s) => s.startsWith("projects/"))).toBe(true)
+  })
+
+  test("an explicit scope_id still reaches another project", async () => {
     const rows = await withMemoryService((memory) =>
       Effect.gen(function* () {
         yield* seed(memory)
