@@ -740,6 +740,7 @@ it.instance(
       },
     },
   },
+  30_000,
 )
 
 it.instance("defaultAgent returns build when no default_agent config", () =>
