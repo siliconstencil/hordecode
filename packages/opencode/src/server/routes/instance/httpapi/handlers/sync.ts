@@ -5,6 +5,8 @@ import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventTable } from "@opencode-ai/core/event/sql"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { sessionInDirectory } from "@/session/session-scope"
 import { asc } from "drizzle-orm"
 import { and } from "drizzle-orm"
 import { eq } from "drizzle-orm"
@@ -70,8 +72,20 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
     })
 
     const history = Effect.fn("SyncHttpApi.history")(function* (ctx: { payload: typeof HistoryPayload.Type }) {
+      // SCP: every durable aggregate in the event table is a session id
+      // (core/src/session/{session,message-v2}.ts `aggregate: "sessionID"`), so
+      // the instance-directory admission is applied to the sessions and then to
+      // the returned rows. Response shape and the exclude/seq semantics are
+      // unchanged. Reference: SX3 packages/opencode/src/session/session-scope.ts.
+      const directory = yield* InstanceState.directory
+      const sessionRows = yield* db.select().from(SessionTable).all().pipe(Effect.orDie)
+      const byID = new Map(sessionRows.map((row) => [row.id, Session.fromRow(row)]))
+      const scoped = yield* Effect.filter([...byID.values()], (info) =>
+        sessionInDirectory(info, directory, (id) => Effect.succeed(byID.get(id))),
+      )
+      const ids = new Set<string>(scoped.map((info) => info.id))
       const exclude = Object.entries(ctx.payload)
-      return yield* db
+      return (yield* db
         .select()
         .from(EventTable)
         .where(
@@ -81,7 +95,7 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
         )
         .orderBy(asc(EventTable.seq))
         .all()
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie)).filter((row) => ids.has(row.aggregate_id))
     })
 
     return handlers.handle("start", start).handle("replay", replay).handle("steal", steal).handle("history", history)

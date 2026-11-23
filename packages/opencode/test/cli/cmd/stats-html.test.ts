@@ -346,7 +346,9 @@ describe("horde stats --html", () => {
         Effect.suspend(() =>
           Effect.gen(function* () {
             yield* seed("ses_h_cli", { title: "cli", cost: 0.1, tokens: 10 })
-            yield* statsHandler({ html: "" })
+            // SCP: the seeded session lives in TMP, not the harness instance
+            // directory, so this page-rendering test uses the admin scope.
+            yield* statsHandler({ html: "", allSessions: true })
           }),
         ) as Effect.Effect<void, never, never>,
       )

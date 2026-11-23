@@ -76,6 +76,11 @@ All notable changes to this project will be documented in this file.
 - `horde db vacuum`: explicit rewrite that reports its duration, refuses while a turn is running,
   and needs 2x the file size in free disk. `db.vacuum: "auto"` lets an idle upkeep cycle run it.
   `auto_vacuum` is never changed.
+- `horde stats` scopes to the current instance directory by default and reads messages only for
+  sessions admitted by the SX3 rule (own directory or a root ancestor); the new `--all-sessions`
+  flag keeps the old cross-directory aggregate as the explicit admin view. `/sync/history` returns
+  events only for sessions in the instance directory, with the response shape and the client's
+  state/exclude semantics unchanged.
 
 ### Changed
 

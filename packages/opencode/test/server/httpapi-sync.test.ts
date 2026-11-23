@@ -5,6 +5,12 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { SyncPaths } from "../../src/server/routes/instance/httpapi/groups/sync"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { Session } from "@/session/session"
+import { SessionID } from "@/session/schema"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { EventSequenceTable, EventTable } from "@opencode-ai/core/event/sql"
+import { EventV2 } from "@opencode-ai/core/event"
+import { Database } from "@opencode-ai/core/database/database"
+import path from "node:path"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -12,7 +18,9 @@ import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
 
 const originalWorkspaces = Flag.OPENCODE_EXPERIMENTAL_WORKSPACES
 const context = Context.empty() as Context.Context<unknown>
-const it = testEffect(Layer.mergeAll(LayerNode.compile(Session.node), httpApiLayer))
+const it = testEffect(
+  Layer.mergeAll(LayerNode.compile(LayerNode.group([Session.node, Database.node])), httpApiLayer),
+)
 
 afterEach(async () => {
   mock.restore()
@@ -147,6 +155,68 @@ describe("sync HttpApi", () => {
           })
           expect(response.status).toBe(item.status)
         }
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "scopes history to sessions in the instance directory",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const headers = { "x-opencode-directory": tmp.directory, "content-type": "application/json" }
+        const local = yield* Session.use.create({ title: "local" })
+
+        // SCP: a foreign session + event seeded directly, as if another
+        // directory had synced it into the same store.
+        const foreign = SessionID.make("ses_scp_foreign")
+        const { db } = yield* Database.Service
+        const now = Date.now()
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: foreign,
+            project_id: local.projectID as never,
+            parent_id: null,
+            slug: "scp-foreign",
+            directory: path.join(tmp.directory, "elsewhere"),
+            title: "foreign",
+            version: "test",
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+        yield* db.insert(EventSequenceTable).values({ aggregate_id: foreign, seq: 1 }).run()
+        yield* db
+          .insert(EventTable)
+          .values({
+            id: EventV2.ID.make("evt_scp_foreign"),
+            aggregate_id: foreign,
+            seq: 1,
+            type: "session.created",
+            data: { sessionID: foreign },
+          })
+          .run()
+
+        const read = (body: unknown) =>
+          Effect.gen(function* () {
+            const response = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+            })
+            expect(response.status).toBe(200)
+            return (yield* response.json) as Array<{ aggregate_id: string; seq: number }>
+          })
+
+        const all = yield* read({})
+        expect(all.some((row) => row.aggregate_id === foreign)).toBe(false)
+        expect(all.some((row) => row.aggregate_id === local.id)).toBe(true)
+
+        // The client's state map still narrows its own aggregates by seq.
+        const narrowed = yield* read({ [local.id]: 0 })
+        expect(narrowed.some((row) => row.aggregate_id === foreign)).toBe(false)
+        expect(narrowed.filter((row) => row.aggregate_id === local.id).every((row) => row.seq > 0)).toBe(true)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
