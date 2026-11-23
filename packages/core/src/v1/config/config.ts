@@ -286,6 +286,11 @@ export const Info = Schema.Struct({
   }),
   checkpoint: Schema.optional(
     Schema.Struct({
+      // Hordecode addition (FORK_DELTA): upstream v1.19.5 has no checkpoint writer model setting.
+      model: Schema.optional(Schema.String).annotate({
+        description:
+          "Model used by the checkpoint writer, in provider/model form. Defaults to the parent session's selected model.",
+      }),
       thresholds: Schema.optional(Schema.Array(Schema.String)).annotate({
         description:
           "Context fill thresholds that trigger checkpoint writes. Strings may be percentages (\"40%\"), absolute tokens (\"100K\", \"1.5M\"), or mixed (\"100K\", \"50%\"). Each threshold must be <= window - 20K reserved. Default: [\"40%\", \"60%\", \"80%\"].",

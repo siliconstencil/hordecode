@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `checkpoint.model` selects the checkpoint writer's model (`provider/model`). Absent means the
+  parent session's selected model; a malformed or unavailable value logs a warning and falls back
+  to that model. The core config schema now also declares `subagent_depth` and
+  `supervisor.max_subagents`, which the workflow runtime reads through `Config.Service`.
+
 - `/btw` side question: a `session.ask` palette command, the inline `/btw <question>` form, and
   `POST /session/{sessionID}/ask` over the existing fork query. The answer appears in a dismissible
   dialog and never enters the conversation; the side ask runs on the main session's model with

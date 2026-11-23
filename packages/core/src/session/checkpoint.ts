@@ -25,10 +25,11 @@ import * as Session from "./session"
 import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Log, Token } from "../util"
-import { Effect, Layer, Deferred, Context, Scope, Fiber, Exit, Stream } from "effect"
+import { Effect, Layer, Deferred, Context, Scope, Fiber, Exit, Stream, Option } from "effect"
 import { makeRuntime } from "@opencode-ai/core/effect/run-service"
 import type { SupervisorPromptOps } from "./supervisor-prompt-ops"
-import type { ProviderID, ModelID } from "../provider/schema"
+import { ProviderID, ModelID } from "../provider/schema"
+import { Provider } from "../provider/index"
 import PROMPT_CHECKPOINT_WRITER from "@opencode-ai/agent/prompt/checkpoint-writer.txt"
 import { WriterCachePerf } from "@opencode-ai/supervisor/events"
 import {
@@ -101,6 +102,15 @@ function userMsgText(parts: Array<{ type: string; text?: string; synthetic?: boo
     .filter((p) => p.type === "text" && !p.synthetic && typeof p.text === "string" && p.text.length > 0)
     .map((p) => p.text!)
     .join("\n")
+}
+
+type CheckpointWriterModel = { providerID: string; modelID: string }
+
+function parseConfiguredWriterModel(value: string): CheckpointWriterModel | undefined {
+  if (value.length === 0 || /\s/.test(value)) return undefined
+  const parsed = Provider.parseModel(value)
+  if (!parsed.providerID || !parsed.modelID) return undefined
+  return { providerID: parsed.providerID, modelID: parsed.modelID }
 }
 
 function autonomousLoopReminder(): string {
@@ -748,6 +758,44 @@ export const layer = Layer.effect(
     // debounce per-session idle triggers to avoid flaps
     const idleLastTrigger = new Map<SessionID, number>()
 
+    // checkpoint.model is an explicit writer-model setting. Absent means the
+    // parent session's selected model, which the caller already resolved. A
+    // malformed or unavailable value logs and falls back instead of failing the
+    // background writer (and its billed spawn).
+    const resolveWriterModel = Effect.fnUntraced(function* (
+      cfg: { checkpoint?: { model?: string } },
+      sessionID: SessionID,
+      parent: CheckpointWriterModel,
+    ) {
+      const value = cfg.checkpoint?.model
+      if (value === undefined) return parent
+      const parsed = parseConfiguredWriterModel(value)
+      if (!parsed) {
+        log.warn("checkpoint.model is not a valid provider/model reference; using the parent session model", {
+          sessionID,
+          value,
+          fallback: parent,
+        })
+        return parent
+      }
+      const provider = yield* Effect.serviceOption(Provider.Service)
+      if (Option.isSome(provider)) {
+        const lookup = yield* provider.value
+          .getModel(ProviderID.make(parsed.providerID), ModelID.make(parsed.modelID))
+          .pipe(Effect.exit)
+        if (Exit.isFailure(lookup)) {
+          log.warn("checkpoint.model is not an available model; using the parent session model", {
+            sessionID,
+            value,
+            fallback: parent,
+          })
+          return parent
+        }
+      }
+      log.info("checkpoint.model overrides the checkpoint writer model", { sessionID, model: parsed, parent })
+      return parsed
+    })
+
     const tryStartCheckpointWriter = Effect.fn("SessionCheckpoint.tryStartCheckpointWriter")(function* (
       input: TryStartCheckpointWriterInput,
     ) {
@@ -1037,6 +1085,7 @@ export const layer = Layer.effect(
         })
         return "skipped" as const
       }
+      const writerModel = yield* resolveWriterModel(cfg, input.sessionID, input.model)
       const forkCtx: ForkContext | undefined = yield* (buildPrefix
         ? Effect.gen(function* () {
             const watermarkMsg = msgs[watermarkIdx]
@@ -1061,8 +1110,8 @@ export const layer = Layer.effect(
               const prefix = yield* buildPrefix({
                 sessionID: input.sessionID,
                 agentName: parentAgentName,
-                providerID: input.model.providerID,
-                modelID: input.model.modelID,
+                providerID: writerModel.providerID,
+                modelID: writerModel.modelID,
                 msgs: msgsAtWatermark,
               })
               return {
@@ -1072,8 +1121,8 @@ export const layer = Layer.effect(
                 parentPermission: prefix.parentPermission,
                 watermarkMsgID: endMessageID as MessageID,
                 model: {
-                  providerID: input.model.providerID as ProviderID,
-                  modelID: input.model.modelID as ModelID,
+                  providerID: writerModel.providerID as ProviderID,
+                  modelID: writerModel.modelID as ModelID,
                 },
               } satisfies ForkContext
             }
@@ -1093,8 +1142,8 @@ export const layer = Layer.effect(
             const writerPrefix = yield* buildPrefix({
               sessionID: input.sessionID,
               agentName: "checkpoint-writer",
-              providerID: input.model.providerID,
-              modelID: input.model.modelID,
+              providerID: writerModel.providerID,
+              modelID: writerModel.modelID,
               msgs: delta,
             })
 
@@ -1105,8 +1154,8 @@ export const layer = Layer.effect(
               parentPermission: writerPrefix.parentPermission,
               watermarkMsgID: endMessageID as MessageID,
               model: {
-                providerID: input.model.providerID as ProviderID,
-                modelID: input.model.modelID as ModelID,
+                providerID: writerModel.providerID as ProviderID,
+                modelID: writerModel.modelID as ModelID,
               },
             } satisfies ForkContext
           })
@@ -1146,6 +1195,7 @@ export const layer = Layer.effect(
         sessionID: input.sessionID,
         childSessionID: writerChildSession.id,
         mode: forkMode ? "fork" : "no-fork",
+        model: writerModel,
         deltaApproxBytes,
         rangeDesc,
       })
@@ -1184,8 +1234,8 @@ export const layer = Layer.effect(
             // because the writer prompt and owner decision C exclude it.
             tools: ["read", "write", "edit", "glob", "grep", "task"],
             model: {
-              providerID: input.model.providerID as ProviderID,
-              modelID: input.model.modelID as ModelID,
+              providerID: writerModel.providerID as ProviderID,
+              modelID: writerModel.modelID as ModelID,
             },
             background: true,
             forkContext: forkCtx,
@@ -2041,10 +2091,12 @@ export const layer = Layer.effect(
           return "skipped" as const
         }
       }
-      // Resolve model for the writer subagent:
-      // 1. Last assistant message's model (most faithful to session's active model)
+      // Resolve the parent model for the writer subagent:
+      // 1. Last assistant message's model (the parent session's selected model)
       // 2. Config's default model fallback
       // 3. Skip if none resolvable -- writer spawn would fail anyway.
+      // The checkpoint.model override is applied centrally by
+      // tryStartCheckpointWriter, not here.
       let model: { providerID: string; modelID: string } | undefined
       for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i]
@@ -2066,11 +2118,9 @@ export const layer = Layer.effect(
         }
       }
       if (!model) {
-        // Fallback: try config checkpoint model or any configured default
-        // The config's checkpoint.model and model fields are read as a plain record here.
+        // Fallback: the configured default model when the session carries none.
         const cfg = (yield* config.get().pipe(Effect.catch(() => Effect.succeed({})))) as Record<string, unknown>
-        const checkpointCfg = cfg.checkpoint && typeof cfg.checkpoint === "object" ? (cfg.checkpoint as Record<string, unknown>) : undefined
-        const cfgModel = checkpointCfg?.model ?? cfg.model
+        const cfgModel = cfg.model
         if (typeof cfgModel === "string" && cfgModel.includes("/")) {
           const [p, m] = cfgModel.split("/")
           model = { providerID: p, modelID: m }
