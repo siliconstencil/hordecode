@@ -21,4 +21,18 @@ describe("DBX database error preservation", () => {
     expect(error.data.operation).toBe("execute")
     expect(error.data.instance).toBe(String(process.pid))
   })
+
+  test("a raw legacy SQLite lock error becomes a DatabaseError", () => {
+    const raw = Object.assign(new Error("database is locked"), {
+      name: "SQLiteError",
+      code: "SQLITE_BUSY",
+      errno: 5,
+    })
+    const error = MessageV2.fromError(raw, { providerID: "test" as any }) as any
+    expect(error.name).toBe("DatabaseError")
+    expect(error.data.reason).toBe("SQLiteError")
+    expect(error.data.code).toBe("SQLITE_BUSY")
+    expect(error.data.nativeMessage).toBe("database is locked")
+    expect(error.data.instance).toBe(String(process.pid))
+  })
 })
