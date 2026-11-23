@@ -89,6 +89,9 @@ All notable changes to this project will be documented in this file.
   flag keeps the old cross-directory aggregate as the explicit admin view. `/sync/history` returns
   events only for sessions in the instance directory, with the response shape and the client's
   state/exclude semantics unchanged.
+- `/sync/history` applies the session-directory scope in SQL with a recursive descent from the
+  instance directory's sessions, instead of loading every event row and filtering in memory. The
+  response shape and the exclude/seq semantics are unchanged.
 
 ### Changed
 

@@ -10,6 +10,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { EventSequenceTable, EventTable } from "@opencode-ai/core/event/sql"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Database } from "@opencode-ai/core/database/database"
+import { symlinkSync } from "node:fs"
 import path from "node:path"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
@@ -198,6 +199,35 @@ describe("sync HttpApi", () => {
           })
           .run()
 
+        // A child of the admitted root runs in its own directory and must
+        // still be returned by the recursive scope.
+        const child = SessionID.make("ses_scp_child")
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: child,
+            project_id: local.projectID as never,
+            parent_id: local.id as never,
+            slug: "scp-child",
+            directory: path.join(tmp.directory, "child"),
+            title: "child",
+            version: "test",
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+        yield* db.insert(EventSequenceTable).values({ aggregate_id: child, seq: 1 }).run()
+        yield* db
+          .insert(EventTable)
+          .values({
+            id: EventV2.ID.make("evt_scp_child"),
+            aggregate_id: child,
+            seq: 1,
+            type: "session.created",
+            data: { sessionID: child },
+          })
+          .run()
+
         const read = (body: unknown) =>
           Effect.gen(function* () {
             const response = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
@@ -212,11 +242,78 @@ describe("sync HttpApi", () => {
         const all = yield* read({})
         expect(all.some((row) => row.aggregate_id === foreign)).toBe(false)
         expect(all.some((row) => row.aggregate_id === local.id)).toBe(true)
+        expect(all.some((row) => row.aggregate_id === child)).toBe(true)
 
         // The client's state map still narrows its own aggregates by seq.
         const narrowed = yield* read({ [local.id]: 0 })
         expect(narrowed.some((row) => row.aggregate_id === foreign)).toBe(false)
         expect(narrowed.filter((row) => row.aggregate_id === local.id).every((row) => row.seq > 0)).toBe(true)
+        expect(narrowed.some((row) => row.aggregate_id === child)).toBe(true)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "admits symlinked and trailing-separator spellings of the instance directory",
+    () =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const tmp = yield* TestInstance
+        const headers = { "x-opencode-directory": tmp.directory, "content-type": "application/json" }
+        const anchor = yield* Session.use.create({ title: "anchor" })
+        const { db } = yield* Database.Service
+        const now = Date.now()
+
+        const alias = path.join(tmp.directory, "alias-directory")
+        symlinkSync(tmp.directory, alias)
+        const trailing = tmp.directory + path.sep
+        const other = path.join(tmp.directory, "other-directory")
+
+        const seeded = [
+          { id: SessionID.make("ses_symlink"), directory: alias },
+          { id: SessionID.make("ses_trailing"), directory: trailing },
+          { id: SessionID.make("ses_other"), directory: other },
+        ]
+        for (const session of seeded) {
+          yield* db
+            .insert(SessionTable)
+            .values({
+              id: session.id,
+              project_id: anchor.projectID as never,
+              parent_id: null,
+              slug: `spelling-${session.id}`,
+              directory: session.directory,
+              title: String(session.id),
+              version: "test",
+              time_created: now,
+              time_updated: now,
+            })
+            .run()
+          yield* db.insert(EventSequenceTable).values({ aggregate_id: session.id, seq: 1 }).run()
+          yield* db
+            .insert(EventTable)
+            .values({
+              id: EventV2.ID.make(`evt_${session.id}`),
+              aggregate_id: session.id,
+              seq: 1,
+              type: "session.created",
+              data: { sessionID: session.id },
+            })
+            .run()
+        }
+
+        const response = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({}),
+        })
+        expect(response.status).toBe(200)
+        const rows = (yield* response.json) as Array<{ aggregate_id: string }>
+        const ids = new Set(rows.map((row) => row.aggregate_id))
+        expect(ids.has("ses_symlink")).toBe(true)
+        expect(ids.has("ses_trailing")).toBe(true)
+        expect(ids.has("ses_other")).toBe(false)
+        expect(ids.has(anchor.id)).toBe(true)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

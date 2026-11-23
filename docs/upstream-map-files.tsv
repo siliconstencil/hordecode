@@ -3462,7 +3462,7 @@ PARITY	packages/opencode/test/server/sdk-v1-smoke.test.ts
 PARITY	packages/opencode/test/server/session-actions.test.ts
 PARITY	packages/opencode/test/server/session-diff-missing-patch.test.ts
 PARITY	packages/opencode/test/server/session-list.test.ts
-PARITY	packages/opencode/test/server/session-messages.test.ts
+FORK_DELTA	packages/opencode/test/server/session-messages.test.ts
 PARITY	packages/opencode/test/server/session-select.test.ts
 FORK_ONLY	packages/opencode/test/server/startup-gate.test.ts
 PARITY	packages/opencode/test/server/workspace-proxy.test.ts
