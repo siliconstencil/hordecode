@@ -6499,3 +6499,72 @@ describe("ProviderTransform.message - prompt image cap on image attachments", ()
     })
   })
 })
+
+describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
+  const sessionID = "test-session-headers"
+
+  const prepare = (providerID: string, client: string) => {
+    const model = {
+      id: `${providerID}/test-model`,
+      providerID,
+      api: { id: "test-model", url: "https://example.com", npm: "@ai-sdk/openai-compatible" },
+      name: "test-model",
+      capabilities: {
+        temperature: true,
+        reasoning: false,
+        attachment: false,
+        toolcall: true,
+        input: { text: true, audio: false, image: false, video: false, pdf: false },
+        output: { text: true, audio: false, image: false, video: false, pdf: false },
+        interleaved: false,
+      },
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+      limit: { context: 128000, output: 4096 },
+      status: "active",
+      options: {},
+      headers: {},
+    }
+    return Effect.runPromise(
+      LLMRequestPrep.prepare({
+        user: {
+          id: "msg_user-test",
+          sessionID,
+          role: "user",
+          time: { created: Date.now() },
+          agent: "test",
+          model: { providerID, modelID: "test-model" },
+        } as any,
+        sessionID,
+        model,
+        agent: { name: "test", mode: "primary", options: {}, permission: [] } as any,
+        system: [],
+        messages: [{ role: "user", content: "Hello" }],
+        tools: {},
+        provider: { id: providerID, options: {} } as any,
+        auth: undefined,
+        plugin: {
+          trigger: (_name: string, _input: unknown, output: unknown) => Effect.succeed(output),
+          list: () => Effect.succeed([]),
+          init: () => Effect.void,
+        } as any,
+        flags: { outputTokenMax: 32_000, client } as any,
+        isWorkflow: false,
+      }),
+    )
+  }
+
+  test("hosted providers send the Hordecode user agent and client header", async () => {
+    const result = await prepare("opencode-go", "tui")
+    expect(result.headers["User-Agent"]).toStartWith("hordecode/")
+    expect(result.headers["x-hordecode-client"]).toBe("tui")
+    expect(result.headers["x-opencode-client"]).toBe("tui")
+    expect(result.headers["x-opencode-session"]).toBe(sessionID)
+  })
+
+  test("other providers send the Hordecode user agent without the hosted client header", async () => {
+    const result = await prepare("anthropic", "tui")
+    expect(result.headers["User-Agent"]).toStartWith("hordecode/")
+    expect(result.headers["x-hordecode-client"]).toBeUndefined()
+    expect(result.headers["x-opencode-client"]).toBeUndefined()
+  })
+})
