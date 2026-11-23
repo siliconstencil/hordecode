@@ -1,4 +1,3 @@
-import "./preload"
 import { beforeEach, describe, expect } from "bun:test"
 import { Context, Effect, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -36,9 +35,14 @@ const env = AppNodeBuilder.build(
 )
 const it = testEffect(env)
 
-beforeEach(() => {
+// TSI: this file no longer imports ./preload. That module set a process-global
+// per-file OPENCODE_DB/HORDECODE_DB at import and deleted it in afterAll, so
+// later files in the same bun process opened a deleted database. The shared
+// test preload DB is used instead, and its wipe is awaited here (it used to
+// race the next test).
+beforeEach(async () => {
   armedSessionIDs.length = 0
-  resetDatabase()
+  await resetDatabase()
 })
 
 describe("session cron arming", () => {
