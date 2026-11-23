@@ -10,6 +10,7 @@ import { DatabaseMigration } from "./migration"
 import { DatabaseMaintenance } from "./maintenance"
 import { Path as StorageDbPath } from "../storage/db"
 import { makeGlobalNode } from "../effect/app-node"
+import { enter as enterWriter, exit as exitWriter } from "./writer-gate"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
 type DatabaseShape = Effect.Success<typeof makeDatabase>
@@ -23,7 +24,20 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/v2
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const db = yield* makeDatabase
+    const raw = yield* makeDatabase
+    // DBX: mark every service-level transaction open so hot-path legacy writes
+    // can yield on the JS thread instead of blocking the transaction fiber.
+    const db = new Proxy(raw, {
+      get(target, prop) {
+        if (prop === "transaction")
+          return (...args: Parameters<typeof target.transaction>) =>
+            Effect.flatMap(Effect.sync(() => enterWriter()), () =>
+              Effect.ensuring(target.transaction(...args), Effect.sync(() => exitWriter())),
+            )
+        const value = Reflect.get(target, prop, target)
+        return typeof value === "function" ? value.bind(target) : value
+      },
+    }) as typeof raw
 
     yield* assertSupportedRuntimeSchema(db)
     yield* db.run("PRAGMA journal_mode = WAL")

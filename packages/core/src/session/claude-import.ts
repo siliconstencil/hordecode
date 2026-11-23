@@ -1,4 +1,5 @@
 import path from "path"
+import { idle as waitWriterIdle } from "../database/writer-gate"
 import { existsSync } from "fs"
 import { readFile } from "fs/promises"
 import { Slug } from "@opencode-ai/shared/util/slug"
@@ -292,6 +293,8 @@ export async function run(opts?: { force?: boolean }) {
         stats.errors.push(`Session ${existing.session_id} already exists in another directory; refusing to import`)
         continue
       }
+      // DBX: import writes are legacy; yield while an Effect transaction is open.
+      await waitWriterIdle("import.claude")
       const project = resolveProject(parsed.cwd)
       const now = Date.now()
       const messageIds = parsed.messages.map((m) => m.info.id)

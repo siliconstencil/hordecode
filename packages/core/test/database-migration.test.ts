@@ -765,7 +765,9 @@ describe("DatabaseMigration", () => {
     )
   })
 
-  test("bootstraps and migrates a fresh database through the full storage boot chain", async () => {
+  // DBX: the full boot chain takes ~5.0 s on an idle machine; keep headroom
+  // for a loaded full-suite run.
+  test("bootstraps and migrates a fresh database through the full storage boot chain", { timeout: 20000 }, async () => {
     await using tmp = await tmpdir()
     const filename = path.join(tmp.path, "fresh.sqlite")
 

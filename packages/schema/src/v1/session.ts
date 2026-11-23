@@ -58,6 +58,17 @@ export const ContextOverflowError = namedError("ContextOverflowError", {
   message: Schema.String,
   responseBody: Schema.optional(Schema.String),
 })
+// DBX: typed database failure (FORK_DELTA: opencode 1.19.6 has no DatabaseError;
+// it shows the generic UnknownError and drops the native cause).
+export const DatabaseError = namedError("DatabaseError", {
+  message: Schema.String,
+  reason: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
+  nativeMessage: Schema.optional(Schema.String),
+  operation: Schema.optional(Schema.String),
+  duration: Schema.optional(Schema.Number),
+  instance: Schema.optional(Schema.String),
+})
 export const ContentFilterError = namedError("ContentFilterError", {
   message: Schema.String,
 })
@@ -407,6 +418,7 @@ const AssistantErrorSchema = Schema.Union([
   StructuredOutputError.EffectSchema,
   ContextOverflowError.EffectSchema,
   ContentFilterError.EffectSchema,
+  DatabaseError.EffectSchema,
   APIError.EffectSchema,
 ]).annotate({ discriminator: "name" })
 type AssistantError = Schema.Schema.Type<typeof AssistantErrorSchema>

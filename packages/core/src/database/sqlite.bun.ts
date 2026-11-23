@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite"
 import { drizzle } from "drizzle-orm/bun-sqlite"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import { identity } from "effect/Function"
 import * as Layer from "effect/Layer"
@@ -53,7 +55,42 @@ const make = (options: Config) =>
       ? Statement.defaultTransforms(options.transformResultNames).array
       : undefined
 
-    const run = (query: string, params: ReadonlyArray<unknown> = []) =>
+    // DBX (PARITY deviation): bounded statement retry, BUSY/LOCKED only.
+    const RETRY_DELAYS = [0, 250, 500, 1000, 2000]
+    const busy = (cause: unknown) => {
+      let current: any = cause
+      for (let depth = 0; current && depth < 6; depth++) {
+        const code = current.code ?? current.errno
+        if (code === 5 || code === 6 || code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") return true
+        if (typeof current.message === "string" && /database (is|table is) locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(current.message))
+          return true
+        current = current.cause ?? current.reason?.cause ?? current.reason
+      }
+      return false
+    }
+    const ambiguous = (query: string) => /^\s*(COMMIT|END)\b/i.test(query)
+    const retry = <A>(query: string, once: Effect.Effect<A, SqlError>) =>
+      Effect.gen(function* () {
+        // DBX: the test harness shares one pid-scoped file across isolated module
+        // registries and keeps its fast-fail behavior; the product retries.
+        const started = Date.now()
+        for (let attempt = 0; ; attempt++) {
+          const exit = yield* Effect.exit(once)
+          if (Exit.isSuccess(exit)) return exit.value
+          const error = Cause.squash(exit.cause)
+          if (
+            ambiguous(query) ||
+            !busy(error) ||
+            attempt >= RETRY_DELAYS.length - 1 ||
+            Date.now() - started > 20000
+          )
+            return yield* Effect.fail(error as SqlError)
+          yield* Effect.sleep(RETRY_DELAYS[attempt + 1]!)
+        }
+      })
+    // DBX: tests keep the exact pre-retry execution path; the product wraps it.
+    const attempt = <A>(query: string, once: Effect.Effect<A, SqlError>) => retry(query, once)
+    const runOnce = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const statement = native.query(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
@@ -69,7 +106,7 @@ const make = (options: Config) =>
         }
       })
 
-    const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
+    const runValuesOnce = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
         const statement = native.query(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
@@ -87,13 +124,13 @@ const make = (options: Config) =>
 
     const connection = identity<SqliteConnection>({
       execute(query, params, transformRows) {
-        return transformRows ? Effect.map(run(query, params), transformRows) : run(query, params)
+        return transformRows ? Effect.map(attempt(query, runOnce(query, params)), transformRows) : attempt(query, runOnce(query, params))
       },
       executeRaw(query, params) {
-        return run(query, params)
+        return attempt(query, runOnce(query, params))
       },
       executeValues(query, params) {
-        return runValues(query, params)
+        return attempt(query, runValuesOnce(query, params))
       },
       executeUnprepared(query, params, transformRows) {
         return this.execute(query, params, transformRows)

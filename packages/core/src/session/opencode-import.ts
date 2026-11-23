@@ -1,4 +1,5 @@
 import { existsSync } from "fs"
+import { idle as waitWriterIdle } from "../database/writer-gate"
 import { Log, Filesystem } from "@opencode-ai/core/util"
 import { Database, eq, and, inArray } from "@opencode-ai/core/storage"
 import { openReadonly, type ReadonlyDb } from "@opencode-ai/core/storage/read-sqlite"
@@ -141,6 +142,8 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
           stats.errors.push(`Session ${sess.id} already exists in another directory; refusing to import`)
           continue
         }
+        // DBX: import writes are legacy; yield while an Effect transaction is open.
+        await waitWriterIdle("import.opencode")
         const project = resolveProject(sess.directory)
         const now = Date.now()
 
