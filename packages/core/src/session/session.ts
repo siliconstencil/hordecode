@@ -8,8 +8,9 @@ import { type ProviderMetadata, type LanguageModelUsage } from "ai"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 
-import { Database, NotFoundError, eq, and, gte, isNull, desc, like, inArray, lt } from "@opencode-ai/core/storage"
+import { Database, NotFoundError, eq, and, gte, isNull, desc, like, inArray, lt, sql, count } from "@opencode-ai/core/storage"
 import { SyncEvent } from "@opencode-ai/core/sync/index"
+import { HistoryFtsTable } from "@opencode-ai/core/history/fts.sql"
 import { waitIdle as waitWriterIdle } from "../database/writer-gate"
 import type { SQL } from "@opencode-ai/core/storage"
 import { PartTable, SessionTable, MessageTable } from "./session.sql"
@@ -534,6 +535,23 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       )
 
       yield* waitWriterIdle("session.remove")
+      // Fork addition: session history rows leave with the session.
+      // Memory files, memory_fts and memory_episodes are deliberately kept.
+      const historyRows = yield* Effect.sync(() =>
+        Database.use((db) => {
+          const n = db
+            .select({ n: count() })
+            .from(HistoryFtsTable)
+            .where(eq(HistoryFtsTable.session_id, sessionID))
+            .get()?.n ?? 0
+          db.delete(HistoryFtsTable).where(eq(HistoryFtsTable.session_id, sessionID)).run()
+          return n
+        }),
+      )
+      if (historyRows > 1000)
+        yield* Effect.sync(() =>
+          Database.use((db) => db.run(sql`INSERT INTO history_fts_idx(history_fts_idx) VALUES('optimize')`)),
+        )
       yield* Effect.sync(() => {
         SyncEvent.run(Event.Deleted, { sessionID, info: session }, { publish: hasInstance })
         SyncEvent.remove(sessionID)

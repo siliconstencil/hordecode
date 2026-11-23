@@ -77,6 +77,7 @@ import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
 import type { SQL } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { HistoryFtsTable } from "@opencode-ai/core/history/fts.sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import type { InstanceContext } from "../project/instance-context"
@@ -894,6 +895,18 @@ const layer = Layer.effect(
       for (const child of kids) {
         yield* remove(child.id)
       }
+
+      // Fork addition: session history leaves with the session; memory files and memory_fts stay.
+      const historyRows = yield* db
+        .get<{ n: number }>(sql`SELECT COUNT(*) AS n FROM history_fts WHERE session_id = ${sessionID}`)
+        .pipe(Effect.orElseSucceed(() => ({ n: 0 })))
+      yield* db
+        .delete(HistoryFtsTable)
+        .where(eq(HistoryFtsTable.session_id, sessionID))
+        .run()
+        .pipe(Effect.ignore)
+      if ((historyRows?.n ?? 0) > 1000)
+        yield* db.run(sql`INSERT INTO history_fts_idx(history_fts_idx) VALUES('optimize')`).pipe(Effect.ignore)
 
       HarnessEnv.clear(sessionID)
       yield* events.publish(SessionV1.Event.Deleted, { sessionID, info: session })
