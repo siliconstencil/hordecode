@@ -14,6 +14,8 @@ import { Bus } from "@opencode-ai/bus"
 import { Service as BackfillService, layer as backfillLayer } from "@opencode-ai/core/history/backfill"
 import { Service as WriterService, layer as writerLayer } from "@opencode-ai/core/history/writer"
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
+import { UpkeepScheduler } from "@/database/upkeep"
+import { Database } from "@opencode-ai/core/database/database"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -56,6 +58,7 @@ const layer = Layer.effect(
     const backfill = yield* BackfillService
     const writer = yield* WriterService
     const bus = yield* Bus.Service
+    const database = yield* Database.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -84,6 +87,8 @@ const layer = Layer.effect(
       yield* wireMetricsSubscriber()
         .pipe(Effect.provideService(Bus.Service, bus))
         .pipe(Effect.catchCause((cause) => Effect.logWarning("metrics subscriber init failed", { cause })))
+      // Fork addition: no upstream or MiMo counterpart schedules database upkeep.
+      yield* UpkeepScheduler.start(config, database)
       yield* Effect.forEach(
         [lsp, format, vcs, snapshot, project],
         (s) => s.init().pipe(Effect.catchCause((cause) => Effect.logWarning("init failed", { cause }))),
@@ -98,7 +103,7 @@ const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer: layer,
-  deps: [Config.node, Format.node, LSP.node, Plugin.node, Project.node, Snapshot.node, Vcs.node, BusNode, WriterNode, BackfillNode],
+  deps: [Config.node, Format.node, LSP.node, Plugin.node, Project.node, Snapshot.node, Vcs.node, BusNode, WriterNode, BackfillNode, Database.node],
 })
 
 export * as InstanceBootstrap from "./bootstrap"
