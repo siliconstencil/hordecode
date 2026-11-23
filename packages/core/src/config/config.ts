@@ -167,6 +167,12 @@ const InfoSchema = Schema.Struct({
     description:
       "Default agent to use when none is specified. Must be a primary agent. Falls back to 'build' if not set or if the specified agent is invalid.",
   }),
+  // Mirrors core/src/v1/config/config.ts:110. The workflow runtime reads it
+  // through Config.Service, so the key must survive the core decoder.
+  subagent_depth: Schema.optional(NonNegativeInt).annotate({
+    description:
+      "Maximum subagent nesting depth. Defaults to 3 (main agent, coordinating supervisor, workers, helpers). Values above 8 are capped at 8. Set 1 to keep subagents from launching subagents.",
+  }),
   username: Schema.optional(Schema.String).annotate({
     description: "Custom username to display in conversations instead of system username",
   }),
@@ -303,6 +309,10 @@ const InfoSchema = Schema.Struct({
   }),
   checkpoint: Schema.optional(
     Schema.Struct({
+      model: Schema.optional(Schema.String).annotate({
+        description:
+          "Model used by the checkpoint writer, in provider/model form. Defaults to the parent session's selected model.",
+      }),
       thresholds: Schema.optional(Schema.Array(Schema.String)).annotate({
         description:
           "Context fill thresholds that trigger checkpoint writes. Strings may be percentages (\"40%\"), absolute tokens (\"100K\", \"1.5M\"), or mixed (\"100K\", \"50%\"). Each threshold must be <= window - 20K reserved. Default: [\"40%\", \"60%\", \"80%\"].",
@@ -378,6 +388,20 @@ const InfoSchema = Schema.Struct({
       }),
     }),
   ),
+  // Mirrors core/src/v1/config/config.ts:160. packages/workflow/src/runtime.ts
+  // reads supervisor.max_subagents through Config.Service.
+  supervisor: Schema.optional(
+    Schema.Struct({
+      max_subagents: Schema.optional(PositiveInt).annotate({
+        description:
+          "Subagents the supervisor tool runs at once in one session tree (the session and every session under it). Default: 8. Values above 16 are capped at 16. Workflow agents have their own limit (workflow.maxConcurrentAgents).",
+      }),
+      allow_cross_provider_models: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Allow a `model` passed to the supervisor or session create tool to name a model on a provider other than the session's. Default: false. Model groups and agent models from the user's config are always allowed across providers.",
+      }),
+    }),
+  ).annotate({ description: "Supervisor tool settings." }),
   memory: Schema.optional(
     Schema.Struct({
       disable_write: Schema.optional(Schema.Boolean).annotate({

@@ -2175,6 +2175,7 @@ export type Config = {
     unattended?: boolean
   }
   checkpoint?: {
+    model?: string
     thresholds?: Array<string>
     reserved?: number
     max_writer_failures?: number
