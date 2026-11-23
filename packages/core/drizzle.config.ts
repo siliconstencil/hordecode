@@ -7,6 +7,8 @@ export default defineConfig({
     "./src/data-migration.sql.ts",
     "./src/database/schema.sql.ts",
     "./src/database/runtime-schema-version.sql.ts",
+    // Fork addition: db_upkeep lease and health row.
+    "./src/database/upkeep.sql.ts",
     "./src/storage/schema.sql.ts",
     "./src/history/fts.sql.ts",
     "./src/session/sql.ts",

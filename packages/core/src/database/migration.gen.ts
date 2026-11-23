@@ -57,5 +57,6 @@ export const migrations = (
     import("./migration/20260903000001_supervisor_squash"),
     import("./migration/20261104235734_inbox_delivery_state"),
     import("./migration/20261121212436_permission_saved_directory"),
+    import("./migration/20261123002206_stale_killer_shrike"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]
