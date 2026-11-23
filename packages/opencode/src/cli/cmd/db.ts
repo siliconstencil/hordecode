@@ -61,12 +61,18 @@ const StatusCommand = effectCmd({
   builder: (yargs: Argv) =>
     yargs
       .option("json", { type: "boolean", default: false, describe: "machine-readable output" })
-      .option("dbstat", { type: "boolean", default: false, describe: "include per-table bytes (slow on large files)" }),
-  handler: Effect.fn("Cli.db.status")(function* (args: { json: boolean; dbstat: boolean }) {
+      .option("dbstat", { type: "boolean", default: false, describe: "include per-table bytes (slow on large files)" })
+      .option("estimate", {
+        type: "boolean",
+        default: false,
+        describe: "count superseded rows with a fresh full scan (may take a minute)",
+      }),
+  handler: Effect.fn("Cli.db.status")(function* (args: { json: boolean; dbstat: boolean; estimate: boolean }) {
     const { db } = yield* Database.Service
     const config = yield* Config.Service
     const policy = DatabaseUpkeep.fromConfig((yield* config.getGlobal()).db)
-    const status = yield* DatabaseUpkeep.status(db, Database.path(), policy.options.idleMs)
+    if (args.estimate) console.error("counting superseded rows (full scan; may take a minute)...")
+    const status = yield* DatabaseUpkeep.status(db, Database.path(), policy.options.idleMs, Date.now(), args.estimate)
     const dbstat = args.dbstat
       ? yield* db
           .all<{ name: string; bytes: number }>(
@@ -83,7 +89,16 @@ const StatusCommand = effectCmd({
     console.log(
       `pages ${status.pageCount} x ${status.pageSize}  free ${status.freelistPages} (${mb(status.freeBytes)})  auto_vacuum ${status.autoVacuum}  journal ${status.journalMode}`,
     )
-    console.log(`events ${status.eventRows}  superseded (estimated) ${status.estimatedSupersededRows}`)
+    console.log(
+      `events ${status.eventRows}  superseded (cached) ${status.estimatedSupersededRows === null ? "unknown" : status.estimatedSupersededRows}`,
+    )
+    if (status.estimate)
+      console.log(
+        `last cycle removed ${status.estimate.rowsRemoved ?? 0} of ${status.last?.estimatedRows ?? 0} found; ${status.estimate.remaining ?? 0} remaining (${new Date(status.estimate.at ?? 0).toISOString()})`,
+      )
+    else if (status.estimatedSupersededRows === null)
+      console.log("no cached estimate; pass --estimate for a fresh full count (may take a minute)")
+    if (status.freshEstimate !== undefined) console.log(`fresh superseded (full scan) ${status.freshEstimate}`)
     console.log(
       status.last
         ? `last upkeep ${new Date(status.last.at).toISOString()} ${status.last.status} ${status.last.durationMs ?? 0} ms, ${status.last.rowsRemoved ?? 0} rows${status.last.error ? ` (${status.last.error})` : ""}`
@@ -112,7 +127,7 @@ const VacuumCommand = effectCmd({
     const result = yield* DatabaseUpkeep.vacuum(db, { filename: Database.path(), force: args.force })
     if (!result.ran) return yield* fail(result.reason ?? "vacuum skipped")
     console.log(
-      `vacuum ${result.durationMs} ms: ${result.beforeBytes} -> ${result.afterBytes} bytes; free pages ${result.beforeFreePages} -> ${result.afterFreePages}`,
+      `vacuum ${result.durationMs} ms: ${result.beforeBytes} -> ${result.afterBytes} bytes; free pages ${result.beforeFreePages} -> ${result.afterFreePages}; wal ${result.walBeforeBytes} -> ${result.walAfterBytes} bytes`,
     )
   }),
 })
