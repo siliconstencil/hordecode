@@ -77,7 +77,9 @@ Build and measure:
 4. `script/fork-release.sh build <version> <sha>`; confirm `home-strings.txt` is all zeros and the
    smoke version matches.
 5. Measurements on the built binary (idle `serve` memory, soak) and the e2e suites; results go to
-   `<dev>/reports/<version>/`.
+   `<dev>/reports/<version>/`. The multi-directory isolation gate must pass on that binary:
+   `TMPDIR=/home/hank/Desktop/developer/build-worktrees/tmp script/e2e/multi-directory.sh`
+   (green means 9 assertions; the red path and scope are in TOOLBOX.md).
 6. `HORDECODE_PUBLISH_DRY_RUN=1 OPENCODE_VERSION=<version> bun run script/publish.ts` from the
    build worktree's `packages/opencode` (preflight 12/12, 13 tarballs).
 
