@@ -329,7 +329,7 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
       }
 
       // DBX: import writes are legacy; yield while an Effect transaction is open.
-      await waitWriterIdle()
+      await waitWriterIdle("import.codex")
       const project = resolveProject(parsed.cwd)
       const now = Date.now()
       const messageIds = parsed.messages.map((m) => m.info.id)

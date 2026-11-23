@@ -143,7 +143,7 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
           continue
         }
         // DBX: import writes are legacy; yield while an Effect transaction is open.
-        await waitWriterIdle()
+        await waitWriterIdle("import.opencode")
         const project = resolveProject(sess.directory)
         const now = Date.now()
 

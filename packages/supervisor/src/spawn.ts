@@ -409,7 +409,7 @@ export const layer = Layer.effect(
     }
     const persistForkContext = (supervisorID: string, ctx: ForkContext, sessionID: SessionID) =>
       Effect.gen(function* () {
-        yield* waitWriterIdle
+        yield* waitWriterIdle("spawn.persistForkContext")
         yield* Effect.sync(() =>
           Database.use((db) =>
             (db as SQLiteBunDatabase)

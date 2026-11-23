@@ -485,7 +485,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
 
       // DBX: session create is a hot-path legacy write; yield until no Effect
       // transaction holds the write lock.
-      yield* waitWriterIdle
+      yield* waitWriterIdle("session.create")
       yield* Effect.sync(() => SyncEvent.run(Event.Created, { sessionID: result.id, info: result }))
 
       if (!Flag.HORDECODE_EXPERIMENTAL_WORKSPACES) {
@@ -533,7 +533,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
         Effect.catchCause(() => Effect.succeed(false)),
       )
 
-      yield* waitWriterIdle
+      yield* waitWriterIdle("session.remove")
       yield* Effect.sync(() => {
         SyncEvent.run(Event.Deleted, { sessionID, info: session }, { publish: hasInstance })
         SyncEvent.remove(sessionID)

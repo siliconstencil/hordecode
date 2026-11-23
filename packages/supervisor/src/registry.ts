@@ -179,13 +179,13 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
           {
             commit: () =>
               Effect.gen(function* () {
-                yield* waitWriterIdle
+                yield* waitWriterIdle("registry.register")
         yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
               }),
           },
         )
       } else {
-        yield* waitWriterIdle
+        yield* waitWriterIdle("registry.register")
         yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
       }
       const regPayload = {
@@ -621,13 +621,13 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
           {
             commit: () =>
               Effect.gen(function* () {
-                yield* waitWriterIdle
+                yield* waitWriterIdle("registry.admit")
                 yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
               }),
           },
         )
       } else {
-        yield* waitWriterIdle
+        yield* waitWriterIdle("registry.admit")
         yield* Effect.sync(() => Database.use((db) => db.insert(SupervisorRegistryTable).values(row).run()))
       }
       yield* bus.publish(AgentLineageAdmissionV1, { sessionID: input.sessionID, supervisorID: input.peerSupervisorID, peerSupervisorID: input.peerSupervisorID, proof: input.proof }).pipe(

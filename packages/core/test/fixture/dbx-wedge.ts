@@ -21,7 +21,7 @@ const program = Effect.gen(function* () {
     ),
   )
   yield* Effect.sleep("100 millis")
-  yield* waitIdle
+  yield* waitIdle("probe")
   Storage.use((d) => d.run("INSERT INTO dbx_probe VALUES ('legacy-a')"))
   yield* Fiber.join(a)
   const rowsA = Storage.use((d) => d.all("SELECT id FROM dbx_probe"))
@@ -37,7 +37,7 @@ const program = Effect.gen(function* () {
     ),
   )
   yield* Effect.sleep("100 millis")
-  yield* waitIdle
+  yield* waitIdle("probe")
   let legacyTx = "ok"
   try {
     Storage.transaction((tx: any) => tx.run("INSERT INTO dbx_probe VALUES ('legacy-b')"))
@@ -57,7 +57,7 @@ const program = Effect.gen(function* () {
   )
   yield* Effect.sleep("100 millis")
   const start = performance.now()
-  yield* waitIdle
+  yield* waitIdle("probe")
   Storage.use((d) => d.run("INSERT INTO dbx_probe VALUES ('gated-c')"))
   const gatedElapsed = performance.now() - start
   yield* Fiber.join(c)
