@@ -11,6 +11,7 @@ import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import * as Selection from "./util/selection"
 import { createCliRenderer, MouseButton, TextAttributes } from "@opentui/core"
+import { stat } from "node:fs/promises"
 import { RouteProvider, useRoute } from "./context/route"
 import {
   Switch,
@@ -106,6 +107,11 @@ import { cliErrorMessage, errorFormat } from "./util/error"
 registerOpencodeSpinner()
 
 const log = Log.create({ service: "tui.app" })
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+}
 
 const appGlobalBindingCommands = [
   "session.list",
@@ -219,6 +225,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
               openConsoleOnError: false,
               useMouse: !Flag.OPENCODE_DISABLE_MOUSE && input.config.mouse,
               consoleOptions: {
+                // FORK_DELTA: the overlay is a developer log (console output and
+                // trust warnings), not the agent transcript. Name it so the label
+                // does not promise a surface it does not have.
+                title: "Developer log",
                 keyBindings: [{ name: "y", ctrl: true, action: "copy-selection" }],
               },
             }),
@@ -230,6 +240,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       win32DisableProcessedInput()
+      // FORK_DELTA: one startup line is the console empty-state hint. The overlay
+      // caches console output while hidden, so this is the first line a user sees
+      // when the log has no errors yet. Trust warnings (TG1c) land here too.
+      console.info(
+        "Developer log: console output and trust warnings appear here; this is not the agent transcript.",
+      )
       const keymap = createDefaultOpenTuiKeymap(renderer)
       yield* Effect.acquireRelease(
         Effect.sync(() => registerOpencodeKeymap(keymap, renderer, input.config)),
@@ -889,6 +905,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         name: "variant.cycle",
         title: "Variant cycle",
         category: "Agent",
+        hidden: local.model.variant.list().length === 0,
         run: () => {
           local.model.variant.cycle()
         },
@@ -1136,12 +1153,16 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         category: "System",
         run: () => {
           renderer.toggleDebugOverlay()
+          // FORK_DELTA: opentui fills the memory line 3s after the overlay opens.
+          // It marks takeMemorySnapshot private, but it is the only first-sample
+          // hook; without it a freshly opened overlay shows a blank memory line.
+          ;(renderer as unknown as { takeMemorySnapshot?: () => void }).takeMemorySnapshot?.()
           dialog.clear()
         },
       },
       {
         name: "app.console",
-        title: "Toggle console",
+        title: "Toggle developer log",
         category: "System",
         run: () => {
           renderer.console.toggle()
@@ -1153,12 +1174,26 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         title: "Write heap snapshot",
         category: "System",
         run: async () => {
-          const files = await props.onSnapshot?.()
-          toast.show({
-            variant: "info",
-            message: `Heap snapshot written to ${files?.join(", ")}`,
-            duration: 5000,
+          const files = await props.onSnapshot?.().catch((error) => {
+            toast.show({
+              variant: "error",
+              message: `Heap snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
+            })
+            return undefined
           })
+          if (files) {
+            const shown = await Promise.all(
+              files.map(async (file) => {
+                const info = await stat(file).catch(() => undefined)
+                return info ? `${file} (${formatBytes(info.size)})` : file
+              }),
+            )
+            toast.show({
+              variant: "info",
+              message: `Heap snapshot written to ${shown.join(", ")}`,
+              duration: 8000,
+            })
+          }
           dialog.clear()
         },
       },

@@ -302,8 +302,9 @@ export const CommandMap = {
   session_fork: "session.fork",
   session_rename: "session.rename",
   session_delete: "session.delete",
-  session_share: "session.share",
-  session_unshare: "session.unshare",
+  // FORK_DELTA (UW-3): sharing is not a TUI command. Keep the Definitions entries
+  // so upstream config files with keybind.session_share still parse, but map no
+  // command: the default is "none" and nothing listens for session.share.
   session_interrupt: "session.interrupt",
   session_background: "session.background",
   session_compact: "session.compact",
@@ -440,9 +441,15 @@ export type BindingLookupView = {
   omit(name: string, commands: readonly string[]): Binding<Renderable, KeyEvent>[]
 }
 
+// FORK_DELTA (UW-3): session sharing was removed from the product. The config
+// keys stay in Definitions so upstream configs parse, but no key ever binds.
+const RETIRED_BINDINGS = new Set(["session_share", "session_unshare"])
+
 export function toBindingConfig(keybinds: Keybinds): BindingConfig<Renderable, KeyEvent> {
   return Object.fromEntries(
-    Object.entries(keybinds).filter(([_, value]) => value !== false && value !== "none"),
+    Object.entries(keybinds).filter(
+      ([name, value]) => !RETIRED_BINDINGS.has(name) && value !== false && value !== "none",
+    ),
   ) as BindingConfig<Renderable, KeyEvent>
 }
 

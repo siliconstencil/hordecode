@@ -2978,11 +2978,23 @@ function BlockTool(props: {
   )
 }
 
+// FORK_DELTA (SF-D9): an interrupted shell call can have no streamed command.
+// Name the state so the row is not a bare "$" line.
+export function shellCommandLabel(command: unknown, interrupted: boolean) {
+  const value = stringValue(command)
+  if (value) return value
+  return interrupted ? "interrupted" : ""
+}
+
 function Shell(props: ToolProps) {
   const { theme } = useTheme()
   const pathFormatter = usePathFormatter()
   const ctx = use()
   const isRunning = createMemo(() => props.part.state.status === "running")
+  const interrupted = createMemo(
+    () => props.part.state.status === "error" && props.part.state.metadata?.interrupted === true,
+  )
+  const command = createMemo(() => shellCommandLabel(props.input.command, interrupted()))
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [expanded, setExpanded] = createSignal(false)
   const maxLines = 10
@@ -3017,7 +3029,7 @@ function Shell(props: ToolProps) {
           onClick={collapsed().overflow ? () => setExpanded((prev) => !prev) : undefined}
         >
           <box gap={1}>
-            <text fg={theme.text}>$ {stringValue(props.input.command)}</text>
+            <text fg={theme.text}>$ {command()}</text>
             <Show when={output()}>
               <text fg={theme.text}>{limited()}</text>
             </Show>
@@ -3028,8 +3040,8 @@ function Shell(props: ToolProps) {
         </BlockTool>
       </Match>
       <Match when={true}>
-        <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part}>
-          {stringValue(props.input.command)}
+        <InlineTool icon="$" pending="Writing command…" complete={command()} part={props.part}>
+          {command()}
         </InlineTool>
       </Match>
     </Switch>

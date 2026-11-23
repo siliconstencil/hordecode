@@ -93,6 +93,13 @@ All notable changes to this project will be documented in this file.
   large delete); memory files and `memory_fts` are knowledge and stay.
 - Trust gate: a project command runs when its lexical location or its real location is inside a trusted root, so a venv symlink in a trusted project is no longer denied; an absolute project command in an untrusted root is now denied like its relative spelling. Trust warnings stay on stderr in non-TUI CLI paths, go to the log, and appear as a toast in the TUI instead of painting over the screen.
 - `/rebuild` now performs a manual checkpoint rebuild: it calls the checkpoint writer with the manual wait, inserts the rebuild boundary, reports the outcome (rebuilt, writer still running, no checkpoint, memory writing off, insert refused, insufficient checkpoint) and returns to idle without a model turn. Memory docs now list the seven shipped tools and describe hybrid ranking.
+- TUI surface: the overlay is labelled "Developer log" and opens with a one-line hint; heap snapshots
+  write under the horde log directory and the toast names the full path and size; the duplicate
+  suggested palette row, the blank debug memory line for the first three seconds and the variant
+  cycle on models without variants are fixed; an interrupted shell call with no streamed command
+  reads "interrupted" instead of a bare `$`; the dead `session_share` keybind no longer binds; and
+  the GPT-Astra prompt names Hordecode. A headless palette and slash inventory test now runs against
+  the live keymap registry, and the README lists the seven shipped memory tools.
 - Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
   root (`worktree: "/"`), so a distill run can write its skills; a root worktree without an
   instance directory is refused instead of writing `/.hordecode`.

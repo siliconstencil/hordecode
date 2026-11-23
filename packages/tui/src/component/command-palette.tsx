@@ -50,6 +50,18 @@ function isSuggestedPaletteCommand(entry: PaletteCommandEntry) {
   return false
 }
 
+// FORK_DELTA: upstream v1.19.4 appended every option after the Suggested section,
+// so a suggested command appeared twice. Each command now occupies exactly one row.
+export type PaletteSectionOption = { value: string; suggested?: boolean }
+
+export function paletteSectionRows<T extends PaletteSectionOption>(options: readonly T[], suggestedLabel: string): T[] {
+  const suggested = options
+    .filter((option) => option.suggested)
+    .map((option) => ({ ...option, value: `suggested:${option.value}`, category: suggestedLabel }))
+  const rest = options.filter((option) => !option.suggested)
+  return [...suggested, ...rest] as T[]
+}
+
 export function CommandPaletteDialog() {
   const config = useTuiConfig()
   const keymap = useOpencodeKeymap()
@@ -107,16 +119,7 @@ export function CommandPaletteDialog() {
   let ref: DialogSelectRef<string>
   const list = () => {
     if (ref?.filter) return options()
-    return [
-      ...options()
-        .filter((option) => option.suggested)
-        .map((option) => ({
-          ...option,
-          value: `suggested:${option.value}`,
-          category: lang.t("tui.command.palette.suggested"),
-        })),
-      ...options(),
-    ]
+    return paletteSectionRows(options(), lang.t("tui.command.palette.suggested"))
   }
 
   return <DialogSelect ref={(value) => (ref = value)} title={lang.t("tui.command.palette.title")} options={list()} />
