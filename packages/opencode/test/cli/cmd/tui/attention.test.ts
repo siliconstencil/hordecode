@@ -1,7 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, setDefaultTimeout, test } from "bun:test"
 import type { AudioPlayOptions, AudioSound } from "@opentui/core"
 import { createTuiAttention } from "@opencode-ai/tui/attention"
 import type { TuiConfig } from "@opencode-ai/tui/config"
+
+// 15 s default instead of bun's 5 s (opencode 1.19.6 test/cli/cmd/tui/attention.test.ts:1).
+// The 18 in-memory tests take 1.4-2.1 s under 8 CPU loops; 15 s bounds a load stall.
+setDefaultTimeout(15_000)
 
 type FocusEvent = "focus" | "blur"
 

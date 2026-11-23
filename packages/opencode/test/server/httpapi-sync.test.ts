@@ -198,6 +198,35 @@ describe("sync HttpApi", () => {
           })
           .run()
 
+        // A child of the admitted root runs in its own directory and must
+        // still be returned by the recursive scope.
+        const child = SessionID.make("ses_scp_child")
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: child,
+            project_id: local.projectID as never,
+            parent_id: local.id as never,
+            slug: "scp-child",
+            directory: path.join(tmp.directory, "child"),
+            title: "child",
+            version: "test",
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+        yield* db.insert(EventSequenceTable).values({ aggregate_id: child, seq: 1 }).run()
+        yield* db
+          .insert(EventTable)
+          .values({
+            id: EventV2.ID.make("evt_scp_child"),
+            aggregate_id: child,
+            seq: 1,
+            type: "session.created",
+            data: { sessionID: child },
+          })
+          .run()
+
         const read = (body: unknown) =>
           Effect.gen(function* () {
             const response = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
@@ -212,11 +241,13 @@ describe("sync HttpApi", () => {
         const all = yield* read({})
         expect(all.some((row) => row.aggregate_id === foreign)).toBe(false)
         expect(all.some((row) => row.aggregate_id === local.id)).toBe(true)
+        expect(all.some((row) => row.aggregate_id === child)).toBe(true)
 
         // The client's state map still narrows its own aggregates by seq.
         const narrowed = yield* read({ [local.id]: 0 })
         expect(narrowed.some((row) => row.aggregate_id === foreign)).toBe(false)
         expect(narrowed.filter((row) => row.aggregate_id === local.id).every((row) => row.seq > 0)).toBe(true)
+        expect(narrowed.some((row) => row.aggregate_id === child)).toBe(true)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
