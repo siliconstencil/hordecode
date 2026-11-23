@@ -560,12 +560,14 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
 
     const updateMessage = <T extends MessageV2.Info>(msg: T): Effect.Effect<T> =>
       Effect.gen(function* () {
+        yield* waitWriterIdle("session.updateMessage")
         yield* Effect.sync(() => SyncEvent.run(MessageV2.Event.Updated, { sessionID: msg.sessionID, info: msg }))
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
 
     const updatePart = <T extends MessageV2.Part>(part: T): Effect.Effect<T> =>
       Effect.gen(function* () {
+        yield* waitWriterIdle("session.updatePart")
         yield* Effect.sync(() =>
           SyncEvent.run(MessageV2.Event.PartUpdated, {
             sessionID: part.sessionID,
@@ -728,6 +730,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       sessionID: SessionID
       messageID: MessageID
     }) {
+      yield* waitWriterIdle("session.removeMessage")
       yield* Effect.sync(() =>
         SyncEvent.run(MessageV2.Event.Removed, {
           sessionID: input.sessionID,
@@ -742,6 +745,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       messageID: MessageID
       partID: PartID
     }) {
+      yield* waitWriterIdle("session.removePart")
       yield* Effect.sync(() =>
         SyncEvent.run(MessageV2.Event.PartRemoved, {
           sessionID: input.sessionID,
