@@ -146,6 +146,20 @@ export const dict = {
   "tui.command.terminal.suspend.title": "Приостановить терминал",
 
   // Session-level commands
+  "tui.command.session.rename.title": "Переименовать сессию",
+  "tui.command.session.timeline.title": "Перейти к сообщению",
+  "tui.command.session.fork.title": "Разветвить сессию",
+  "tui.command.session.compact.title": "Сжать сессию",
+  "tui.command.session.ask.title": "Задать побочный вопрос",
+  "tui.command.session.ask.description": "Задайте вопрос текущей сессии, не прерывая её",
+  "tui.command.session.undo.title": "Отменить предыдущее сообщение",
+  "tui.command.session.redo.title": "Повторить",
+  "tui.command.session.first.title": "Первое сообщение",
+  "tui.command.session.last.title": "Последнее сообщение",
+  "tui.command.messages.copy.title": "Скопировать последнее сообщение ассистента",
+  "tui.command.session.copy.title": "Скопировать стенограмму сессии",
+  "tui.command.session.export.title": "Экспортировать стенограмму",
+  "tui.command.session.parent.title": "Перейти в родительскую сессию",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "Очистить ввод",

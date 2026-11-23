@@ -110,6 +110,18 @@ export const dict = {
   "tui.command.terminal.suspend.title": "터미널 일시 중단",
 
   // Session-level commands
+  "tui.command.session.rename.title": "세션 이름 바꾸기",
+  "tui.command.session.timeline.title": "메시지로 이동",
+  "tui.command.session.fork.title": "세션 포크",
+  "tui.command.session.compact.title": "세션 압축",
+  "tui.command.session.undo.title": "이전 메시지 실행 취소",
+  "tui.command.session.redo.title": "다시 실행",
+  "tui.command.session.first.title": "첫 번째 메시지",
+  "tui.command.session.last.title": "마지막 메시지",
+  "tui.command.messages.copy.title": "마지막 도우미 메시지 복사",
+  "tui.command.session.copy.title": "세션 대화록 복사",
+  "tui.command.session.export.title": "세션 대화록 내보내기",
+  "tui.command.session.parent.title": "부모 세션으로 이동",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "프롬프트 지우기",

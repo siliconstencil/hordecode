@@ -138,6 +138,20 @@ export const dict = {
   "tui.command.terminal.suspend.title": "ターミナルをサスペンド",
 
   // Session-level commands
+  "tui.command.session.rename.title": "セッションをリネーム",
+  "tui.command.session.timeline.title": "メッセージにジャンプ",
+  "tui.command.session.fork.title": "セッションを分岐",
+  "tui.command.session.compact.title": "セッションを圧縮",
+  "tui.command.session.ask.title": "サイド質問をする",
+  "tui.command.session.ask.description": "現在のセッションを中断せずに質問する",
+  "tui.command.session.undo.title": "直前のメッセージを取り消す",
+  "tui.command.session.redo.title": "やり直し",
+  "tui.command.session.first.title": "最初のメッセージ",
+  "tui.command.session.last.title": "最後のメッセージ",
+  "tui.command.messages.copy.title": "アシスタントの最後のメッセージをコピー",
+  "tui.command.session.copy.title": "セッションのトランスクリプトをコピー",
+  "tui.command.session.export.title": "セッションのトランスクリプトをエクスポート",
+  "tui.command.session.parent.title": "親セッションへ戻る",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "プロンプトをクリア",

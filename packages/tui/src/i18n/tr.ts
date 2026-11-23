@@ -110,6 +110,18 @@ export const dict = {
   "tui.command.terminal.suspend.title": "Terminali askiya al",
 
   // Session-level commands
+  "tui.command.session.rename.title": "Oturumu yeniden adlandir",
+  "tui.command.session.timeline.title": "Mesaja git",
+  "tui.command.session.fork.title": "Oturumu dallandir",
+  "tui.command.session.compact.title": "Oturumu sikistir",
+  "tui.command.session.undo.title": "Onceki mesaji geri al",
+  "tui.command.session.redo.title": "Yinele",
+  "tui.command.session.first.title": "Ilk mesaj",
+  "tui.command.session.last.title": "Son mesaj",
+  "tui.command.messages.copy.title": "Son asistan mesajini kopyala",
+  "tui.command.session.copy.title": "Oturum transkriptini kopyala",
+  "tui.command.session.export.title": "Oturum transkriptini disa aktar",
+  "tui.command.session.parent.title": "Ebeveyn oturuma git",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "Istemi temizle",

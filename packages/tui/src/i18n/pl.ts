@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "Zapisz zrzut sterty",
   "tui.command.terminal.suspend.title": "Zawieś terminal",
 
+  "tui.command.session.rename.title": "Zmień nazwę sesji",
+  "tui.command.session.timeline.title": "Przejdź do wiadomości",
+  "tui.command.session.fork.title": "Rozwidl sesję",
+  "tui.command.session.compact.title": "Kompresuj sesję",
+  "tui.command.session.undo.title": "Cofnij poprzednią wiadomość",
+  "tui.command.session.redo.title": "Przywróć",
+  "tui.command.session.first.title": "Pierwsza wiadomość",
+  "tui.command.session.last.title": "Ostatnia wiadomość",
+  "tui.command.messages.copy.title": "Kopiuj ostatnią wiadomość asystenta",
+  "tui.command.session.copy.title": "Kopiuj transkrypcję sesji",
+  "tui.command.session.export.title": "Eksportuj transkrypcję sesji",
+  "tui.command.session.parent.title": "Przejdź do sesji nadrzędnej",
 
   "tui.command.prompt.clear.title": "Wyczyść wiersz poleceń",
   "tui.command.prompt.submit.title": "Wyślij wiersz poleceń",

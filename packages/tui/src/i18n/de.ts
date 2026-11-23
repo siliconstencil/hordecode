@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "Heap-Snapshot schreiben",
   "tui.command.terminal.suspend.title": "Terminal suspendieren",
 
+  "tui.command.session.rename.title": "Sitzung umbenennen",
+  "tui.command.session.timeline.title": "Zu Nachricht springen",
+  "tui.command.session.fork.title": "Sitzung fork",
+  "tui.command.session.compact.title": "Sitzung komprimieren",
+  "tui.command.session.undo.title": "Vorherige Nachricht ruckgangig",
+  "tui.command.session.redo.title": "Wiederholen",
+  "tui.command.session.first.title": "Erste Nachricht",
+  "tui.command.session.last.title": "Letzte Nachricht",
+  "tui.command.messages.copy.title": "Letzte Assistentennachricht kopieren",
+  "tui.command.session.copy.title": "Sitzungstranskript kopieren",
+  "tui.command.session.export.title": "Sitzungstranskript exportieren",
+  "tui.command.session.parent.title": "Zur Elternsitzung gehen",
 
   "tui.command.prompt.clear.title": "Eingabe leeren",
   "tui.command.prompt.submit.title": "Eingabe absenden",

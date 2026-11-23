@@ -184,6 +184,20 @@ export const dict: Record<string, string> = {
   "tui.command.terminal.suspend.title": "Suspend terminal",
 
   // Session-level commands
+  "tui.command.session.rename.title": "Rename session",
+  "tui.command.session.timeline.title": "Jump to message",
+  "tui.command.session.fork.title": "Fork session",
+  "tui.command.session.compact.title": "Compact session",
+  "tui.command.session.ask.title": "Ask a side question",
+  "tui.command.session.ask.description": "Ask the current session a question without disrupting it",
+  "tui.command.session.undo.title": "Undo previous message",
+  "tui.command.session.redo.title": "Redo",
+  "tui.command.session.first.title": "First message",
+  "tui.command.session.last.title": "Last message",
+  "tui.command.messages.copy.title": "Copy last assistant message",
+  "tui.command.session.copy.title": "Copy session transcript",
+  "tui.command.session.export.title": "Export session transcript",
+  "tui.command.session.parent.title": "Go to parent session",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "Clear prompt",

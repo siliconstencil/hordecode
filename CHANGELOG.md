@@ -61,7 +61,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.
-- Removed 350 unreachable i18n keys from every locale that carried them (503 to 167 in the English table), plus the unused `BashInteractive` import and the zero-consumer GPT model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
+- Removed 336 unreachable i18n keys from every locale that carried them (503 to 181 in the English table), plus the unused `BashInteractive` import and the zero-consumer GPT model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
 - `memory_add` defaults its scope to the current project (or the current session when asked) and rejects an unknown scope value, so an agent can no longer write rows to guessed scopes like `free` or `decision` or to another project.
 - `memory` search with no scope now covers the current project plus global memory instead of every project on the machine; an explicit `scope: "projects"` without a `scope_id` means the current project, and another project needs its explicit `scope_id`.
 - `memory_add` rejects an explicit `scope_id` that is not the current project key, accepts `sessions` only for the current session or its parent chain, and rejects `cc` because CC memory is read-only.

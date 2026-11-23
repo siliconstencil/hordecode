@@ -182,6 +182,20 @@ export const dict = {
   "tui.command.terminal.suspend.title": "挂起终端",
 
   // Session-level commands
+  "tui.command.session.rename.title": "重命名会话",
+  "tui.command.session.timeline.title": "跳转到消息",
+  "tui.command.session.fork.title": "派生会话",
+  "tui.command.session.compact.title": "压缩会话",
+  "tui.command.session.ask.title": "提一个旁问",
+  "tui.command.session.ask.description": "向当前会话提问而不打断它",
+  "tui.command.session.undo.title": "撤销上一条消息",
+  "tui.command.session.redo.title": "重做",
+  "tui.command.session.first.title": "第一条消息",
+  "tui.command.session.last.title": "最后一条消息",
+  "tui.command.messages.copy.title": "复制最后一条助手消息",
+  "tui.command.session.copy.title": "复制会话记录",
+  "tui.command.session.export.title": "导出会话记录",
+  "tui.command.session.parent.title": "返回父会话",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "清空提示框",

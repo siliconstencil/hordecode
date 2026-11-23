@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "كتابة لقطة كومة",
   "tui.command.terminal.suspend.title": "تعليق الطرفية",
 
+  "tui.command.session.rename.title": "إعادة تسمية الجلسة",
+  "tui.command.session.timeline.title": "الانتقال إلى رسالة",
+  "tui.command.session.fork.title": "تفرع الجلسة",
+  "tui.command.session.compact.title": "ضغط الجلسة",
+  "tui.command.session.undo.title": "التراجع عن الرسالة السابقة",
+  "tui.command.session.redo.title": "إعادة",
+  "tui.command.session.first.title": "الرسالة الأولى",
+  "tui.command.session.last.title": "الرسالة الأخيرة",
+  "tui.command.messages.copy.title": "نسخ آخر رسالة مساعد",
+  "tui.command.session.copy.title": "نسخ نص الجلسة",
+  "tui.command.session.export.title": "تصدير نص الجلسة",
+  "tui.command.session.parent.title": "الانتقال إلى الجلسة الأم",
 
   "tui.command.prompt.clear.title": "مسح الموجه",
   "tui.command.prompt.submit.title": "إرسال الموجه",

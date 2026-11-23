@@ -145,6 +145,20 @@ export const dict = {
   "tui.command.terminal.suspend.title": "Suspendre le terminal",
 
   // Session-level commands
+  "tui.command.session.rename.title": "Renommer la session",
+  "tui.command.session.timeline.title": "Aller à un message",
+  "tui.command.session.fork.title": "Dupliquer la session",
+  "tui.command.session.compact.title": "Compacter la session",
+  "tui.command.session.ask.title": "Poser une question annexe",
+  "tui.command.session.ask.description": "Posez une question à la session actuelle sans la perturber",
+  "tui.command.session.undo.title": "Annuler le message précédent",
+  "tui.command.session.redo.title": "Rétablir",
+  "tui.command.session.first.title": "Premier message",
+  "tui.command.session.last.title": "Dernier message",
+  "tui.command.messages.copy.title": "Copier le dernier message de l'assistant",
+  "tui.command.session.copy.title": "Copier la transcription",
+  "tui.command.session.export.title": "Exporter la transcription",
+  "tui.command.session.parent.title": "Aller à la session parente",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "Vider l'invite",

@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "Napiši heap snapshot",
   "tui.command.terminal.suspend.title": "Suspenduj terminal",
 
+  "tui.command.session.rename.title": "Preimenuj sesiju",
+  "tui.command.session.timeline.title": "Skoči na poruku",
+  "tui.command.session.fork.title": "Forkuj sesiju",
+  "tui.command.session.compact.title": "Komprimiraj sesiju",
+  "tui.command.session.undo.title": "Poništi prethodnu poruku",
+  "tui.command.session.redo.title": "Ponovi",
+  "tui.command.session.first.title": "Prva poruka",
+  "tui.command.session.last.title": "Posljednja poruka",
+  "tui.command.messages.copy.title": "Kopiraj posljednju poruku asistenta",
+  "tui.command.session.copy.title": "Kopiraj transkript sesije",
+  "tui.command.session.export.title": "Izvezi transkript sesije",
+  "tui.command.session.parent.title": "Idi na roditeljsku sesiju",
 
   "tui.command.prompt.clear.title": "Očisti prompt",
   "tui.command.prompt.submit.title": "Pošalji prompt",

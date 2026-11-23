@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "เขียน heap snapshot",
   "tui.command.terminal.suspend.title": "ระงับเทอร์มินัล",
 
+  "tui.command.session.rename.title": "เปลี่ยนชื่อเซสชัน",
+  "tui.command.session.timeline.title": "ข้ามไปยังข้อความ",
+  "tui.command.session.fork.title": "แยกเซสชัน",
+  "tui.command.session.compact.title": "บีบอัดเซสชัน",
+  "tui.command.session.undo.title": "ย้อนกลับข้อความก่อนหน้า",
+  "tui.command.session.redo.title": "ทำซ้ำ",
+  "tui.command.session.first.title": "ข้อความแรก",
+  "tui.command.session.last.title": "ข้อความสุดท้าย",
+  "tui.command.messages.copy.title": "คัดลอกข้อความผู้ช่วยล่าสุด",
+  "tui.command.session.copy.title": "คัดลอกบันทึกเซสชัน",
+  "tui.command.session.export.title": "ส่งออกบันทึกเซสชัน",
+  "tui.command.session.parent.title": "ไปยังเซสชันหลัก",
 
   "tui.command.prompt.clear.title": "ล้างพร้อมท์",
   "tui.command.prompt.submit.title": "ส่งพร้อมท์",

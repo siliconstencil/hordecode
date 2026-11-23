@@ -100,6 +100,18 @@ export const dict = {
   "tui.command.app.heap_snapshot.title": "Skriv heap-øyeblikksbilde",
   "tui.command.terminal.suspend.title": "Suspendér terminal",
 
+  "tui.command.session.rename.title": "Gi nytt navn til økt",
+  "tui.command.session.timeline.title": "Hopp til melding",
+  "tui.command.session.fork.title": "Fork økt",
+  "tui.command.session.compact.title": "Komprimer økt",
+  "tui.command.session.undo.title": "Angre forrige melding",
+  "tui.command.session.redo.title": "Gjør om",
+  "tui.command.session.first.title": "Første melding",
+  "tui.command.session.last.title": "Siste melding",
+  "tui.command.messages.copy.title": "Kopier siste assistentmelding",
+  "tui.command.session.copy.title": "Kopier øktutskrift",
+  "tui.command.session.export.title": "Eksporter øktutskrift",
+  "tui.command.session.parent.title": "Gå til overøkt",
 
   "tui.command.prompt.clear.title": "Tøm ledetekst",
   "tui.command.prompt.submit.title": "Send ledetekst",

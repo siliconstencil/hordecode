@@ -110,6 +110,18 @@ export const dict = {
   "tui.command.terminal.suspend.title": "暫停終端機",
 
   // Session-level commands
+  "tui.command.session.rename.title": "重新命名工作階段",
+  "tui.command.session.timeline.title": "跳到訊息",
+  "tui.command.session.fork.title": "分支工作階段",
+  "tui.command.session.compact.title": "壓縮工作階段",
+  "tui.command.session.undo.title": "復原上一條訊息",
+  "tui.command.session.redo.title": "重做",
+  "tui.command.session.first.title": "第一條訊息",
+  "tui.command.session.last.title": "最後一條訊息",
+  "tui.command.messages.copy.title": "複製最後一條助理訊息",
+  "tui.command.session.copy.title": "複製對話記錄",
+  "tui.command.session.export.title": "匯出對話記錄",
+  "tui.command.session.parent.title": "返回父工作階段",
 
   // Prompt commands
   "tui.command.prompt.clear.title": "清空輸入框",
