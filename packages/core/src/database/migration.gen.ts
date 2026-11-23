@@ -60,5 +60,7 @@ export const migrations = (
     import("./migration/20261123001808_xh_peer_instance_run_state_owner"),
     import("./migration/20261123002206_stale_killer_shrike"),
     import("./migration/20261123010723_xh_peer_message_audit"),
+    import("./migration/20261123042705_wild_expediter"),
+    import("./migration/20261123043406_lush_texas_twister"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

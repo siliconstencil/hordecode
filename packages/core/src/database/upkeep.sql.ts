@@ -15,6 +15,10 @@ export const DbUpkeepTable = sqliteTable("db_upkeep", {
   vacuum_at: integer(),
   vacuum_duration_ms: integer(),
   busy_count: integer().notNull().default(0),
+  cursor_time: integer(),
+  cursor_id: text(),
+  last_estimated_rows: integer(),
+  last_rows_remaining: integer(),
 })
 
 export * as DbUpkeepTableNS from "./upkeep.sql"

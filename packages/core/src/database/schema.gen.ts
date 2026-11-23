@@ -62,7 +62,11 @@ export default {
           \`last_error\` text,
           \`vacuum_at\` integer,
           \`vacuum_duration_ms\` integer,
-          \`busy_count\` integer DEFAULT 0 NOT NULL
+          \`busy_count\` integer DEFAULT 0 NOT NULL,
+          \`cursor_time\` integer,
+          \`cursor_id\` text,
+          \`last_estimated_rows\` integer,
+          \`last_rows_remaining\` integer
         );
       `)
       yield* tx.run(`
@@ -494,6 +498,9 @@ export default {
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`session_workspace_idx\` ON \`session\` (\`workspace_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`session_parent_idx\` ON \`session\` (\`parent_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`session_context_from_idx\` ON \`session\` (\`context_from\`);`)
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`session_time_updated_id_idx\` ON \`session\` (\`time_updated\`,\`id\`);`,
+      )
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`todo_session_idx\` ON \`todo\` (\`session_id\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX IF NOT EXISTS \`permission_saved_project_action_resource_idx\` ON \`permission_saved\` (\`project_id\`,\`action\`,\`resource\`) WHERE "permission_saved"."directory" IS NULL;`,
