@@ -2209,6 +2209,14 @@ export type Config = {
   history?: {
     kinds?: Array<"user_text" | "assistant_text" | "tool_input" | "tool_error" | "reasoning" | "tool_output">
   }
+  db?: {
+    upkeep?: boolean
+    idle_minutes?: number
+    batch_size?: number
+    cycle_budget_ms?: number
+    min_size_mb?: number
+    vacuum?: "manual" | "auto"
+  }
   dream?: {
     auto?: boolean
     interval_days?: number
@@ -2864,6 +2872,10 @@ export type SupervisorInfo = {
   time_updated: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
   turn_count: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
   last_turn_time: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
+export type SessionAskResponse = {
+  answer: string
 }
 
 export type TextPartInput = {
@@ -10987,6 +10999,48 @@ export type SessionSummarizeResponses = {
 }
 
 export type SessionSummarizeResponse = SessionSummarizeResponses[keyof SessionSummarizeResponses]
+
+export type SessionAskData = {
+  body?: {
+    question: string
+    providerID?: string
+    modelID?: string
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/ask"
+}
+
+export type SessionAskErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+}
+
+export type SessionAskError = SessionAskErrors[keyof SessionAskErrors]
+
+export type SessionAskResponses = {
+  /**
+   * Side question answer
+   */
+  200: SessionAskResponse
+}
+
+export type SessionAskResponse2 = SessionAskResponses[keyof SessionAskResponses]
 
 export type SessionPromptAsyncData = {
   body?: {

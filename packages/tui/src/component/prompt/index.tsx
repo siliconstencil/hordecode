@@ -48,6 +48,7 @@ import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
+import { askSideQuestion, BTW_NO_SESSION, matchBtwInput, openSideQuestion } from "../btw"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
 import { createFadeIn } from "../../util/signal"
@@ -1024,6 +1025,13 @@ export function Prompt(props: PromptProps) {
       return false
     }
 
+    // BTW: `/btw` before the first prompt. Do not create an empty session for a
+    // side question; explain that the side question needs a conversation.
+    if (props.sessionID == null && matchBtwInput(store.prompt.input)) {
+      void DialogAlert.show(dialog, "/btw", BTW_NO_SESSION)
+      return true
+    }
+
     const variant = local.model.variant.current()
     let sessionID = props.sessionID
     let finishMoveProgress = false
@@ -1106,6 +1114,24 @@ export function Prompt(props: PromptProps) {
         command: inputText,
       })
       setStore("mode", "normal")
+    } else if (matchBtwInput(inputText)) {
+      // Inline side question. Client slashes match the exact `/btw` token and
+      // drop arguments, so the arg-bearing form runs before the client-slash
+      // path. Never forwarded to the server command registry.
+      // Reference: MiMo 0.1.16 packages/cli/src/cli/cmd/tui/component/prompt/index.tsx:1182-1216.
+      move.startSubmit()
+      const btw = matchBtwInput(inputText)!
+      const side = {
+        dialog,
+        client: sdk.client,
+        sessionID,
+        model: { providerID: selectedModel.providerID, modelID: selectedModel.modelID },
+        busyText: "Thinking...",
+        placeholder: "Ask a side question...",
+        onError: (message: string) => toast.show({ message, variant: "error" }),
+      }
+      if (btw.question) void askSideQuestion({ ...side, question: btw.question })
+      else void openSideQuestion(side)
     } else if (
       inputText.startsWith("/") &&
       inputText.split("\n")[0].split(" ")[0].slice(1).length > 0

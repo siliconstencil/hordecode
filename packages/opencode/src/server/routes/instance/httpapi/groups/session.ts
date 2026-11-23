@@ -77,6 +77,14 @@ export const SummarizePayload = Schema.Struct({
   modelID: ModelV2.ID,
   auto: Schema.optional(Schema.Boolean),
 })
+// BTW: side-question payload. MiMo 0.1.16 defines the same three fields at
+// packages/cli/src/server/routes/instance/session.ts:730-740.
+export const AskPayload = Schema.Struct({
+  question: Schema.String,
+  providerID: Schema.optional(ProviderV2.ID),
+  modelID: Schema.optional(ModelV2.ID),
+})
+export const AskResponse = Schema.Struct({ answer: Schema.String }).annotate({ identifier: "SessionAskResponse" })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID", "source"]))
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
@@ -121,6 +129,7 @@ export const SessionPaths = {
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
+  ask: `${root}/:sessionID/ask`,
   prompt: `${root}/:sessionID/message`,
   promptAsync: `${root}/:sessionID/prompt_async`,
   command: `${root}/:sessionID/command`,
@@ -381,6 +390,23 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.summarize",
             summary: "Summarize session",
             description: "Generate a concise summary of the session using AI compaction to preserve key information.",
+          }),
+        ),
+        // BTW: side question over a frozen snapshot of the session history.
+        // MiMo 0.1.16 defines the same route at
+        // packages/cli/src/server/routes/instance/session.ts:700-745.
+        HttpApiEndpoint.post("ask", SessionPaths.ask, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: AskPayload,
+          success: described(AskResponse, "Side question answer"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError, HttpApiError.InternalServerError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.ask",
+            summary: "Ask a side question",
+            description:
+              "Ask the session a one-shot, read-only side question over a frozen snapshot of its history and return the answer text. Does not inject a message into the conversation or disturb the session's turn.",
           }),
         ),
         HttpApiEndpoint.post("prompt", SessionPaths.prompt, {

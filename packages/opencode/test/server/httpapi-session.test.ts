@@ -724,6 +724,38 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
+  // BTW: the HTTP surface of the side question. An empty session answers with a
+  // clear message and no model call, and the main history stays empty.
+  it.instance(
+    "asks a side question on an empty session without touching its history",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const created = yield* requestJson<Session.Info>(SessionPaths.create, { method: "POST", headers })
+
+        const asked = yield* requestJson<{ answer: string }>(pathFor(SessionPaths.ask, { sessionID: created.id }), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ question: "why?" }),
+        })
+        expect(asked.answer).toContain("has no activity yet")
+
+        const messages = yield* requestJson<unknown[]>(pathFor(SessionPaths.messages, { sessionID: created.id }), {
+          headers,
+        })
+        expect(messages).toEqual([])
+
+        const missing = yield* request(pathFor(SessionPaths.ask, { sessionID: SessionID.make("ses_missing000000000000") }), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ question: "why?" }),
+        })
+        expect(missing.status).toBe(404)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
   it.instance(
     "serves lifecycle mutation routes",
     () =>

@@ -24,6 +24,7 @@ import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
+import { openSideQuestion } from "../../component/btw"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
 import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA, MouseEvent } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
@@ -628,6 +629,31 @@ export function Session() {
             sessionID={route.sessionID}
           />
         ))
+      },
+    },
+    // BTW: palette command and `/btw` slash, same surface as MiMo 0.1.16
+    // packages/cli/src/cli/cmd/tui/routes/session/index.tsx:694-745.
+    {
+      title: "Ask a side question",
+      description: "Ask the current session a question without disrupting it",
+      value: "session.ask",
+      category: "Session",
+      slash: {
+        name: "btw",
+      },
+      run: () => {
+        const selectedModel = local.model.current()
+        void openSideQuestion({
+          dialog,
+          client: sdk.client,
+          sessionID: route.sessionID,
+          model: selectedModel
+            ? { providerID: selectedModel.providerID, modelID: selectedModel.modelID }
+            : undefined,
+          busyText: "Thinking...",
+          placeholder: "Ask a side question...",
+          onError: (message) => toast.show({ message, variant: "error" }),
+        })
       },
     },
     {

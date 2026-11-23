@@ -4,6 +4,9 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Command } from "@/command"
 import { Permission } from "@/permission"
+import { Provider } from "@/provider/provider"
+import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
+import { forkQuery } from "@/tool/session"
 import { SessionShare } from "@/share/session"
 import { Session } from "@/session/session"
 import { SessionCompaction } from "@/session/compaction"
@@ -23,6 +26,7 @@ import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError, HttpApiSchema } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import {
+  AskPayload,
   CommandPayload,
   DiffQuery,
   ForkPayload,
@@ -59,6 +63,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const statusSvc = yield* SessionStatus.Service
     const todoSvc = yield* Todo.Service
     const summary = yield* SessionSummary.Service
+    const providerSvc = yield* Provider.Service
     const events = yield* EventV2Bridge.Service
     const scope = yield* Scope.Scope
 
@@ -352,6 +357,35 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return true
     })
 
+    // BTW: a thin wrapper over forkQuery, the same engine the `session ask` tool
+    // uses. The supervisor is late-bound through spawnRef, as in tool/session.ts,
+    // to avoid a Supervisor -> SessionPrompt -> ToolRegistry -> tool/session cycle.
+    // Reference: MiMo 0.1.16 packages/cli/src/server/routes/instance/session.ts:713-745.
+    const ask = Effect.fn("SessionHttpApi.ask")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof AskPayload.Type
+    }) {
+      yield* requireSession(ctx.params.sessionID)
+      const question = ctx.payload.question.trim()
+      if (!question) return yield* new HttpApiError.BadRequest({})
+      const supervisor = spawnRef.current
+      if (!supervisor) return yield* new HttpApiError.InternalServerError({})
+      const selectedModel =
+        ctx.payload.providerID && ctx.payload.modelID
+          ? { providerID: ctx.payload.providerID as string, modelID: ctx.payload.modelID as string }
+          : undefined
+      const answer = yield* forkQuery(
+        session,
+        providerSvc,
+        supervisor,
+        ctx.params.sessionID,
+        question,
+        undefined,
+        selectedModel,
+      ).pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      return { answer }
+    })
+
     const prompt = Effect.fn("SessionHttpApi.prompt")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof PromptPayload.Type
@@ -492,6 +526,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("share", share)
       .handle("unshare", unshare)
       .handle("summarize", summarize)
+      .handle("ask", ask)
       .handle("prompt", prompt)
       .handle("promptAsync", promptAsync)
       .handle("command", command)

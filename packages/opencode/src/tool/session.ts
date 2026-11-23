@@ -137,13 +137,16 @@ function SIDE_QUESTION_PROMPT(question: string): string {
   ].join("\n")
 }
 
-function forkQuery(
+export type SideQuestionModel = { providerID: string; modelID: string }
+
+export function forkQuery(
   sessions: Session.Interface,
   provider: Provider.Interface,
   supervisor: SupervisorInterface,
   targetSessionID: SessionID,
   question: string,
   slot?: SubagentSlot,
+  selectedModel?: SideQuestionModel,
 ) {
   return Effect.gen(function* () {
     // Slice selection as in MiMo Code 0.1.11 packages/opencode/src/tool/session.ts:77-84: the main conversation when it has a
@@ -159,7 +162,19 @@ function forkQuery(
     const lastAssistant = mainMsgs.findLast((m: SessionV1.WithParts) => m.info.role === "assistant")
     const agentName = lastAssistant?.info.agent ?? "build"
 
-    const model = yield* provider.defaultModel().pipe(Effect.catch(() => Effect.succeed(undefined)))
+    // BTW: the side question runs on the main session's model. The last assistant
+    // message records the model that session actually used; the caller's current
+    // selection is only a fallback for a session with no completed turn yet.
+    // Reference: MiMo 0.1.16 packages/cli/src/server/routes/instance/session.ts:738-763
+    // (selectedModel ?? default); Hordecode prefers the recorded main-session model.
+    const mainModel: SideQuestionModel | undefined =
+      lastAssistant && lastAssistant.info.role === "assistant"
+        ? { providerID: lastAssistant.info.providerID as string, modelID: lastAssistant.info.modelID as string }
+        : undefined
+    const model =
+      mainModel ??
+      selectedModel ??
+      (yield* provider.defaultModel().pipe(Effect.catch(() => Effect.succeed(undefined))))
     if (!model) return "(fork-query unavailable: no default model configured)"
 
     const buildPrefix = prefixCaptureRef.current
@@ -191,8 +206,8 @@ function forkQuery(
 
     const childSession = yield* sessions.create({ parentID: targetSessionID, title: `ask: ${question.slice(0, 40)}` })
 
-    const pID = toLegacyProviderID(model.providerID)
-    const mID = toLegacyModelID(model.modelID)
+    const pID = toLegacyProviderID(model.providerID as never)
+    const mID = toLegacyModelID(model.modelID as never)
     const result = yield* supervisor.spawn({
       mode: "subagent",
       sessionID: childSession.id,
