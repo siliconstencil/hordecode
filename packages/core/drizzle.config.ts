@@ -22,6 +22,7 @@ export default defineConfig({
     "../inbox/src/inbox.sql.ts",
     "../workflow/src/workflow.sql.ts",
     "../opencode/src/session/run-state.sql.ts",
+    "../opencode/src/peer/sql.ts",
     "../memory/src/fts.sql.ts",
   ],
   out: "./migration",

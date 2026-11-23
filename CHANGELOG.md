@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Peer channel foundation (`peer-db/1`): a `peer_instance` table with a 30 s heartbeat and a 90 s
+  stale window registers every process that shares a data home; `peer` config
+  (`enabled`, `accept`, `allowlist`) is declared in the schema and off by default; and
+  `session_run_state` gains an `owner` column so an instance removes only its own running markers
+  and sweeps owners whose heartbeat is stale.
+
+- Peer messages: `peer_message` and `peer_audit` tables (additive migration), a `peer_send` /
+  `peer_receipt` tool pair and `horde peer send|receipt|list|sweep` CLI. Sends enforce the OD7
+  limits (16 KiB text, hop 3, 10/min with burst 20, 100 queued, 24 h TTL) and a partial unique
+  index makes `(receiver session, sender instance, message_id)` accepted once. Drain claims
+  mark-first, writes message and part with deterministic ids so a crash redelivers without
+  duplicating the effect, and a boot sweep requeues stale claims and expires overdue rows.
+
 - Dream and distill now receive a code-generated scope block: the exact instance directory, its
   session ids, the exact checkpoint and notes paths, and the project plus global memory files.
   Non-git directories no longer share the legacy `global` project id for these jobs.
@@ -45,6 +58,9 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- `/sync/replay` and `/sync/steal` no longer pass through when the server has no password. They can
+  move a session across directories, so they now require a configured credential and answer 401
+  otherwise (AT-9). `/sync/start` and `/sync/history` keep the ordinary pass-through behavior.
 - Sessions are isolated per exact directory: the list, `-c` and every session route (including workflow and TUI select) show and open only sessions created in the directory the instance runs in; parent, subdirectory and other directories are refused by the server, and the old "disable session directory filtering" toggle no longer widens the list.
 - The CLI `export`, `import`, `session delete`, the external `import-claude|codex|opencode` commands and every session-tool action that names a session apply the same exact-directory rule: a foreign id is not found, a `--dir` child under the caller stays reachable, and importing an id that already lives in another directory is refused instead of moving that session.
 - Checkpoint writer: tools outside its read/write/edit/glob/grep/task contract are refused at execution, and a child it spawns cannot write outside the memory tree.

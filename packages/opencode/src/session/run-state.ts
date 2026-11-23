@@ -5,7 +5,9 @@ import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
 import { Effect, Latch, Layer, Scope, Context } from "effect"
 import { Database } from "@opencode-ai/core/storage"
-import { eq } from "drizzle-orm"
+import { and, eq } from "drizzle-orm"
+import { PeerIdentity } from "@/peer/identity"
+import { sweepOwnRunState } from "@/peer/run-state-owner"
 import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
@@ -63,31 +65,44 @@ const layer = Layer.effect(
               session_id: sessionID,
               agent_id: agentID,
               status: "running",
+              owner: PeerIdentity.id,
               time_created: Date.now(),
               time_updated: Date.now(),
             })
             .onConflictDoUpdate({
               target: [SessionRunStateTable.session_id, SessionRunStateTable.agent_id],
-              set: { status: "running", time_updated: Date.now() },
+              set: { status: "running", owner: PeerIdentity.id, time_updated: Date.now() },
             })
             .run(),
         ),
       ).pipe(Effect.ignore)
 
+    // Remove only this instance's rows. A second instance in the same data
+    // home used to have its running markers wiped here (XH2/XH3 F-04).
     const deleteRunnerRow = (sessionID: SessionID, agentID: string) =>
-      Effect.sync(() => Database.use((db) => db.delete(SessionRunStateTable).where(eq(SessionRunStateTable.session_id, sessionID)).run())).pipe(
-        Effect.ignore,
-      )
+      Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .delete(SessionRunStateTable)
+            .where(
+              and(
+                eq(SessionRunStateTable.session_id, sessionID),
+                eq(SessionRunStateTable.owner, PeerIdentity.id),
+              ),
+            )
+            .run(),
+        ),
+      ).pipe(Effect.ignore)
 
-    // orphan recovery: reset stale running rows from previous process
-    yield* Effect.sync(() => Database.use((db) => db.select().from(SessionRunStateTable).all())).pipe(
-      Effect.flatMap((rows) =>
+    // Orphan recovery: drop rows this process left from a previous layer, and
+    // rows whose owner has no live heartbeat. A live peer instance keeps its
+    // own markers, so two instances in one data home no longer interfere.
+    yield* Effect.sync(() => Database.use((db) => sweepOwnRunState(db, PeerIdentity.id))).pipe(
+      Effect.flatMap((sessionIDs) =>
         Effect.forEach(
-          rows as Array<{ session_id: string }>,
-          (row) => status.set(row.session_id as SessionID, { type: "idle" }).pipe(Effect.ignore),
+          sessionIDs,
+          (sessionID) => status.set(sessionID as SessionID, { type: "idle" }).pipe(Effect.ignore),
           { discard: true },
-        ).pipe(
-          Effect.flatMap(() => Effect.sync(() => Database.use((db) => db.delete(SessionRunStateTable).run())).pipe(Effect.ignore)),
         ),
       ),
       Effect.ignore,

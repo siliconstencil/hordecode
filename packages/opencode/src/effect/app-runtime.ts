@@ -58,6 +58,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
 import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
 import * as BashInteractive from "@/tool/bash-interactive"
+import { node as PeerMessageNode } from "@/peer/message"
 export const AppLayer = AppNodeBuilderV1.build(
   LayerNode.group([
     SupervisorRegistryNode,
@@ -67,6 +68,7 @@ export const AppLayer = AppNodeBuilderV1.build(
     Npm.node,
     FSUtil.node,
     Database.node,
+    PeerMessageNode,
     Auth.node,
     Account.node,
     Config.node,

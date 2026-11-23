@@ -76,6 +76,8 @@ import { MemoryAddTool } from "./memory-add"
 import { MemoryUpdateTool } from "./memory-update"
 import { MemorySessionTool } from "./memory-session"
 import { ChangeDirectoryTool } from "./change-directory"
+import { PeerSendTool, PeerReceiptTool } from "./peer"
+import { PeerMessage } from "@/peer/message"
 import { NotebookEditTool } from "./notebook-edit"
 import { MultiEditTool } from "./multiedit"
 import { HashlineReadTool, HashlineEditTool } from "./hashline"
@@ -178,6 +180,8 @@ const layer = Layer.effect(
     const memoryupdate = yield* MemoryUpdateTool
     const memorysessiontool = yield* MemorySessionTool
     const changedirtool = yield* ChangeDirectoryTool
+    const peersend = yield* PeerSendTool
+    const peerreceipt = yield* PeerReceiptTool
     const notebookedittool = yield* NotebookEditTool
     const supervisorTool = yield* SupervisorTool
     const crontool = yield* CronTool
@@ -320,6 +324,8 @@ const layer = Layer.effect(
           memory_update: Tool.init(memoryupdate),
           memory_session: Tool.init(memorysessiontool),
           changedir: Tool.init(changedirtool),
+          peer_send: Tool.init(peersend),
+          peer_receipt: Tool.init(peerreceipt),
           notebookedit: Tool.init(notebookedittool),
           supervisor: Tool.init(supervisorTool),
           cron: Tool.init(crontool),
@@ -365,6 +371,8 @@ const layer = Layer.effect(
             tool.memory_update,
             tool.memory_session,
             tool.changedir,
+            tool.peer_send,
+            tool.peer_receipt,
             tool.notebookedit,
             tool.supervisor,
             tool.cron,
@@ -598,6 +606,7 @@ export const node = LayerNode.make({
     RuntimeFlags.node,
     MCP.node,
     Database.node,
+    PeerMessage.node,
     Ripgrep.node,
     Git.node,
   ],

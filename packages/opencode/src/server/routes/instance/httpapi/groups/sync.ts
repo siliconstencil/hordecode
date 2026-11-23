@@ -3,7 +3,7 @@ import { EventV2 } from "@opencode-ai/core/event"
 import { SessionID } from "@/session/schema"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
-import { Authorization } from "../middleware/authorization"
+import { Authorization, StrictAuthorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery } from "../middleware/workspace-routing"
 import { described } from "./metadata"
@@ -61,25 +61,29 @@ export const SyncApi = HttpApi.make("sync")
           payload: ReplayPayload,
           success: described(ReplayResponse, "Replayed sync events"),
           error: HttpApiError.BadRequest,
-        }).annotateMerge(
-          OpenApi.annotations({
-            identifier: "sync.replay",
-            summary: "Replay sync events",
-            description: "Validate and replay a complete sync event history.",
-          }),
-        ),
+        })
+          .middleware(StrictAuthorization)
+          .annotateMerge(
+            OpenApi.annotations({
+              identifier: "sync.replay",
+              summary: "Replay sync events",
+              description: "Validate and replay a complete sync event history.",
+            }),
+          ),
         HttpApiEndpoint.post("steal", SyncPaths.steal, {
           query: WorkspaceRoutingQuery,
           payload: SessionPayload,
           success: described(SessionPayload, "Session stolen into workspace"),
           error: HttpApiError.BadRequest,
-        }).annotateMerge(
-          OpenApi.annotations({
-            identifier: "sync.steal",
-            summary: "Steal session into workspace",
-            description: "Update a session to belong to the current workspace through the sync event system.",
-          }),
-        ),
+        })
+          .middleware(StrictAuthorization)
+          .annotateMerge(
+            OpenApi.annotations({
+              identifier: "sync.steal",
+              summary: "Steal session into workspace",
+              description: "Update a session to belong to the current workspace through the sync event system.",
+            }),
+          ),
         HttpApiEndpoint.post("history", SyncPaths.history, {
           query: WorkspaceRoutingQuery,
           payload: HistoryPayload,

@@ -33,6 +33,17 @@ export class PtyConnectAuthorization extends HttpApiMiddleware.Service<PtyConnec
   },
 ) {}
 
+// /sync/replay and /sync/steal move a session across directories, so they are
+// not "public until a password is set". Deny by default: a server with no
+// password has nothing to validate, and the routes answer 401. (XH2 C-54,
+// XH3 X3-26: the pre-existing cross-directory exposure.)
+export class StrictAuthorization extends HttpApiMiddleware.Service<StrictAuthorization>()(
+  "@opencode/ExperimentalHttpApiStrictAuthorization",
+  {
+    error: HttpApiError.UnauthorizedNoContent,
+  },
+) {}
+
 function emptyCredential() {
   return {
     username: "",
@@ -146,6 +157,31 @@ export const authorizationLayer = Layer.effect(
         return yield* credentialFromRequest(request).pipe(
           Effect.flatMap((credential) => validateCredential(effect, credential, config)),
         )
+      }),
+    )
+  }),
+)
+
+function rejectStrict() {
+  return Effect.gen(function* () {
+    yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+      Effect.succeed(HttpServerResponse.setHeader(response, "www-authenticate", WWW_AUTHENTICATE)),
+    )
+    return yield* new HttpApiError.Unauthorized({})
+  })
+}
+
+export const strictAuthorizationLayer = Layer.effect(
+  StrictAuthorization,
+  Effect.gen(function* () {
+    const config = yield* ServerAuth.Config
+    return StrictAuthorization.of((effect) =>
+      Effect.gen(function* () {
+        if (!ServerAuth.required(config)) return yield* rejectStrict()
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const credential = yield* credentialFromRequest(request)
+        if (!ServerAuth.authorized(credential, config)) return yield* rejectStrict()
+        return yield* effect
       }),
     )
   }),
