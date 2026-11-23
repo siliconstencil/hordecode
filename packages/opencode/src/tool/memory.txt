@@ -7,6 +7,8 @@ preferences.
 
 Memory layout: <data>/memory/<scope>/<scope_id>/<key>.md
 Scopes: global | projects | sessions | cc (opt-in, see below)
+With no scope argument the search covers the current project plus global memory;
+pass a scope (and scope_id) only when you need another project or a session's rows.
 
 QUERY GUIDELINES:
 - Queries are OR'd and ranked (BM25; plus semantic and RRF when embeddings

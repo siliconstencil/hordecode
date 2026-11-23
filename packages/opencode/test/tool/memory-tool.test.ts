@@ -25,6 +25,7 @@ describe("memory documentation", () => {
   test("exactly seven memory tools are shipped", () => {
     const names = readdirSync(dir)
       .filter((name) => name.startsWith("memory") && name.endsWith(".ts") && !name.endsWith(".test.ts"))
+      .filter((name) => readFileSync(path.join(dir, name), "utf8").includes("Tool.define("))
       .sort()
     expect(names).toEqual([
       "memory-add.ts",

@@ -40,7 +40,7 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
@@ -2305,6 +2305,32 @@ const layer = Layer.effect(
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
           )
+
+          // FORK_DELTA: port of core/src/session/prompt.ts:2177-2205 (active recall
+          // reminder) after the user turn. In-memory only: msgs is re-read each step.
+          if (yield* checkpoint.hasMemoryOrTasks(sessionID).pipe(Effect.catch(() => Effect.succeed(false)))) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            const sessMemDir = metaDir(sessionID)
+            target?.parts.push({
+              id: PartID.ascending(),
+              messageID: target.info.id,
+              sessionID: target.info.sessionID,
+              type: "text",
+              synthetic: true,
+              text: [
+                "<system-reminder>",
+                `This session has memory at ${sessMemDir}/. Recall content`,
+                "not in your context with:",
+                `- memory({ operation: "search", query: "<keyword>" })`,
+                `- task({ operation: "list" })`,
+                `- supervisor({ operation: "status", supervisor_id: "<id>" })`,
+                `- Read(file_path="${sessMemDir}/...")`,
+                "",
+                "Don't ask the user about something memory may already record.",
+                "</system-reminder>",
+              ].join("\n"),
+            })
+          }
 
           const msg: SessionV1.Assistant = {
             id: MessageID.ascending(),

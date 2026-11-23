@@ -104,6 +104,7 @@ export interface Interface {
     query: string
     scope?: string
     scope_id?: string
+    defaultProjectId?: string
     type?: string
     limit?: number
     reconcileOnSearch?: boolean
@@ -117,6 +118,7 @@ export interface Interface {
     query: string
     scope?: string
     scope_id?: string
+    defaultProjectId?: string
     type?: string
     limit?: number
     reconcileOnSearch?: boolean
@@ -314,6 +316,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       query: string
       scope?: string
       scope_id?: string
+      defaultProjectId?: string
       type?: string
       limit?: number
       reconcileOnSearch?: boolean
@@ -339,9 +342,18 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       const distanceThreshold = input.distanceThreshold ?? 0.35
       const includeEntities = input.includeEntities ?? true
       const conditions: ReturnType<typeof sql>[] = []
-      if (input.scope) conditions.push(sql`memory_fts.scope = ${input.scope}`)
-      if (input.scope_id) conditions.push(sql`memory_fts.scope_id = ${input.scope_id}`)
-      if (input.type) conditions.push(sql`memory_fts.type = ${input.type}`)
+      // No explicit scope: default to the current project plus global memory, so an
+      // unscoped search cannot return another project's rows (AG1 scope fix, 0.1.7).
+      const scopeFilter = input.scope
+        ? input.scope === "projects" && !input.scope_id && input.defaultProjectId
+          ? sql`(${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId})`
+          : sql`${MemoryFtsTable.scope} = ${input.scope}`
+        : !input.scope_id && input.defaultProjectId
+          ? sql`(${MemoryFtsTable.scope} = 'global' OR (${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId}))`
+          : undefined
+      if (scopeFilter) conditions.push(scopeFilter)
+      if (input.scope_id) conditions.push(sql`${MemoryFtsTable.scope_id} = ${input.scope_id}`)
+      if (input.type) conditions.push(sql`${MemoryFtsTable.type} = ${input.type}`)
 
       const whereClause = conditions.length > 0 ? sql`AND ${sql.join(conditions, sql` AND `)}` : sql``
 
@@ -454,7 +466,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
               sql.join(
                 [
                   sql`${MemoryFtsTable.id} IN (${sql.join(missingIds.map((n) => sql`${n}`), sql`, `)})`,
-                  ...(input.scope ? [sql`${MemoryFtsTable.scope} = ${input.scope}`] : []),
+                  ...(scopeFilter ? [scopeFilter] : []),
                   ...(input.scope_id ? [sql`${MemoryFtsTable.scope_id} = ${input.scope_id}`] : []),
                   ...(input.type ? [sql`${MemoryFtsTable.type} = ${input.type}`] : []),
                 ],

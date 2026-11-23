@@ -18,9 +18,15 @@ All notable changes to this project will be documented in this file.
   project, instead of at the start of the next one.
 - Distill installs the skills it creates under `<project>/.hordecode/skills/<name>/SKILL.md` and
   must extend an existing skill instead of replacing it.
+- The live system prompt names Hordecode in every model prompt, selects the smaller deepseek and minimax prompts (which name memory and history), and appends a 14-line when-to-use block for memory, `memory_add`, history, checkpoint/rebuild, supervisor, task/todo, workflow, cron, skill and session inbox.
+- After a user turn, a session that has memory or tasks gets a synthetic recall reminder naming `memory`, `task`, `supervisor` and the session memory directory, ported from the core V2 loop.
 
 ### Fixed
 
+- `memory_add` defaults its scope to the current project (or the current session when asked) and rejects an unknown scope value, so an agent can no longer write rows to guessed scopes like `free` or `decision` or to another project.
+- `memory` search with no scope now covers the current project plus global memory instead of every project on the machine; an explicit `scope: "projects"` without a `scope_id` means the current project, and another project needs its explicit `scope_id`.
+- `memory_add` rejects an explicit `scope_id` that is not the current project key, accepts `sessions` only for the current session or its parent chain, and rejects `cc` because CC memory is read-only.
+- Prompt identity links point at `hordecode.com/docs` and `github.com/siliconstencil/hordecode/issues`, and the deepseek/minimax prompts no longer carry this repository's typecheck and test commands or its Bun/Drizzle rules.
 - Trust gate: a project command runs when its lexical location or its real location is inside a trusted root, so a venv symlink in a trusted project is no longer denied; an absolute project command in an untrusted root is now denied like its relative spelling. Trust warnings stay on stderr in non-TUI CLI paths, go to the log, and appear as a toast in the TUI instead of painting over the screen.
 - `/rebuild` now performs a manual checkpoint rebuild: it calls the checkpoint writer with the manual wait, inserts the rebuild boundary, reports the outcome (rebuilt, writer still running, no checkpoint, memory writing off, insert refused, insufficient checkpoint) and returns to idle without a model turn. Memory docs now list the seven shipped tools and describe hybrid ranking.
 - Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
