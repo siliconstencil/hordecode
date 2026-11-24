@@ -2,7 +2,8 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
 import { Session } from "@/session/session"
-import { currentProjectKey, resolveAddScope, WRITE_SCOPES } from "./memory-scope"
+import { assertDreamScopeTarget, currentProjectKey, dreamMemoryScope, resolveAddScope, WRITE_SCOPES } from "./memory-scope"
+import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 export const Parameters = Schema.Struct({
   scope: Schema.optional(Schema.Literals(WRITE_SCOPES)).annotate({
@@ -27,6 +28,18 @@ export const MemoryAddTool = Tool.define(
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const scope = yield* dreamMemoryScope(ctx.agent)
+          // A dream run writes its project memory only; global and session
+          // memory are outside the scope it owns.
+          if (scope && input.scope && input.scope !== "projects")
+            throw new Error(
+              dreamMemoryScopeRefusal({
+                agentName: ctx.agent,
+                mode: "write",
+                scope,
+                attempted: `scope=${input.scope}`,
+              }),
+            )
           const sessionIDs =
             input.scope === "sessions" && input.scope_id
               ? yield* Effect.gen(function* () {

@@ -1,6 +1,8 @@
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
+import { dreamMemoryScope } from "./memory-scope"
+import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 export const Parameters = Schema.Struct({
   thread_id: Schema.optional(Schema.String).annotate({ description: "Thread/session id" }),
@@ -18,8 +20,19 @@ export const MemorySessionTool = Tool.define(
     return {
       description: "Record a session episode: summary + decisions + problems + next_steps. Stored in memory_episodes and searchable via `memory` with scope=episodic.",
       parameters: Parameters,
-      execute: (input: Schema.Schema.Type<typeof Parameters>) =>
+      execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const scope = yield* dreamMemoryScope(ctx.agent)
+          // An episodic row is not the run's project memory.
+          if (scope)
+            throw new Error(
+              dreamMemoryScopeRefusal({
+                agentName: ctx.agent,
+                mode: "write",
+                scope,
+                attempted: "memory_session",
+              }),
+            )
           const result = yield* (memory as unknown as { saveSession: (input: unknown) => Effect.Effect<{ id: number }> }).saveSession({
             thread_id: input.thread_id,
             summary: input.summary,
