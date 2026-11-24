@@ -3,13 +3,16 @@
 // checkpoint-writer's allowed set is imported from packages/core/src/tool/memory-path-guard.ts;
 // dream and distill import theirs from packages/opencode/src/agent/dream-distill-tools.ts, the
 // same constant agent.ts uses to build the ruleset. title, summary and compaction are deny-all
-// in agent.ts and have no tool list to import. Dream/distill refusals are permission errors, not
+// in agent.ts and have no tool list to import. Dream/distill calls are judged by the permission
+// the product asks for, through the shared tool-permission mapping, so edit aliases are in
+// contract. Dream/distill refusals are permission errors, not
 // metadata.rejected; they are counted by the DeniedError text and never fail the gate.
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import { basename } from "node:path"
 import { CHECKPOINT_WRITER_TOOLS } from "../packages/core/src/tool/memory-path-guard"
 import { DREAM_DISTILL_TOOLS } from "../packages/opencode/src/agent/dream-distill-tools"
+import { toolPermission } from "../packages/opencode/src/permission/tool-permission"
 
 const AUDITED = ["checkpoint-writer", "title", "summary", "compaction", "dream", "distill"] as const
 const ALLOWED = {
@@ -17,9 +20,18 @@ const ALLOWED = {
   title: new Set<string>(),
   summary: new Set<string>(),
   compaction: new Set<string>(),
-  dream: new Set<string>(DREAM_DISTILL_TOOLS),
-  distill: new Set<string>(DREAM_DISTILL_TOOLS),
+  dream: new Set<string>(),
+  distill: new Set<string>(),
 } satisfies Record<(typeof AUDITED)[number], ReadonlySet<string>>
+// Dream and distill are judged by permission, not by tool name: the product asks
+// for "edit" for multiedit and write, and for "read" for the MCP resource
+// readers, so those calls are in-contract. The permission names come from the
+// same tool list agent.ts uses.
+const DREAM_DISTILL_PERMISSIONS = new Set<string>(DREAM_DISTILL_TOOLS.map(toolPermission))
+const inContract = (agent: string, tool: string) =>
+  agent === "dream" || agent === "distill"
+    ? DREAM_DISTILL_PERMISSIONS.has(toolPermission(tool))
+    : ALLOWED[agent as keyof typeof ALLOWED].has(tool)
 // DeniedError and NonInteractiveDeniedError messages; permission refusals are status=error.
 const REFUSAL_PREFIXES = [
   "The user has specified a rule which prevents you from using this specific tool call.",
@@ -153,7 +165,7 @@ for (const row of rows) {
     agentStats.refusedTools.set(row.tool, (agentStats.refusedTools.get(row.tool) ?? 0) + 1)
     continue
   }
-  if (ALLOWED[row.agent as keyof typeof ALLOWED].has(row.tool)) {
+  if (inContract(row.agent, row.tool)) {
     agentStats.allowed++
     continue
   }
@@ -226,7 +238,7 @@ const outside = db
   .all() as Array<{ agent: string; tool: string; status: string; calls: number }>
 const outsideByTool = new Map<string, string[]>()
 for (const row of outside) {
-  if (new Set<string>(DREAM_DISTILL_TOOLS).has(row.tool)) continue
+  if (inContract(row.agent, row.tool)) continue
   const key = `${row.agent} ${row.tool}`
   const list = outsideByTool.get(key) ?? []
   list.push(`${row.status ?? "unknown"}=${row.calls}`)

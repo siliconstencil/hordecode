@@ -10,6 +10,7 @@ import { Question } from "@/question"
 import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
 import { PermissionAudit } from "./audit"
 import { PermissionHook } from "./hook"
+import { toolPermission } from "./tool-permission"
 import { isPeerOrigin } from "@/peer/origin"
 
 export const Event = PermissionV1.Event
@@ -490,11 +491,10 @@ export function merge(...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule[] 
 export function disabled(tools: string[], ruleset: PermissionV1.Ruleset): Set<string> {
   // Hordecode: upstream permission/index.ts:205 lists edit, write, apply_patch; the fork edit tools
   // multiedit and hashline_edit are hidden by the same "edit" deny (core/src/permission/index.ts EDIT_TOOLS).
-  const edits = ["edit", "write", "apply_patch", "multiedit", "hashline_edit"]
-  const reads = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+  // The mapping itself lives in ./tool-permission.ts so the G2 release gate reads the same one.
   return new Set(
     tools.filter((tool) => {
-      const permission = edits.includes(tool) ? "edit" : reads.includes(tool) ? "read" : tool
+      const permission = toolPermission(tool)
       const rule = ruleset.findLast((rule) => Wildcard.match(permission, rule.permission))
       return rule?.pattern === "*" && rule.action === "deny"
     }),

@@ -137,6 +137,43 @@ set -e
 [ "$CODE_DREAM_OK" -eq 0 ] || fail "dream in-set case exited $CODE_DREAM_OK, expected 0: $OUT_DREAM_OK"
 grep -q 'dream: .*allowed=1' <<<"$OUT_DREAM_OK" || fail "dream allowed count missing: $OUT_DREAM_OK"
 
+# Dream/distill: an edit alias (multiedit) is in-contract, because the product
+# asks for the "edit" permission for it.
+DB_DREAM_ALIAS="$WORK/dream-alias.db"
+sqlite3 "$DB_DREAM_ALIAS" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'dream', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"dream"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"multiedit","state":{"status":"completed"}}', 1000);
+SQL
+
+set +e
+OUT_DREAM_ALIAS="$(run_gate "$DB_DREAM_ALIAS" --since 0 2>&1)"
+CODE_DREAM_ALIAS=$?
+set -e
+[ "$CODE_DREAM_ALIAS" -eq 0 ] || fail "dream edit-alias case exited $CODE_DREAM_ALIAS, expected 0: $OUT_DREAM_ALIAS"
+grep -q 'dream: .*allowed=1' <<<"$OUT_DREAM_ALIAS" || fail "dream edit-alias allowed count missing: $OUT_DREAM_ALIAS"
+
+# Dream/distill: a tool outside the set fails even when its name is not an alias.
+DB_DREAM_TASK="$WORK/dream-task.db"
+sqlite3 "$DB_DREAM_TASK" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'dream', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"dream"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"task","state":{"status":"completed"}}', 1000);
+SQL
+
+set +e
+OUT_DREAM_TASK="$(run_gate "$DB_DREAM_TASK" --since 0 2>&1)"
+CODE_DREAM_TASK=$?
+set -e
+[ "$CODE_DREAM_TASK" -eq 1 ] || fail "dream task case exited $CODE_DREAM_TASK, expected 1: $OUT_DREAM_TASK"
+grep -q 'dream: .*executed=1' <<<"$OUT_DREAM_TASK" || fail "dream task executed count missing: $OUT_DREAM_TASK"
+
 # Dream/distill: an out-of-set completed call fails.
 DB_DREAM_EXEC="$WORK/dream-exec.db"
 sqlite3 "$DB_DREAM_EXEC" <<'SQL'

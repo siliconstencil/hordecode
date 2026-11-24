@@ -84,7 +84,10 @@ separates refused calls from executed calls and exits non-zero when an executed 
 exists. `checkpoint-writer`'s allowed set is imported from
 `packages/core/src/tool/memory-path-guard.ts`; `dream` and `distill` read the same
 `packages/opencode/src/agent/dream-distill-tools.ts` constant that `agent.ts` uses to build their
-ruleset; the other three are deny-all in `packages/opencode/src/agent/agent.ts`. Refusals are
+ruleset, and their calls are judged by the permission the product asks for, through the shared
+`packages/opencode/src/permission/tool-permission.ts` mapping, so edit aliases (`multiedit`,
+`write`, `apply_patch`, `hashline_edit`) and the MCP resource readers are in contract; the other
+three are deny-all in `packages/opencode/src/agent/agent.ts`. Refusals are
 `metadata.rejected` (stored `completed`) or a `DeniedError`/`NonInteractiveDeniedError` stored
 `status: error`; both are counted and never fail. Two report-only sections print the dream/distill
 bash calls that mention `sqlite3`, the database file or `/memory/`, and every tool outside the set
