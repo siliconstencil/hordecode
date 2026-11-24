@@ -7404,15 +7404,6 @@ PARITY	README.uk.md
 PARITY	README.vi.md
 PARITY	README.zh.md
 PARITY	README.zht.md
-FORK_ONLY	reports/0.1.6/f7-installed-skills-read-only.md
-FORK_ONLY	reports/0.1.7/sx1-session-isolation.md
-FORK_ONLY	reports/rnd/dev-0.1.6-steps.md
-FORK_ONLY	reports/rnd/fixes-after-0.1.5.md
-FORK_ONLY	reports/rnd/r6-session-tests.md
-FORK_ONLY	reports/rnd/r6-surfaces-evidence.md
-FORK_ONLY	reports/rnd/rnd-harness-triage.md
-FORK_ONLY	reports/rnd/rnd-r6-agents-tests.md
-FORK_ONLY	reports/rnd/rnd-task-contract-slice1.md
 FORK_ONLY	ROADMAP.md
 PARITY	screenshot-uk.png
 FORK_DELTA	script/beta.ts

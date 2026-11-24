@@ -143,7 +143,7 @@ event: content_block_delta
 data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"filePath\":\"/wrk/h"}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ank/Desktop/"}}
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ost/Desktop/"}}
 
 event: content_block_delta
 data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"developer/build"}}
@@ -203,7 +203,7 @@ event: content_block_delta
 data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"filePath\":\"/wrk"}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"/hank/Desktop/developer/build-work"}}
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"/host/Desktop/developer/build-work"}}
 
 event: content_block_delta
 data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"trees/mmx-repro/packages/core/src"}}
@@ -227,7 +227,7 @@ event: content_block_delta
 data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"filePath\":\"/wrk/h"}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"ank/Desktop/developer/build-worktrees"}}
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"ost/Desktop/developer/build-worktrees"}}
 
 event: content_block_delta
 data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"/mmx-repro/packages/core/src/s"}}

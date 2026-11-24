@@ -5,8 +5,8 @@ commands that prove it is done, and the product (not the agent) runs those comma
 tries to stop. It ends in one of four states and writes a report you can read in the morning.
 
 Status: prototype on branch `rnd/task-contract-slice1`, opt-in, one command: `/contract`. With no
-contract armed nothing changes. History, measurements and the findings of each review round are in
-`reports/rnd/rnd-task-contract-slice1.md`.
+contract armed nothing changes. History, measurements and review findings are kept in the maintainers'
+R&D records outside the repository.
 
 ## Quick start
 

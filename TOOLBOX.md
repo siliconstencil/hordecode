@@ -67,7 +67,7 @@ symlinked spelling of one. It asserts that session list, session get by id, expo
 foreign id, stats (default and `--all-sessions`) and `/sync/history` see only their own directory.
 
 ```bash
-TMPDIR=/home/hank/Desktop/developer/build-worktrees/tmp script/e2e/multi-directory.sh
+TMPDIR="$PWD/../build-worktrees/tmp" script/e2e/multi-directory.sh
 ```
 
 The script builds its own `HORDECODE_HOME` and XDG directories under `TMPDIR`, so it has no model

@@ -78,7 +78,7 @@ Build and measure:
    smoke version matches.
 5. Measurements on the built binary (idle `serve` memory, soak) and the e2e suites; results go to
    `<dev>/reports/<version>/`. The multi-directory isolation gate must pass on that binary:
-   `TMPDIR=/home/hank/Desktop/developer/build-worktrees/tmp script/e2e/multi-directory.sh`
+   `TMPDIR="$PWD/../build-worktrees/tmp" script/e2e/multi-directory.sh`
    (green means 9 assertions; the red path and scope are in TOOLBOX.md).
 6. The system-agent tool-use gate must pass on the release database:
    `TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts --db "$HOME/.local/share/hordecode/hordecode.db" --since 30d`
