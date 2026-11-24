@@ -322,10 +322,11 @@ export function resolveSessionByPrefix(svc: Session.Interface, sessionID: Sessio
     }
 
     const needle = String(sessionID)
-    const matches = yield* svc.listGlobal({ limit: 200 }).pipe(
-      Effect.map((all) => all.filter((s) => String(s.id) === needle || String(s.id).startsWith(needle))),
-    )
-    const scoped = yield* Effect.filter(matches, (s) => sessionInDirectory(s, directory, parent))
+    // SX3: the id lookup runs in SQL, so no row page can hide a candidate. The
+    // shared scope helper admits it, including the root-ancestor and
+    // symlinked-directory cases.
+    const candidates = yield* svc.listByIDPrefix({ prefix: needle, limit: 50 })
+    const scoped = yield* Effect.filter(candidates, (s) => sessionInDirectory(s, directory, parent))
     if (scoped.length === 1) return scoped[0]!
     return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${sessionID}` }))
   })
