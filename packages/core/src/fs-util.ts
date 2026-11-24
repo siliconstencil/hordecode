@@ -1,5 +1,5 @@
 import { NodeFileSystem } from "@effect/platform-node"
-import { dirname, isAbsolute, join, relative, resolve as pathResolve, win32 } from "path"
+import { basename, dirname, isAbsolute, join, relative, resolve as pathResolve, win32 } from "path"
 import { realpathSync } from "fs"
 import * as NFS from "fs/promises"
 import { lookup } from "mime-types"
@@ -129,7 +129,24 @@ export namespace FSUtil {
         content: string | Uint8Array,
         mode?: number,
       ) {
-        const write = typeof content === "string" ? fs.writeFileString(path, content) : fs.writeFile(path, content)
+        // FORK_DELTA: upstream opencode 1.19.6 packages/core/src/fs-util.ts writes in
+        // place, so a write that fails after the file was opened leaves the target
+        // truncated; a report written that way was observed as 0 bytes on
+        // 2026-11-22. Write through a temporary file in the same directory and
+        // rename it into place, so a failed write cannot damage the target. An
+        // existing target must still be writable: a rename only needs directory
+        // permission, so without this check a read-only file could be replaced.
+        const existing = yield* fs.stat(path).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        if (existing) yield* fs.access(path, { writable: true })
+        const targetMode = mode ?? (existing ? existing.mode & 0o777 : undefined)
+        const temporary = join(
+          dirname(path),
+          `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+        )
+        const write =
+          typeof content === "string"
+            ? fs.writeFileString(temporary, content)
+            : fs.writeFile(temporary, content)
 
         yield* write.pipe(
           Effect.catchIf(
@@ -140,8 +157,19 @@ export namespace FSUtil {
                 yield* write
               }),
           ),
+          Effect.andThen(
+            Effect.gen(function* () {
+              if (targetMode) yield* fs.chmod(temporary, targetMode)
+            }),
+          ),
+          Effect.andThen(fs.rename(temporary, path)),
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)
+              return yield* Effect.fail(error)
+            }),
+          ),
         )
-        if (mode) yield* fs.chmod(path, mode)
       })
 
       const glob = Effect.fn("FileSystem.glob")(function* (pattern: string, options?: Glob.Options) {
