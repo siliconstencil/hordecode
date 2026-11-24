@@ -24,7 +24,7 @@ describe("persona builders", () => {
       expect(persona.mode).toBe("subagent")
       expect(persona.hidden).toBe(true)
       expect(persona.native).toBe(true)
-      expect(persona.toolAllowlist).toEqual(["read", "write", "edit", "glob", "grep", "memory", "bash"])
+      expect(persona.toolAllowlist).toEqual(["read", "write", "edit", "glob", "grep", "memory"])
       expect(typeof persona.prompt).toBe("string")
       expect(Agent.Info.safeParse(persona).success).toBe(true)
     }
@@ -35,13 +35,13 @@ describe("persona builders", () => {
   test("dream denies tools outside its list and allows the memory ones", () => {
     const dream = Agent.buildDreamPersona(defaults, user)
     expect(action(dream, "memory")).toBe("allow")
-    expect(action(dream, "bash")).toBe("allow")
+    expect(action(dream, "bash")).toBe("deny")
     expect(action(dream, "webfetch")).toBe("deny")
   })
 
   test("a user rule has the last word over the persona rules", () => {
-    const dream = Agent.buildDreamPersona(defaults, Permission.fromConfig({ bash: "deny" }))
-    expect(action(dream, "bash")).toBe("deny")
+    const dream = Agent.buildDreamPersona(defaults, Permission.fromConfig({ bash: "allow" }))
+    expect(action(dream, "bash")).toBe("allow")
   })
 
   test("orchestrator is a visible primary agent that may ask questions", () => {

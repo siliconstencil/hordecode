@@ -1,4 +1,3 @@
-// G2X: one code-owned list. agent.ts builds the dream and distill permission
-// rulesets from it, and script/system-agent-tooluse.ts reads the same list, so
-// the release gate cannot drift from the product contract.
-export const DREAM_DISTILL_TOOLS = ["read", "write", "edit", "glob", "grep", "memory", "bash"] as const
+// DBD: bash is not in the set. It cannot be path-scoped, and the memory tree
+// and session artifacts are reachable through the scope-guarded file tools.
+export const DREAM_DISTILL_TOOLS = ["read", "write", "edit", "glob", "grep", "memory"] as const

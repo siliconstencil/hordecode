@@ -52,18 +52,24 @@ type Stats = {
   allowed: number
   refused: number
   executed: number
+  labAllowed: number
   errors: number
   pending: number
   executedTools: Map<string, number>
+  labTools: Map<string, number>
   refusedTools: Map<string, number>
 }
 
 function usage() {
-  console.log("Usage: bun script/system-agent-tooluse.ts --db <path> [--since <time>] [--until <time>]")
+  console.log(
+    "Usage: bun script/system-agent-tooluse.ts --db <path> [--since <time>] [--until <time>] [--allow-tool <name>]...",
+  )
   console.log("")
   console.log("Times accept ISO 8601, epoch milliseconds, or a relative <n>d / <n>h (since only).")
   console.log("Default window: the last 30 days. The database is opened read-only.")
   console.log("Audits checkpoint-writer, title, summary, compaction, dream and distill.")
+  console.log("--allow-tool names an installed lab tool whose executed calls are reported separately")
+  console.log("and do not fail the gate. Repeat it for more than one tool. There is no default list.")
   console.log("Exit 1 when an executed out-of-contract tool call exists in the window.")
 }
 
@@ -87,9 +93,11 @@ function emptyStats(): Stats {
     allowed: 0,
     refused: 0,
     executed: 0,
+    labAllowed: 0,
     errors: 0,
     pending: 0,
     executedTools: new Map(),
+    labTools: new Map(),
     refusedTools: new Map(),
   }
 }
@@ -107,9 +115,16 @@ if (args.includes("--help") || args.includes("-h")) {
 }
 
 const options = new Map<string, string>()
+const allowTools = new Set<string>()
 for (let i = 0; i < args.length; i++) {
   const arg = args[i]
   if (!arg.startsWith("--")) fail(`unexpected argument: ${arg}`)
+  if (arg === "--allow-tool" || arg.startsWith("--allow-tool=")) {
+    const value = arg === "--allow-tool" ? args[++i] : arg.slice("--allow-tool=".length)
+    if (value === undefined || value === "" || value.startsWith("--")) fail("missing value for --allow-tool")
+    allowTools.add(value)
+    continue
+  }
   const equals = arg.indexOf("=")
   if (equals !== -1) {
     options.set(arg.slice(2, equals), arg.slice(equals + 1))
@@ -170,6 +185,11 @@ for (const row of rows) {
     continue
   }
   if (row.status === "completed") {
+    if (allowTools.has(row.tool)) {
+      agentStats.labAllowed++
+      agentStats.labTools.set(row.tool, (agentStats.labTools.get(row.tool) ?? 0) + 1)
+      continue
+    }
     agentStats.executed++
     agentStats.executedTools.set(row.tool, (agentStats.executedTools.get(row.tool) ?? 0) + 1)
     continue
@@ -191,15 +211,29 @@ for (const name of AUDITED) {
   executed += agentStats.executed
   console.log(
     `${name}: tool_calls=${agentStats.toolCalls} allowed=${agentStats.allowed} refused=${agentStats.refused} ` +
-      `executed=${agentStats.executed} errors=${agentStats.errors} pending=${agentStats.pending}`,
+      `executed=${agentStats.executed} lab_allowed=${agentStats.labAllowed} errors=${agentStats.errors} ` +
+      `pending=${agentStats.pending}`,
   )
   for (const [tool, count] of [...agentStats.executedTools].sort()) {
     console.log(`  executed ${name} ${tool}: ${count}`)
+  }
+  for (const [tool, count] of [...agentStats.labTools].sort()) {
+    console.log(`  allowed lab tool ${name} ${tool}: ${count}`)
   }
   for (const [tool, count] of [...agentStats.refusedTools].sort()) {
     console.log(`  refused ${name} ${tool}: ${count}`)
   }
 }
+
+const labTotals = new Map<string, number>()
+for (const name of AUDITED) {
+  for (const [tool, count] of stats.get(name)!.labTools) labTotals.set(tool, (labTotals.get(tool) ?? 0) + count)
+}
+const labLine = [...labTotals]
+  .sort()
+  .map(([tool, count]) => `${tool}=${count}`)
+  .join(" ")
+console.log(`allowed lab tools: ${labLine || "none"}`)
 
 let bashTotal = 0
 let bashSqlite = 0

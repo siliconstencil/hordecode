@@ -218,6 +218,9 @@ it.instance("dream and distill use the code-owned tool set", () =>
       for (const tool of DREAM_DISTILL_TOOLS) {
         expect(evalPerm(agent, tool)).toBe("allow")
       }
+      expect(DREAM_DISTILL_TOOLS).not.toContain("bash")
+      expect(evalPerm(agent, "bash")).toBe("deny")
+      expect(agent!.prompt).not.toMatch(/bash|sqlite/i)
       expect(evalPerm(agent, "task")).toBe("deny")
       expect(evalPerm(agent, "webfetch")).toBe("deny")
       expect(evalPerm(agent, "todowrite")).toBe("deny")
