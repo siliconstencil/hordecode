@@ -80,16 +80,19 @@ Build and measure:
    `<dev>/reports/<version>/`. The multi-directory isolation gate must pass on that binary:
    `TMPDIR=/home/hank/Desktop/developer/build-worktrees/tmp script/e2e/multi-directory.sh`
    (green means 9 assertions; the red path and scope are in TOOLBOX.md).
-6. `HORDECODE_PUBLISH_DRY_RUN=1 OPENCODE_VERSION=<version> bun run script/publish.ts` from the
+6. The system-agent tool-use gate must pass on the release database:
+   `TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts --db "$HOME/.local/share/hordecode/hordecode.db" --since 30d`
+   (G2; exits non-zero on an executed tool call outside a system agent's code contract).
+7. `HORDECODE_PUBLISH_DRY_RUN=1 OPENCODE_VERSION=<version> bun run script/publish.ts` from the
    build worktree's `packages/opencode` (preflight 12/12, 13 tarballs).
 
 Publish, each step on the maintainer's word:
 
-7. `tag`, then `HORDECODE_RELEASE_CONFIRMED=1 ... push`.
-8. `HORDECODE_RELEASE_CONFIRMED=1 ... npm`.
-9. `HORDECODE_RELEASE_CONFIRMED=1 ... github`.
-10. `verify`, then `freeze`.
+8. `tag`, then `HORDECODE_RELEASE_CONFIRMED=1 ... push`.
+9. `HORDECODE_RELEASE_CONFIRMED=1 ... npm`.
+10. `HORDECODE_RELEASE_CONFIRMED=1 ... github`.
+11. `verify`, then `freeze`.
 
 After the release:
 
-11. Site docs deploy, status notes, and the decision on how the release branch lands on `main`.
+12. Site docs deploy, status notes, and the decision on how the release branch lands on `main`.

@@ -76,6 +76,25 @@ captured PID. `HORDECODE_BIN=<path>` runs a different binary for a red check; th
 binary fails at `get B session in A` because by-id admission was not yet in place. The green run
 takes about 12 s.
 
+## System-Agent Tool-Use Gate (G2)
+
+The G2 release check reads the field database read-only and counts tool calls by `checkpoint-writer`,
+`title`, `summary` and `compaction` outside their code-defined contracts. It separates refused calls
+(`metadata.rejected`, which are stored with status `completed`) from executed calls and exits non-zero
+when an executed out-of-contract call exists. `checkpoint-writer`'s allowed set is imported from
+`packages/core/src/tool/memory-path-guard.ts`; the other three are deny-all in
+`packages/opencode/src/agent/agent.ts`. `dream` and `distill` are not audited: their contracts are
+permission actions and their refusals are recorded as `status: error`, not `completed`.
+
+```bash
+TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts \
+  --db "${HORDECODE_HOME:-$HOME/.local/share/hordecode}/hordecode.db" --since 30d
+```
+
+`<dev>` is the parent of the repository. `--since` accepts `30d`, an ISO 8601 timestamp or epoch
+milliseconds; `--until` is optional. The fixture test runs under `TMPDIR`:
+`bash script/system-agent-tooluse.test.sh`.
+
 ## Development Server
 
 Run from repo root:
