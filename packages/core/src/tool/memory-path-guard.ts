@@ -2,6 +2,8 @@ import * as path from "path"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import type { SessionID } from "../session/schema"
 import { projectMemoryKey } from "../session/checkpoint-paths"
+import { FSUtil } from "../fs-util"
+import type { DreamMemoryScope } from "../session/dream-scope"
 
 const VALID_SCOPES = ["global", "projects", "sessions"] as const
 
@@ -302,4 +304,62 @@ export function assertMemoryWriteAllowed(input: {
         `You attempted: ${target}.`,
     )
   }
+}
+
+/**
+ * Read/write scope for a dream or distill run, enforced at the tool layer.
+ *
+ * The prompt already carries the scope, but read/glob/grep/write/edit must not
+ * be able to leave it: another directory's project memory or session checkpoint
+ * is refused here. Reads outside the memory tree are unaffected, as are
+ * `<worktree>/.hordecode/` writes (assertAgentWriteSandbox owns those).
+ *
+ * Symlinks are canonicalized before comparison, so a symlinked spelling of the
+ * run's own project memory is admitted. A writer target may not exist yet, so
+ * an unresolved path is canonicalized through its parent directory.
+ */
+export function assertDreamMemoryPath(input: {
+  target: string
+  agentName: string
+  mode: "read" | "write"
+  memoryRoot: string
+  scope: DreamMemoryScope
+}): void {
+  if (input.agentName !== "dream" && input.agentName !== "distill") return
+
+  const memoryRoot = canonical(input.memoryRoot)
+  const target = canonical(input.target)
+  if (!pathContains(memoryRoot, target)) return
+
+  const projectDir = canonical(input.scope.projectDir)
+  const globalFile = canonical(input.scope.globalFile)
+  const scopedFiles = [...input.scope.checkpointFiles, ...input.scope.notesFiles].map(canonical)
+  const allowed =
+    pathContains(projectDir, target) ||
+    (input.mode === "read" && (target === globalFile || scopedFiles.includes(target)))
+  if (allowed) return
+
+  if (input.mode === "write") {
+    throw new Error(
+      `The ${input.agentName} agent may only write its project memory during this run.\n` +
+        `  project memory: ${projectDir}\n` +
+        `You attempted: ${input.target}.\n` +
+        `Other projects and session checkpoints are outside the dream/distill scope.`,
+    )
+  }
+  throw new Error(
+    `The ${input.agentName} agent may only read the memory files in this run's scope.\n` +
+      `  project memory: ${projectDir}\n` +
+      `  global memory: ${globalFile}\n` +
+      `  scoped session files: ${scopedFiles.join(", ") || "(none)"}\n` +
+      `You attempted: ${input.target}.\n` +
+      `Other directories' project memory and sessions are outside this dream/distill run.`,
+  )
+}
+
+function canonical(p: string): string {
+  const resolved = FSUtil.resolve(p)
+  if (resolved !== path.resolve(p)) return resolved
+  const parent = FSUtil.resolve(path.dirname(p))
+  return path.join(parent, path.basename(p))
 }

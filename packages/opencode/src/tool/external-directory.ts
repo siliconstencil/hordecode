@@ -13,7 +13,12 @@ import { Config } from "@/config/config"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
 import { isPeerOrigin } from "@/peer/origin"
 import { isAuthorityPath } from "@/peer/authority"
-import { assertAgentWriteSandbox, assertMemoryWriteAllowed } from "@opencode-ai/core/tool/memory-path-guard"
+import {
+  assertAgentWriteSandbox,
+  assertDreamMemoryPath,
+  assertMemoryWriteAllowed,
+} from "@opencode-ai/core/tool/memory-path-guard"
+import { memoryScopeFor } from "@opencode-ai/core/session/dream-scope"
 import { Database, eq } from "@opencode-ai/core/storage"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import type { SessionID } from "../session/schema"
@@ -119,6 +124,58 @@ export async function assertExternalDirectory(ctx: Tool.Context, target?: string
   return Effect.runPromise(assertExternalDirectoryEffect(ctx, target, options))
 }
 
+// Fork: opencode 1.19.6 tool/external-directory.ts:15-48 has no dream read scope; MiMo 0.1.12 memory-path-guard is write-only.
+const DREAM_AGENTS: ReadonlySet<string> = new Set(["dream", "distill"])
+
+/**
+ * Read-side twin of the dream/distill write scope. The prompt carries the
+ * scope today; this makes read/glob/grep obey it. Only paths under the memory
+ * tree are checked -- the run still reads its worktree.
+ */
+export const assertDreamReadScope = Effect.fn("Tool.assertDreamReadScope")(function* (
+  ctx: Tool.Context,
+  target?: string,
+) {
+  if (!target || !DREAM_AGENTS.has(ctx.agent)) return
+  const full = FSUtil.resolve(target)
+  if (!FSUtil.contains(Global.Path.memory, full)) return
+  const ins = yield* InstanceState.context
+  const scope = yield* memoryScopeFor({
+    directory: ins.directory,
+    projectID: ins.project.id,
+    agentName: ctx.agent,
+  })
+  assertDreamMemoryPath({
+    target: full,
+    agentName: ctx.agent,
+    mode: "read",
+    memoryRoot: Global.Path.memory,
+    scope,
+  })
+})
+
+const assertDreamWriteScope = Effect.fn("Tool.assertDreamWriteScope")(function* (
+  ctx: Tool.Context,
+  target: string,
+) {
+  if (!DREAM_AGENTS.has(ctx.agent)) return
+  const full = FSUtil.resolve(target)
+  if (!FSUtil.contains(Global.Path.memory, full)) return
+  const ins = yield* InstanceState.context
+  const scope = yield* memoryScopeFor({
+    directory: ins.directory,
+    projectID: ins.project.id,
+    agentName: ctx.agent,
+  })
+  assertDreamMemoryPath({
+    target: full,
+    agentName: ctx.agent,
+    mode: "write",
+    memoryRoot: Global.Path.memory,
+    scope,
+  })
+})
+
 /**
  * Resolved with `Effect.serviceOption` rather than `yield* Config.Service` on
  * purpose: serviceOption reads the service out of the ambient runtime when present
@@ -161,6 +218,10 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
 
   const ins = yield* InstanceState.context
   const full = process.platform === "win32" ? FSUtil.normalizePath(target) : target
+
+  // Dream/distill writes are narrower than the general memory sandbox: only the
+  // run's own project memory. Must run before the generic memory write allowlist.
+  yield* assertDreamWriteScope(ctx, full)
 
   // XH slice 3 (authority): a turn triggered by a peer message may not rewrite
   // the configuration or agent instructions it runs under. Hard deny, no ask:

@@ -94,6 +94,11 @@ All notable changes to this project will be documented in this file.
 - `/sync/history` applies the session-directory scope in SQL with a recursive descent from the
   instance directory's sessions, instead of loading every event row and filtering in memory. The
   response shape and the exclude/seq semantics are unchanged.
+- Dream and distill runs enforce their directory scope in the file tools: read, glob, grep, write
+  and edit are limited to the run's own project memory directory, the global `MEMORY.md`, and the
+  checkpoint/notes files of sessions in the scoped directory. Foreign project memory and session
+  checkpoints are refused with a clear error, including through a symlinked spelling. Writes stay
+  on the run's project memory; the global file is read-only.
 
 ### Changed
 

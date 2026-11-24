@@ -8,9 +8,13 @@
  *
  * Fork source: packages/core/src/tool/memory-path-guard.ts
  */
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs"
+import { tmpdir } from "os"
+import path from "path"
 import {
   assertAgentWriteSandbox,
+  assertDreamMemoryPath,
   assertMemoryWriteAllowed,
   checkpointWriterToolRefusal,
 } from "../memory-path-guard"
@@ -502,5 +506,77 @@ describe("assertAgentWriteSandbox writer descendants", () => {
         worktree: WORKTREE,
       }),
     ).not.toThrow()
+  })
+})
+
+describe("assertDreamMemoryPath", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "dry-scope-"))
+  const memory = path.join(root, "memory")
+  const projectA = path.join(memory, "projects", "proj-a")
+  const projectB = path.join(memory, "projects", "proj-b")
+  const globalFile = path.join(memory, "global", "MEMORY.md")
+  const checkpointA = path.join(memory, "sessions", "ses_a", "checkpoint.md")
+  const checkpointB = path.join(memory, "sessions", "ses_b", "checkpoint.md")
+  const notesA = path.join(memory, "sessions", "ses_a", "notes.md")
+  for (const file of [path.join(projectA, "MEMORY.md"), path.join(projectB, "MEMORY.md"), globalFile, checkpointA, checkpointB, notesA]) {
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, "memory\n")
+  }
+  const linkA = path.join(root, "link-a")
+  symlinkSync(projectA, linkA)
+  const scope = {
+    projectKey: "proj-a",
+    sessionIDs: ["ses_a"],
+    projectDir: projectA,
+    globalFile,
+    checkpointFiles: [checkpointA],
+    notesFiles: [notesA],
+  }
+  const read = (target: string, agentName = "dream") =>
+    assertDreamMemoryPath({ target, agentName, mode: "read", memoryRoot: memory, scope })
+  const write = (target: string, agentName = "dream") =>
+    assertDreamMemoryPath({ target, agentName, mode: "write", memoryRoot: memory, scope })
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  test("reads its own project memory, scoped checkpoint, notes and global memory", () => {
+    expect(() => read(path.join(projectA, "MEMORY.md"))).not.toThrow()
+    expect(() => read(checkpointA)).not.toThrow()
+    expect(() => read(notesA)).not.toThrow()
+    expect(() => read(globalFile)).not.toThrow()
+  })
+
+  test("cannot read another directory's project memory or checkpoint", () => {
+    expect(() => read(path.join(projectB, "MEMORY.md"))).toThrow(/only read the memory files in this run's scope/)
+    expect(() => read(checkpointB)).toThrow(/only read the memory files in this run's scope/)
+  })
+
+  test("cannot glob another directory's session dir", () => {
+    expect(() => read(path.dirname(checkpointB))).toThrow(/only read the memory files in this run's scope/)
+    expect(() => read(projectA)).not.toThrow()
+  })
+
+  test("writes its own project memory but not another project or a checkpoint", () => {
+    expect(() => write(path.join(projectA, "MEMORY.md"))).not.toThrow()
+    expect(() => write(path.join(projectA, "memory-topic.md"))).not.toThrow()
+    expect(() => write(path.join(projectB, "MEMORY.md"))).toThrow(/only write its project memory/)
+    expect(() => write(checkpointA)).toThrow(/only write its project memory/)
+    expect(() => write(globalFile)).toThrow(/only write its project memory/)
+  })
+
+  test("a symlinked spelling of the run's own project memory is admitted", () => {
+    expect(() => read(path.join(linkA, "MEMORY.md"))).not.toThrow()
+  })
+
+  test("distill obeys the same scope", () => {
+    expect(() => read(path.join(projectB, "MEMORY.md"), "distill")).toThrow(/only read the memory files/)
+    expect(() => read(path.join(projectA, "MEMORY.md"), "distill")).not.toThrow()
+  })
+
+  test("other agents and reads outside the memory tree are unaffected", () => {
+    expect(() => read(path.join(projectB, "MEMORY.md"), "build")).not.toThrow()
+    expect(() => read(path.join(root, "worktree", "src", "index.ts"))).not.toThrow()
   })
 })
