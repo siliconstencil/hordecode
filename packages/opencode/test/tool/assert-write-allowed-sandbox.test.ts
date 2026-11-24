@@ -21,6 +21,8 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { Cause, Effect, Exit } from "effect"
 import { Global } from "@opencode-ai/core/global"
+import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { InstanceState } from "@/effect/instance-state"
 import { TestInstance } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { assertWriteAllowed } from "../../src/tool/external-directory"
@@ -164,6 +166,30 @@ describe("assertWriteAllowed tool-layer sandbox", () => {
         }
         expect(test.directory.length).toBeGreaterThan(0)
       }),
+  )
+
+  it.instance(
+    "dream CANNOT write another directory's session checkpoint",
+    () =>
+      Effect.gen(function* () {
+        const ctx = makeCtx("dream")
+        const target = path.join(Global.Path.memory, "sessions", "ses_foreign_dry", "checkpoint.md")
+        yield* expectThrow(runGate(ctx, target), /only write its project memory during this run/)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "dream CAN write its own project memory (control)",
+    () =>
+      Effect.gen(function* () {
+        const ins = yield* InstanceState.context
+        const key = projectMemoryKey({ projectID: ins.project.id, directory: ins.directory })
+        const target = path.join(Global.Path.memory, "projects", key, "MEMORY.md")
+        const exit = yield* Effect.exit(runGate(makeCtx("dream"), target))
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).not.toMatch(/only write its project memory/)
+      }),
+    { git: true },
   )
 
   // Note: a positive "dream CAN write to .mimicode/" test at the opencode

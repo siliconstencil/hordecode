@@ -4,7 +4,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
-import { assertExternalDirectoryEffect } from "./external-directory"
+import { assertDreamReadScope, assertExternalDirectoryEffect } from "./external-directory"
 import DESCRIPTION from "./glob.txt"
 import * as Tool from "./tool"
 
@@ -54,6 +54,8 @@ export const GlobTool = Tool.define(
             bypass: false,
             kind: "directory",
           })
+          // Fork: opencode 1.19.6 tool/glob.ts:44 stops at external_directory; the dream/distill memory scope is the departure.
+          yield* assertDreamReadScope(ctx, search)
 
           const limit = 100
           const files = yield* ripgrep.glob({

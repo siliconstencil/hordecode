@@ -7,7 +7,7 @@ import { LSP } from "@/lsp/lsp"
 import DESCRIPTION from "./read.txt"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
-import { assertExternalDirectoryEffect } from "./external-directory"
+import { assertDreamReadScope, assertExternalDirectoryEffect } from "./external-directory"
 import { Instruction } from "../session/instruction"
 import { isPdfAttachment, sniffAttachmentMime } from "@opencode-ai/core/util/media"
 import { Provider } from "@/provider/provider"
@@ -255,6 +255,8 @@ export const ReadTool = Tool.define<
         bypass: Boolean(ctx.extra?.["bypassCwdCheck"]),
         kind: stat?.type === "Directory" ? "directory" : "file",
       })
+      // Fork: opencode 1.19.6 tool/read.ts:250 stops at external_directory; the dream/distill memory scope is the departure.
+      yield* assertDreamReadScope(ctx, filepath)
 
       yield* ctx.ask({
         permission: "read",

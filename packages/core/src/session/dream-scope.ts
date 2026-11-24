@@ -75,4 +75,50 @@ export function buildDreamScope(input: { directory: string; projectID: ProjectID
   })
 }
 
+/** The exact memory paths a dream/distill run may read (and, for the project
+ *  directory, write). Separate from DreamScope so the tool guard does not need
+ *  the prompt block. */
+export type DreamMemoryScope = {
+  projectKey: string
+  sessionIDs: string[]
+  projectDir: string
+  globalFile: string
+  checkpointFiles: string[]
+  notesFiles: string[]
+}
+
+const memoryScopeCache = new Map<string, { at: number; scope: DreamMemoryScope }>()
+const MEMORY_SCOPE_TTL_MS = 60_000
+
+/**
+ * Scope used by the read/write tool guard. Re-derives the same window the
+ * prompt uses (dream 7 days, distill 30) from the session directory; the cache
+ * keeps a read-heavy run from re-querying and re-listing session dirs per file.
+ */
+export const memoryScopeFor = Effect.fn("DreamScope.memoryScope")(function* (input: {
+  directory: string
+  projectID: ProjectID
+  agentName: string
+}) {
+  const key = `${input.agentName}\0${path.resolve(input.directory)}\0${input.projectID}`
+  const hit = memoryScopeCache.get(key)
+  if (hit && Date.now() - hit.at < MEMORY_SCOPE_TTL_MS) return hit.scope
+
+  const scope = yield* buildDreamScope({
+    directory: input.directory,
+    projectID: input.projectID,
+    windowDays: input.agentName === "distill" ? 30 : 7,
+  })
+  const value: DreamMemoryScope = {
+    projectKey: scope.projectKey,
+    sessionIDs: scope.sessionIDs,
+    projectDir: path.dirname(memoryPath(scope.projectKey)),
+    globalFile: globalMemoryPath(),
+    checkpointFiles: scope.checkpointFiles,
+    notesFiles: scope.notesFiles,
+  }
+  memoryScopeCache.set(key, { at: Date.now(), scope: value })
+  return value
+})
+
 export * as DreamScope from "./dream-scope"
