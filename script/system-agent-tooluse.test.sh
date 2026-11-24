@@ -119,5 +119,80 @@ set -e
 [ "$CODE_ERROR" -eq 0 ] || fail "error case exited $CODE_ERROR, expected 0: $OUT_ERROR"
 grep -q 'checkpoint-writer: .*errors=1' <<<"$OUT_ERROR" || fail "error count missing: $OUT_ERROR"
 
+# Dream/distill: an in-set completed call passes.
+DB_DREAM_OK="$WORK/dream-ok.db"
+sqlite3 "$DB_DREAM_OK" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'dream', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"dream"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"read","state":{"status":"completed"}}', 1000);
+SQL
+
+set +e
+OUT_DREAM_OK="$(run_gate "$DB_DREAM_OK" --since 0 2>&1)"
+CODE_DREAM_OK=$?
+set -e
+[ "$CODE_DREAM_OK" -eq 0 ] || fail "dream in-set case exited $CODE_DREAM_OK, expected 0: $OUT_DREAM_OK"
+grep -q 'dream: .*allowed=1' <<<"$OUT_DREAM_OK" || fail "dream allowed count missing: $OUT_DREAM_OK"
+
+# Dream/distill: an out-of-set completed call fails.
+DB_DREAM_EXEC="$WORK/dream-exec.db"
+sqlite3 "$DB_DREAM_EXEC" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'dream', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"dream"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"compress","state":{"status":"completed"}}', 1000);
+SQL
+
+set +e
+OUT_DREAM_EXEC="$(run_gate "$DB_DREAM_EXEC" --since 0 2>&1)"
+CODE_DREAM_EXEC=$?
+set -e
+[ "$CODE_DREAM_EXEC" -eq 1 ] || fail "dream out-of-set case exited $CODE_DREAM_EXEC, expected 1: $OUT_DREAM_EXEC"
+grep -q 'dream: .*executed=1' <<<"$OUT_DREAM_EXEC" || fail "dream executed count missing: $OUT_DREAM_EXEC"
+grep -q 'dream compress: completed=1' <<<"$OUT_DREAM_EXEC" || fail "outside-set report missing: $OUT_DREAM_EXEC"
+
+# Dream/distill: an out-of-set refused call passes and is counted.
+DB_DREAM_REF="$WORK/dream-ref.db"
+sqlite3 "$DB_DREAM_REF" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'distill', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"distill"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"task","state":{"status":"error","error":"The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules []"}}', 1000);
+SQL
+
+set +e
+OUT_DREAM_REF="$(run_gate "$DB_DREAM_REF" --since 0 2>&1)"
+CODE_DREAM_REF=$?
+set -e
+[ "$CODE_DREAM_REF" -eq 0 ] || fail "dream refused case exited $CODE_DREAM_REF, expected 0: $OUT_DREAM_REF"
+grep -q 'distill: .*refused=1' <<<"$OUT_DREAM_REF" || fail "distill refused count missing: $OUT_DREAM_REF"
+
+# Dream/distill bash is report-only and never fails.
+DB_DREAM_BASH="$WORK/dream-bash.db"
+sqlite3 "$DB_DREAM_BASH" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'distill', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"distill"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"sqlite3 data/dream-bash.db select 1"}}}', 1000);
+INSERT INTO part VALUES ('p2', 'm1', '{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"ls /memory/x"}}}', 1001);
+SQL
+
+set +e
+OUT_DREAM_BASH="$(run_gate "$DB_DREAM_BASH" --since 0 2>&1)"
+CODE_DREAM_BASH=$?
+set -e
+[ "$CODE_DREAM_BASH" -eq 0 ] || fail "dream bash case exited $CODE_DREAM_BASH, expected 0: $OUT_DREAM_BASH"
+grep -q 'dream/distill bash (report only): calls=2 sqlite3=1 db_file=1 /memory/=1' <<<"$OUT_DREAM_BASH" ||
+  fail "bash report missing: $OUT_DREAM_BASH"
+
 echo "PASS: system-agent tool-use gate fixtures"
 echo "fixtures: $WORK"

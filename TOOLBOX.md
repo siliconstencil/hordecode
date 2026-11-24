@@ -79,12 +79,16 @@ takes about 12 s.
 ## System-Agent Tool-Use Gate (G2)
 
 The G2 release check reads the field database read-only and counts tool calls by `checkpoint-writer`,
-`title`, `summary` and `compaction` outside their code-defined contracts. It separates refused calls
-(`metadata.rejected`, which are stored with status `completed`) from executed calls and exits non-zero
-when an executed out-of-contract call exists. `checkpoint-writer`'s allowed set is imported from
-`packages/core/src/tool/memory-path-guard.ts`; the other three are deny-all in
-`packages/opencode/src/agent/agent.ts`. `dream` and `distill` are not audited: their contracts are
-permission actions and their refusals are recorded as `status: error`, not `completed`.
+`title`, `summary`, `compaction`, `dream` and `distill` outside their code-defined contracts. It
+separates refused calls from executed calls and exits non-zero when an executed out-of-contract call
+exists. `checkpoint-writer`'s allowed set is imported from
+`packages/core/src/tool/memory-path-guard.ts`; `dream` and `distill` read the same
+`packages/opencode/src/agent/dream-distill-tools.ts` constant that `agent.ts` uses to build their
+ruleset; the other three are deny-all in `packages/opencode/src/agent/agent.ts`. Refusals are
+`metadata.rejected` (stored `completed`) or a `DeniedError`/`NonInteractiveDeniedError` stored
+`status: error`; both are counted and never fail. Two report-only sections print the dream/distill
+bash calls that mention `sqlite3`, the database file or `/memory/`, and every tool outside the set
+in all dream/distill sessions of the database.
 
 ```bash
 TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts \

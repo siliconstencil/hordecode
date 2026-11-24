@@ -82,7 +82,8 @@ Build and measure:
    (green means 9 assertions; the red path and scope are in TOOLBOX.md).
 6. The system-agent tool-use gate must pass on the release database:
    `TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts --db "$HOME/.local/share/hordecode/hordecode.db" --since 30d`
-   (G2; exits non-zero on an executed tool call outside a system agent's code contract).
+   (G2; exits non-zero on an executed tool call outside the code contract of checkpoint-writer,
+   title, summary, compaction, dream or distill).
 7. `HORDECODE_PUBLISH_DRY_RUN=1 OPENCODE_VERSION=<version> bun run script/publish.ts` from the
    build worktree's `packages/opencode` (preflight 12/12, 13 tarballs).
 

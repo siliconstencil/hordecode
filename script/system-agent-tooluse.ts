@@ -1,28 +1,38 @@
 #!/usr/bin/env bun
 // G2 release check. Counts tool calls by system agents outside their code-defined contracts.
-// checkpoint-writer's allowed set is imported from packages/core/src/tool/memory-path-guard.ts.
-// title, summary and compaction are deny-all in packages/opencode/src/agent/agent.ts and have no
-// tool list to import. dream and distill are permission-only agents and are not audited: their
-// refusals are recorded as status=error, not completed, so the completed-status overcount does
-// not apply.
+// checkpoint-writer's allowed set is imported from packages/core/src/tool/memory-path-guard.ts;
+// dream and distill import theirs from packages/opencode/src/agent/dream-distill-tools.ts, the
+// same constant agent.ts uses to build the ruleset. title, summary and compaction are deny-all
+// in agent.ts and have no tool list to import. Dream/distill refusals are permission errors, not
+// metadata.rejected; they are counted by the DeniedError text and never fail the gate.
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
+import { basename } from "node:path"
 import { CHECKPOINT_WRITER_TOOLS } from "../packages/core/src/tool/memory-path-guard"
+import { DREAM_DISTILL_TOOLS } from "../packages/opencode/src/agent/dream-distill-tools"
 
-const AUDITED = ["checkpoint-writer", "title", "summary", "compaction"] as const
+const AUDITED = ["checkpoint-writer", "title", "summary", "compaction", "dream", "distill"] as const
 const ALLOWED = {
   "checkpoint-writer": CHECKPOINT_WRITER_TOOLS,
   title: new Set<string>(),
   summary: new Set<string>(),
   compaction: new Set<string>(),
+  dream: new Set<string>(DREAM_DISTILL_TOOLS),
+  distill: new Set<string>(DREAM_DISTILL_TOOLS),
 } satisfies Record<(typeof AUDITED)[number], ReadonlySet<string>>
-const NOT_AUDITED = ["dream", "distill"]
+// DeniedError and NonInteractiveDeniedError messages; permission refusals are status=error.
+const REFUSAL_PREFIXES = [
+  "The user has specified a rule which prevents you from using this specific tool call.",
+  "This tool call needs a permission that only a human can grant,",
+]
 
 type Row = {
   agent: string | null
   tool: string | null
   status: string | null
   rejected: number | null
+  error: string | null
+  command: string | null
 }
 
 type Stats = {
@@ -33,6 +43,7 @@ type Stats = {
   errors: number
   pending: number
   executedTools: Map<string, number>
+  refusedTools: Map<string, number>
 }
 
 function usage() {
@@ -40,6 +51,7 @@ function usage() {
   console.log("")
   console.log("Times accept ISO 8601, epoch milliseconds, or a relative <n>d / <n>h (since only).")
   console.log("Default window: the last 30 days. The database is opened read-only.")
+  console.log("Audits checkpoint-writer, title, summary, compaction, dream and distill.")
   console.log("Exit 1 when an executed out-of-contract tool call exists in the window.")
 }
 
@@ -58,7 +70,22 @@ function parseTime(value: string): number {
 }
 
 function emptyStats(): Stats {
-  return { toolCalls: 0, allowed: 0, refused: 0, executed: 0, errors: 0, pending: 0, executedTools: new Map() }
+  return {
+    toolCalls: 0,
+    allowed: 0,
+    refused: 0,
+    executed: 0,
+    errors: 0,
+    pending: 0,
+    executedTools: new Map(),
+    refusedTools: new Map(),
+  }
+}
+
+function isRefusal(rejected: number | null, status: string | null, error: string | null) {
+  if (rejected === 1) return true
+  if (status !== "error") return false
+  return REFUSAL_PREFIXES.some((prefix) => (error ?? "").startsWith(prefix))
 }
 
 const args = process.argv.slice(2)
@@ -97,11 +124,13 @@ const db = (() => {
 
 const rows = db
   .query(
-    `SELECT
+     `SELECT
        COALESCE(json_extract(m.data, '$.agent'), s.agent) AS agent,
        json_extract(p.data, '$.tool') AS tool,
        json_extract(p.data, '$.state.status') AS status,
-       json_extract(p.data, '$.state.metadata.rejected') AS rejected
+       json_extract(p.data, '$.state.metadata.rejected') AS rejected,
+       json_extract(p.data, '$.state.error') AS error,
+       json_extract(p.data, '$.state.input.command') AS command
      FROM part p
      JOIN message m ON m.id = p.message_id
      LEFT JOIN session s ON s.id = m.session_id
@@ -109,9 +138,9 @@ const rows = db
        AND p.time_created >= ?
        AND p.time_created < ?
        AND COALESCE(json_extract(m.data, '$.agent'), s.agent)
-         IN ('checkpoint-writer', 'title', 'summary', 'compaction')`,
+         IN (${AUDITED.map(() => "?").join(", ")})`,
   )
-  .all(since, until) as Row[]
+  .all(since, until, ...AUDITED) as Row[]
 
 const stats = new Map<string, Stats>(AUDITED.map((name) => [name, emptyStats()]))
 for (const row of rows) {
@@ -119,12 +148,13 @@ for (const row of rows) {
   const agentStats = stats.get(row.agent)
   if (!agentStats) continue
   agentStats.toolCalls++
-  if (ALLOWED[row.agent as keyof typeof ALLOWED].has(row.tool)) {
-    agentStats.allowed++
+  if (isRefusal(row.rejected, row.status, row.error)) {
+    agentStats.refused++
+    agentStats.refusedTools.set(row.tool, (agentStats.refusedTools.get(row.tool) ?? 0) + 1)
     continue
   }
-  if (row.rejected === 1) {
-    agentStats.refused++
+  if (ALLOWED[row.agent as keyof typeof ALLOWED].has(row.tool)) {
+    agentStats.allowed++
     continue
   }
   if (row.status === "completed") {
@@ -154,8 +184,59 @@ for (const name of AUDITED) {
   for (const [tool, count] of [...agentStats.executedTools].sort()) {
     console.log(`  executed ${name} ${tool}: ${count}`)
   }
+  for (const [tool, count] of [...agentStats.refusedTools].sort()) {
+    console.log(`  refused ${name} ${tool}: ${count}`)
+  }
 }
-console.log(`not audited: ${NOT_AUDITED.join(", ")} (permission-only contracts; refusals are status=error)`)
+
+let bashTotal = 0
+let bashSqlite = 0
+let bashDbFile = 0
+let bashMemory = 0
+for (const row of rows) {
+  if ((row.agent !== "dream" && row.agent !== "distill") || row.tool !== "bash") continue
+  const command = row.command ?? ""
+  bashTotal++
+  if (command.includes("sqlite3")) bashSqlite++
+  if (command.includes(basename(dbPath))) bashDbFile++
+  if (command.includes("/memory/")) bashMemory++
+}
+console.log(
+  `dream/distill bash (report only): calls=${bashTotal} sqlite3=${bashSqlite} ` +
+    `db_file=${bashDbFile} /memory/=${bashMemory}`,
+)
+
+// Report-only: every tool outside the code-owned set in all dream/distill sessions in this DB,
+// regardless of the window. The owner decides whether each name is a product or lab tool.
+const outside = db
+  .query(
+    `SELECT
+       COALESCE(json_extract(m.data, '$.agent'), s.agent) AS agent,
+       json_extract(p.data, '$.tool') AS tool,
+       json_extract(p.data, '$.state.status') AS status,
+       count(*) AS calls
+     FROM part p
+     JOIN message m ON m.id = p.message_id
+     LEFT JOIN session s ON s.id = m.session_id
+     WHERE json_extract(p.data, '$.type') = 'tool'
+       AND COALESCE(json_extract(m.data, '$.agent'), s.agent) IN ('dream', 'distill')
+     GROUP BY 1, 2, 3
+     ORDER BY 1, 2, 3`,
+  )
+  .all() as Array<{ agent: string; tool: string; status: string; calls: number }>
+const outsideByTool = new Map<string, string[]>()
+for (const row of outside) {
+  if (new Set<string>(DREAM_DISTILL_TOOLS).has(row.tool)) continue
+  const key = `${row.agent} ${row.tool}`
+  const list = outsideByTool.get(key) ?? []
+  list.push(`${row.status ?? "unknown"}=${row.calls}`)
+  outsideByTool.set(key, list)
+}
+console.log("outside the code-owned set, all dream/distill sessions in this db (report only):")
+if (outsideByTool.size === 0) console.log("  none")
+for (const [key, statuses] of [...outsideByTool].sort()) {
+  console.log(`  ${key}: ${statuses.join(" ")}`)
+}
 db.close()
 
 if (executed > 0) {
