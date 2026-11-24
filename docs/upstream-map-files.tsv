@@ -1672,6 +1672,7 @@ PARITY	packages/core/test/model.test.ts
 FORK_ONLY	packages/core/test/models-offline.test.ts
 FORK_DELTA	packages/core/test/models.test.ts
 PARITY	packages/core/test/move-session.test.ts
+FORK_ONLY	packages/core/test/non-git-state.test.ts
 PARITY	packages/core/test/npm-config.test.ts
 FORK_DELTA	packages/core/test/npm.test.ts
 PARITY	packages/core/test/oauth-page.test.ts
@@ -3186,6 +3187,7 @@ FORK_ONLY	packages/opencode/test/command/detect.test.ts
 FORK_ONLY	packages/opencode/test/command/dispatch.test.ts
 FORK_ONLY	packages/opencode/test/command/error.test.ts
 FORK_ONLY	packages/opencode/test/command/flag-gated.test.ts
+FORK_ONLY	packages/opencode/test/command/handler-existence.test.ts
 FORK_ONLY	packages/opencode/test/command/mcp-skill.test.ts
 FORK_ONLY	packages/opencode/test/command/performance.test.ts
 FORK_ONLY	packages/opencode/test/command/shared.ts
@@ -3429,6 +3431,8 @@ PARITY	packages/opencode/test/provider/openai.test.ts
 FORK_DELTA	packages/opencode/test/provider/provider.test.ts
 FORK_DELTA	packages/opencode/test/provider/transform.test.ts
 PARITY	packages/opencode/test/question/question.test.ts
+FORK_ONLY	packages/opencode/test/release/by-id-route-guard.test.ts
+FORK_ONLY	packages/opencode/test/release/retired-script-paths.test.ts
 FORK_ONLY	packages/opencode/test/sandbox/bwrap.test.ts
 FORK_ONLY	packages/opencode/test/sandbox/deps.ts
 FORK_ONLY	packages/opencode/test/sandbox/landlock.test.ts
@@ -3608,6 +3612,7 @@ FORK_ONLY	packages/opencode/test/session/session-arming.test.ts
 FORK_ONLY	packages/opencode/test/session/session-cron-latch.test.ts
 FORK_ONLY	packages/opencode/test/session/session-cron-mounted.test.ts
 FORK_ONLY	packages/opencode/test/session/session-history-fts.test.ts
+FORK_ONLY	packages/opencode/test/session/session-id-prefix.test.ts
 PARITY	packages/opencode/test/session/session-schema.test.ts
 FORK_ONLY	packages/opencode/test/session/session-scope.test.ts
 FORK_DELTA	packages/opencode/test/session/session.test.ts
@@ -7418,6 +7423,7 @@ PARITY	screenshot-uk.png
 FORK_DELTA	script/beta.ts
 PARITY	script/changelog.ts
 PARITY	script/duplicate-pr.ts
+FORK_ONLY	script/e2e/multi-directory.sh
 FORK_ONLY	script/fork-check.ts
 FORK_ONLY	script/fork-release.sh
 FORK_ONLY	script/fork-release.test.sh
@@ -7435,6 +7441,8 @@ LAGGING	script/raw-changelog.ts
 PARITY	script/release
 PARITY	script/sign-windows.ps1
 PARITY	script/stats.ts
+FORK_ONLY	script/system-agent-tooluse.test.sh
+FORK_ONLY	script/system-agent-tooluse.ts
 PARITY	script/translate-app.md
 PARITY	script/translate-app.test.ts
 PARITY	script/translate-app.ts
