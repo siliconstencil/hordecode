@@ -41,7 +41,7 @@ describe("G4 retired script paths", () => {
     expect(hits).toEqual([])
   })
 
-  test("the bundle ships its eight authoritative scripts", () => {
+  test("the bundle ships its nine authoritative scripts", () => {
     const scripts = readdirSync(bundleScripts).filter((file) => file.endsWith(".sh")).sort()
     expect(scripts).toEqual([
       "marker-snapshot.sh",
@@ -51,6 +51,7 @@ describe("G4 retired script paths", () => {
       "research-distill.sh",
       "research-gate.sh",
       "research-index.sh",
+      "research-mode-check.sh",
       "research-score.sh",
     ])
   })
