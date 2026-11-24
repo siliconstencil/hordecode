@@ -60,13 +60,16 @@ gates:
 ## Delegation
 
 Delegation is the default: split the brief into independent research branches and run one
-subagent per branch, 3-5 typical, at most `max_subagents` at once. Give each subagent the
-objective, output format, sources/tools and boundaries (see `research:subagent`). Use inline
-only for a narrow single-branch question; the reason line must say why.
+subagent per branch, 3-5 typical, at most `max_subagents` gather subagents at once. Give each
+subagent the objective, output format, sources/tools and boundaries (see `research:subagent`).
+Use inline only for a narrow single-branch question; the reason line must say why. The cap and
+the inline zero count gather children only; verify/audit children (`conf/mode-exempt-agents.conf`:
+`explore`, `research-auditor`) are exempt and reported separately.
 
 The plan gate validates the declaration (`delegate`: 1..5, `inline`: 0, non-empty reason).
 After the run, `scripts/research-mode-check.sh <run-id> <root-session-id>` reconciles the
-declaration with the session graph; `checkpoint-writer` children are excluded.
+declaration with the session graph; it counts gather children, reports verify/audit children
+separately, and excludes `checkpoint-writer` children.
 
 ## Budget Defaults
 

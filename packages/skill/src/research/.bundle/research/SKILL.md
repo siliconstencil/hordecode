@@ -30,7 +30,10 @@ ASK -> SCOPE -> PLAN -> GATHER -> VERIFY -> FILTER -> SYNTHESIZE -> DECIDE -> EV
 6. **FILTER**: Compress via `research:verify`. Keep source+confidence only. Enforce token budget.
 7. **SYNTHESIZE**: Write ONE-SHOT report via `research:report`. Citation table required.
 8. **DECIDE**: Produce decision record via `research:merge`. ADOPT/DEFER/REJECT + reason + milestone.
-9. **EVAL**: Score the run via `research:tdd`. Record metrics.
+9. **EVAL**: Score the run via `research:tdd`. Record metrics. Then reconcile the declared
+   mode with the session graph:
+   `bash scripts/research-mode-check.sh <run-id> <root-session-id>`
+   (cwd = the project root; `HORDECODE_DB` overrides the database path).
 
 ## Run ID
 
@@ -63,12 +66,16 @@ before starting a series; FINAL promotion of a series is blocked until its manda
   `max_subagents` at once (cap 5). Each subagent gets an objective, output format, sources/tools
   and boundaries.
 - Inline only for a narrow single-branch question; `execution_reason` says why.
-- Max 5 sub-agents in GATHER phase (isolated context per sub-agent)
+- Max 5 gather sub-agents (isolated context per sub-agent). The cap and the inline zero count
+  gather children only; verification and audit children are exempt and reported separately.
+  The exempt agent set is `conf/mode-exempt-agents.conf` (currently `explore` and
+  `research-auditor`); the check script and its tests both read that file.
 - Sub-agent failure isolated (does not abort siblings)
 - Synthesis is ONE-SHOT, never multi-agent
 - The plan gate validates the declaration; `scripts/research-mode-check.sh <run-id>
-  <root-session-id>` reconciles it with the session graph after the run, excluding
-  `checkpoint-writer` children.
+  <root-session-id>` reconciles it with the session graph after the run, counting gather
+  children, reporting verify/audit children separately, and excluding `checkpoint-writer`
+  children.
 
 ## Gate Ordering
 
@@ -83,7 +90,8 @@ Sequential: evidence -> citation -> token. Each gate must pass before next phase
 ## Scripts
 
 - `scripts/research-gate.sh` -- evidence check, DRAFT/FINAL
-- `scripts/research-mode-check.sh` -- declared execution mode vs the session graph
+- `scripts/research-mode-check.sh` -- declared execution mode vs the session graph (gather
+  children counted; verify/audit exempt; checkpoint-writer excluded)
 - `scripts/research-score.sh` -- per-phase keyword scoring
 - `scripts/research-aggregate.sh` -- run-level aggregation
 - `scripts/research-cite.sh` -- citation audit

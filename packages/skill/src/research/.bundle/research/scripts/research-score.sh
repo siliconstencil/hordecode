@@ -143,6 +143,31 @@ case "${PHASE}" in
       grep -qE "^${k}:" "${INPUT_FILE}" && KEYS=$((KEYS + 1))
     done
     check manifest_keys "$(capped "${KEYS}" 7)" "(${KEYS}/7 manifest keys present)"
+    # The declaration is scored with the same rule the plan gate enforces: a
+    # valid mode, the mode's cap, and a non-empty reason. A manifest without it
+    # cannot reach 1.00.
+    field() {
+      awk -v key="$1" 'index($0, key ":") == 1 {
+        sub(/^[^:]*:[[:space:]]*/, "")
+        gsub(/["\r]/, "")
+        sub(/[[:space:]]+$/, "")
+        print
+        exit
+      }' "${INPUT_FILE}"
+    }
+    M=$(field execution_mode)
+    X=$(field max_subagents)
+    R=$(field execution_reason)
+    MODE_OK=0
+    case "$M" in delegate | inline) MODE_OK=1 ;; esac
+    CAP_OK=0
+    if [ "$M" = "delegate" ] && [[ "$X" =~ ^[1-5]$ ]]; then CAP_OK=1; fi
+    if [ "$M" = "inline" ] && [ "$X" = "0" ]; then CAP_OK=1; fi
+    REASON_OK=0
+    if [ -n "$R" ]; then REASON_OK=1; fi
+    check execution_mode "$MODE_OK" "(execution_mode delegate or inline)"
+    check max_subagents "$CAP_OK" "(max_subagents matches the mode: 1..5 or 0)"
+    check execution_reason "$REASON_OK" "(execution_reason one line)"
     block() { awk -v key="$1" '$0 ~ "^" key ":" { on = 1; next } /^[a-z_]+:/ { on = 0 } on && /^  (SCOPE|GATHER|VERIFY|FILTER|SYNTHESIZE|DECIDE|EVAL):/ { n++ } END { print n + 0 }' "${INPUT_FILE}"; }
     BUD=$(block budgets)
     check budgets "$(capped "${BUD}" 7)" "(${BUD}/7 phase budgets)"

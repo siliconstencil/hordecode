@@ -122,6 +122,13 @@ describe("research score and aggregate include plan", () => {
     expect(Number((await sh("research-score.sh", "score-part", "plan")).out)).toBeLessThan(1)
   })
 
+  test("plan score is below 1.00 without the execution declaration", async () => {
+    for (const key of ["execution_mode", "execution_reason", "max_subagents"]) {
+      run(`score-no-${key}`, { "plan.evidence": "plan\n", "manifest.yaml": manifest(key) })
+      expect(Number((await sh("research-score.sh", `score-no-${key}`, "plan")).out)).toBeLessThan(1)
+    }
+  })
+
   test("aggregate counts the plan score among eight phases", async () => {
     run("agg", { "plan.evidence": "plan\n", "manifest.yaml": manifest(), "plan.score": "0.9\n", "scope.score": "0.7\n" })
     const result = await sh("research-aggregate.sh", "agg")
