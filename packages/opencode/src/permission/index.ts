@@ -490,8 +490,8 @@ export function merge(...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule[] 
 
 export function disabled(tools: string[], ruleset: PermissionV1.Ruleset): Set<string> {
   // Hordecode: upstream permission/index.ts:205 lists edit, write, apply_patch; the fork edit tools
-  // multiedit and hashline_edit are hidden by the same "edit" deny (core/src/permission/index.ts EDIT_TOOLS).
-  // The mapping itself lives in ./tool-permission.ts so the G2 release gate reads the same one.
+  // multiedit and hashline_edit are hidden by the same "edit" deny (core/src/permission/edit-tools.ts).
+  // The mapping itself lives in ./tool-permission.ts so the release gate reads the same one.
   return new Set(
     tools.filter((tool) => {
       const permission = toolPermission(tool)

@@ -12,6 +12,7 @@ import { withStatics } from "@opencode-ai/core/util/schema"
 import { Deferred, Duration, Effect, Layer, Option, Schema, Context } from "effect"
 import os from "os"
 import { evaluate as evalRule } from "./evaluate"
+import { EDIT_TOOLS } from "./edit-tools"
 import { PermissionID } from "./schema"
 import { forwardRef } from "./permission-forward-ref"
 import { inboxServiceRef } from "@opencode-ai/inbox/inbox-ref"
@@ -424,8 +425,6 @@ export function fromConfig(permission: ConfigPermission.Info) {
 export function merge(...rulesets: Ruleset[]): Ruleset {
   return rulesets.flat()
 }
-
-const EDIT_TOOLS = ["edit", "write", "apply_patch", "multiedit"]
 
 export function disabled(tools: string[], ruleset: Ruleset): Set<string> {
   const result = new Set<string>()
