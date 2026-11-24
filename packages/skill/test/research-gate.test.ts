@@ -24,6 +24,9 @@ const manifest = (drop?: string) =>
     "run_id: t",
     "intent: why",
     "brief: findings/t/brief.md",
+    "execution_mode: delegate",
+    "execution_reason: two independent branches",
+    "max_subagents: 2",
     "agents:",
     "  gather: 2",
     "subtopics:",
@@ -57,6 +60,33 @@ describe("research gate: the plan phase", () => {
       const result = await sh("research-gate.sh", `plan-no-${key}`, "plan")
       expect(result.code).toBe(1)
       expect(result.err).toContain(`'${key}:'`)
+    }
+  })
+
+  test("a manifest missing the execution declaration fails and names the key", async () => {
+    for (const key of ["execution_mode", "execution_reason", "max_subagents"]) {
+      run(`plan-no-${key}`, { "plan.evidence": "x\n", "manifest.yaml": manifest(key) })
+      const result = await sh("research-gate.sh", `plan-no-${key}`, "plan")
+      expect(result.code).toBe(1)
+      expect(result.err).toContain(`'${key}:'`)
+    }
+  })
+
+  test("the declaration must match the mode's subagent cap", async () => {
+    const cases: Array<[string, string, string, number]> = [
+      ["plan-inline-ok", "inline", "0", 0],
+      ["plan-inline-cap", "inline", "1", 1],
+      ["plan-delegate-zero", "delegate", "0", 1],
+      ["plan-delegate-high", "delegate", "6", 1],
+      ["plan-delegate-ok", "delegate", "3", 0],
+      ["plan-mode-bad", "both", "1", 1],
+    ]
+    for (const [id, mode, max, code] of cases) {
+      const text = manifest()
+        .replace("execution_mode: delegate", `execution_mode: ${mode}`)
+        .replace("max_subagents: 2", `max_subagents: ${max}`)
+      run(id, { "plan.evidence": "x\n", "manifest.yaml": text })
+      expect((await sh("research-gate.sh", id, "plan")).code).toBe(code)
     }
   })
 

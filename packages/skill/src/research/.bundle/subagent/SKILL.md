@@ -14,6 +14,10 @@ Define how research sub-agents are invoked. Ensures context isolation, evidence 
 - VERIFY phase: dispatching evidence-auditor sub-agents
 - Any phase that needs a dedicated agent
 
+The run manifest declares `execution_mode` and `max_subagents`; dispatch at most that many
+non-checkpoint children. `execution_mode: inline` means none. One subagent per independent
+branch is the default.
+
 ## Sub-Agent Types
 
 | Role | subagent_type | Prompt template | Read-only | Purpose |
@@ -33,7 +37,8 @@ Each sub-agent receives:
 2. **Evidence policy**: academic/official > industry-primary > industry-secondary > blog
 3. **Output format**: evidence template (`../research/templates/evidence.md`)
 4. **Output path**: `findings/<run-id>/evidence-<subtopic>.md` or `verified-evidence.md`
-5. **Budget**: per manifest (time + token cap) -- state it as a CONCRETE number in the dispatch
+5. **Boundaries**: what not to cover, which sources/tools to use, and where to stop
+6. **Budget**: per manifest (time + token cap) -- state it as a CONCRETE number in the dispatch
    prompt itself, not just "per manifest" (the sub-agent never reads the manifest file):
    - **Target 8-10 sources per claim, hard cap 15.** Once you have enough corroborating/
      conflicting evidence to write the claim with a confidence rating, STOP searching --

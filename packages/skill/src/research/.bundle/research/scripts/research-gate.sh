@@ -210,17 +210,43 @@ case "${PHASE}" in
     ;;
   plan)
     # research:plan writes findings/<run-id>/manifest.yaml; the gate needs it and its run_id, agents, budgets and gates.
+    # RDM: the execution mode is declared before GATHER; the plan gate validates it.
     MANIFEST="${FINDINGS_DIR}/manifest.yaml"
     if [[ ! -s "${MANIFEST}" ]]; then
       echo "FAIL: plan manifest not found or empty: ${MANIFEST}" >&2
       exit 1
     fi
-    for key in run_id agents budgets gates; do
+    for key in run_id agents budgets gates execution_mode execution_reason max_subagents; do
       if ! grep -qE "^${key}:" "${MANIFEST}"; then
         echo "FAIL: plan manifest missing '${key}:' (research:plan manifest format)" >&2
         exit 1
       fi
     done
+    mode="$(awk '/^execution_mode:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["\r]/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "${MANIFEST}")"
+    max="$(awk '/^max_subagents:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["\r]/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "${MANIFEST}")"
+    reason="$(awk '/^execution_reason:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["\r]/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "${MANIFEST}")"
+    if [[ -z "${reason}" ]]; then
+      echo "FAIL: plan manifest execution_reason is empty (RDM: one-line reason required)" >&2
+      exit 1
+    fi
+    case "${mode}" in
+      delegate)
+        if ! [[ "${max}" =~ ^[1-5]$ ]]; then
+          echo "FAIL: plan max_subagents must be 1..5 for delegate (got '${max}')" >&2
+          exit 1
+        fi
+        ;;
+      inline)
+        if [[ "${max}" != "0" ]]; then
+          echo "FAIL: plan max_subagents must be 0 for inline (got '${max}')" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "FAIL: plan execution_mode must be delegate or inline (got '${mode}')" >&2
+        exit 1
+        ;;
+    esac
     ;;
   gather)
     # Must have sources listed
