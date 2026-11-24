@@ -20,7 +20,7 @@ Reference points:
 | kept (upstream removed) | Hordecode still carries a file upstream deleted | Decide per file at the next port. |
 | UPSTREAM_ONLY | present in 1.19.6, absent here | Not yet ported (deliberately dropped: `packages/console`, `packages/stats`). |
 
-Totals: PARITY 4881, LAGGING 17, FORK_DELTA 979, FORK_ONLY 1523, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
+Totals: PARITY 4881, LAGGING 17, FORK_DELTA 979, FORK_ONLY 1514, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
 
 ## Packages that are entirely Hordecode's
 
@@ -71,7 +71,6 @@ A package with zero LAGGING and zero UPSTREAM_ONLY rows is at parity. LAGGING an
 |---|---|---|---|---|---|---|
 | .github | 20 | 0 | 10 | 5 | 8 | 32 |
 | script | 14 | 1 | 3 | 7 | 0 | 4 |
-| reports | 0 | 0 | 0 | 9 | 0 | 0 |
 | docs | 0 | 0 | 0 | 7 | 0 | 0 |
 | infra | 0 | 0 | 3 | 0 | 4 | 0 |
 | patches | 19 | 0 | 1 | 1 | 0 | 0 |
