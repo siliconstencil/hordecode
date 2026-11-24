@@ -331,29 +331,65 @@ export function assertDreamMemoryPath(input: {
   const target = canonical(input.target)
   if (!pathContains(memoryRoot, target)) return
 
+  if (dreamMemoryPathAllowed({ target: input.target, mode: input.mode, scope: input.scope })) return
+
+  throw new Error(
+    dreamMemoryScopeRefusal({
+      agentName: input.agentName,
+      mode: input.mode,
+      scope: input.scope,
+      attempted: input.target,
+    }),
+  )
+}
+
+/**
+ * The same scope rule as a predicate, so the memory tools can filter their own
+ * results with the rule the path guard enforces for read/glob/grep.
+ */
+export function dreamMemoryPathAllowed(input: {
+  target: string
+  mode: "read" | "write"
+  scope: DreamMemoryScope
+}): boolean {
+  const target = canonical(input.target)
   const projectDir = canonical(input.scope.projectDir)
   const globalFile = canonical(input.scope.globalFile)
   const scopedFiles = [...input.scope.checkpointFiles, ...input.scope.notesFiles].map(canonical)
-  const allowed =
+  return (
     pathContains(projectDir, target) ||
     (input.mode === "read" && (target === globalFile || scopedFiles.includes(target)))
-  if (allowed) return
+  )
+}
 
+/**
+ * One refusal message for the scope, shared by the path guard and the memory
+ * tools.
+ */
+export function dreamMemoryScopeRefusal(input: {
+  agentName: string
+  mode: "read" | "write"
+  scope: DreamMemoryScope
+  attempted: string
+}): string {
+  const projectDir = canonical(input.scope.projectDir)
+  const globalFile = canonical(input.scope.globalFile)
+  const scopedFiles = [...input.scope.checkpointFiles, ...input.scope.notesFiles].map(canonical)
   if (input.mode === "write") {
-    throw new Error(
+    return (
       `The ${input.agentName} agent may only write its project memory during this run.\n` +
-        `  project memory: ${projectDir}\n` +
-        `You attempted: ${input.target}.\n` +
-        `Other projects and session checkpoints are outside the dream/distill scope.`,
+      `  project memory: ${projectDir}\n` +
+      `You attempted: ${input.attempted}.\n` +
+      `Other projects and session checkpoints are outside the dream/distill scope.`
     )
   }
-  throw new Error(
+  return (
     `The ${input.agentName} agent may only read the memory files in this run's scope.\n` +
-      `  project memory: ${projectDir}\n` +
-      `  global memory: ${globalFile}\n` +
-      `  scoped session files: ${scopedFiles.join(", ") || "(none)"}\n` +
-      `You attempted: ${input.target}.\n` +
-      `Other directories' project memory and sessions are outside this dream/distill run.`,
+    `  project memory: ${projectDir}\n` +
+    `  global memory: ${globalFile}\n` +
+    `  scoped session files: ${scopedFiles.join(", ") || "(none)"}\n` +
+    `You attempted: ${input.attempted}.\n` +
+    `Other directories' project memory and sessions are outside this dream/distill run.`
   )
 }
 

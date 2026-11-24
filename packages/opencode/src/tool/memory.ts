@@ -2,7 +2,8 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import DESCRIPTION from "./memory.txt"
 import { Memory } from "@opencode-ai/memory"
-import { currentProjectKey } from "./memory-scope"
+import { assertDreamScopeTarget, currentProjectKey, dreamMemoryScope } from "./memory-scope"
+import { dreamMemoryPathAllowed } from "@opencode-ai/core/tool/memory-path-guard"
 
 export const Parameters = Schema.Struct({
   operation: Schema.optional(Schema.Literals(["search"])).annotate({
@@ -30,10 +31,17 @@ export const MemoryTool = Tool.define(
     return {
       description: DESCRIPTION,
       parameters: Parameters,
-      execute: (input: Schema.Schema.Type<typeof Parameters>) =>
+      execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          const scope = yield* dreamMemoryScope(ctx.agent)
+          if (scope)
+            assertDreamScopeTarget({
+              agent: ctx.agent,
+              scope,
+              requested: { scope: input.scope, scope_id: input.scope_id },
+            })
           const recall = (memory as unknown as { recall?: typeof memory.search }).recall ?? memory.search
-          const results = yield* recall({
+          const found = yield* recall({
             query: input.query,
             scope: input.scope,
             scope_id: input.scope_id,
@@ -41,6 +49,11 @@ export const MemoryTool = Tool.define(
             type: input.type,
             limit: input.limit,
           })
+          // A dream run sees its own scope only: another directory's project
+          // memory or session checkpoint is filtered out of the result.
+          const results = scope
+            ? found.filter((row) => dreamMemoryPathAllowed({ target: row.path, mode: "read", scope }))
+            : found
           if (results.length === 0) {
             return {
               title: `memory: ${input.query}`,

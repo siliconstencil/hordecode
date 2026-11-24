@@ -100,6 +100,11 @@ All notable changes to this project will be documented in this file.
   checkpoint/notes files of sessions in the scoped directory. Foreign project memory and session
   checkpoints are refused with a clear error, including through a symlinked spelling. Writes stay
   on the run's project memory; the global file is read-only.
+- The `memory` tool obeys the same dream/distill scope: search and dump return only the run's
+  project memory, the global `MEMORY.md` and the scoped checkpoints/notes, and a call aimed at
+  another scope is refused. `memory_add`, `memory_update`, `memory_gc` and `memory_session` are
+  refused for those agents outside the run's project (global memory stays read-only). Other
+  agents are unchanged.
 
 ### Changed
 

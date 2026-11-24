@@ -1,6 +1,8 @@
 import { Effect } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryScopeFor, type DreamMemoryScope } from "@opencode-ai/core/session/dream-scope"
+import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 // cc is read-only: reconcile indexes the CC store, but a write through this tool
 // lands under the memory root and is not parsed as a CC file. Reject it at the tool.
@@ -13,6 +15,52 @@ export const currentProjectKey = Effect.gen(function* () {
   const ctx = yield* InstanceState.context
   return projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
 })
+
+// A dream or distill run owns one memory scope. The path guard (DRY) owns
+// read/glob/grep; these helpers let the memory tools obey the same scope
+// instead of searching every scope.
+export const isDreamScopeAgent = (agent: string | undefined) => agent === "dream" || agent === "distill"
+
+export const dreamMemoryScope = Effect.fn("Memory.dreamScope")(function* (agent: string | undefined) {
+  if (!isDreamScopeAgent(agent)) return undefined
+  const ctx = yield* InstanceState.context
+  return yield* memoryScopeFor({
+    directory: ctx.directory,
+    projectID: ctx.project.id,
+    agentName: agent,
+  })
+})
+
+/**
+ * Refuse a memory tool call that aims at a scope the run does not own. The rows
+ * a call returns are filtered separately; this stops the call itself.
+ */
+export function assertDreamScopeTarget(input: {
+  agent: string
+  scope: DreamMemoryScope
+  requested: { scope?: string; scope_id?: string }
+}): void {
+  const requested = input.requested.scope
+  if (!requested) return
+  const foreign =
+    requested === "cc" ||
+    requested === "episodic" ||
+    (requested === "projects" &&
+      !!input.requested.scope_id &&
+      input.requested.scope_id !== input.scope.projectKey) ||
+    (requested === "sessions" &&
+      !!input.requested.scope_id &&
+      !input.scope.sessionIDs.includes(input.requested.scope_id))
+  if (!foreign) return
+  throw new Error(
+    dreamMemoryScopeRefusal({
+      agentName: input.agent,
+      mode: "read",
+      scope: input.scope,
+      attempted: `scope=${requested}${input.requested.scope_id ? ` scope_id=${input.requested.scope_id}` : ""}`,
+    }),
+  )
+}
 
 export function resolveAddScope(input: {
   scope?: WriteScope
