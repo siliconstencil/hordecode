@@ -102,6 +102,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- The dream and distill permission ruleset is built from one exported tool list that the G2 release gate also reads, so the gate cannot report a different contract than the agents enforce. The resulting ruleset is unchanged.
 - Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable
   cursor, so no single statement blocks the event loop (worst 82 ms on the 1.2M-row store, down
   from a 48.5 s full-table window); a budget-limited cycle resumes where it stopped. Sequence

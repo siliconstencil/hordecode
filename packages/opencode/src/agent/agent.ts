@@ -15,6 +15,7 @@ import { Auth } from "../auth"
 import { ProviderTransform } from "@/provider/transform"
 
 import PROMPT_GENERATE from "./generate.txt"
+import { DREAM_DISTILL_TOOLS } from "./dream-distill-tools"
 import PROMPT_GENERAL from "./prompt/general.txt"
 import PROMPT_GENERATE_GPT from "./prompt/generate-gpt.txt"
 import PROMPT_COMPACTION from "./prompt/compaction.txt"
@@ -184,6 +185,20 @@ const layer = Layer.effect(
         })
 
         const user = Permission.fromConfig(cfg.permission ?? {})
+
+        // G2X: one ruleset for both system agents, built from the shared tool
+        // list. The release gate imports the same constant. MiMo 0.1.11
+        // packages/opencode/src/agent/agent.ts:374-416 has the same block inline.
+        const dreamDistillRules: PermissionV1.Ruleset = [
+          { permission: "*", pattern: "*", action: "deny" },
+          ...DREAM_DISTILL_TOOLS.map((tool) => ({ permission: tool, pattern: "*", action: "allow" as const })),
+          { permission: "external_directory", pattern: path.join(Global.Path.data, "memory"), action: "allow" },
+          {
+            permission: "external_directory",
+            pattern: path.join(Global.Path.data, "memory", "*"),
+            action: "allow",
+          },
+        ]
 
         const agents: Record<string, Info> = {
           build: {
@@ -390,24 +405,7 @@ const layer = Layer.effect(
             native: true,
             hidden: true,
             prompt: PROMPT_DREAM,
-            permission: Permission.merge(
-              defaults,
-              Permission.fromConfig({
-                "*": "deny",
-                read: "allow",
-                write: "allow",
-                edit: "allow",
-                glob: "allow",
-                grep: "allow",
-                memory: "allow",
-                bash: "allow",
-                external_directory: {
-                  [path.join(Global.Path.data, "memory")]: "allow",
-                  [path.join(Global.Path.data, "memory", "*")]: "allow",
-                },
-              }),
-              user,
-            ),
+            permission: Permission.merge(defaults, dreamDistillRules, user),
           },
           distill: {
             name: "distill",
@@ -416,24 +414,7 @@ const layer = Layer.effect(
             native: true,
             hidden: true,
             prompt: PROMPT_DISTILL,
-            permission: Permission.merge(
-              defaults,
-              Permission.fromConfig({
-                "*": "deny",
-                read: "allow",
-                write: "allow",
-                edit: "allow",
-                glob: "allow",
-                grep: "allow",
-                memory: "allow",
-                bash: "allow",
-                external_directory: {
-                  [path.join(Global.Path.data, "memory")]: "allow",
-                  [path.join(Global.Path.data, "memory", "*")]: "allow",
-                },
-              }),
-              user,
-            ),
+            permission: Permission.merge(defaults, dreamDistillRules, user),
           },
           "checkpoint-writer": {
             name: "checkpoint-writer",

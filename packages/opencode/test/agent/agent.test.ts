@@ -6,6 +6,7 @@ import path from "path"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { Agent } from "../../src/agent/agent"
+import { DREAM_DISTILL_TOOLS } from "../../src/agent/dream-distill-tools"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
 import { RuntimeFlags } from "../../src/effect/runtime-flags"
@@ -206,6 +207,27 @@ it.instance("general agent allows todo tools", () =>
     expect(general?.mode).toBe("subagent")
     expect(general?.hidden).toBeUndefined()
     expect(evalPerm(general, "todowrite")).toBe("allow")
+  }),
+)
+
+it.instance("dream and distill use the code-owned tool set", () =>
+  Effect.gen(function* () {
+    for (const name of ["dream", "distill"] as const) {
+      const agent = yield* load((svc) => svc.get(name))
+      expect(agent).toBeDefined()
+      for (const tool of DREAM_DISTILL_TOOLS) {
+        expect(evalPerm(agent, tool)).toBe("allow")
+      }
+      expect(evalPerm(agent, "task")).toBe("deny")
+      expect(evalPerm(agent, "webfetch")).toBe("deny")
+      expect(evalPerm(agent, "todowrite")).toBe("deny")
+      const memory = path.join(Global.Path.data, "memory")
+      expect(Permission.evaluate("external_directory", memory, agent!.permission).action).toBe("allow")
+      expect(Permission.evaluate("external_directory", path.join(memory, "projects", "x"), agent!.permission).action).toBe(
+        "allow",
+      )
+      expect(Permission.evaluate("external_directory", "/some/other/path", agent!.permission).action).toBe("deny")
+    }
   }),
 )
 
