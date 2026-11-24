@@ -62,6 +62,7 @@ All notable changes to this project will be documented in this file.
 - After a user turn, a session that has memory or tasks gets a synthetic recall reminder naming `memory`, `task`, `supervisor` and the session memory directory, ported from the core V2 loop.
 - Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
 - The README lists the seven tools that stay off by default (`search`, `execute`, `hashline_read`, `hashline_edit`, `lsp`, `plan`, `plan_enter`) and the exact flag or switch that enables each. A TUI test fails when an i18n key can no longer be produced by a static reference or a known composer.
+- The tool-to-permission mapping the product asks permission for lives in one exported place (`packages/opencode/src/permission/tool-permission.ts`); the tool-hiding rule and the system-agent tool-use release gate read it, so edit aliases (`multiedit`, `write`, `apply_patch`, `hashline_edit`) count as in-contract for dream and distill.
 
 ### Fixed
 
