@@ -24,7 +24,7 @@ ASK -> SCOPE -> PLAN -> GATHER -> VERIFY -> FILTER -> SYNTHESIZE -> DECIDE -> EV
 
 1. **ASK**: Clarify user intent via `research:ask`. Never assume. Record verbatim intent.
 2. **SCOPE**: Decompose via `research:scope`. Produce `brief.md` in `findings/<run-id>/`. Get user approval on brief before proceeding.
-3. **PLAN**: Create run manifest via `research:plan`. Assign agents, budgets, gates.
+3. **PLAN**: Create run manifest via `research:plan`. Declare `execution_mode`, `execution_reason` and `max_subagents`, then assign agents, budgets, gates.
 4. **GATHER**: Execute parallel research via `research:execute` + `research:parallel`. Each sub-agent writes `evidence.md` with source + confidence.
 5. **VERIFY**: Audit evidence via `research:review`. Check citations, flag UNCORROBORATED, surface conflicts.
 6. **FILTER**: Compress via `research:verify`. Keep source+confidence only. Enforce token budget.
@@ -59,9 +59,16 @@ before starting a series; FINAL promotion of a series is blocked until its manda
 
 ## Parallelism
 
+- Delegation is the default: one subagent per independent research branch, 3-5 typical, at most
+  `max_subagents` at once (cap 5). Each subagent gets an objective, output format, sources/tools
+  and boundaries.
+- Inline only for a narrow single-branch question; `execution_reason` says why.
 - Max 5 sub-agents in GATHER phase (isolated context per sub-agent)
 - Sub-agent failure isolated (does not abort siblings)
 - Synthesis is ONE-SHOT, never multi-agent
+- The plan gate validates the declaration; `scripts/research-mode-check.sh <run-id>
+  <root-session-id>` reconciles it with the session graph after the run, excluding
+  `checkpoint-writer` children.
 
 ## Gate Ordering
 
@@ -76,6 +83,7 @@ Sequential: evidence -> citation -> token. Each gate must pass before next phase
 ## Scripts
 
 - `scripts/research-gate.sh` -- evidence check, DRAFT/FINAL
+- `scripts/research-mode-check.sh` -- declared execution mode vs the session graph
 - `scripts/research-score.sh` -- per-phase keyword scoring
 - `scripts/research-aggregate.sh` -- run-level aggregation
 - `scripts/research-cite.sh` -- citation audit

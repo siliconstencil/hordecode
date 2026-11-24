@@ -22,6 +22,9 @@ run_id: <YYYY-MM-DD>-<topic>-<seq>
 intent: <verbatim user question>
 brief: findings/<run-id>/brief.md
 status: DRAFT
+execution_mode: <delegate|inline>
+execution_reason: <one line: why this mode fits the brief>
+max_subagents: <delegate 1..5; inline 0>
 model_roles:
   research: <default or specific model>
   compression: <default>
@@ -54,10 +57,23 @@ gates:
   EVAL: research-score.sh scores recorded
 ```
 
+## Delegation
+
+Delegation is the default: split the brief into independent research branches and run one
+subagent per branch, 3-5 typical, at most `max_subagents` at once. Give each subagent the
+objective, output format, sources/tools and boundaries (see `research:subagent`). Use inline
+only for a narrow single-branch question; the reason line must say why.
+
+The plan gate validates the declaration (`delegate`: 1..5, `inline`: 0, non-empty reason).
+After the run, `scripts/research-mode-check.sh <run-id> <root-session-id>` reconciles the
+declaration with the session graph; `checkpoint-writer` children are excluded.
+
 ## Budget Defaults
 
 Per `../research/conf/phase-budgets.conf` (when available). Override in manifest if needed.
 
 ## Gate
 
-Manifest must exist before GATHER starts. `research-gate.sh` checks manifest existence as part of GATHER gate.
+Manifest must exist before GATHER starts. `research-gate.sh` checks manifest existence and the
+execution declaration as part of the PLAN gate. After the run, `research-mode-check.sh` checks
+the declaration against the actual child graph.
