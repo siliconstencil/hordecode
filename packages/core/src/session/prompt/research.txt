@@ -50,7 +50,8 @@ For research tasks, follow this mandatory sequence:
 Delegation is the default: split the question into independent research branches and run one
 subagent per branch, 3-5 typical, at most 5 at once. Give each subagent an objective, output
 format, sources/tools and boundaries. Inline is only for a narrow single-branch question; the
-reason must say why.
+reason must say why. The cap and the inline zero count gather subagents only; verify/audit
+children (`explore`, `research-auditor`) are exempt and reported separately.
 
 Before GATHER, record in `findings/<run-id>/manifest.yaml`:
 
@@ -59,7 +60,8 @@ Before GATHER, record in `findings/<run-id>/manifest.yaml`:
 - `max_subagents: <1..5 for delegate; 0 for inline>`
 
 The PLAN gate validates the declaration. After the run, `research-mode-check.sh <run-id>
-<root-session-id>` reconciles it with the session graph; `checkpoint-writer` children are excluded.
+<root-session-id>` reconciles it with the session graph: gather children are counted, verify/audit
+children are reported separately, and `checkpoint-writer` children are excluded.
 
 ## Eval is Mandatory
 

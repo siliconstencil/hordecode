@@ -8,10 +8,14 @@ All notable changes to this project will be documented in this file.
 
 - The research pipeline declares its execution mode before GATHER: `manifest.yaml` carries
   `execution_mode` (`delegate` or `inline`), a one-line `execution_reason`, and `max_subagents`
-  (1..5 for delegate, 0 for inline). The plan gate validates the declaration, the prompt and
-  research skills default to delegation with a 5-subagent cap, and
-  `research-mode-check.sh <run-id> <root-session-id>` reconciles the declaration with the
-  post-run session graph, excluding `checkpoint-writer` children.
+  (1..5 for delegate, 0 for inline). The plan gate validates the declaration, and the plan score
+  falls below 1.00 when any declaration field is missing. The prompt and research skills default
+  to delegation with a 5-subagent cap; the cap and the inline zero count gather children only.
+  Verify/audit children (`explore`, `research-auditor`) are exempt and reported separately, with
+  the exempt set defined in `conf/mode-exempt-agents.conf`.
+  `research-mode-check.sh <run-id> <root-session-id>` reconciles the declaration with the post-run
+  session graph, counts gather children and excludes `checkpoint-writer` children; the research
+  skill's EVAL phase prints the command and TOOLBOX.md documents it.
 
 - `checkpoint.model` selects the checkpoint writer's model (`provider/model`). Absent means the
   parent session's selected model; a malformed or unavailable value logs a warning and falls back

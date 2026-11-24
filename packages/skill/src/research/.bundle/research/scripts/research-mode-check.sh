@@ -8,6 +8,9 @@
 # HORDECODE_DB.
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+EXEMPT_FILE="$SCRIPT_DIR/../conf/mode-exempt-agents.conf"
+
 RUN_ID="${1:-}"
 ROOT="${2:-}"
 DB="${HORDECODE_DB:-$HOME/.local/share/hordecode/hordecode.db}"
@@ -81,27 +84,51 @@ if [ "$(sqlite3 -readonly "$DB" "SELECT COUNT(*) FROM session WHERE id='$ROOT';"
   exit 1
 fi
 
+# The verify/audit exempt set is product data shared with the tests; this file
+# is the only definition of it.
+if [ ! -f "$EXEMPT_FILE" ]; then
+  echo "FAIL: exempt set not found: $EXEMPT_FILE" >&2
+  exit 2
+fi
+EXEMPT_SQL=""
+while IFS= read -r line; do
+  line="${line%%#*}"
+  line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [ -z "$line" ] && continue
+  case "$line" in
+    *[!A-Za-z0-9._-]*) echo "FAIL: invalid agent name in $EXEMPT_FILE: $line" >&2; exit 2 ;;
+  esac
+  EXEMPT_SQL="${EXEMPT_SQL}'${line}',"
+done <"$EXEMPT_FILE"
+EXEMPT_SQL="${EXEMPT_SQL%,}"
+if [ -z "$EXEMPT_SQL" ]; then
+  echo "FAIL: $EXEMPT_FILE lists no exempt agent" >&2
+  exit 2
+fi
+
 TREE="WITH RECURSIVE t(id) AS (SELECT '$ROOT' UNION ALL SELECT s.id FROM session s JOIN t ON s.parent_id=t.id)"
-CW="$(sqlite3 -readonly "$DB" "$TREE SELECT COUNT(*) FROM session s JOIN t ON s.id=t.id WHERE s.id<>'$ROOT' AND COALESCE(s.agent,'')='checkpoint-writer';")"
-OTHER="$(sqlite3 -readonly "$DB" "$TREE SELECT COUNT(*) FROM session s JOIN t ON s.id=t.id WHERE s.id<>'$ROOT' AND COALESCE(s.agent,'')<>'checkpoint-writer';")"
+BASE="$TREE SELECT COUNT(*) FROM session s JOIN t ON s.id=t.id WHERE s.id<>'$ROOT'"
+CW="$(sqlite3 -readonly "$DB" "$BASE AND COALESCE(s.agent,'')='checkpoint-writer';")"
+GATHER="$(sqlite3 -readonly "$DB" "$BASE AND COALESCE(s.agent,'')<>'checkpoint-writer' AND COALESCE(s.agent,'') NOT IN ($EXEMPT_SQL);")"
+VERIFY="$(sqlite3 -readonly "$DB" "$BASE AND COALESCE(s.agent,'')<>'checkpoint-writer' AND COALESCE(s.agent,'') IN ($EXEMPT_SQL);")"
 
 echo "run: $RUN_ID"
 echo "root: $ROOT"
 echo "declared: mode=$MODE max_subagents=$MAX"
-echo "children: $OTHER non-checkpoint, $CW checkpoint-writer (excluded)"
+echo "children: $GATHER gather, $VERIFY verify/audit (exempt), $CW checkpoint-writer (excluded)"
 
 if [ "$MODE" = "delegate" ]; then
-  if [ "$OTHER" -lt 1 ]; then
-    echo "FAIL: delegate requires at least 1 non-checkpoint child (found 0)"
+  if [ "$GATHER" -lt 1 ]; then
+    echo "FAIL: delegate requires at least 1 gather child (found 0)"
     exit 1
   fi
-  if [ "$OTHER" -gt "$MAX" ]; then
-    echo "FAIL: delegate children=$OTHER exceeds max_subagents=$MAX"
+  if [ "$GATHER" -gt "$MAX" ]; then
+    echo "FAIL: delegate gather children=$GATHER exceeds max_subagents=$MAX"
     exit 1
   fi
 else
-  if [ "$OTHER" -ne 0 ]; then
-    echo "FAIL: inline requires 0 non-checkpoint children (found $OTHER)"
+  if [ "$GATHER" -ne 0 ]; then
+    echo "FAIL: inline requires 0 gather children (found $GATHER)"
     exit 1
   fi
 fi

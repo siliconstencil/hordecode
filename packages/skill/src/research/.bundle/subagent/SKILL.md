@@ -15,8 +15,10 @@ Define how research sub-agents are invoked. Ensures context isolation, evidence 
 - Any phase that needs a dedicated agent
 
 The run manifest declares `execution_mode` and `max_subagents`; dispatch at most that many
-non-checkpoint children. `execution_mode: inline` means none. One subagent per independent
-branch is the default.
+gather children. `execution_mode: inline` means no gather children. One subagent per independent
+branch is the default. The evidence-auditor (`explore`) and any agent in
+`research/conf/mode-exempt-agents.conf` verify or audit instead of gathering: they are exempt
+from the cap and the inline zero, and the mode check reports them separately.
 
 ## Sub-Agent Types
 

@@ -102,6 +102,22 @@ TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts \
 milliseconds; `--until` is optional. The fixture test runs under `TMPDIR`:
 `bash script/system-agent-tooluse.test.sh`.
 
+## Research Mode Check (post-run)
+
+After a research run, reconcile the manifest's declared execution mode with the session graph.
+Run it from the project root that holds `findings/`:
+
+```bash
+bash <research-skill>/scripts/research-mode-check.sh <run-id> <root-session-id>
+```
+
+`HORDECODE_DB` overrides the database path (default `$HOME/.local/share/hordecode/hordecode.db`),
+which the script opens read-only. It counts recursive gather children (root and `checkpoint-writer`
+excluded), reports verify/audit children separately, and reads the exempt agent set from
+`conf/mode-exempt-agents.conf`. `delegate` passes with 1..`max_subagents` gather children; `inline`
+passes with 0. Exit 2 is usage, an invalid id or a missing database; exit 1 is a declaration or
+graph mismatch. The research skill's EVAL phase prints the same command.
+
 ## Development Server
 
 Run from repo root:
