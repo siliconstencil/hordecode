@@ -3,8 +3,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve as pathResolve, 
 import { realpathSync } from "fs"
 import * as NFS from "fs/promises"
 import { lookup } from "mime-types"
-import { Context, Effect, FileSystem, Layer, Schema } from "effect"
-import type { PlatformError } from "effect/PlatformError"
+import { Context, Effect, FileSystem, Layer, Option, Schema } from "effect"
+import { PlatformError, SystemError, systemError } from "effect/PlatformError"
 import { Glob } from "./util/glob"
 import { serviceUse } from "./effect/service-use"
 import { makeGlobalNode } from "./effect/app-node"
@@ -44,6 +44,30 @@ export namespace FSUtil {
     readonly globUp: (pattern: string, start: string, stop?: string) => Effect.Effect<string[], Error>
     readonly glob: (pattern: string, options?: Glob.Options) => Effect.Effect<string[], Error>
     readonly globMatch: (pattern: string, filepath: string) => boolean
+  }
+
+  const SPACE_REASONS: Record<string, string> = {
+    ENOSPC: "no space left on device",
+    EDQUOT: "disk quota exceeded",
+    EFBIG: "file too large",
+  }
+
+  // FORK_DELTA: the Effect platform error reduces ENOSPC, EDQUOT and EFBIG to reason
+  // "Unknown" and names whichever path the write used, so a full disk reads like any
+  // other failure. The errno survives on reason.cause; repeat it against the target.
+  const explainWriteError = (error: Error, path: string) => {
+    if (!(error instanceof PlatformError)) return error
+    const reason = error.reason
+    if (!(reason instanceof SystemError)) return error
+    const code = reason.cause instanceof Error ? (reason.cause as { code?: unknown }).code : undefined
+    const text = typeof code === "string" ? SPACE_REASONS[code] : undefined
+    if (!text) return error
+    return systemError({
+      ...reason,
+      cause: reason.cause,
+      pathOrDescriptor: path,
+      description: `${text} (${code})`,
+    })
   }
 
   export class Service extends Context.Service<Service, Interface>()("@opencode/FileSystem") {}
@@ -108,9 +132,7 @@ export namespace FSUtil {
       })
 
       const writeJson = Effect.fn("FileSystem.writeJson")(function* (path: string, data: unknown, mode?: number) {
-        const content = JSON.stringify(data, null, 2)
-        yield* fs.writeFileString(path, content)
-        if (mode) yield* fs.chmod(path, mode)
+        yield* writeWithDirs(path, JSON.stringify(data, null, 2), mode)
       })
 
       const ensureDir = Effect.fn("FileSystem.ensureDir")(function* (path: string) {
@@ -138,35 +160,48 @@ export namespace FSUtil {
         // permission, so without this check a read-only file could be replaced.
         const existing = yield* fs.stat(path).pipe(Effect.catch(() => Effect.succeed(undefined)))
         if (existing) yield* fs.access(path, { writable: true })
+        const writeTo = (target: string) =>
+          typeof content === "string" ? fs.writeFileString(target, content) : fs.writeFile(target, content)
+        const retryWithDir = (dir: string, effect: Effect.Effect<void, PlatformError>) => (error: PlatformError) =>
+          error.reason._tag === "NotFound"
+            ? fs.makeDirectory(dir, { recursive: true }).pipe(Effect.andThen(effect))
+            : Effect.fail(error)
+
+        // FORK_DELTA: a rename would replace the inode and leave the other hard links
+        // on the old content, so a file with more than one link keeps the in-place
+        // write and gives up the atomic guarantee.
+        if (existing && Option.getOrElse(existing.nlink, () => 1) > 1) {
+          const write = writeTo(path)
+          yield* write.pipe(
+            Effect.catchIf((error) => error.reason._tag === "NotFound", retryWithDir(dirname(path), write)),
+            Effect.catch((error) => Effect.fail(explainWriteError(error, path))),
+          )
+          if (mode) yield* fs.chmod(path, mode)
+          return
+        }
+
+        // FORK_DELTA: a rename replaces a symlink with a regular file, so resolve an
+        // existing target and write through the link instead of over it.
+        const destination = existing ? yield* fs.realPath(path) : path
         const targetMode = mode ?? (existing ? existing.mode & 0o777 : undefined)
         const temporary = join(
-          dirname(path),
-          `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+          dirname(destination),
+          `.${basename(destination)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
         )
-        const write =
-          typeof content === "string"
-            ? fs.writeFileString(temporary, content)
-            : fs.writeFile(temporary, content)
+        const write = writeTo(temporary)
 
         yield* write.pipe(
-          Effect.catchIf(
-            (e) => e.reason._tag === "NotFound",
-            () =>
-              Effect.gen(function* () {
-                yield* fs.makeDirectory(dirname(path), { recursive: true })
-                yield* write
-              }),
-          ),
+          Effect.catchIf((error) => error.reason._tag === "NotFound", retryWithDir(dirname(destination), write)),
           Effect.andThen(
             Effect.gen(function* () {
               if (targetMode) yield* fs.chmod(temporary, targetMode)
             }),
           ),
-          Effect.andThen(fs.rename(temporary, path)),
+          Effect.andThen(fs.rename(temporary, destination)),
           Effect.catch((error) =>
             Effect.gen(function* () {
               yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)
-              return yield* Effect.fail(error)
+              return yield* Effect.fail(explainWriteError(error, path))
             }),
           ),
         )

@@ -63,6 +63,116 @@ describe("FSUtil.writeWithDirs", () => {
     }),
   )
 
+  it(
+    "keeps a symlinked target as a symlink and writes through it",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const real = path.join(dir, "real.md")
+      const link = path.join(dir, "link.md")
+      yield* Effect.promise(() => fs.writeFile(real, "old content"))
+      yield* Effect.promise(() => fs.symlink("real.md", link))
+
+      yield* fsutil.writeWithDirs(link, "new content")
+
+      expect((yield* Effect.promise(() => fs.lstat(link))).isSymbolicLink()).toBe(true)
+      expect(yield* Effect.promise(() => fs.readlink(link))).toBe("real.md")
+      expect(yield* Effect.promise(() => fs.readFile(real, "utf-8"))).toBe("new content")
+      expect((yield* Effect.promise(() => fs.readdir(dir))).sort()).toEqual(["link.md", "real.md"])
+    }),
+  )
+
+  it(
+    "writes a file with more than one hard link in place",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const first = path.join(dir, "first.md")
+      const second = path.join(dir, "second.md")
+      yield* Effect.promise(() => fs.writeFile(first, "old content"))
+      yield* Effect.promise(() => fs.link(first, second))
+
+      yield* fsutil.writeWithDirs(first, "new content")
+
+      expect(yield* Effect.promise(() => fs.readFile(first, "utf-8"))).toBe("new content")
+      expect(yield* Effect.promise(() => fs.readFile(second, "utf-8"))).toBe("new content")
+      const [a, b] = yield* Effect.promise(() => Promise.all([fs.stat(first), fs.stat(second)]))
+      expect(a.ino).toBe(b.ino)
+      expect(a.nlink).toBe(2)
+      expect((yield* Effect.promise(() => fs.readdir(dir))).sort()).toEqual(["first.md", "second.md"])
+    }),
+  )
+
+  it(
+    "writeJson writes through the atomic path",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const target = path.join(dir, "data.json")
+
+      yield* fsutil.writeJson(target, { keep: true })
+
+      expect(yield* Effect.promise(() => fs.readFile(target, "utf-8"))).toBe(JSON.stringify({ keep: true }, null, 2))
+      expect(yield* Effect.promise(() => fs.readdir(dir))).toEqual(["data.json"])
+    }),
+  )
+
+  test("writeJson leaves the target intact when the write fails", async () => {
+    const dir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? core, "w0c-json-"))
+    const target = path.join(dir, "data.json")
+    await fs.writeFile(target, '{"keep":true}')
+
+    const proc = Bun.spawn(
+      ["bash", "-c", `trap '' XFSZ; ulimit -f 0; "${process.execPath}" run "${fixture}" "${target}" json`],
+      {
+        cwd: core,
+        env: { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_DIR: "0" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    const [out, , code] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
+      proc.exited,
+    ])
+
+    expect(out).toContain("FAILED")
+    expect(code).toBe(0)
+    expect(await fs.readFile(target, "utf-8")).toBe('{"keep":true}')
+    expect(await fs.readdir(dir)).toEqual(["data.json"])
+  })
+
+  test("a failed write names the target and the space reason", async () => {
+    const dir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? core, "w0c-reason-"))
+    const target = path.join(dir, "report.md")
+    await fs.writeFile(target, "old content")
+
+    const proc = Bun.spawn(
+      ["bash", "-c", `trap '' XFSZ; ulimit -f 0; "${process.execPath}" run "${fixture}" "${target}"`],
+      {
+        cwd: core,
+        env: { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_DIR: "0" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    const [out, , code] = await Promise.all([
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
+      proc.exited,
+    ])
+
+    expect(out).toContain("FAILED")
+    expect(code).toBe(0)
+    expect(out).toContain("file too large")
+    expect(out).toContain(target)
+    expect(out).not.toContain(".tmp")
+  })
+
   test("a failed write leaves the target file unchanged", async () => {
     const dir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? core, "w0b-write-"))
     const target = path.join(dir, "report.md")
