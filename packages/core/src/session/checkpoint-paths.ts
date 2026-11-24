@@ -28,8 +28,9 @@ export function checkpointPath(sessionID: SessionID): string {
  * Project-memory storage key. Git projects keep the project id (MiMo
  * packages/cli/src/session/checkpoint-paths.ts:29-30). For a non-git project
  * (id `global`) the key is derived from the exact directory, so two non-git
- * directories no longer share `projects/global`. Legacy `projects/global`
- * files stay on disk and remain readable (read-forward).
+ * directories no longer share `projects/global`. A legacy `projects/global`
+ * file stays on disk but is not read for a non-git directory; there is no
+ * fallback, because it would reintroduce the cross-directory leak.
  */
 // SX2: MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30 keys by
 // project id only; the directory-derived key for non-git projects is the departure.

@@ -458,7 +458,7 @@ const InfoSchema = Schema.Struct({
       }),
       session_interval: Schema.optional(NonNegativeInt).annotate({
         description:
-          "Minimum completed root sessions in this project before the next automatic dream. Default: 5.",
+          "Minimum root sessions created in this project since the last automatic dream. Default: 5.",
       }),
       token_cap: Schema.optional(NonNegativeInt).annotate({
         description: "Maximum input+output tokens for one automatic dream run. Default: 200000.",
@@ -479,7 +479,7 @@ const InfoSchema = Schema.Struct({
       }),
       session_interval: Schema.optional(NonNegativeInt).annotate({
         description:
-          "Minimum completed root sessions in this project before the next automatic distill. Default: 10.",
+          "Minimum root sessions created in this project since the last automatic distill. Default: 10.",
       }),
       token_cap: Schema.optional(NonNegativeInt).annotate({
         description: "Maximum input+output tokens for one automatic distill run. Default: 200000.",

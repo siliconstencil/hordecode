@@ -20,7 +20,7 @@ Reference points:
 | kept (upstream removed) | Hordecode still carries a file upstream deleted | Decide per file at the next port. |
 | UPSTREAM_ONLY | present in 1.19.6, absent here | Not yet ported (deliberately dropped: `packages/console`, `packages/stats`). |
 
-Totals: PARITY 4881, LAGGING 17, FORK_DELTA 979, FORK_ONLY 1515, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
+Totals: PARITY 4881, LAGGING 17, FORK_DELTA 979, FORK_ONLY 1523, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
 
 ## Packages that are entirely Hordecode's
 
@@ -32,8 +32,8 @@ agent, bus, control-plane, cron, global, inbox, memory, project, shared, skill, 
 
 | path | parity | lagging | fork delta | fork only | kept (upstream removed) | upstream only |
 |---|---|---|---|---|---|---|
-| packages/opencode | 542 | 0 | 285 | 398 | 3 | 5 |
-| packages/core | 360 | 0 | 128 | 379 | 0 | 5 |
+| packages/opencode | 542 | 0 | 285 | 402 | 3 | 5 |
+| packages/core | 360 | 0 | 128 | 380 | 0 | 5 |
 | packages/tui | 120 | 1 | 118 | 166 | 0 | 5 |
 | packages/desktop | 132 | 3 | 170 | 3 | 1 | 1 |
 | packages/app | 554 | 4 | 86 | 0 | 4 | 4 |
@@ -70,9 +70,9 @@ A package with zero LAGGING and zero UPSTREAM_ONLY rows is at parity. LAGGING an
 | path | parity | lagging | fork delta | fork only | kept (upstream removed) | upstream only |
 |---|---|---|---|---|---|---|
 | .github | 20 | 0 | 10 | 5 | 8 | 32 |
+| script | 14 | 1 | 3 | 7 | 0 | 4 |
 | reports | 0 | 0 | 0 | 9 | 0 | 0 |
 | docs | 0 | 0 | 0 | 7 | 0 | 0 |
-| script | 14 | 1 | 3 | 4 | 0 | 4 |
 | infra | 0 | 0 | 3 | 0 | 4 | 0 |
 | patches | 19 | 0 | 1 | 1 | 0 | 0 |
 | .gitignore | 0 | 0 | 1 | 0 | 0 | 0 |
