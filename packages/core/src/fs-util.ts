@@ -52,22 +52,45 @@ export namespace FSUtil {
     EFBIG: "file too large",
   }
 
+  const RENAME_REFUSED = new Set(["EPERM", "EACCES", "EBUSY"])
+
+  const platformReason = (error: Error) => {
+    if (!(error instanceof PlatformError)) return undefined
+    return error.reason instanceof SystemError ? error.reason : undefined
+  }
+
+  const errnoOf = (reason: SystemError) => {
+    const code = reason.cause instanceof Error ? (reason.cause as { code?: unknown }).code : undefined
+    return typeof code === "string" ? code : undefined
+  }
+
   // FORK_DELTA: the Effect platform error reduces ENOSPC, EDQUOT and EFBIG to reason
   // "Unknown" and names whichever path the write used, so a full disk reads like any
   // other failure. The errno survives on reason.cause; repeat it against the target.
   const explainWriteError = (error: Error, path: string) => {
-    if (!(error instanceof PlatformError)) return error
-    const reason = error.reason
-    if (!(reason instanceof SystemError)) return error
-    const code = reason.cause instanceof Error ? (reason.cause as { code?: unknown }).code : undefined
-    const text = typeof code === "string" ? SPACE_REASONS[code] : undefined
-    if (!text) return error
+    const reason = platformReason(error)
+    if (!reason) return error
+    const code = errnoOf(reason)
+    const text = code ? SPACE_REASONS[code] : undefined
+    if (!code || !text) return error
     return systemError({
       ...reason,
       cause: reason.cause,
       pathOrDescriptor: path,
       description: `${text} (${code})`,
     })
+  }
+
+  // FORK_DELTA: Windows refuses a rename over a file another process holds open with
+  // EPERM, EACCES or EBUSY, where an in-place write still succeeds. The errno survives
+  // on reason.cause; when a platform keeps only the tag, Busy and PermissionDenied
+  // cover the same refusals.
+  const renameRefused = (error: Error) => {
+    const reason = platformReason(error)
+    if (!reason) return false
+    const code = errnoOf(reason)
+    if (code) return RENAME_REFUSED.has(code)
+    return reason._tag === "Busy" || reason._tag === "PermissionDenied"
   }
 
   export class Service extends Context.Service<Service, Interface>()("@opencode/FileSystem") {}
@@ -197,7 +220,30 @@ export namespace FSUtil {
               if (targetMode) yield* fs.chmod(temporary, targetMode)
             }),
           ),
-          Effect.andThen(fs.rename(temporary, destination)),
+          Effect.andThen(
+            // FORK_DELTA: when another process holds the target open, Windows refuses
+            // the rename with EPERM, EACCES or EBUSY where an in-place write succeeds.
+            // Drop the temporary and write the target in place instead of failing.
+            fs.rename(temporary, destination).pipe(
+              Effect.catchIf(
+                (error) =>
+                  existing !== undefined &&
+                  renameRefused(error),
+                () =>
+                  Effect.gen(function* () {
+                    yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)
+                    const write = writeTo(destination)
+                    yield* write.pipe(
+                      Effect.catchIf(
+                        (error) => error.reason._tag === "NotFound",
+                        retryWithDir(dirname(destination), write),
+                      ),
+                    )
+                    if (mode) yield* fs.chmod(destination, mode)
+                  }),
+              ),
+            ),
+          ),
           Effect.catch((error) =>
             Effect.gen(function* () {
               yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)

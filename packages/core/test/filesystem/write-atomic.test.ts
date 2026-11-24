@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, FileSystem } from "effect"
+import { Effect, FileSystem, Layer } from "effect"
+import { NodeFileSystem } from "@effect/platform-node"
+import type { PlatformError, SystemErrorTag } from "effect/PlatformError"
+import { systemError } from "effect/PlatformError"
 import fs from "fs/promises"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -202,4 +205,70 @@ describe("FSUtil.writeWithDirs", () => {
     expect(await fs.readFile(target, "utf-8")).toBe("old content")
     expect(await fs.readdir(dir)).toEqual(["report.md"])
   })
+})
+
+const renameError = (code: string, tag: SystemErrorTag) =>
+  systemError({
+    _tag: tag,
+    module: "FileSystem",
+    method: "rename",
+    syscall: "rename",
+    cause: Object.assign(new Error(`${code}: rename refused`), { code }),
+  })
+
+const withRename = (rename: (from: string, to: string) => Effect.Effect<void, PlatformError>) =>
+  LayerNode.compile(LayerNode.group([FSUtil.node, LayerNodePlatform.filesystem]), [
+    [
+      LayerNodePlatform.filesystem,
+      Layer.effect(
+        FileSystem.FileSystem,
+        Effect.gen(function* () {
+          const filesys = yield* FileSystem.FileSystem
+          return { ...filesys, rename }
+        }),
+      ).pipe(Layer.provide(NodeFileSystem.layer)),
+    ],
+  ])
+
+describe("writeWithDirs rename fallback", () => {
+  for (const [code, tag] of [
+    ["EPERM", "PermissionDenied"],
+    ["EACCES", "PermissionDenied"],
+    ["EBUSY", "Busy"],
+  ] as const) {
+    const { effect: itHeld } = testEffect(withRename(() => Effect.fail(renameError(code, tag))))
+    itHeld(
+      `writes in place when the rename fails with ${code}`,
+      Effect.gen(function* () {
+        const fsutil = yield* FSUtil.Service
+        const filesys = yield* FileSystem.FileSystem
+        const dir = yield* filesys.makeTempDirectoryScoped()
+        const target = path.join(dir, "held.md")
+        yield* Effect.promise(() => fs.writeFile(target, "old content"))
+
+        yield* fsutil.writeWithDirs(target, "new content")
+
+        expect(yield* Effect.promise(() => fs.readFile(target, "utf-8"))).toBe("new content")
+        expect(yield* Effect.promise(() => fs.readdir(dir))).toEqual(["held.md"])
+      }),
+    )
+  }
+
+  const { effect: itOther } = testEffect(withRename(() => Effect.fail(renameError("EIO", "Unknown"))))
+  itOther(
+    "re-raises another rename error and keeps the target",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const target = path.join(dir, "held.md")
+      yield* Effect.promise(() => fs.writeFile(target, "old content"))
+
+      const exit = yield* fsutil.writeWithDirs(target, "new content").pipe(Effect.exit)
+
+      expect(exit._tag).toBe("Failure")
+      expect(yield* Effect.promise(() => fs.readFile(target, "utf-8"))).toBe("old content")
+      expect(yield* Effect.promise(() => fs.readdir(dir))).toEqual(["held.md"])
+    }),
+  )
 })
