@@ -397,7 +397,8 @@ const layer = Layer.effectDiscard(
     yield* tools
       .register({
         [name]: Tool.make({
-          description: `Execute one shell command string with the host user's filesystem, process, and network authority. The active Location is the default working directory. Relative workdir values resolve from that Location. External workdir values require external_directory approval; command-argument paths are scanned via tree-sitter AST for precise permission prompts. Timeout values are milliseconds (default: ${DEFAULT_TIMEOUT_MS}; maximum: ${MAX_TIMEOUT_MS}). Uses the configured shell when set; otherwise uses /bin/sh on POSIX and COMSPEC or cmd.exe on Windows.`,
+          // Fork delta: upstream 1.19.6 tool/bash.ts has no batching guidance.
+          description: `Execute one shell command string with the host user's filesystem, process, and network authority. The active Location is the default working directory. Relative workdir values resolve from that Location. External workdir values require external_directory approval; command-argument paths are scanned via tree-sitter AST for precise permission prompts. Timeout values are milliseconds (default: ${DEFAULT_TIMEOUT_MS}; maximum: ${MAX_TIMEOUT_MS}). Uses the configured shell when set; otherwise uses /bin/sh on POSIX and COMSPEC or cmd.exe on Windows. Independent commands belong in the same response as parallel bash calls; dependent steps stay separate so each result can be checked, and unrelated commands must not be chained with && or ; where a failure would be hidden. Use read, grep or glob to view files.`,
           input: Input,
           output: Output,
           structured: StructuredOutput,
