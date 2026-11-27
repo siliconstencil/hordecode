@@ -36,6 +36,13 @@ describe("Checkpoint-writer prompt matches checkpoint-validator schema", () => {
     }
   })
 
+  it("states the tool contract without claiming it is the complete request list", () => {
+    expect(PROMPT).toContain(
+      "Use only read, write, edit, glob, grep and task; any other tool in your request is refused.",
+    )
+    expect(PROMPT).not.toContain("complete tool list in your request")
+  })
+
   it("a checkpoint following the prompt's documented schema passes the validator", () => {
     const body = `Topic: checkpoint-writer prompt and validator aligned
 
