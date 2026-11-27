@@ -11,6 +11,7 @@ import { assertDreamReadScope, assertExternalDirectoryEffect } from "./external-
 import { Instruction } from "../session/instruction"
 import { isPdfAttachment, sniffAttachmentMime } from "@opencode-ai/core/util/media"
 import { Provider } from "@/provider/provider"
+import { Config } from "@/config/config"
 
 const DEFAULT_READ_LIMIT = 2000
 const MAX_LINE_LENGTH = 2000
@@ -61,6 +62,53 @@ type Metadata = {
   truncated: boolean
   loaded: string[]
   display?: Display
+  reuse?: {
+    key: string
+    digest: string
+    kind: "text"
+    from?: string
+  }
+}
+
+// Fork delta: upstream 1.19.6 tool/read.ts:1-434 always returns the file
+// content; read reuse is fork-only.
+// Read reuse keys an earlier read by content identity, not by position in the
+// transcript. A hit is only valid while that earlier part's output is still in
+// the history the model sees, so the metadata records a digest of exactly what
+// was returned; prune soft-trims output and compaction drops it, and either
+// changes or removes that output.
+function reuseKey(filepath: string, offset: number, limit: number, mtimeMs: number, size: number) {
+  return [filepath, offset, limit, mtimeMs, size].join("\u0000")
+}
+
+function digest(text: string) {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16)
+}
+
+function reuseHit(ctx: Tool.Context<Metadata>, key: string) {
+  for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    const msg = ctx.messages[i]
+    // A finished summary is the compaction boundary: everything before it has
+    // left the model-visible history even if the rows still exist.
+    if (msg.info.summary) return undefined
+    if (msg.info.sessionID !== ctx.sessionID) continue
+    for (let j = msg.parts.length - 1; j >= 0; j--) {
+      const part = msg.parts[j]
+      if (part.type !== "tool" || part.tool !== "read") continue
+      if (part.state.status !== "completed") continue
+      if (part.state.time.compacted) continue
+      const reuse = (part.state.metadata as Metadata | undefined)?.reuse
+      if (!reuse || reuse.kind !== "text" || reuse.key !== key) continue
+      if (reuse.digest !== digest(part.state.output)) continue
+      return part
+    }
+  }
+  return undefined
 }
 
 export const ReadTool = Tool.define<
@@ -303,6 +351,45 @@ export const ReadTool = Tool.define<
         }
       }
 
+      const offset = params.offset || 1
+      const limit = params.limit ?? DEFAULT_READ_LIMIT
+
+      const configService = yield* Effect.serviceOption(Config.Service)
+      const config = Option.isNone(configService)
+        ? undefined
+        : yield* configService.value.get().pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const mtimeMs = Option.isNone(stat.mtime) ? undefined : stat.mtime.value.getTime()
+      // Without an mtime the file's identity cannot be proven, so no reuse.
+      const key =
+        mtimeMs === undefined ? undefined : reuseKey(filepath, offset, limit, mtimeMs, Number(stat.size))
+      const hit = key === undefined || config?.tool?.read?.reuse === false ? undefined : reuseHit(ctx, key)
+
+      if (hit) {
+        const reuse = (hit.state as { metadata?: Metadata }).metadata?.reuse
+        if (reuse) {
+          const loaded = yield* instruction.resolve(ctx.messages, filepath, ctx.messageID)
+          yield* warm(filepath)
+          let output = [
+            `<path>${filepath}</path>`,
+            `<type>file</type>`,
+            `File unchanged since the read at ${hit.id}; its content is above in this conversation.`,
+          ].join("\n")
+          if (loaded.length > 0) {
+            output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
+          }
+          return {
+            title,
+            output,
+            metadata: {
+              preview: output,
+              truncated: false,
+              loaded: loaded.map((item) => item.filepath),
+              reuse: { ...reuse, from: hit.id },
+            },
+          }
+        }
+      }
+
       const loaded = yield* instruction.resolve(ctx.messages, filepath, ctx.messageID)
       const sample = yield* readSample(filepath, Number(stat.size), SAMPLE_BYTES)
 
@@ -376,7 +463,7 @@ export const ReadTool = Tool.define<
         return yield* Effect.fail(new Error(`Cannot read binary file: ${filepath}`))
       }
 
-      const file = yield* lines(filepath, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
+      const file = yield* lines(filepath, { limit, offset })
       if (file.count < file.offset && !(file.count === 0 && file.offset === 1)) {
         return yield* Effect.fail(
           new Error(`Offset ${file.offset} is out of range for this file (${file.count} lines)`),
@@ -411,6 +498,7 @@ export const ReadTool = Tool.define<
           preview: file.raw.slice(0, 20).join("\n"),
           truncated,
           loaded: loaded.map((item) => item.filepath),
+          reuse: key === undefined ? undefined : { key, digest: digest(output), kind: "text" as const },
           display: {
             type: "file" as const,
             path: filepath,

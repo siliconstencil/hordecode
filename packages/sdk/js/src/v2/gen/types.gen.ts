@@ -2141,6 +2141,9 @@ export type Config = {
     invocation_style_by_tool?: {
       [key: string]: "json" | "shell"
     }
+    read?: {
+      reuse?: boolean
+    }
   }
   attachment?: AttachmentConfig
   enterprise?: {
