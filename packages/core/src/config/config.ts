@@ -639,6 +639,15 @@ export const Info = (zod(InfoSchema) as unknown as z.ZodObject<any>)
   .strict()
   .meta({ ref: "Config" }) as unknown as z.ZodType<DeepMutable<Schema.Schema.Type<typeof InfoSchema>>>
 
+// Effective prune default for the fork: pruning is on unless the user turns it
+// off. The v1 loader applies the same rule
+// (packages/opencode/src/config/config.ts:872-875), so both paths see the same
+// default and the published schema text matches it.
+export function withPruneDefault<T extends { compaction?: { prune?: boolean } }>(config: T): T {
+  if (config.compaction?.prune !== undefined) return config
+  return { ...config, compaction: { ...config.compaction, prune: true } } as T
+}
+
 // Resolve the third-party npm package names from a config's `plugin` list.
 // Path-based specs (file://, absolute paths, ./{local}) are excluded -- they
 // are local files and do not need npm install. Duplicates are removed by
@@ -1210,6 +1219,7 @@ export const layer = Layer.effect(
         if (Flag.HORDECODE_DISABLE_PRUNE) {
           result.compaction = { ...result.compaction, prune: false }
         }
+        result = withPruneDefault(result)
 
         return {
           config: result,

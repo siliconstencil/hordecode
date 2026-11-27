@@ -231,7 +231,10 @@ export const Info = Schema.Struct({
         description: "Enable automatic compaction when context is full (default: true)",
       }),
       prune: Schema.optional(Schema.Boolean).annotate({
-        description: "Enable pruning of old tool outputs (default: false)",
+        // Fork: upstream publishes "(default: false)" (opencode-1.19.6
+        // packages/core/src/v1/config/config.ts:233-235); the fork's effective
+        // default is true (packages/opencode/src/config/config.ts:872-875).
+        description: "Enable pruning of old tool outputs (default: true)",
       }),
       tail_turns: Schema.optional(NonNegativeInt).annotate({
         description:
