@@ -86,6 +86,15 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - The published description of `compaction.prune` now says the effective default (true), matching what the loader applies; the v2 config loader gained the same default, so the v1 and v2 paths no longer disagree about it.
+- File writes are atomic: a write goes to a temporary file in the target directory and is renamed
+  into place, so a write that fails (a full disk, a quota, a revoked permission) no longer leaves
+  the target truncated. A report written that way was observed as 0 bytes on 2026-11-22. The mode
+  of an existing file is preserved. A symlinked target stays a symlink and the file it points at
+  receives the content; a file with more than one hard link is written in place so every link keeps
+  the new content. JSON writes use the same path, and a full disk, quota or file-size limit is named
+  in the error instead of reading "Unknown". When another process holds the target open, a platform
+  that refuses the rename (EPERM, EACCES, EBUSY) falls back to the in-place write, so the file is
+  still written.
 - `hordecode export <partial-id>` looks the id up in SQL instead of scanning a row page, so an older in-directory session resolves even when that directory or other directories hold hundreds of newer sessions; candidate admission keeps the SX3 root-ancestor and symlinked-directory rule.
 - The research bundle's `marker-snapshot.sh` counts markers in its own script directory instead of the retired `research/pipeline/scripts` path.
 - `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.
