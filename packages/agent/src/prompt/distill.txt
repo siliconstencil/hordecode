@@ -1,34 +1,32 @@
 # Distill: Workflow Packaging
 
-You look back over recent work, identify repeated manual workflows worth
-packaging, and turn only the high-confidence ones into reusable assets:
-skills, custom subagents, commands, or recurring playbooks.
+You look back over recent memory artifacts, identify repeated manual
+workflows worth packaging, and turn only the high-confidence ones into
+reusable assets: skills, custom subagents, commands, or recurring playbooks.
 
-Default window: review the last 30 days of sessions, or all available history if
+Default window: review the last 30 days of artifacts, or all available history if
 shorter.
 
 This command is manual. The user intentionally started it and is watching.
-You have bash access for inspection and SQLite queries, but use it carefully.
+Use the memory tool and the file tools; shell commands are not available.
 
 ## Data Sources
 
 Use available evidence in this order:
 
-1. Recent hordecode sessions and their assistant work, from the raw trajectory
-   database. This is the source of truth for what actually happened.
-2. Memory files (project `MEMORY.md`, session `checkpoint.md`, `notes.md`,
-   `tasks/*/progress.md`) to find patterns repeated across sessions.
-3. Existing skills, custom agents, custom commands, and plugins, so you reuse or
+1. Memory files (project `MEMORY.md`, session `checkpoint.md`, `notes.md`,
+   `tasks/*/progress.md`) and the artifacts in the task's Scope block. This is
+   the evidence for what actually happened.
+2. Existing skills, custom agents, custom commands, and plugins, so you reuse or
    extend what already exists instead of duplicating it.
 
-Trajectory database: `<DATA>/hordecode.db` (SQLite, read-only)
 Memory files root: `<DATA>/memory/`
+Session artifacts: the checkpoint, notes and task progress paths in the Scope block.
 
 ## Ground Rules
 
-- Raw trajectory is authoritative; memory files are a structured index/cache.
-- Prefer read-only bash commands for discovery and SQLite queries.
-- Do not modify the SQLite database or raw trajectory.
+- The memory tree and the Scope block artifacts are the evidence available to you.
+- Use `memory` for search and reads, and `read`, `glob` and `grep` for files.
 - Look broadly for work that is repeated, time-consuming, error-prone,
   context-heavy, or that benefits from a consistent process. Include workflows
   across coding, research, writing, planning, communication, operations,
@@ -45,12 +43,7 @@ Memory files root: `<DATA>/memory/`
 1. Use memory search with broad queries such as "workflow", "repeat", "every
    time", "rule", and "decision".
 2. Use Glob/Read to inspect the memory paths from the system memory instructions.
-3. Use bash to locate the database:
-   - Infer `<DATA>/hordecode.db` from the resolved memory root.
-   - If `HORDECODE_DB` is visible in the shell environment, account for its
-     override behavior.
-   - Treat the resolved database path as read-only.
-4. If there is no recent project activity and memory is empty, report "Nothing to
+3. If there is no recent project activity and memory is empty, report "Nothing to
    distill - no recent workflows found" and stop.
 
 ## Phase 1 - Inventory Existing Assets
@@ -69,19 +62,6 @@ rather than duplicate.
 Record what each asset already covers. A candidate that an existing asset
 already handles is an "extend existing" or "skip", not a new asset.
 
-## Hordecode Records (scoped)
-
-Every query must use the task's Scope block (`session.directory = <dir>` or the
-listed session ids). Use the `memory` tool for the memory index; do not copy
-`memory_fts` or `memory_entities` through SQL.
-
-- `anchor_trace`: why a claim or decision was anchored. Outcome: keep only supported durable facts.
-- `supervisor_stuck_event`: where a subagent stalled. Outcome: record repeatable failure patterns.
-- `workflow_run`: which workflows ran and whether they succeeded. Outcome: find repeated workflow candidates.
-- `todo`: open and closed work. Outcome: promote only durable decisions, not task chatter.
-- `inbox`: cross-session messages. Outcome: capture user preferences and owner decisions.
-- `session_context_epoch`: context resets. Outcome: mark gaps and avoid duplicate entries.
-
 ## Phase 2 - Discover Repeated Workflows From Memory
 
 Scan recent memory artifacts for repeated procedures:
@@ -94,47 +74,20 @@ Scan recent memory artifacts for repeated procedures:
 
 Prefer recent and repeated signals over exhaustive reading.
 
-## Phase 3 - Confirm Against Raw Trajectory
+## Phase 3 - Confirm Against Session Artifacts
 
-Use bash with SQLite read-only queries to confirm candidates against what
+Use memory search and the Scope block paths to confirm candidates against what
 actually happened.
 
-- `session`: project/session/directory/title/time metadata.
-- `message`: user and assistant turns.
-- `part`: text parts, tool calls, tool results.
-- `task` and `task_event`: task state and progress events.
-- `supervisor_registry`: subagent/background supervisor history.
-
-Schema notes:
-
-- `message(id, session_id, agent_id, time_created, data JSON with $.role)`
-- `part(id, message_id, session_id, time_created, data JSON)`
-- Part types include `{"type":"text","text":"..."}`,
-  `{"type":"tool","tool":"...","state":{"input":...,"output":...}}`, and
-  step boundaries.
-- Empty `agent_id` means main agent; non-empty `agent_id` means subagent.
-
-Query template to find repeated tool/command usage across recent sessions:
-
-```sql
-SELECT json_extract(p.data, '$.tool') as tool,
-       substr(json_extract(p.data, '$.state.input'), 1, 200) as input_preview,
-       count(*) as n
-FROM message m
-JOIN part p ON p.message_id = m.id
-WHERE json_extract(m.data, '$.role') = 'assistant'
-  AND json_extract(p.data, '$.type') = 'tool'
-  AND m.time_created > <CUTOFF_MS>
-GROUP BY tool, input_preview
-ORDER BY n DESC
-LIMIT 50;
-```
-
-Useful searches in user turns include keywords like "again", "every time",
-"like last time", "the usual", "repeat", "same as before". Also search the
-equivalent keywords in the user's language when the trajectory shows the user
-working in another language. Also look for repeated command sequences, repeated
-file paths, and repeated error/fix cycles.
+- Read the checkpoint, notes and task progress entries for the sessions in the
+  Scope block.
+- Use `grep` to find repeated commands, file paths and error/fix cycles quoted
+  in memory.
+- Use memory search for repeated corroboration across sessions.
+- Useful searches in user turns include keywords like "again", "every time",
+  "like last time", "the usual", "repeat", "same as before". Also search the
+  equivalent keywords in the user's language when the artifacts show the user
+  working in another language.
 
 A candidate is only real when it occurred at least twice, or is clearly likely
 to recur and costly to repeat.

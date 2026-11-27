@@ -211,7 +211,8 @@ set -e
 [ "$CODE_DREAM_REF" -eq 0 ] || fail "dream refused case exited $CODE_DREAM_REF, expected 0: $OUT_DREAM_REF"
 grep -q 'distill: .*refused=1' <<<"$OUT_DREAM_REF" || fail "distill refused count missing: $OUT_DREAM_REF"
 
-# Dream/distill bash is report-only and never fails.
+# Dream/distill bash is report-only in print, but bash is no longer in the tool
+# set, so an executed call fails the gate while the marker line still prints.
 DB_DREAM_BASH="$WORK/dream-bash.db"
 sqlite3 "$DB_DREAM_BASH" <<'SQL'
 CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -227,9 +228,50 @@ set +e
 OUT_DREAM_BASH="$(run_gate "$DB_DREAM_BASH" --since 0 2>&1)"
 CODE_DREAM_BASH=$?
 set -e
-[ "$CODE_DREAM_BASH" -eq 0 ] || fail "dream bash case exited $CODE_DREAM_BASH, expected 0: $OUT_DREAM_BASH"
+[ "$CODE_DREAM_BASH" -eq 1 ] || fail "dream bash case exited $CODE_DREAM_BASH, expected 1: $OUT_DREAM_BASH"
+grep -q 'distill: .*executed=2' <<<"$OUT_DREAM_BASH" || fail "dream bash executed count missing: $OUT_DREAM_BASH"
 grep -q 'dream/distill bash (report only): calls=2 sqlite3=1 db_file=1 /memory/=1' <<<"$OUT_DREAM_BASH" ||
   fail "bash report missing: $OUT_DREAM_BASH"
+
+# --allow-tool: an allowed lab tool's executed call is printed separately and
+# does not fail.
+DB_LAB="$WORK/lab-tool.db"
+sqlite3 "$DB_LAB" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'distill', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"distill"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"compress","state":{"status":"completed"}}', 1000);
+SQL
+
+set +e
+OUT_LAB="$(run_gate "$DB_LAB" --since 0 --allow-tool compress 2>&1)"
+CODE_LAB=$?
+set -e
+[ "$CODE_LAB" -eq 0 ] || fail "lab tool case exited $CODE_LAB, expected 0: $OUT_LAB"
+grep -q 'distill: .*lab_allowed=1' <<<"$OUT_LAB" || fail "lab_allowed count missing: $OUT_LAB"
+grep -q 'allowed lab tools: compress=1' <<<"$OUT_LAB" || fail "allowed lab tools line missing: $OUT_LAB"
+
+# --allow-tool is repeatable and does not excuse another out-of-contract tool.
+DB_LAB_TASK="$WORK/lab-tool-task.db"
+sqlite3 "$DB_LAB_TASK" <<'SQL'
+CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, data TEXT NOT NULL, time_created INTEGER NOT NULL);
+INSERT INTO session VALUES ('s1', 'distill', 0);
+INSERT INTO message VALUES ('m1', 's1', '{"agent":"distill"}', 0);
+INSERT INTO part VALUES ('p1', 'm1', '{"type":"tool","tool":"compress","state":{"status":"completed"}}', 1000);
+INSERT INTO part VALUES ('p2', 'm1', '{"type":"tool","tool":"task","state":{"status":"completed"}}', 1001);
+SQL
+
+set +e
+OUT_LAB_TASK="$(run_gate "$DB_LAB_TASK" --since 0 --allow-tool compress --allow-tool other 2>&1)"
+CODE_LAB_TASK=$?
+set -e
+[ "$CODE_LAB_TASK" -eq 1 ] || fail "lab task case exited $CODE_LAB_TASK, expected 1: $OUT_LAB_TASK"
+grep -q 'distill: .*executed=1' <<<"$OUT_LAB_TASK" || fail "lab task executed count missing: $OUT_LAB_TASK"
+grep -q 'allowed lab tools: compress=1' <<<"$OUT_LAB_TASK" || fail "lab task allowance line missing: $OUT_LAB_TASK"
 
 echo "PASS: system-agent tool-use gate fixtures"
 echo "fixtures: $WORK"

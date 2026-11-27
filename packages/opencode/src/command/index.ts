@@ -114,7 +114,7 @@ const layer = Layer.effect(
 
       commands[Default.DREAM] = {
         name: Default.DREAM,
-        description: "manually consolidate project memory from memory files and raw trajectory",
+        description: "manually consolidate project memory from memory files and session checkpoints",
         agent: "dream",
         source: "command",
         subtask: false,
@@ -125,8 +125,8 @@ const layer = Layer.effect(
             "User focus or constraints:",
             "$ARGUMENTS",
             "",
-            "Use the memory files as the working index and the raw hordecode trajectory database as the source of truth.",
-            "Use bash for read-only SQLite and filesystem inspection. Do not modify the database.",
+            "Use the memory files as the working index and the task's Scope block as the evidence.",
+            "Use the memory tool plus read, glob and grep. Shell commands are not available.",
             "Consolidate only durable, verified information into project memory.",
           ].join("\n")
         },
@@ -146,9 +146,9 @@ const layer = Layer.effect(
             "$ARGUMENTS",
             "",
             "Look back over recent work and identify repeated manual workflows worth packaging.",
-            "Use the raw hordecode trajectory database as the source of truth and memory files to spot cross-session patterns.",
+            "Use the memory files and the task's Scope block to spot cross-session patterns.",
             "Inventory existing skills, agents, and commands first so you reuse or extend instead of duplicating.",
-            "Use bash for read-only SQLite and filesystem inspection. Do not modify the database.",
+            "Use the memory tool plus read, glob and grep. Shell commands are not available.",
             "Produce a compact shortlist, then create only the high-confidence missing assets.",
           ].join("\n")
         },

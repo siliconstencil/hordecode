@@ -107,7 +107,6 @@ export function buildDreamPersona(defaults: PermissionRuleset, user: PermissionR
         glob: "allow",
         grep: "allow",
         memory: "allow",
-        bash: "allow",
         external_directory: {
           [path.join(Global.Path.data, "memory")]: "allow",
           [path.join(Global.Path.data, "memory", "*")]: "allow",
@@ -115,7 +114,7 @@ export function buildDreamPersona(defaults: PermissionRuleset, user: PermissionR
       }),
       user,
     ),
-    toolAllowlist: ["read", "write", "edit", "glob", "grep", "memory", "bash"],
+    toolAllowlist: ["read", "write", "edit", "glob", "grep", "memory"],
   }
 }
 
@@ -137,7 +136,6 @@ export function buildDistillPersona(defaults: PermissionRuleset, user: Permissio
         glob: "allow",
         grep: "allow",
         memory: "allow",
-        bash: "allow",
         external_directory: {
           [path.join(Global.Path.data, "memory")]: "allow",
           [path.join(Global.Path.data, "memory", "*")]: "allow",
@@ -145,7 +143,7 @@ export function buildDistillPersona(defaults: PermissionRuleset, user: Permissio
       }),
       user,
     ),
-    toolAllowlist: ["read", "write", "edit", "glob", "grep", "memory", "bash"],
+    toolAllowlist: ["read", "write", "edit", "glob", "grep", "memory"],
   }
 }
 

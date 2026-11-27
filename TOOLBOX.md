@@ -91,7 +91,10 @@ three are deny-all in `packages/opencode/src/agent/agent.ts`. Refusals are
 `metadata.rejected` (stored `completed`) or a `DeniedError`/`NonInteractiveDeniedError` stored
 `status: error`; both are counted and never fail. Two report-only sections print the dream/distill
 bash calls that mention `sqlite3`, the database file or `/memory/`, and every tool outside the set
-in all dream/distill sessions of the database.
+in all dream/distill sessions of the database. `bash` is not in the dream/distill set: an executed
+bash call is out of contract and fails the gate. `--allow-tool <name>` (repeatable, no default
+list) names an installed lab tool whose executed calls print on an `allowed lab tools` line and do
+not fail; the release run passes it only when that tool's plugin is installed.
 
 ```bash
 TMPDIR=<dev>/build-worktrees/tmp bun script/system-agent-tooluse.ts \
