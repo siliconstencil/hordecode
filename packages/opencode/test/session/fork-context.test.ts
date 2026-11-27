@@ -418,3 +418,73 @@ it.instance("full-context subagent turn uses the fork context snapshot", () =>
     ])
   }),
 )
+
+const toolNames = (body: Record<string, unknown> | undefined) =>
+  ((body?.tools as Array<{ function?: { name?: string }; name?: string }> | undefined) ?? [])
+    .map((t) => t.function?.name ?? t.name)
+    .filter((name): name is string => typeof name === "string")
+    .sort()
+
+const forkWithSchema = (watermark: MessageID, toolSchema?: string[]): ForkContext => ({
+  system: ["custom fork system line"],
+  tools: {},
+  toolSchema,
+  parentPermission: [{ action: "bash", resource: "*", effect: "allow" }],
+  inheritedMessages: [{ role: "assistant", content: "ok" }] as ModelMessage[],
+  watermarkMsgID: watermark,
+  model: { providerID: "test" as ProviderID, modelID: "test-model" as ModelID },
+})
+
+const driveForkTurn = Effect.fn("ForkContextTest.drive")(function* (toolSchema?: string[]) {
+  const { llm } = yield* useServerConfig(providerCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const registry = yield* SupervisorRegistryService.Service
+  const chat = yield* sessions.create({
+    title: "Fork context schema",
+    permission: [{ permission: "*", pattern: "*", action: "allow" }],
+  })
+  yield* prompt.prompt({ sessionID: chat.id, agent: "build", noReply: true, parts: [{ type: "text", text: "main question" }] })
+  yield* llm.text("ok")
+  yield* prompt.loop({ sessionID: chat.id })
+  yield* registry.register({
+    sessionID: chat.id,
+    supervisorID: "act_1",
+    mode: "subagent",
+    agent: "general",
+    description: "test supervisor",
+    contextMode: "full",
+    background: false,
+    lifecycle: "ephemeral",
+  })
+  const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+  spawnRef.current = forkStub(forkWithSchema(msgs.at(-1)!.info.id, toolSchema))
+  yield* prompt.prompt({
+    sessionID: chat.id,
+    agent: "general",
+    agentID: "act_1",
+    noReply: true,
+    parts: [{ type: "text", text: "supervisor question" }],
+  })
+  yield* llm.text("ok")
+  yield* prompt.loop({ sessionID: chat.id, agentID: "act_1" })
+  spawnRef.current = undefined
+  const inputs = yield* llm.inputs
+  return inputs.filter((body) => !isTitleRequest(body)).at(-1)
+})
+
+it.instance("a fork context tool schema advertises only those tools", () =>
+  Effect.gen(function* () {
+    const body = yield* driveForkTurn(["read", "write"])
+    expect(toolNames(body)).toEqual(["read", "write"])
+  }),
+)
+
+it.instance("a fork context without a tool schema advertises the full tool set", () =>
+  Effect.gen(function* () {
+    const body = yield* driveForkTurn(undefined)
+    const names = toolNames(body)
+    expect(names.length).toBeGreaterThan(2)
+    expect(names).toContain("bash")
+  }),
+)

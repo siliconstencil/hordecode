@@ -42,6 +42,8 @@ export type StreamInput = {
   messages: ModelMessage[]
   small?: boolean
   tools: Record<string, Tool>
+  /** Advertise only these tools in the request; execution-time refusals are separate. */
+  toolSchema?: readonly string[]
   retries?: number
   toolChoice?: "auto" | "required" | "none"
 }

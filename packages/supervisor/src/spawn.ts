@@ -110,15 +110,18 @@ export interface ForkContext {
    * Tool schema as parent would emit at watermark, captured for invariant
    * verification only. NOT consumed by fork's runLoop for the actual LLM
    * request -- that uses `resolveTools(forkAgent)` for executable tools with
-   * dispatch closures. Schema parity is currently enforced because
-   * checkpoint-writer has no `toolAllowlist`; both paths call
-   * `registry.tools` with equivalent agent inputs and produce identical
-   * schemas. If `toolAllowlist` is ever re-added, this field would still
-   * snapshot parent's schema while the runtime tools would diverge, silently
-   * breaking cache parity. Test guard: `test/agent/agent.test.ts` asserts
-   * `cp.toolAllowlist === undefined` for checkpoint-writer.
+   * dispatch closures. Which tools the request advertises is decided by
+   * `toolSchema` below: fork:false writers restrict it to their contract,
+   * fork:true writers leave it undefined and mirror the parent's schema.
    */
   readonly tools: Record<string, AITool>
+  /**
+   * Tools the fork's LLM request may advertise. Captured when the fork's system
+   * and messages come from its own agent (checkpoint writer, fork:false), which
+   * knows exactly which tools it can execute. Undefined means mirror the
+   * parent's full schema (fork:true, where a shared prefix is the point).
+   */
+  readonly toolSchema?: readonly string[]
   /**
    * Parent agent's permission ruleset, captured at spawn. The fork evaluates
    * permissions and filters its LLM-visible tool list against THIS (the parent's)

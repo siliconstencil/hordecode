@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- The checkpoint writer's model request now advertises only the tools it may run (read, write,
+  edit, glob, grep, task) instead of the parent's full tool schema; a call outside that contract is
+  still refused at execution. `checkpoint.fork: true` keeps the parent schema on purpose, because
+  there a shared prefix is the point. The writer prompt no longer claims prompt-cache sharing.
+
 - The read tool reuses an earlier read of an unchanged file in the same session: the same path,
   offset, limit, mtime and size return a short reference to the earlier call instead of the content
   again, and only while that earlier output is still visible (not pruned, not compacted away, not

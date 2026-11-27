@@ -2637,6 +2637,9 @@ const layer = Layer.effect(
                         ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                       ],
                       tools,
+                      // fork:false writers carry their own contract; fork:true leaves
+                      // this undefined so the request mirrors the parent prefix.
+                      toolSchema: forkCtx.toolSchema,
                       model,
                       toolChoice: normalizeToolChoiceForMeta(
                         model.providerID,
