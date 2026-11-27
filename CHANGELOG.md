@@ -80,9 +80,12 @@ All notable changes to this project will be documented in this file.
 - Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
 - The README lists the seven tools that stay off by default (`search`, `execute`, `hashline_read`, `hashline_edit`, `lsp`, `plan`, `plan_enter`) and the exact flag or switch that enables each. A TUI test fails when an i18n key can no longer be produced by a static reference or a known composer.
 - The tool-to-permission mapping the product asks permission for lives in one exported place (`packages/opencode/src/permission/tool-permission.ts`); the tool-hiding rule and the system-agent tool-use release gate read it, so edit aliases (`multiedit`, `write`, `apply_patch`, `hashline_edit`) count as in-contract for dream and distill.
+- A prune pass now records what it did: the parts it pruned, the bytes it removed, the token estimate and the session id go to the log, and every pruned tool part keeps its original output size in `metadata.originalBytes`. The effect of pruning is no longer invisible in stored data.
+- A checkpoint writer records how it ran on its own session row (`checkpointForkMode`, `checkpointDeltaMessages`, `checkpointDeltaBytes`, `checkpointParentMessages`) and in the spawn log, so the fork and delta-only writer populations can be separated afterwards.
 
 ### Fixed
 
+- The published description of `compaction.prune` now says the effective default (true), matching what the loader applies; the v2 config loader gained the same default, so the v1 and v2 paths no longer disagree about it.
 - `hordecode export <partial-id>` looks the id up in SQL instead of scanning a row page, so an older in-directory session resolves even when that directory or other directories hold hundreds of newer sessions; candidate admission keeps the SX3 root-ancestor and symlinked-directory rule.
 - The research bundle's `marker-snapshot.sh` counts markers in its own script directory instead of the retired `research/pipeline/scripts` path.
 - `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.

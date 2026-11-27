@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Layer, Schema } from "effect"
 import { FastCheck } from "effect/testing"
 import { Config } from "@opencode-ai/core/config"
+import { withPruneDefault } from "@opencode-ai/core/config/config"
 import { thirdPartyPluginPackages } from "@opencode-ai/core/config/config"
 import { ConfigProvider } from "@opencode-ai/core/config/provider"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -160,6 +161,41 @@ describe("Config", () => {
         }).pipe(Effect.provide(testLayer(tmp.path))),
       ),
     ),
+  )
+
+  // The published prune default must match the effective default. The fork
+  // turns pruning on (packages/opencode/src/config/config.ts:872-875), so the
+  // schema text and the core loader must not claim or default to "false".
+  it.effect("defaults compaction.prune to true when the user sets nothing", () =>
+    Effect.sync(() => {
+      const base: { compaction?: { prune?: boolean } } = {}
+      expect(withPruneDefault(base).compaction?.prune).toBe(true)
+      expect(withPruneDefault({ compaction: { prune: false } }).compaction?.prune).toBe(false)
+      expect(withPruneDefault({ compaction: { prune: true } }).compaction?.prune).toBe(true)
+    }),
+  )
+
+  it.effect("publishes the effective prune default in the v1 schema", () =>
+    Effect.sync(() => {
+      const ast = ConfigV1.Info.ast as unknown as {
+        propertySignatures: Array<{ name: PropertyKey; type: unknown }>
+      }
+      const compaction = ast.propertySignatures.find((signature) => String(signature.name) === "compaction")
+      const members = (compaction?.type as { types?: unknown[] } | undefined)?.types ?? []
+      const struct = members.find(
+        (member) => (member as { _tag?: string })?._tag === "Objects",
+      ) as
+        | {
+            propertySignatures?: Array<{
+              name: PropertyKey
+              type?: { annotations?: Record<string, unknown> }
+            }>
+          }
+        | undefined
+      const prune = struct?.propertySignatures?.find((signature) => String(signature.name) === "prune")
+
+      expect(String(prune?.type?.annotations?.description)).toContain("(default: true)")
+    }),
   )
 
   it.live("loads opencode JSON and JSONC files from lowest to highest priority", () =>

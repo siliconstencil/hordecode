@@ -22,6 +22,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt, retainVerbatim } from "@opencode-ai/core/session/compaction"
+import { recordPrunedBytes } from "@opencode-ai/core/session/prune-record"
 import { Database } from "@opencode-ai/core/database/database"
 import { writeAnchorTraceDb } from "@opencode-ai/core/session/anchor-trace"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
@@ -342,13 +343,23 @@ const layer = Layer.effect(
         let bytes = 0
         for (const part of toPrune) {
           if (part.state.status === "completed") {
-            bytes += Buffer.byteLength(part.state.output)
+            // Fork: the pruned part keeps its original output size in the
+            // metadata, so the effect of a prune pass is measurable from the
+            // stored data. Upstream opencode-1.19.6
+            // packages/opencode/src/session/compaction.ts:273-317 logs parts and
+            // bytes only.
+            bytes += recordPrunedBytes(part.state)
             part.state.time.compacted = Date.now()
             yield* session.updatePart(part)
             cleared += 1
           }
         }
-        yield* Effect.logInfo("pruned", { sessionID: input.sessionID, parts: cleared, bytes })
+        yield* Effect.logInfo("pruned", {
+          sessionID: input.sessionID,
+          parts: cleared,
+          bytes,
+          tokens: pruned,
+        })
       }
     })
 
