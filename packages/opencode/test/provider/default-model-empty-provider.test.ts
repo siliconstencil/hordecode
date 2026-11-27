@@ -22,6 +22,23 @@ const customProvider = (models: Record<string, unknown>) => ({
 })
 const model = { name: "M", tool_call: true, limit: { context: 100000, output: 4000 } }
 
+// The fallback provider below comes from the built-in catalog, and its models stay
+// enabled only with a credential. Set one for this test so the fallback does not
+// depend on whatever the shell provides.
+const withOpencodeKey = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const previous = process.env.OPENCODE_API_KEY
+      process.env.OPENCODE_API_KEY = "test-key"
+      return previous
+    }),
+    (previous) =>
+      Effect.sync(() => {
+        if (previous === undefined) delete process.env.OPENCODE_API_KEY
+        else process.env.OPENCODE_API_KEY = previous
+      }),
+  ).pipe(Effect.flatMap(() => effect))
+
 // A provider that ends up with no models (the opencode tier without a key, a provider whose models are all
 // filtered out) sorts ahead of a usable one. `horde run` names no model, so the server picks the default;
 // it used to pick the empty provider, fail with a defect and answer "Unexpected server error".
@@ -40,11 +57,13 @@ describe("default model with a provider that has no models", () => {
   it.instance(
     "falls back to a provider that is not in the provider config when the configured one has no models",
     () =>
-      Effect.gen(function* () {
-        const picked = yield* Provider.use.defaultModel()
-        expect(String(picked.providerID)).not.toBe("aaa-empty")
-        expect(String(picked.modelID).length).toBeGreaterThan(0)
-      }),
+      withOpencodeKey(
+        Effect.gen(function* () {
+          const picked = yield* Provider.use.defaultModel()
+          expect(String(picked.providerID)).not.toBe("aaa-empty")
+          expect(String(picked.modelID).length).toBeGreaterThan(0)
+        }),
+      ),
     { config: { provider: { "aaa-empty": customProvider({}) } } },
   )
 

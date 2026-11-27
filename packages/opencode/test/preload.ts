@@ -74,6 +74,10 @@ await fs.mkdir(cacheDir, { recursive: true })
 await fs.writeFile(path.join(cacheDir, "version"), "14")
 
 // Clear provider and server auth env vars to ensure clean test state
+// Fork delta: upstream v1.19.5 test/preload.ts:58 deletes the other provider keys but
+// not this pair, so the built-in tier's models stayed enabled by an ambient key.
+delete process.env["OPENCODE_API_KEY"]
+delete process.env["HORDECODE_API_KEY"]
 delete process.env["ANTHROPIC_API_KEY"]
 delete process.env["OPENAI_API_KEY"]
 delete process.env["GOOGLE_API_KEY"]

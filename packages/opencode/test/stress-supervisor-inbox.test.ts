@@ -9,8 +9,13 @@ import { Database as StorageDb } from "@opencode-ai/core/storage"
 import { Session } from "@opencode-ai/core/session"
 import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
 import fs from "fs"
+import os from "os"
+import path from "path"
 
-const LOG = "/tmp/hordecode/stress-supervisor-inbox.log"
+const LOG = path.join(
+  process.env.HORDECODE_TEST_DATA ?? process.env.HORDECODE_TEST_TMP ?? os.tmpdir(),
+  "stress-supervisor-inbox.log",
+)
 function log(line: string) {
   const ts = new Date().toISOString()
   const msg = `[${ts}] ${line}`
@@ -40,6 +45,7 @@ function mockSessionLayer() {
 
 describe("stress supervisor/inbox sequential READY harness", () => {
   test("light 2-3 supervisor sequential: expect running 100% idle wake 100% with full logging", async () => {
+    fs.mkdirSync(path.dirname(LOG), { recursive: true })
     fs.writeFileSync(LOG, "")
     log("=== stress START ===")
 
