@@ -197,6 +197,26 @@ describe("checkpoint writer child-session isolation (fork behavioral)", () => {
     expect(result).toBeUndefined()
   })
 
+  it("writer spawn carries the runtime tool whitelist as the request tool schema", async () => {
+    const sessionID = SessionID.make(`ses_cws_${Date.now()}`)
+    await runWith(sessionID, (svc) =>
+      Effect.gen(function* () {
+        const outcome = yield* svc.tryStartCheckpointWriter({
+          sessionID,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: promptOps as never,
+        })
+        expect(outcome).toBe("started")
+        const args = spawned.at(-1)!.args as unknown as {
+          tools?: string[]
+          forkContext?: { toolSchema?: string[] }
+        }
+        expect(args.tools).toEqual(["read", "write", "edit", "glob", "grep", "task"])
+        expect(args.forkContext?.toolSchema).toEqual(["read", "write", "edit", "glob", "grep", "task"])
+      }),
+    )
+  })
+
   it("writer spawn does not pollute the parent session's message table", async () => {
     const sessionID = SessionID.make(`ses_p798_${Date.now()}`)
     await runWith(sessionID, (svc) =>

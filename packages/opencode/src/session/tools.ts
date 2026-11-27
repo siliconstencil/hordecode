@@ -563,10 +563,10 @@ function applyToolWhitelist(tools: Record<string, AITool>, whitelist: readonly s
 }
 
 // CW1: mirrors the execute-time rejection in core prompt.ts (opencode
-// prompt.ts:1234-1281 / fork prompt.ts); the tool stays in the schema.
-// Checkpoint-writer execution contract. The model still receives the parent's
-// identical tool schema (cache parity); only calls outside the writer contract
-// are refused at execute time with a model-visible error.
+// prompt.ts:1234-1281 / fork prompt.ts); the tool stays in the dispatch map.
+// Checkpoint-writer execution contract. A fork:false writer request advertises
+// only the contract (ForkContext.toolSchema); a call that still arrives is
+// refused here with a model-visible error.
 function applyCheckpointWriterContract(tools: Record<string, AITool>, agentName: string) {
   if (agentName !== "checkpoint-writer") return tools
   for (const [key, item] of Object.entries(tools)) {

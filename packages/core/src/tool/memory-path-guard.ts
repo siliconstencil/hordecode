@@ -10,8 +10,9 @@ const VALID_SCOPES = ["global", "projects", "sessions"] as const
 // CW1: contract from MiMo packages/cli/src/session/checkpoint.ts:447
 // (read/write/edit/glob/grep/task). MiMo limits by instruction only; refusing
 // non-contract tools at execution is the departure.
-/** Tools the checkpoint-writer agent may execute. The schema stays the parent's
- *  (prompt-cache parity); this set is enforced at execution only. */
+/** Tools the checkpoint-writer agent may execute. A fork:false writer request
+ *  advertises exactly this set (ForkContext.toolSchema); this set is also
+ *  enforced at execution for any call that still arrives. */
 export const CHECKPOINT_WRITER_TOOLS: ReadonlySet<string> = new Set([
   "read",
   "write",
@@ -28,7 +29,7 @@ const WRITE_SANDBOXED_AGENTS: ReadonlySet<string> = new Set(["dream", "distill"]
 /**
  * Refusal message when the checkpoint-writer calls a tool outside its contract.
  * Returns undefined for every other agent, and for contract tools. Execution-time
- * only: the model still receives the parent's full tool schema for cache parity.
+ * guard for calls that bypass the advertised schema (fork:true mirrors the parent).
  */
 export function checkpointWriterToolRefusal(agentName: string, toolName: string): string | undefined {
   if (agentName !== "checkpoint-writer") return undefined

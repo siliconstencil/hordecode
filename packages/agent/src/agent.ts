@@ -411,9 +411,11 @@ export const layer = Layer.effect(
             // that snapshot instead of recomputing from this agent's identity.
             // ForkContext stores the snapshot for fork's runLoop.
             //
-            // No `toolAllowlist` field -- fork agents must mirror parent's tool
-            // schema for prefix-cache alignment. Runtime tool restriction is
-            // enforced via supervisor.tools whitelist (compat: supervisor.tools) (set in tryStartCheckpointWriter).
+            // No `toolAllowlist` field -- the runtime restriction comes from the
+            // supervisor.tools whitelist (set in tryStartCheckpointWriter) and the
+            // capture's ForkContext.toolSchema: a fork:false writer advertises only
+            // the contract tools in its request. A fork:true writer mirrors the
+            // parent's schema on purpose (shared prefix).
             // Permission inherits `defaults` (+ user) only -- NO bespoke block.
             // At runtime the fork's LLM-visible tool schema is filtered against the
             // PARENT agent's permission (ForkContext.parentPermission, fed to

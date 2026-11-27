@@ -43,6 +43,7 @@ import {
 } from "./checkpoint-paths"
 import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
 import type { LastMessageInfo } from "./last-message-info"
+import { CHECKPOINT_WRITER_TOOLS } from "../tool/memory-path-guard"
 import { CHECKPOINT_TEMPLATE, MEMORY_TEMPLATE, NOTES_TEMPLATE, CHECKPOINT_SECTION_BUDGETS } from "./checkpoint-templates"
 import { adjustBoundaryForApiInvariants } from "./boundary"
 import { alignToNonToolResultUser } from "./checkpoint-align"
@@ -1158,6 +1159,9 @@ export const layer = Layer.effect(
             return {
               system: writerPrefix.system,
               tools: writerPrefix.tools,
+              // The writer can only execute this contract, so the request carries
+              // exactly these tools instead of the parent's full schema.
+              toolSchema: [...CHECKPOINT_WRITER_TOOLS],
               inheritedMessages: writerPrefix.inheritedMessages,
               parentPermission: writerPrefix.parentPermission,
               watermarkMsgID: endMessageID as MessageID,
@@ -1257,8 +1261,8 @@ export const layer = Layer.effect(
             description: `checkpoint writer for session ${input.sessionID} covering ${rangeDesc}`,
             task: promptText,
             context: "full",
-            // CW1: contract is read/write/edit/glob/grep/task; the schema
-            // stays the parent's for cache parity (execution refusal is separate).
+            // CW1: contract is read/write/edit/glob/grep/task. The fork:false
+            // writer request advertises exactly this contract (ForkContext.toolSchema).
             // opencode/MiMo checkpoint.ts:1056 also lists apply_patch; departed
             // because the writer prompt and owner decision C exclude it.
             tools: ["read", "write", "edit", "glob", "grep", "task"],
