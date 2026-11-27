@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- The read tool reuses an earlier read of an unchanged file in the same session: the same path,
+  offset, limit, mtime and size return a short reference to the earlier call instead of the content
+  again, and only while that earlier output is still visible (not pruned, not compacted away, not
+  from another session). Permission checks, LSP warm-up and the read-before-edit ledger behave as a
+  full read. Opt out with `tool.read.reuse: false`.
+
 - The research pipeline declares its execution mode before GATHER: `manifest.yaml` carries
   `execution_mode` (`delegate` or `inline`), a one-line `execution_reason`, and `max_subagents`
   (1..5 for delegate, 0 for inline). The plan gate validates the declaration, and the plan score

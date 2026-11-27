@@ -202,6 +202,17 @@ export const Info = Schema.Struct({
         description:
           "Per-tool override of invocation_style. Keys are tool IDs. A tool without a `shell` field falls back to JSON regardless of this setting.",
       }),
+      // Fork delta: upstream 1.19.5 v1 config has no read reuse setting.
+      read: Schema.optional(
+        Schema.Struct({
+          reuse: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "Reuse an earlier read of the same file in this session (same path, offset, limit, mtime and size) instead of returning its content again. The earlier output must still be visible in the conversation. Defaults to true.",
+          }),
+        }),
+      ).annotate({
+        description: "Read tool settings.",
+      }),
     }),
   ).annotate({
     description: "Tool invocation style configuration (JSON vs shell-style).",
