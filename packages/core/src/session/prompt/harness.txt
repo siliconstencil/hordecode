@@ -43,6 +43,10 @@ The implementation MUST be the minimum code that solves the stated problem:
 
 When implementing: if your change exceeds 3× the apparent complexity of the task, stop and reconsider. You are likely over-engineering.
 
+## Shell Batching
+
+Independent shell commands go in one response as parallel bash calls; keep dependent steps separate so each result is checked, and do not chain unrelated commands with `&&` or `;`.
+
 ## Completion Requirements
 
 You are NOT done until ALL of the following are true:

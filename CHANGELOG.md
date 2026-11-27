@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- The bash tool description and the harness block now ask for independent shell commands to be
+  issued as parallel calls in one response, with dependent steps kept separate and unrelated
+  commands not chained; file viewing stays on read, grep and glob.
+
 - The checkpoint writer's model request now advertises only the tools it may run (read, write,
   edit, glob, grep, task) instead of the parent's full tool schema; a call outside that contract is
   still refused at execution. `checkpoint.fork: true` keeps the parent schema on purpose, because
