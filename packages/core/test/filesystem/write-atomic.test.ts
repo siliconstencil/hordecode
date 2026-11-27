@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, FileSystem, Layer } from "effect"
+import { Effect, FileSystem, Layer, Logger, References } from "effect"
 import { NodeFileSystem } from "@effect/platform-node"
 import type { PlatformError, SystemErrorTag } from "effect/PlatformError"
 import { systemError } from "effect/PlatformError"
@@ -269,6 +269,81 @@ describe("writeWithDirs rename fallback", () => {
       expect(exit._tag).toBe("Failure")
       expect(yield* Effect.promise(() => fs.readFile(target, "utf-8"))).toBe("old content")
       expect(yield* Effect.promise(() => fs.readdir(dir))).toEqual(["held.md"])
+    }),
+  )
+})
+
+const collectLogs = () => {
+  const entries: { message: string; annotations: Record<string, unknown> }[] = []
+  const logger = Logger.make((opts) => {
+    entries.push({
+      message: String(opts.message),
+      annotations: opts.fiber.getRef(References.CurrentLogAnnotations),
+    })
+    return Effect.void
+  })
+  return { entries, layer: Logger.layer([logger], { mergeWithExisting: false }) }
+}
+
+const fallbackWarnings = <T extends { message: string }>(entries: T[]) =>
+  entries.filter((entry) => entry.message.includes("non-atomic fallback"))
+
+describe("writeWithDirs fallback warning", () => {
+  const { effect: itHeld } = testEffect(withRename(() => Effect.fail(renameError("EPERM", "PermissionDenied"))))
+  itHeld(
+    "warns once when the rename is refused and the target is written in place",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const target = path.join(dir, "held.md")
+      yield* Effect.promise(() => fs.writeFile(target, "old content"))
+      const { entries, layer } = collectLogs()
+
+      yield* fsutil.writeWithDirs(target, "new content").pipe(Effect.provide(layer))
+
+      const warnings = fallbackWarnings(entries)
+      expect(warnings.length).toBe(1)
+      expect(warnings[0]!.annotations.path).toBe(target)
+      expect(warnings[0]!.annotations.code).toBe("EPERM")
+    }),
+  )
+
+  const { effect: itNormal } = testEffect(live)
+  itNormal(
+    "does not warn on the normal path",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const target = path.join(dir, "plain.md")
+      const { entries, layer } = collectLogs()
+
+      yield* fsutil.writeWithDirs(target, "new content").pipe(Effect.provide(layer))
+
+      expect(fallbackWarnings(entries).length).toBe(0)
+    }),
+  )
+
+  const { effect: itLate } = testEffect(
+    withRename((_from, to) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(() => fs.writeFile(to, "late content"))
+        return yield* Effect.fail(renameError("EPERM", "PermissionDenied"))
+      }),
+    ),
+  )
+  itLate(
+    "falls back when the target appears after the first stat",
+    Effect.gen(function* () {
+      const fsutil = yield* FSUtil.Service
+      const filesys = yield* FileSystem.FileSystem
+      const dir = yield* filesys.makeTempDirectoryScoped()
+      const target = path.join(dir, "late.md")
+
+      yield* fsutil.writeWithDirs(target, "new content")
+
+      expect(yield* Effect.promise(() => fs.readFile(target, "utf-8"))).toBe("new content")
     }),
   )
 })
