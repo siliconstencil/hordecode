@@ -141,7 +141,7 @@ CRITICAL CONSTRAINTS:
 
 6. Do not call Read on source files (no /tmp/.../src/lexer.ts type reads). The conversation already contains everything you need. Reading source files wastes turns.
 
-7. Available tools (runtime-enforced whitelist): read, write, edit, glob, grep, task. This is the complete tool list in your request; calls to any other tool are rejected by the runtime with a "tool not permitted" error. Use write or edit for file changes.
+7. Use only read, write, edit, glob, grep and task; any other tool in your request is refused. Use write or edit for file changes.
 
 8. After turn 2's Edits, your response is complete. Do not summarize what you wrote.
 

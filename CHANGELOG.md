@@ -90,6 +90,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The core runtime honours the checkpoint writer's request tool set, so a writer driven by the core run loop advertises only read, write, edit, glob, grep and task; the writer prompt now states that contract with wording that is true in both fork modes.
 - The published description of `compaction.prune` now says the effective default (true), matching what the loader applies; the v2 config loader gained the same default, so the v1 and v2 paths no longer disagree about it.
 - File writes are atomic: a write goes to a temporary file in the target directory and is renamed
   into place, so a write that fails (a full disk, a quota, a revoked permission) no longer leaves

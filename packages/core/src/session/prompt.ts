@@ -39,6 +39,7 @@ import z from "zod"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
 import { resolveStepLimit } from "./step-budget"
+import { advertisedTools } from "./tool-schema"
 import { classifyAssistantStep } from "./classify"
 import { Log } from "../util"
 import { SessionRevert } from "./revert"
@@ -2694,7 +2695,11 @@ const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?
                 parentSessionID: session.parentID,
                 system: additions,
                 messages: [...modelMsgs, ...(isLastStep ? [{ role: "user" as const, content: MAX_STEPS }] : [])],
-                tools: definitions,
+                // FORK_DELTA: honour ForkContext.toolSchema exactly like the opencode
+                // request filter (opencode 1.19.6 packages/opencode/src/session/llm/request.ts:229-234);
+                // permission and user-disable filtering already happened in resolveTools, and
+                // execution-time refusals below are unchanged.
+                tools: advertisedTools(definitions, forkCtx.toolSchema),
                 model,
                 toolChoice: isLastStep ? "none" : format.type === "json_schema" ? "required" : undefined,
               })
