@@ -84,13 +84,14 @@ export namespace FSUtil {
   // FORK_DELTA: Windows refuses a rename over a file another process holds open with
   // EPERM, EACCES or EBUSY, where an in-place write still succeeds. The errno survives
   // on reason.cause; when a platform keeps only the tag, Busy and PermissionDenied
-  // cover the same refusals.
-  const renameRefused = (error: Error) => {
+  // cover the same refusals. The refusal code (or tag) is returned so the caller can
+  // report why the atomic path was given up.
+  const renameRefusedCode = (error: Error) => {
     const reason = platformReason(error)
-    if (!reason) return false
+    if (!reason) return undefined
     const code = errnoOf(reason)
-    if (code) return RENAME_REFUSED.has(code)
-    return reason._tag === "Busy" || reason._tag === "PermissionDenied"
+    if (code) return RENAME_REFUSED.has(code) ? code : undefined
+    return reason._tag === "Busy" || reason._tag === "PermissionDenied" ? reason._tag : undefined
   }
 
   export class Service extends Context.Service<Service, Interface>()("@opencode/FileSystem") {}
@@ -226,11 +227,30 @@ export namespace FSUtil {
             // Drop the temporary and write the target in place instead of failing.
             fs.rename(temporary, destination).pipe(
               Effect.catchIf(
+                (error) => renameRefusedCode(error) !== undefined,
                 (error) =>
-                  existing !== undefined &&
-                  renameRefused(error),
-                () =>
                   Effect.gen(function* () {
+                    // FORK_DELTA: the target can appear between the first stat and the
+                    // rename, so re-check it here. One extra stat, only on this path.
+                    const present =
+                      existing ??
+                      (yield* fs.stat(destination).pipe(Effect.catch(() => Effect.succeed(undefined))))
+                    if (!present) return yield* Effect.fail(error)
+                    // FORK_DELTA: the in-place write gives up the atomicity the rename
+                    // bought, so say so. Upstream opencode 1.19.6
+                    // packages/core/src/fs-util.ts writes in place and never renames.
+                    // Emitted through Effect's logger, not the util Log barrel: this
+                    // module is imported by util/effect-flock, so importing the barrel
+                    // from here closes an import cycle.
+                    yield* Effect.logWarning(
+                      "non-atomic fallback: the rename was refused, the target was written in place",
+                    ).pipe(
+                      Effect.annotateLogs({
+                        service: "fs.util",
+                        path: destination,
+                        code: renameRefusedCode(error),
+                      }),
+                    )
                     yield* fs.remove(temporary, { force: true }).pipe(Effect.ignore)
                     const write = writeTo(destination)
                     yield* write.pipe(
