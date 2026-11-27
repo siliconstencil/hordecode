@@ -1067,6 +1067,14 @@ export const layer = Layer.effect(
         return "skipped" as const
       }
 
+      // Fork-only (Hordecode). The per-call fork mode was recorded nowhere, so
+      // the two writer populations (fork and delta-only) could not be separated
+      // from stored data after the fact. Keep the trigger-time numbers here:
+      // the fork mode, the size of the delta the writer was handed, and the
+      // parent message count at trigger time.
+      const deltaMessages = forkMode ? watermarkIdx + 1 : delta.length
+      const parentMessages = msgs.length
+
       // Capture parent's view at the watermark for prefix-cache alignment.
       //
       // prefixCaptureRef is populated by SessionPrompt.layer to break the
@@ -1180,6 +1188,24 @@ export const layer = Layer.effect(
       // ModelMessage[]; an exact count requires the tokenizer, but a rough
       // length heuristic is sufficient for the log line.
       const deltaApproxBytes = JSON.stringify(forkCtx?.inheritedMessages ?? []).length
+      // Fork-only (Hordecode). The writer session row carries the trigger-time
+      // numbers, so the fork and delta-only populations can be separated from
+      // stored data afterwards instead of being inferred.
+      const writerMetadata = {
+        checkpointForkMode: forkMode,
+        checkpointDeltaMessages: deltaMessages,
+        checkpointDeltaBytes: deltaApproxBytes,
+        checkpointParentMessages: parentMessages,
+      }
+      yield* Effect.sync(() =>
+        Database.use((d) =>
+          d
+            .update(SessionTable)
+            .set({ metadata: writerMetadata })
+            .where(eq(SessionTable.id, writerChildSession.id))
+            .run(),
+        ),
+      )
       // G2c D1: the entry check above races a drain that begins while this
       // writer is between it and the spawn -- the child session and the delta
       // are already built by then. Re-check now, right before the billed spawn;
@@ -1197,6 +1223,9 @@ export const layer = Layer.effect(
         mode: forkMode ? "fork" : "no-fork",
         model: writerModel,
         deltaApproxBytes,
+        forkMode,
+        deltaMessages,
+        parentMessages,
         rangeDesc,
       })
 
@@ -2091,6 +2120,7 @@ export const layer = Layer.effect(
           return "skipped" as const
         }
       }
+
       // Resolve the parent model for the writer subagent:
       // 1. Last assistant message's model (the parent session's selected model)
       // 2. Config's default model fallback
