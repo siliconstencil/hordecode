@@ -211,6 +211,18 @@ function makeHttp() {
 
 const it = testEffect(makeHttp())
 
+const testProviderConfig = {
+  provider: {
+    test: {
+      name: "Test",
+      npm: "@ai-sdk/openai-compatible",
+      options: {},
+      models: { "test-model": { name: "test-model" } },
+    },
+  },
+} as any
+
+
 it.instance("prefix capture is wired after SessionPrompt.layer is built", () =>
   Effect.gen(function* () {
     // Verify the capture closure is set by accessing the SessionPrompt service
@@ -258,7 +270,20 @@ it.instance("prefix capture returns system/messages/permission for known agent w
       }))
       expect(expectedPermission.length).toBeGreaterThan(-1)
     }
+
+    // A real session and a resolvable provider model must produce a non-empty prefix.
+    const session = yield* Session.use.create({ title: "capture-real" })
+    const real = yield* capture({
+      sessionID: session.id,
+      agentName: "general",
+      providerID: String(ref.providerID),
+      modelID: String(ref.modelID),
+      msgs: [],
+    })
+    expect(real.system.length).toBeGreaterThan(0)
+    expect(Object.keys(real.tools).length).toBeGreaterThan(0)
   }),
+  { config: testProviderConfig },
 )
 
 it.instance("prefix capture returns empty for unknown agent without throwing", () =>
