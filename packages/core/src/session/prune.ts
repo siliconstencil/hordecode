@@ -9,6 +9,7 @@ import { Effect, Layer, Context } from "effect"
 import { pressureLevel, usable } from "./overflow"
 import { isMedia } from "../util/media"
 import * as SessionCheckpoint from "./checkpoint"
+import { recordPrunedBytes } from "./prune-record"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import type { SupervisorPromptOps } from "./supervisor-prompt-ops"
 
@@ -371,10 +372,13 @@ export const layer = Layer.effect(
       log.info("found", { pruned, total, level })
 
       if (level === 1) {
+        let bytes = 0
+        let trimmed = 0
         for (const part of toPrune) {
           if (part.state.status === "completed") {
             const output = part.state.output
             if (output.length > SOFT_TRIM_THRESHOLD) {
+              bytes += recordPrunedBytes(part.state)
               part.state.output =
                 output.slice(0, SOFT_TRIM_KEEP_HEAD) +
                 "\n\n[... trimmed — kept first and last 1.5K of " +
@@ -382,19 +386,24 @@ export const layer = Layer.effect(
                 " chars ...]\n\n" +
                 output.slice(-SOFT_TRIM_KEEP_TAIL)
               yield* session.updatePart(part)
+              trimmed += 1
             }
           }
         }
-        log.info("soft-trimmed", { count: toPrune.length })
+        log.info("soft-trimmed", { sessionID: input.sessionID, parts: trimmed, bytes, tokens: pruned })
       } else {
         if (pruned > PRUNE_MINIMUM) {
+          let bytes = 0
+          let cleared = 0
           for (const part of toPrune) {
             if (part.state.status === "completed") {
+              bytes += recordPrunedBytes(part.state)
               part.state.time.compacted = Date.now()
               yield* session.updatePart(part)
+              cleared += 1
             }
           }
-          log.info("pruned", { count: toPrune.length })
+          log.info("pruned", { sessionID: input.sessionID, parts: cleared, bytes, tokens: pruned })
         }
       }
 
