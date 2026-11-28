@@ -80,6 +80,25 @@ describe("skill listing description cap", () => {
     expect(long[cut.length]).toBe(" ")
   })
 
+  test("caps strictly at the limit including the ellipsis", () => {
+    const output = Skill.fmt(list(long), { verbose: true, maxDescription: 60 })
+    const description = output.match(/<description>(.*)<\/description>/)?.[1] ?? ""
+    expect(description.length).toBeLessThanOrEqual(60)
+    expect(description.endsWith("...")).toBe(true)
+    expect(long.startsWith(description.slice(0, -3))).toBe(true)
+  })
+
+  test("a limit below the ellipsis width keeps the limit and drops the marker", () => {
+    const three = Skill.fmt(list(long), { verbose: true, maxDescription: 3 })
+    const threeText = three.match(/<description>(.*)<\/description>/)?.[1] ?? ""
+    expect(threeText.length).toBeLessThanOrEqual(3)
+    expect(threeText).toBe(long.slice(0, 3))
+
+    const one = Skill.fmt(list(long), { verbose: true, maxDescription: 1 })
+    const oneText = one.match(/<description>(.*)<\/description>/)?.[1] ?? ""
+    expect(oneText).toBe(long.slice(0, 1))
+  })
+
   test("leaves a short description unchanged under a cap", () => {
     const output = Skill.fmt(list("Short text."), { verbose: true, maxDescription: 60 })
     expect(output).toContain("<description>Short text.</description>")

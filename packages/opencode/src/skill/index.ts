@@ -381,8 +381,9 @@ const layer = Layer.effect(
     })
 
     // Model-facing resolution. A skill with disable-model-invocation resolves
-    // nowhere on this path, so the model can neither list nor load it; the user
-    // path keeps using `available`.
+    // nowhere on this path, so the model can neither list nor load it.
+    // Contract: only the skill tool (the model path) calls `require`. A user
+    // path must use `get`/`available`, which keep flagged skills reachable.
     const require = Effect.fn("Skill.require")(function* (name: string) {
       const s = yield* InstanceState.get(state)
       const info = resolveAlias(name, s.skills) ?? s.skills[name]
@@ -426,9 +427,14 @@ const layer = Layer.effect(
 )
 
 // Fork delta: upstream 1.19.6 skill/index.ts:403-428 has no description cap.
+// The limit is hard: the ellipsis counts toward it, so a capped description is
+// at most `max` characters. A limit below 4 cannot carry the marker; it keeps
+// the first `max` characters with no ellipsis instead of producing a negative
+// slice.
 function capDescription(description: string, max: number | undefined) {
   if (max === undefined || description.length <= max) return description
-  const cut = description.slice(0, max)
+  if (max < 4) return description.slice(0, max)
+  const cut = description.slice(0, max - 3)
   const space = cut.lastIndexOf(" ")
   const head = (space > 0 ? cut.slice(0, space) : cut).trimEnd()
   return `${head}...`

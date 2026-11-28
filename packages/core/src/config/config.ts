@@ -259,7 +259,7 @@ const InfoSchema = Schema.Struct({
     Schema.Struct({
       list_description_max: Schema.optional(PositiveInt).annotate({
         description:
-          "Cut each skill description in the model-facing list to this many characters at a word boundary with an ellipsis. The skill tool still loads the full SKILL.md. Unset leaves descriptions untouched.",
+          "Cut each skill description in the model-facing list to at most this many characters, counting the ellipsis; the cut falls on a word boundary. Limits below 4 keep the first characters without a marker. The skill tool still loads the full SKILL.md. Unset leaves descriptions untouched.",
       }),
     }),
   ).annotate({
