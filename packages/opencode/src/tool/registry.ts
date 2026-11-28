@@ -74,6 +74,7 @@ import { MemoryDumpTool } from "./memory-dump"
 import { MemoryGcTool } from "./memory-gc"
 import { MemoryAddTool } from "./memory-add"
 import { MemoryUpdateTool } from "./memory-update"
+import { MemoryForgetTool } from "./memory-forget"
 import { MemorySessionTool } from "./memory-session"
 import { ChangeDirectoryTool } from "./change-directory"
 import { PeerSendTool, PeerReceiptTool } from "./peer"
@@ -177,6 +178,7 @@ const layer = Layer.effect(
     const memorygc = yield* MemoryGcTool
     const memoryadd = yield* MemoryAddTool
     const memoryupdate = yield* MemoryUpdateTool
+    const memoryforget = yield* MemoryForgetTool
     const memorysessiontool = yield* MemorySessionTool
     const changedirtool = yield* ChangeDirectoryTool
     const peersend = yield* PeerSendTool
@@ -325,6 +327,7 @@ const layer = Layer.effect(
           memory_gc: Tool.init(memorygc),
           memory_add: Tool.init(memoryadd),
           memory_update: Tool.init(memoryupdate),
+          memory_forget: Tool.init(memoryforget),
           memory_session: Tool.init(memorysessiontool),
           changedir: Tool.init(changedirtool),
           notebookedit: Tool.init(notebookedittool),
@@ -370,6 +373,7 @@ const layer = Layer.effect(
             tool.memory_gc,
             tool.memory_add,
             tool.memory_update,
+            tool.memory_forget,
             tool.memory_session,
             tool.changedir,
             // Coordinator finding: the peer schemas cost request tokens, so they

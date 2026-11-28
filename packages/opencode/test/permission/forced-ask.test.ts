@@ -116,6 +116,26 @@ it.instance(
   { git: true },
 )
 
+it.instance(
+  "forced-ask memory_forget asks even under a blanket allow rule",
+  () =>
+    Effect.gen(function* () {
+      const fiber = yield* ask({
+        sessionID: SessionID.make("session_test"),
+        permission: "memory_forget",
+        patterns: ["/memory/projects/example/note.md"],
+        metadata: { id: 1 },
+        always: [],
+        ruleset: [{ permission: "*", pattern: "*", action: "allow" }],
+      }).pipe(Effect.forkScoped)
+
+      expect(yield* waitForPending(1)).toHaveLength(1)
+      yield* rejectAll()
+      yield* Fiber.await(fiber)
+    }),
+  { git: true },
+)
+
 // Explicit deny still wins over a forced-ask permission, just like any other
 // permission.
 it.instance(

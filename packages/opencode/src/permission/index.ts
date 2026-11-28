@@ -87,7 +87,7 @@ export function evaluate(permission: string, pattern: string, ...rulesets: Permi
 // point of a forced-ask permission is that the intent to perform an irreversible
 // action (e.g. bash_delete) must be recorded in-band, not inherited from a broad
 // blanket rule. Explicit deny still wins; no allow rule silently pre-approves it.
-const FORCED_ASK = new Set(["bash_delete"])
+const FORCED_ASK = new Set(["bash_delete", "memory_forget"])
 
 // Permissions that the careful guardrail turns into asks when a ruleset allows them. Names are
 // the ones the tools ask with: edit/write/multiedit/apply_patch all ask "edit"
