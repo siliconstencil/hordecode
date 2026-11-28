@@ -255,6 +255,16 @@ const InfoSchema = Schema.Struct({
   ).annotate({
     description: "Tool invocation style configuration (JSON vs shell-style).",
   }),
+  skill: Schema.optional(
+    Schema.Struct({
+      list_description_max: Schema.optional(PositiveInt).annotate({
+        description:
+          "Cut each skill description in the model-facing list to this many characters at a word boundary with an ellipsis. The skill tool still loads the full SKILL.md. Unset leaves descriptions untouched.",
+      }),
+    }),
+  ).annotate({
+    description: "Skill listing configuration.",
+  }),
   enterprise: Schema.optional(
     Schema.Struct({
       url: Schema.optional(Schema.String).annotate({ description: "Enterprise URL" }),

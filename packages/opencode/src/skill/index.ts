@@ -41,6 +41,10 @@ export const Info = Schema.Struct({
   name: Schema.String,
   description: Schema.optional(Schema.String),
   aliases: Schema.optional(Schema.Array(Schema.String)),
+  // Fork delta: upstream 1.19.6 skill/index.ts has no model-invocation switch;
+  // ported from MiMo 0.1.16 packages/cli/src/skill/index.ts:53 (field) and :346-349
+  // (modelInvocable filter). The user path keeps using `available`.
+  disable_model_invocation: Schema.optional(Schema.Boolean),
   bundled: Schema.optional(Schema.Boolean),
   location: Schema.String,
   content: Schema.String,
@@ -55,13 +59,19 @@ const Issue = Schema.StructWithRest(
   [Schema.Record(Schema.String, Schema.Unknown)],
 )
 
-function isSkillFrontmatter(data: unknown): data is { name: string; description?: string; aliases?: string[] } {
+function isSkillFrontmatter(data: unknown): data is {
+  name: string
+  description?: string
+  aliases?: string[]
+  "disable-model-invocation"?: boolean
+} {
   return (
     isRecord(data) &&
     typeof data.name === "string" &&
     (data.description === undefined || typeof data.description === "string") &&
     (data.aliases === undefined ||
-      (Array.isArray(data.aliases) && data.aliases.every((alias) => typeof alias === "string")))
+      (Array.isArray(data.aliases) && data.aliases.every((alias) => typeof alias === "string"))) &&
+    (data["disable-model-invocation"] === undefined || typeof data["disable-model-invocation"] === "boolean")
   )
 }
 
@@ -108,6 +118,7 @@ export interface Interface {
   readonly all: () => Effect.Effect<Info[]>
   readonly dirs: () => Effect.Effect<string[]>
   readonly available: (agent?: Agent.Info) => Effect.Effect<Info[]>
+  readonly modelInvocable: (agent?: Agent.Info) => Effect.Effect<Info[]>
   readonly reload: () => Effect.Effect<void>
 }
 
@@ -163,6 +174,7 @@ const add = Effect.fnUntraced(function* (
     name: md.data.name,
     description: md.data.description,
     aliases: md.data.aliases,
+    disable_model_invocation: md.data["disable-model-invocation"],
     bundled: isBundled || undefined,
     location: match,
     content: md.content,
@@ -368,11 +380,18 @@ const layer = Layer.effect(
       return resolveAlias(name, s.skills) ?? s.skills[name]
     })
 
+    // Model-facing resolution. A skill with disable-model-invocation resolves
+    // nowhere on this path, so the model can neither list nor load it; the user
+    // path keeps using `available`.
     const require = Effect.fn("Skill.require")(function* (name: string) {
       const s = yield* InstanceState.get(state)
       const info = resolveAlias(name, s.skills) ?? s.skills[name]
-      if (info) return info
-      return yield* new NotFoundError({ name, available: Object.keys(s.skills).toSorted() })
+      if (info && !info.disable_model_invocation) return info
+      const allowed = Object.values(s.skills)
+        .filter((skill) => !skill.disable_model_invocation)
+        .map((skill) => skill.name)
+        .toSorted()
+      return yield* new NotFoundError({ name, available: allowed })
     })
 
     const all = Effect.fn("Skill.all")(function* () {
@@ -391,17 +410,33 @@ const layer = Layer.effect(
       return list.filter((skill) => Permission.evaluate("skill", skill.name, agent.permission).action !== "deny")
     })
 
+    // Everything the model may see or act on. Ported from MiMo 0.1.16
+    // packages/cli/src/skill/index.ts:346-349.
+    const modelInvocable = Effect.fn("Skill.modelInvocable")(function* (agent?: Agent.Info) {
+      return (yield* available(agent)).filter((skill) => !skill.disable_model_invocation)
+    })
+
     const reload = Effect.fn("Skill.reload")(function* () {
       yield* InstanceState.invalidate(discovered)
       yield* InstanceState.invalidate(state)
     })
 
-    return Service.of({ get, require, all, dirs, available, reload })
+    return Service.of({ get, require, all, dirs, available, modelInvocable, reload })
   }),
 )
 
-export function fmt(list: Info[], opts: { verbose: boolean }) {
+// Fork delta: upstream 1.19.6 skill/index.ts:403-428 has no description cap.
+function capDescription(description: string, max: number | undefined) {
+  if (max === undefined || description.length <= max) return description
+  const cut = description.slice(0, max)
+  const space = cut.lastIndexOf(" ")
+  const head = (space > 0 ? cut.slice(0, space) : cut).trimEnd()
+  return `${head}...`
+}
+
+export function fmt(list: Info[], opts: { verbose: boolean; maxDescription?: number }) {
   const described = list.filter((skill) => skill.description !== undefined)
+  const description = (skill: Info) => capDescription(skill.description ?? "", opts.maxDescription)
   if (described.length === 0) return "No skills are currently available."
   if (opts.verbose) {
     return [
@@ -411,7 +446,7 @@ export function fmt(list: Info[], opts: { verbose: boolean }) {
         .flatMap((skill) => [
           "  <skill>",
           `    <name>${skill.name}</name>`,
-          `    <description>${skill.description}</description>`,
+          `    <description>${description(skill)}</description>`,
           `    <location>${escapeHtml(skill.location)}</location>`,
           "  </skill>",
         ]),
@@ -423,7 +458,7 @@ export function fmt(list: Info[], opts: { verbose: boolean }) {
     "## Available Skills",
     ...described
       .toSorted((a, b) => a.name.localeCompare(b.name))
-      .map((skill) => `- **${skill.name}**: ${skill.description}`),
+      .map((skill) => `- **${skill.name}**: ${description(skill)}`),
   ].join("\n")
 }
 
@@ -451,6 +486,7 @@ export namespace Test {
         require: () => Effect.die("Skill.Test.withCommands: require not implemented"),
         dirs: () => Effect.die("Skill.Test.withCommands: dirs not implemented"),
         available: () => Effect.die("Skill.Test.withCommands: available not implemented"),
+        modelInvocable: () => Effect.die("Skill.Test.withCommands: modelInvocable not implemented"),
         reload: () => Effect.die("Skill.Test.withCommands: reload not implemented"),
       }),
     )

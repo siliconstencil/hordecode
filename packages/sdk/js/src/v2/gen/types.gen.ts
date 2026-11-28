@@ -2149,6 +2149,9 @@ export type Config = {
   enterprise?: {
     url?: string
   }
+  skill?: {
+    list_description_max?: number
+  }
   tool_output?: {
     max_lines?: number
     max_bytes?: number
@@ -8936,6 +8939,7 @@ export type AppSkillsResponses = {
     name: string
     description?: string
     aliases?: Array<string>
+    disable_model_invocation?: boolean
     bundled?: boolean
     location: string
     content: string
