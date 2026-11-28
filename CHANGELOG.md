@@ -112,6 +112,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Memory search loads a single onnxruntime binding per process. The release ships one copy of the
+  native binding with libonnxruntime beside it, so the embedding path no longer registers two
+  byte-identical bindings over one library and a long session cannot crash on the second
+  registration. Windows loads onnxruntime.dll by absolute path from the same folder before the
+  binding loads; musl builds keep the keyword-only fallback.
 - The core runtime honours the checkpoint writer's request tool set, so a writer driven by the core run loop advertises only read, write, edit, glob, grep and task; the writer prompt now states that contract with wording that is true in both fork modes.
 - The published description of `compaction.prune` now says the effective default (true), matching what the loader applies; the v2 config loader gained the same default, so the v1 and v2 paths no longer disagree about it.
 - File writes are atomic: a write goes to a temporary file in the target directory and is renamed

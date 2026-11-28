@@ -3,17 +3,17 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-// The exe-relative onnxruntime binding must not be dlopen'd at module load; it
-// is loaded on first model start. Other native addons (msgpackr, onnxruntime-node)
-// legitimately call process.dlopen, so the stub records only runtime-dir loads.
-// Each case runs in a fresh process because module-level state is under test.
+// The process registers exactly one onnxruntime binding: the vendor copy that
+// onnxruntime-node loads when the transformers pipeline starts. The service must
+// never dlopen an exe-relative runtime/onnxruntime copy of it - that second
+// registration was the MA1 crash. Other native addons (msgpackr,
+// onnxruntime-node) legitimately call process.dlopen, so the stub records only
+// loads from a runtime/onnxruntime directory. Each case runs in a fresh process
+// because module-level state is under test.
 const serviceModule = path.resolve(import.meta.dir, "service.ts")
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "hordecode-lazy-runtime-"))
 const fakeExe = path.join(root, "bin", "hordecode")
-const binding = path.join(root, "bin", "runtime", "onnxruntime", "onnxruntime_binding.node")
-fs.mkdirSync(path.dirname(binding), { recursive: true })
-fs.writeFileSync(binding, "")
 
 afterAll(() => {
   fs.rmSync(root, { recursive: true, force: true })
@@ -32,7 +32,7 @@ const stub = `
 `
 
 describe("embedding service native binding", () => {
-  test("importing the service module does not dlopen the runtime binding", () => {
+  test("importing the service module does not dlopen a runtime/onnxruntime binding", () => {
     const result = run(`
       ${stub}
       Object.defineProperty(process, "execPath", { value: ${JSON.stringify(fakeExe)}, configurable: true })
@@ -43,7 +43,7 @@ describe("embedding service native binding", () => {
     expect(result.stdout.split("\n").pop()).toBe("[]")
   })
 
-  test("first model start dlopens the exe-relative binding once, across layer instances", () => {
+  test("no model start dlopens a runtime/onnxruntime binding, across layer instances", () => {
     const result = run(`
       ${stub}
       Object.defineProperty(process, "execPath", { value: ${JSON.stringify(fakeExe)}, configurable: true })
@@ -61,6 +61,6 @@ describe("embedding service native binding", () => {
       process.exit(0)
     `)
     expect(result.code).toBe(0)
-    expect(JSON.parse(result.stdout.split("\n").pop()!)).toEqual({ afterFirst: 1, total: 1, paths: [binding] })
+    expect(JSON.parse(result.stdout.split("\n").pop()!)).toEqual({ afterFirst: 0, total: 0, paths: [] })
   })
 })

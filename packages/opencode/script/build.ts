@@ -36,15 +36,14 @@ function getDirSize(dirPath: string): string {
 }
 
 // onnxruntime-node 1.24.3 ships native files for linux x64/arm64 (glibc), darwin arm64 and win32
-// x64/arm64. Layout per platform (memory/src/embedding/service.ts loads them):
-// - linux, win32: binding plus the runtime library in runtime/onnxruntime/; service.ts preloads it
-//   (win32: onnxruntime.dll by absolute path, because Windows does not search the binding's folder)
-//   and the vendor copy of the binding reuses the loaded library by soname / module name.
-// - darwin: binding and dylib side by side in the vendor package; the binding finds the dylib through
-//   its own rpath (@loader_path), the standard node_modules layout.
-// The DirectML and DirectX compiler DLLs serve only the DirectML provider; embeddings run on the CPU.
+// x64/arm64. One layout, one binding: the vendor copy under
+// vendor/node_modules/onnxruntime-node/bin/napi-v6/<os>/<arch>/ is the only onnxruntime_binding.node,
+// and the runtime library sits beside it so the binding's $ORIGIN rpath resolves. A second copy under
+// runtime/onnxruntime/ would register a second native binding in the process (MA1 crash, 2026-11-28).
+// win32: service.ts loads onnxruntime.dll by absolute path first, because Windows does not search the
+// binding's folder. The DirectML and DirectX compiler DLLs serve only the DirectML provider;
+// embeddings run on the CPU.
 const ONNX_SKIP = new Set(["DirectML.dll", "dxcompiler.dll", "dxil.dll"])
-const isOnnxLibrary = (f: string) => f.startsWith("libonnxruntime") || f === "onnxruntime.dll"
 
 function copyOnnxDlls(targetDir: string, os: string, arch: string, abi?: string) {
   if (abi === "musl") {
@@ -70,15 +69,6 @@ function copyOnnxDlls(targetDir: string, os: string, arch: string, abi?: string)
     console.warn(`  WARN no onnxruntime native files for ${os}-${arch} at ${nativeDir}, BM25 fallback`)
     return
   }
-  if (os !== "darwin") {
-    const rtDir = path.resolve(targetDir, "runtime", "onnxruntime")
-    fs.mkdirSync(rtDir, { recursive: true })
-    for (const f of fs.readdirSync(nativeDir)) {
-      if (ONNX_SKIP.has(f)) continue
-      fs.cpSync(path.join(nativeDir, f), path.join(rtDir, f))
-    }
-    console.log(`  -> runtime/onnxruntime/: native files (${getDirSize(rtDir)} MB)`)
-  }
   const nmDir = path.join(vendorDir, "node_modules")
   const hfDir = (() => {
     const local = path.resolve(dir, "../memory/node_modules/@huggingface/transformers")
@@ -102,12 +92,11 @@ function copyOnnxDlls(targetDir: string, os: string, arch: string, abi?: string)
     const vendorNative = path.join(onnxNmDir, `bin/napi-v6/${os}/${arch}`)
     fs.mkdirSync(vendorNative, { recursive: true })
     // The binding (.node) is required by onnxruntime-node/dist/binding.js from this vendor path.
-    // linux, win32: the runtime library is loaded once from runtime/onnxruntime/ (see above) and the
-    // loader resolves the binding's dependency to that copy; a second copy here was never opened
-    // (strace, 2026-10-20) and cost 35 MB per package. darwin: the dylib lives here, next to the binding.
+    // The runtime library is copied beside it on every platform: the binding finds it through its
+    // $ORIGIN rpath (linux, darwin), and on win32 service.ts loads the DLL from this directory by
+    // absolute path before the binding loads. This is the only binding the build ships.
     for (const f of fs.readdirSync(nativeDir)) {
       if (ONNX_SKIP.has(f)) continue
-      if (os !== "darwin" && isOnnxLibrary(f)) continue
       fs.cpSync(path.join(nativeDir, f), path.join(vendorNative, f))
     }
     fs.cpSync(path.join(onnxNodeDir, "package.json"), path.join(onnxNmDir, "package.json"))
