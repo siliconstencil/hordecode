@@ -12,6 +12,7 @@ export const MemoryFtsTable = sqliteTable(
     fingerprint: text().notNull(),
     last_indexed_at: integer().notNull(),
     embedding: blob({ mode: "buffer" }),
+    embedding_stale: integer().notNull().default(0),
   },
   (table) => [
     index("memory_fts_scope_idx").on(table.scope, table.scope_id),

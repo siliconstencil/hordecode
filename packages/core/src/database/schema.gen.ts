@@ -455,7 +455,8 @@ export default {
           \`body\` text NOT NULL,
           \`fingerprint\` text NOT NULL,
           \`last_indexed_at\` integer NOT NULL,
-          \`embedding\` blob
+          \`embedding\` blob,
+          \`embedding_stale\` integer DEFAULT 0 NOT NULL
         );
       `)
       yield* tx.run(

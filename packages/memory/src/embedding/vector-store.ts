@@ -10,6 +10,7 @@ const log = Log.create({ service: "memory.vectorstore" })
 export interface Interface {
   readonly load: () => Effect.Effect<void>
   readonly search: (queryVec: Float32Array, topK: number) => Array<{ id: string; score: number }>
+  readonly size: () => number
   readonly upsert: (id: string, vector: Float32Array) => void
   readonly invalidate: (id: string) => void
 }
@@ -48,6 +49,7 @@ export function createTestStore(initial?: Map<string, Float32Array>): Interface 
       for (const [id, vec] of cache.entries()) scored.push({ id, score: cosine(queryVec, vec) })
       return scored.sort((a, b) => b.score - a.score).slice(0, topK)
     },
+    size: () => cache.size,
     upsert: (id: string, vector: Float32Array) => {
       cache.set(id, vector)
     },
@@ -68,7 +70,7 @@ export const layer: Layer.Layer<Service, never, Database.Service> = Layer.effect
       const rows = yield* database.db
         .select({ id: MemoryFtsTable.id, embedding: MemoryFtsTable.embedding })
         .from(MemoryFtsTable)
-        .where(sql`${MemoryFtsTable.embedding} IS NOT NULL`)
+        .where(sql`${MemoryFtsTable.embedding} IS NOT NULL AND ${MemoryFtsTable.embedding_stale} = 0`)
         .all()
         .pipe(Effect.orDie)
       log.debug("load complete", { rows: rows.length })
@@ -87,6 +89,8 @@ export const layer: Layer.Layer<Service, never, Database.Service> = Layer.effect
       return scored.sort((a, b) => b.score - a.score).slice(0, topK)
     }
 
+    const size = () => cache.size
+
     const upsert = (id: string, vector: Float32Array) => {
       cache.set(id, vector)
     }
@@ -95,7 +99,7 @@ export const layer: Layer.Layer<Service, never, Database.Service> = Layer.effect
       cache.delete(id)
     }
 
-    return Service.of({ load, search, upsert, invalidate })
+    return Service.of({ load, search, size, upsert, invalidate })
   }),
 )
 

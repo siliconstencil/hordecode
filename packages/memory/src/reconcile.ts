@@ -70,40 +70,61 @@ export function alignVectors(pending: Pick<Pending, "absPath">[], vecs: Float32A
 }
 
 // Rows indexed while no embedding provider was ready keep a NULL embedding; reconcile skips an
-// unchanged file, so they are embedded here instead. Bounded per call so a search or index pass
-// never waits on the whole backlog.
+// unchanged file, so they are embedded here instead. A re-index without a provider keeps the old
+// blob and sets embedding_stale instead of dropping it; those rows are drained first. Each pass is
+// bounded by time and by a hard row cap so a search or index pass never waits on the whole backlog.
 export const BACKFILL_BATCH = 16
+export const BACKFILL_MAX_PER_PASS = 64
+export const BACKFILL_TIME_BUDGET_MS = 1500
 
 export function backfillEmbeddings(db: DrizzleDb, deps: ReconcileDeps): Effect.Effect<number, never, never> {
   return Effect.gen(function* () {
     if (!deps.embedding || !deps.vectorStore) return 0
     const available = yield* deps.embedding.available.pipe(Effect.orDie)
     if (!available) return 0
-    const rows = yield* db
-      .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
-      .from(MemoryFtsTable)
-      .where(sql`${MemoryFtsTable.embedding} IS NULL AND ${MemoryFtsTable.body} <> ''`)
-      .orderBy(MemoryFtsTable.id)
-      .limit(BACKFILL_BATCH)
-      .all()
-      .pipe(Effect.orDie)
-    if (rows.length === 0) return 0
-    const vecs = (yield* deps.embedding
-      .embedBatch(rows.map((r) => r.body.slice(0, 8000)))
-      .pipe(Effect.orElseSucceed(() => [] as Float32Array[]), Effect.orDie)) as Float32Array[]
+    const started = Date.now()
     let embedded = 0
-    for (let i = 0; i < rows.length; i++) {
-      const vec = vecs[i]
-      if (!vec || vec.length === 0) continue
-      const blob = Buffer.from(vec.buffer as ArrayBuffer, vec.byteOffset, vec.byteLength)
-      yield* db
-        .update(MemoryFtsTable)
-        .set({ embedding: blob as Buffer | null })
-        .where(eq(MemoryFtsTable.id, rows[i]!.id))
-        .run()
+    while (embedded < BACKFILL_MAX_PER_PASS) {
+      if (embedded > 0 && Date.now() - started >= BACKFILL_TIME_BUDGET_MS) break
+      const limit = Math.min(BACKFILL_BATCH, BACKFILL_MAX_PER_PASS - embedded)
+      let rows = yield* db
+        .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
+        .from(MemoryFtsTable)
+        .where(sql`${MemoryFtsTable.embedding_stale} = 1 AND ${MemoryFtsTable.body} <> ''`)
+        .orderBy(MemoryFtsTable.id)
+        .limit(limit)
+        .all()
         .pipe(Effect.orDie)
-      deps.vectorStore.upsert(String(rows[i]!.id), vec)
-      embedded++
+      if (rows.length === 0) {
+        rows = yield* db
+          .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
+          .from(MemoryFtsTable)
+          .where(sql`${MemoryFtsTable.embedding} IS NULL AND ${MemoryFtsTable.body} <> ''`)
+          .orderBy(MemoryFtsTable.id)
+          .limit(limit)
+          .all()
+          .pipe(Effect.orDie)
+      }
+      if (rows.length === 0) break
+      const vecs = (yield* deps.embedding
+        .embedBatch(rows.map((r) => r.body.slice(0, 8000)))
+        .pipe(Effect.orElseSucceed(() => [] as Float32Array[]), Effect.orDie)) as Float32Array[]
+      let progressed = 0
+      for (let i = 0; i < rows.length; i++) {
+        const vec = vecs[i]
+        if (!vec || vec.length === 0) continue
+        const blob = Buffer.from(vec.buffer as ArrayBuffer, vec.byteOffset, vec.byteLength)
+        yield* db
+          .update(MemoryFtsTable)
+          .set({ embedding: blob as Buffer | null, embedding_stale: 0 })
+          .where(eq(MemoryFtsTable.id, rows[i]!.id))
+          .run()
+          .pipe(Effect.orDie)
+        deps.vectorStore.upsert(String(rows[i]!.id), vec)
+        embedded++
+        progressed++
+      }
+      if (progressed === 0) break
     }
     return embedded
   })
@@ -253,6 +274,7 @@ export function reconcileMemory(
           fingerprint: p.fingerprint,
           last_indexed_at: Date.now(),
           embedding: blob as Buffer | null,
+          embedding_stale: 0,
         })
         .onConflictDoUpdate({
           target: MemoryFtsTable.path,
@@ -271,7 +293,13 @@ export function reconcileMemory(
             body: p.body,
             fingerprint: p.fingerprint,
             last_indexed_at: Date.now(),
-            embedding: blob as Buffer | null,
+            ...(vec
+              ? { embedding: blob as Buffer, embedding_stale: 0 }
+              : {
+                  // Keep the previous blob: a provider that is not ready no longer destroys the vector.
+                  // The row is marked stale so the vector lane skips it until a later pass re-embeds it.
+                  embedding_stale: sql`CASE WHEN ${MemoryFtsTable.embedding} IS NOT NULL THEN 1 ELSE 0 END`,
+                }),
           },
         })
         .run()
