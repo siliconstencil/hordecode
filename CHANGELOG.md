@@ -112,6 +112,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Memory re-index no longer deletes a row's embedding when the model is not ready. The previous
+  blob is kept, the row is flagged `embedding_stale`, the vector lane skips it, and a later pass
+  re-embeds and clears the flag. Backfill drains stale rows before NULL rows, with a 1500 ms
+  per-pass budget and a 64-row cap. Search logs one line per call with the mode (hybrid or bm25)
+  and the vector-lane size.
 - Memory search loads a single onnxruntime binding per process. The release ships one copy of the
   native binding with libonnxruntime beside it, so the embedding path no longer registers two
   byte-identical bindings over one library and a long session cannot crash on the second

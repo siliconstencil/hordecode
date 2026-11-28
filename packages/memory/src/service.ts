@@ -339,7 +339,10 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
 
       const limit = input.limit ?? 10
       const ftsQuery = buildFtsQuery(input.query)
-      if (!ftsQuery) return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      if (!ftsQuery) {
+        log.info("search", { mode: "bm25", vectorLane: vectorStore ? vectorStore.size() : 0, vectorHits: 0 })
+        return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      }
 
       const floorRatio = input.scoreFloor ?? cfg.checkpoint?.memory_search_score_floor ?? 0.15
       const distanceThreshold = input.distanceThreshold ?? 0.35
