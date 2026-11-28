@@ -8,46 +8,36 @@ import { vendorRequire } from "../util/vendor-require"
 
 const log = Log.create({ service: "memory.embedding" })
 
-// Type for internal Node.js process.dlopen API (not in public types)
-interface ProcessWithDlopen extends NodeJS.Process {
-  dlopen(exports: NodeJS.Module, filename: string): void;
-}
-
-// Pre-load onnxruntime native binding from runtime dir (exe-relative).
-// Build vendoring places the binding at <exe-dir>/runtime/onnxruntime/onnxruntime_binding.node
-// Missing dir is graceful degrade (BM25-only).
-// Loaded lazily from tryInit (first model start), never at module load, so
-// importing this module (e.g. the CLI --version path) does not dlopen the binding.
-let runtimeDir: string | null = null
-const loadRuntimeBinding = (): string => {
-  if (runtimeDir !== null) return runtimeDir
-  runtimeDir = ""
+// One onnxruntime registration per process. The build ships a single binding: the vendor copy that
+// onnxruntime-node/dist/binding.js requires from
+// <exe-dir>/vendor/node_modules/onnxruntime-node/bin/napi-v6/<platform>/<arch>/. The runtime library
+// sits beside it, so linux and darwin resolve it through the binding's $ORIGIN rpath. Windows does not
+// search the binding's folder: onnxruntime.dll is loaded by absolute path first and the binding reuses
+// that module by name. Missing files degrade to keyword-only search.
+const loadWindowsRuntime = () => {
+  if (process.platform !== "win32") return
   try {
-    const exeDir = process.execPath ? path.dirname(process.execPath) : ""
-    if (!exeDir) return runtimeDir
-    const rt = path.resolve(exeDir, "runtime", "onnxruntime")
-    const bind = path.join(rt, "onnxruntime_binding.node")
-    if (fs.existsSync(bind)) {
-      // Windows looks for the binding's onnxruntime.dll beside the executable and in the system
-      // folders, not beside the binding. Load it by absolute path first; the loader then reuses the
-      // already loaded module of that name for the binding (Dynamic-Link Library Search Order).
-      const dll = path.join(rt, "onnxruntime.dll")
-      if (process.platform === "win32" && fs.existsSync(dll)) {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { dlopen } = require("bun:ffi") as typeof import("bun:ffi")
-        dlopen(dll, { OrtGetApiBase: { args: [], returns: "ptr" } })
-      }
-      ;(process as ProcessWithDlopen).dlopen({ exports: {} } as NodeJS.Module, bind)
-      runtimeDir = rt
-    }
+    const dir = path.resolve(
+      path.dirname(process.execPath),
+      "vendor",
+      "node_modules",
+      "onnxruntime-node",
+      "bin",
+      "napi-v6",
+      process.platform,
+      process.arch,
+    )
+    const dll = path.join(dir, "onnxruntime.dll")
+    if (!fs.existsSync(dll)) return
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi")
+    dlopen(dll, { OrtGetApiBase: { args: [], returns: "ptr" } })
   } catch (e) {
     // A missing system runtime (on Windows the Microsoft Visual C++ Redistributable) lands here.
-    log.warn("onnxruntime native binding failed to load, memory search stays keyword-only", {
+    log.warn("onnxruntime runtime library failed to load, memory search stays keyword-only", {
       error: e instanceof Error ? e.message : String(e),
     })
-    runtimeDir = ""
   }
-  return runtimeDir
 }
 
 export type EmbeddingState = "disabled" | "idle" | "loading" | "ready" | "unavailable"
@@ -77,8 +67,8 @@ export const layer: Layer.Layer<Service> = Layer.effect(
       initAttempted = true
       state = "loading"
       log.debug("tryInit start")
-      // Native binding must be in place before the transformers pipeline loads.
-      loadRuntimeBinding()
+      // On win32 the runtime DLL must be in memory before the transformers pipeline loads.
+      loadWindowsRuntime()
       // ORT_WASM_DIR stays exe-relative (shipped runtime artifact).
       process.env.ORT_WASM_DIR ??= path.join(path.dirname(process.execPath), "vendor")
       // HF_HOME is intentionally NOT set: the @huggingface/transformers node
