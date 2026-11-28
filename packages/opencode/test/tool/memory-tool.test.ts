@@ -12,7 +12,7 @@ describe("memory tool parameters", () => {
 })
 
 // T7 (RB1): the shipped docs, the tool files and the guide must agree that
-// there are seven memory tools and that search is hybrid, not BM25-only.
+// there are eight memory tools and that search is hybrid, not BM25-only.
 describe("memory documentation", () => {
   const dir = path.join(import.meta.dir, "../../src/tool")
 
@@ -22,7 +22,7 @@ describe("memory documentation", () => {
     expect(text).not.toContain("memory_recall")
   })
 
-  test("exactly seven memory tools are shipped", () => {
+  test("exactly eight memory tools are shipped", () => {
     const names = readdirSync(dir)
       .filter((name) => name.startsWith("memory") && name.endsWith(".ts") && !name.endsWith(".test.ts"))
       .filter((name) => readFileSync(path.join(dir, name), "utf8").includes("Tool.define("))
@@ -30,6 +30,7 @@ describe("memory documentation", () => {
     expect(names).toEqual([
       "memory-add.ts",
       "memory-dump.ts",
+      "memory-forget.ts",
       "memory-gc.ts",
       "memory-session.ts",
       "memory-status.ts",
