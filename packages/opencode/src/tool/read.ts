@@ -81,6 +81,21 @@ function reuseKey(filepath: string, offset: number, limit: number, mtimeMs: numb
   return [filepath, offset, limit, mtimeMs, size].join("\u0000")
 }
 
+// Fork delta: upstream 1.19.6 tool/read.ts has no digest at all; the digest
+// scope below is fork-only.
+// The digest covers only the payload between <content> and </content>: a plugin
+// transform (the harness DCP plugin appends a message-id marker to the
+// in-memory tool output) can change the wrapper text while the payload the
+// model read stays the same. A prune soft-trim rewrites the payload itself, so
+// a trimmed output still fails the comparison.
+function reusePayload(output: string) {
+  const start = output.indexOf("<content>")
+  if (start === -1) return output
+  const end = output.indexOf("</content>", start)
+  if (end === -1) return output
+  return output.slice(start + "<content>".length, end)
+}
+
 function digest(text: string) {
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
@@ -104,7 +119,7 @@ function reuseHit(ctx: Tool.Context<Metadata>, key: string) {
       if (part.state.time.compacted) continue
       const reuse = (part.state.metadata as Metadata | undefined)?.reuse
       if (!reuse || reuse.kind !== "text" || reuse.key !== key) continue
-      if (reuse.digest !== digest(part.state.output)) continue
+      if (reuse.digest !== digest(reusePayload(part.state.output))) continue
       return part
     }
   }
@@ -498,7 +513,10 @@ export const ReadTool = Tool.define<
           preview: file.raw.slice(0, 20).join("\n"),
           truncated,
           loaded: loaded.map((item) => item.filepath),
-          reuse: key === undefined ? undefined : { key, digest: digest(output), kind: "text" as const },
+          reuse:
+            key === undefined
+              ? undefined
+              : { key, digest: digest(reusePayload(output)), kind: "text" as const },
           display: {
             type: "file" as const,
             path: filepath,

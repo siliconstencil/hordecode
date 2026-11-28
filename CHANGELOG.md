@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Read reuse works in a live session again. The digest that proves the earlier read is still
+  intact now covers the file content the model read instead of the wrapper text around it, so a
+  plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no
+  longer turns every repeated read into a full read. A prune soft-trim still invalidates the
+  match, and a file that changed on disk is still read in full.
+
 - Skills can opt out of model use: a `disable-model-invocation: true` frontmatter flag keeps the
   skill out of the model-facing list and makes the skill tool refuse it, while the user can still
   invoke it. New config `skill.list_description_max` cuts each listed description to at most that
