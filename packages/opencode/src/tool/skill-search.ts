@@ -30,6 +30,9 @@ export const SkillSearchTool = Tool.define<typeof Parameters, Metadata, Skill.Se
       execute: (params: { query: string }, ctx: Tool.Context): Effect.Effect<Tool.ExecuteResult<Metadata>> =>
         Effect.gen(function* () {
           const agent = yield* agents.get(ctx.agent);
+          // Fork delta: MiMo 0.1.16 packages/cli/src/skill/index.ts:47-52 states the
+          // model never sees a flagged skill and gets no skill_search hit, so this
+          // search resolves through modelInvocable, not available.
           const available = yield* skill.modelInvocable(agent);
           const results = searchSkills(params.query, available);
           if (results.length === 0) {

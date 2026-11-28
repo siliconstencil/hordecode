@@ -8,9 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Skills can opt out of model use: a `disable-model-invocation: true` frontmatter flag keeps the
   skill out of the model-facing list and makes the skill tool refuse it, while the user can still
-  invoke it. New config `skill.list_description_max` cuts each listed description to that many
-  characters at a word boundary with an ellipsis; the skill tool still loads the full SKILL.md.
-  Unset keeps every description untouched.
+  invoke it. New config `skill.list_description_max` cuts each listed description to at most that
+  many characters at a word boundary, counting the ellipsis; limits below 4 keep the first
+  characters without a marker. The skill tool still loads the full SKILL.md. Unset keeps every
+  description untouched.
 
 - The bash tool description and the harness block now ask for independent shell commands to be
   issued as parallel calls in one response, with dependent steps kept separate and unrelated
