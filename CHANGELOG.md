@@ -9,15 +9,17 @@ All notable changes to this project will be documented in this file.
 - Read reuse works in a live session again. The digest that proves the earlier read is still
   intact now covers the file content the model read instead of the wrapper text around it, so a
   plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no
-  longer turns every repeated read into a full read. A prune soft-trim still invalidates the
-  match, and a file that changed on disk is still read in full.
+  longer turns a repeated read into a full read. The earlier read has to be visible to the tool,
+  so it comes from an earlier step or turn; two reads issued in the same step stay independent. A
+  prune soft-trim still invalidates the match, and a file that changed on disk is still read in
+  full.
 
 - Skills can opt out of model use: a `disable-model-invocation: true` frontmatter flag keeps the
-  skill out of the model-facing list and makes the skill tool refuse it, while the user can still
-  invoke it. New config `skill.list_description_max` cuts each listed description to at most that
-  many characters at a word boundary, counting the ellipsis; limits below 4 keep the first
-  characters without a marker. The skill tool still loads the full SKILL.md. Unset keeps every
-  description untouched.
+  skill out of the model-facing list and out of skill search, and makes the skill tool refuse it,
+  while the user can still invoke it. New config `skill.list_description_max` cuts each listed
+  description to at most that many characters at a word boundary, counting the ellipsis; limits
+  below 4 keep the first characters without a marker. The skill tool still loads the full SKILL.md.
+  Unset keeps every description untouched.
 
 - The bash tool description and the harness block now ask for independent shell commands to be
   issued as parallel calls in one response, with dependent steps kept separate and unrelated
@@ -102,7 +104,10 @@ All notable changes to this project will be documented in this file.
 - Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
 - The README lists the seven tools that stay off by default (`search`, `execute`, `hashline_read`, `hashline_edit`, `lsp`, `plan`, `plan_enter`) and the exact flag or switch that enables each. A TUI test fails when an i18n key can no longer be produced by a static reference or a known composer.
 - The tool-to-permission mapping the product asks permission for lives in one exported place (`packages/opencode/src/permission/tool-permission.ts`); the tool-hiding rule and the system-agent tool-use release gate read it, so edit aliases (`multiedit`, `write`, `apply_patch`, `hashline_edit`) count as in-contract for dream and distill.
-- A prune pass now records what it did: the parts it pruned, the bytes it removed, the token estimate and the session id go to the log, and every pruned tool part keeps its original output size in `metadata.originalBytes`. The effect of pruning is no longer invisible in stored data.
+- A prune pass now records what it did. The log names the level it works at, then the parts it
+  found and the total, then a result line with the parts, bytes and token estimate it removed and
+  the session id, and every pruned tool part keeps its original output size in
+  `metadata.originalBytes`. The effect of pruning is no longer invisible in stored data.
 - A checkpoint writer records how it ran on its own session row (`checkpointForkMode`, `checkpointDeltaMessages`, `checkpointDeltaBytes`, `checkpointParentMessages`) and in the spawn log, so the fork and delta-only writer populations can be separated afterwards.
 
 ### Fixed
@@ -114,8 +119,9 @@ All notable changes to this project will be documented in this file.
   the target truncated. A report written that way was observed as 0 bytes on 2026-11-22. The mode
   of an existing file is preserved. A symlinked target stays a symlink and the file it points at
   receives the content; a file with more than one hard link is written in place so every link keeps
-  the new content. JSON writes use the same path, and a full disk, quota or file-size limit is named
-  in the error instead of reading "Unknown". When another process holds the target open, a platform
+  the new content. JSON writes use the same path, and a full disk (ENOSPC), a quota (EDQUOT) or a
+  file-size limit (EFBIG) is named in the error, while other platform failures keep the
+  platform's own text. When another process holds the target open, a platform
   that refuses the rename (EPERM, EACCES, EBUSY) falls back to the in-place write, so the file is
   still written. A fallback now logs one warning with the path and the refusal code, and a target
   created between the first stat and the rename also takes the fallback instead of failing.
@@ -162,7 +168,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - The dream and distill permission ruleset is built from one exported tool list that the G2 release gate also reads, so the gate cannot report a different contract than the agents enforce. The resulting ruleset is unchanged.
-- The dream and distill agents no longer have bash: their prompts and slash-command templates use the memory tool plus read, glob and grep for the memory tree and Scope-block artifacts. An executed bash call is now out of contract in gate G2. The gate accepts repeatable `--allow-tool <name>` entries for an installed lab tool such as DCP's `compress`, reported separately and not failing.
+- The dream and distill agents no longer have bash: their prompts and slash-command templates use the memory tool plus read, glob and grep for the memory tree and Scope-block artifacts. An executed bash call is now out of contract in gate G2. The gate accepts repeatable `--allow-tool <name>` entries, for example DCP's `compress`; the names are reported separately and do not fail the gate, and the gate does not check that a named tool is installed.
 - Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable
   cursor, so no single statement blocks the event loop (worst 82 ms on the 1.2M-row store, down
   from a 48.5 s full-table window); a budget-limited cycle resumes where it stopped. Sequence
