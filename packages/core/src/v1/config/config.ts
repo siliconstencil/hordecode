@@ -223,6 +223,17 @@ export const Info = Schema.Struct({
   enterprise: Schema.optional(
     Schema.Struct({ url: Schema.optional(Schema.String).annotate({ description: "Enterprise URL" }) }),
   ),
+  // Fork delta: upstream 1.19.5 config has no skill listing controls.
+  skill: Schema.optional(
+    Schema.Struct({
+      list_description_max: Schema.optional(PositiveInt).annotate({
+        description:
+          "Cut each skill description in the model-facing list to this many characters at a word boundary with an ellipsis. The skill tool still loads the full SKILL.md. Unset leaves descriptions untouched.",
+      }),
+    }),
+  ).annotate({
+    description: "Skill listing configuration.",
+  }),
   tool_output: Schema.optional(
     Schema.Struct({
       max_lines: Schema.optional(PositiveInt).annotate({

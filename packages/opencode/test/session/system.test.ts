@@ -8,6 +8,8 @@ import { Permission } from "../../src/permission"
 import type { Provider } from "../../src/provider/provider"
 import { SystemPrompt } from "../../src/session/system"
 import { MCP } from "../../src/mcp"
+import { Config } from "../../src/config/config"
+import { TestConfig } from "../fixture/config"
 import { testEffect } from "../lib/effect"
 
 const skills: Skill.Info[] = [
@@ -33,6 +35,13 @@ const skills: Skill.Info[] = [
     name: "manual-skill",
     location: "/tmp/manual-skill/SKILL.md",
     content: "# manual-skill",
+  },
+  {
+    name: "flagged-skill",
+    description: "Flagged for the model only.",
+    disable_model_invocation: true,
+    location: "/tmp/flagged-skill/SKILL.md",
+    content: "# flagged-skill",
   },
 ]
 
@@ -77,10 +86,55 @@ const it = testEffect(
           all: () => Effect.succeed(skills),
           dirs: () => Effect.succeed([]),
           available: () => Effect.succeed(skills),
+          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
           reload: () => Effect.void,
         }),
       ),
     ],
+    [Config.node, TestConfig.layer({ get: () => Effect.succeed({}) })],
+  ]),
+)
+
+const cappedIt = testEffect(
+  LayerNode.compile(SystemPrompt.node, [
+    [
+      MCP.node,
+      Layer.mock(MCP.Service, {
+        instructions: () =>
+          Effect.succeed([
+            {
+              name: "guide-server",
+              instructions: "Use lookup before mutate.",
+              tools: [],
+            },
+            {
+              name: "tool-server",
+              instructions: "Prefer search before update.",
+              tools: ["tool-server_search", "tool-server_update"],
+            },
+          ]),
+      }),
+    ],
+    [
+      Skill.node,
+      Layer.succeed(
+        Skill.Service,
+        Skill.Service.of({
+          get: (name) => Effect.succeed(skills.find((skill) => skill.name === name)),
+          require: (name) => {
+            const info = skills.find((skill) => skill.name === name)
+            if (info) return Effect.succeed(info)
+            return Effect.fail(new Skill.NotFoundError({ name, available: skills.map((skill) => skill.name) }))
+          },
+          all: () => Effect.succeed(skills),
+          dirs: () => Effect.succeed([]),
+          available: () => Effect.succeed(skills),
+          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
+          reload: () => Effect.void,
+        }),
+      ),
+    ],
+    [Config.node, TestConfig.layer({ get: () => Effect.succeed({ skill: { list_description_max: 8 } }) })],
   ]),
 )
 
@@ -176,6 +230,24 @@ describe("session.system", () => {
       const prompt = yield* SystemPrompt.Service
       const env = yield* prompt.environment({ api: { id: "deepseek-v4.1-flash" } } as Provider.Model)
       expect(env.join("\n")).toContain("Hordecode tools and when to use them")
+    }),
+  )
+
+  it.effect("the skills listing hides model-disabled skills", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const output = yield* prompt.skills(build)
+      expect(output).not.toContain("flagged-skill")
+      expect(output).toContain("alpha-skill")
+    }),
+  )
+
+  cappedIt.effect("the skills listing honours skill.list_description_max", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const output = yield* prompt.skills(build)
+      expect(output).toContain("<description>Zeta...</description>")
+      expect(output).not.toContain("<description>Zeta skill.</description>")
     }),
   )
 

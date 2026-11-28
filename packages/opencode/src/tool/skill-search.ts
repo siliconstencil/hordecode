@@ -30,7 +30,7 @@ export const SkillSearchTool = Tool.define<typeof Parameters, Metadata, Skill.Se
       execute: (params: { query: string }, ctx: Tool.Context): Effect.Effect<Tool.ExecuteResult<Metadata>> =>
         Effect.gen(function* () {
           const agent = yield* agents.get(ctx.agent);
-          const available = yield* skill.available(agent);
+          const available = yield* skill.modelInvocable(agent);
           const results = searchSkills(params.query, available);
           if (results.length === 0) {
             return {
