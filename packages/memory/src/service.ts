@@ -8,6 +8,7 @@ import { Global } from "@opencode-ai/core/global"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { MemoryFtsTable } from "./fts.sql"
+import { forgetMemory, type ForgetResult } from "./forget"
 import { reconcileMemory, recordGcTombstones } from "./reconcile"
 import { WRITE_SCOPES, assertInsideRoot, assertSegment } from "./paths"
 import { buildFtsQuery } from "./fts-query"
@@ -150,6 +151,17 @@ export interface Interface {
     fingerprint?: string
   }) => Effect.Effect<{ id: number }, unknown>
   readonly update: (input: { id: number; body?: string; type?: string }) => Effect.Effect<{ id: number }, unknown>
+  readonly forget: (input: {
+    id: number
+    mode?: "archive" | "hard"
+    dryRun?: boolean
+    reason?: string
+    confirmForeign?: boolean
+    projectKey: string
+    sessionIDs: readonly string[]
+    agent: string
+    sessionID: string
+  }) => Effect.Effect<ForgetResult, unknown>
   readonly saveSession: (input: {
     thread_id?: string
     summary: string
@@ -904,6 +916,26 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       return { id: input.id }
     })
 
+    const forget = Effect.fn("Memory.forget")(function* (input: {
+      id: number
+      mode?: "archive" | "hard"
+      dryRun?: boolean
+      reason?: string
+      confirmForeign?: boolean
+      projectKey: string
+      sessionIDs: readonly string[]
+      agent: string
+      sessionID: string
+    }) {
+      const { vecOpt } = yield* embedDeps()
+      return yield* forgetMemory({
+        ...input,
+        db: database.db,
+        root,
+        invalidateVector: Option.isSome(vecOpt) ? (id) => vecOpt.value.invalidate(id) : undefined,
+      })
+    })
+
     const saveSession = Effect.fn("Memory.saveSession")(function* (input: {
       thread_id?: string
       summary: string
@@ -994,6 +1026,6 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
 
     const recall = search
 
-    return Service.of({ root: rootEff, reconcile, search, recall, status, dump, gc, add, update, saveSession })
+    return Service.of({ root: rootEff, reconcile, search, recall, status, dump, gc, add, update, forget, saveSession })
   }),
 )
