@@ -8,8 +8,9 @@ All notable changes to this project will be documented in this file.
 
 - `memory_forget` removes one memory record by id: archive by default (the markdown file moves
   under `memory/.archive/` with a JSON sidecar and the index row is deleted) or hard when named
-  explicitly. The current project and current session tree are allowed; global and foreign rows
-  need `confirm_foreign` and a forced human confirmation. Episodic and cc rows are refused in v1.
+  explicitly. Every removal needs a forced human confirmation; the current project and current
+  session tree are allowed, while global and foreign rows also need `confirm_foreign`. Episodic
+  and cc rows are refused in v1.
   It is index removal, not a privacy wipe: checkpoints, `MEMORY.md`, dream output and the archived
   copy are not cascaded.
 

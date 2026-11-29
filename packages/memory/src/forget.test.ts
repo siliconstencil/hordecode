@@ -193,6 +193,57 @@ describe("memory_forget archive", () => {
   })
 })
 
+describe("memory_forget hard", () => {
+  test("removes the row and file; search, dump, reconcile and gc leave them gone", async () => {
+    await withMemoryService((memory, db) =>
+      Effect.gen(function* () {
+        const root = mkdtempSync(path.join(scratch, "hard-"))
+        const word = token()
+        const original = path.join(root, "projects", "proj-forget", "concept", `${word}.md`)
+        yield* Effect.promise(() => fs.mkdir(path.dirname(original), { recursive: true }))
+        yield* Effect.promise(() => fs.writeFile(original, `hard ${word}`, "utf8"))
+        const added = yield* db
+          .insert(MemoryFtsTable)
+          .values({
+            path: original,
+            scope: "projects",
+            scope_id: "proj-forget",
+            type: "concept",
+            body: `hard ${word}`,
+            fingerprint: `fp-${word}`,
+            last_indexed_at: Date.now(),
+            embedding: null,
+          })
+          .returning({ id: MemoryFtsTable.id })
+          .get()
+        const before = yield* (memory as any).dump({})
+        const result = yield* forgetMemory({
+          db,
+          root,
+          id: added.id,
+          mode: "hard",
+          projectKey: "proj-forget",
+          sessionIDs: ["ses-forget"],
+          agent: "build",
+          sessionID: "ses-forget",
+        })
+
+        expect(result.mode).toBe("hard")
+        expect(result.archived_path).toBeUndefined()
+        expect(existsSync(original)).toBe(false)
+        expect(yield* db.select().from(MemoryFtsTable).where(sql`${MemoryFtsTable.id} = ${added.id}`).all()).toHaveLength(0)
+        expect(yield* (memory as any).search({ query: word, reconcileOnSearch: false })).toHaveLength(0)
+        expect((yield* (memory as any).dump({})).total).toBe(before.total - 1)
+
+        const reconcile = yield* reconcileMemory({ hordecode: root }, db)
+        expect(reconcile.indexed).toBe(0)
+        const gc = yield* (memory as any).gc()
+        expect(gc.totalRemoved).toBe(0)
+      }),
+    )
+  })
+})
+
 describe("memory_forget scope policy", () => {
   test("allows the current project and current session, refuses global and foreign rows without confirm_foreign", async () => {
     await withMemoryService((memory) =>
@@ -202,6 +253,9 @@ describe("memory_forget scope policy", () => {
 
         const session = yield* (memory as any).add({ scope: "sessions", scope_id: "ses-forget", type: "concept", body: "current session" })
         yield* forget(memory, session.id)
+
+        const parent = yield* (memory as any).add({ scope: "sessions", scope_id: "ses-parent", type: "concept", body: "parent session" })
+        yield* forget(memory, parent.id, { sessionIDs: ["ses-forget", "ses-parent"] })
 
         const global = yield* (memory as any).add({ scope: "global", type: "concept", body: "global row" })
         const globalError = yield* Effect.flip(forget(memory, global.id))
@@ -249,10 +303,17 @@ describe("memory_forget scope policy", () => {
       Effect.gen(function* () {
         const added = yield* (memory as any).add({ scope: "projects", scope_id: "proj-forget", type: "concept", body: "dry run body" })
         const original = yield* memoryPath(db, added.id)
+        const before = yield* Effect.promise(() => fs.stat(original))
         const result = yield* forget(memory, added.id, { dryRun: true })
         expect(result.dry_run).toBe(true)
         expect(result.archived_path).toBeUndefined()
+        expect(result.path).toBe(original)
+        expect(result.scope).toBe("projects")
+        expect(result.type).toBe("concept")
+        expect(result.bytes).toBe(before.size)
         expect(existsSync(original)).toBe(true)
+        const after = yield* Effect.promise(() => fs.stat(original))
+        expect(after.mtimeMs).toBe(before.mtimeMs)
         const rows = yield* db.select().from(MemoryFtsTable).where(sql`${MemoryFtsTable.id} = ${added.id}`).all()
         expect(rows).toHaveLength(1)
       }),
