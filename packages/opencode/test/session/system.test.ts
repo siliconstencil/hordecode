@@ -231,6 +231,15 @@ describe("session.system", () => {
     expect(SystemPrompt.MEMORY_INSTRUCTIONS.length).toBeLessThan(5000)
   })
 
+  test("memory instructions serve main and peer actors, not subagents or system spawns", () => {
+    expect(SystemPrompt.servesMemoryPrompt("build", [])).toBe(true)
+    expect(SystemPrompt.servesMemoryPrompt("general", ["peer"])).toBe(true)
+    expect(SystemPrompt.servesMemoryPrompt("general", ["subagent"])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("checkpoint-writer", [])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("dream", [])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("distill", ["peer"])).toBe(false)
+  })
+
   test("the memory paths reminder carries the real project and session paths", () => {
     const text = SystemPrompt.memoryPathsReminder(
       "/data/memory/projects/dir-abc/MEMORY.md",

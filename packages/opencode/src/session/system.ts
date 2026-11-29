@@ -2,6 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Context, Effect, Layer } from "effect"
 
 import { InstanceState } from "@/effect/instance-state"
+import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 
 import PROMPT_ANTHROPIC from "./prompt/anthropic.txt"
 import PROMPT_DEFAULT from "./prompt/default.txt"
@@ -88,7 +89,12 @@ export const HORDECODE_TOOLS = [
 // FORK_DELTA: MiMo 0.1.16 packages/cli/src/session/llm.ts:87-179 pushes this block into
 // every main/peer actor's system prompt; Hordecode had only the tools line above.
 // Paths are placeholders so the prompt prefix stays cacheable; the real paths ride
-// memoryPathsReminder() once in the user turn.
+// memoryPathsReminder() in the system prompt.
+export function servesMemoryPrompt(agentName: string, supervisorModes: readonly string[]): boolean {
+  if (SYSTEM_SPAWNED_AGENT_TYPES.has(agentName)) return false
+  return !supervisorModes.includes("subagent")
+}
+
 export const MEMORY_INSTRUCTIONS = [
   "# Memory system",
   "",

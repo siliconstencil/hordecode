@@ -419,9 +419,10 @@ const layer = Layer.effect(
         ]).pipe(
           Effect.catchCause(() => Effect.succeed([undefined, [] as string[], [] as string[], undefined] as const)),
         )
-        const memorySystem = captureSession.parentID
-          ? []
-          : [
+        // FORK_DELTA: same gate as the parent run loop; the checkpoint-writer is a
+        // system-spawned actor, so it does not receive the main/peer memory block.
+        const memorySystem = SystemPrompt.servesMemoryPrompt(ag.name, [])
+          ? [
               SystemPrompt.MEMORY_INSTRUCTIONS,
               SystemPrompt.memoryPathsReminder(
                 memoryPath(
@@ -430,6 +431,7 @@ const layer = Layer.effect(
                 metaDir(input.sessionID),
               ),
             ]
+          : []
         const system = [
           ...env,
           ...memorySystem,
@@ -2745,11 +2747,14 @@ const layer = Layer.effect(
             }
             // FORK_DELTA: MiMo 0.1.16 packages/cli/src/session/llm.ts:87-179 and
             // packages/cli/src/session/prompt.ts:219-229. The real paths ride the system
-            // prompt, so a fresh top-level session learns the project memory path on turn
+            // prompt, so a fresh main/peer session learns the project memory path on turn
             // one instead of waiting for the session to already have memory or tasks.
-            const memorySystem = session.parentID
-              ? []
-              : [
+            const supervisorModes = yield* supervisorRegistry.listBySession(sessionID).pipe(
+              Effect.map((rows) => rows.map((row) => row.mode)),
+              Effect.catch(() => Effect.succeed([] as string[])),
+            )
+            const memorySystem = SystemPrompt.servesMemoryPrompt(agent.name, supervisorModes)
+              ? [
                   SystemPrompt.MEMORY_INSTRUCTIONS,
                   SystemPrompt.memoryPathsReminder(
                     memoryPath(
@@ -2758,6 +2763,7 @@ const layer = Layer.effect(
                     metaDir(sessionID),
                   ),
                 ]
+              : []
             const system = [
               ...env,
               ...memorySystem,

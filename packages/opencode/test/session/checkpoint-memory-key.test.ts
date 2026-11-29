@@ -3,7 +3,7 @@ delete process.env["OPENCODE_DB"]
 import { createHash } from "node:crypto"
 import path from "node:path"
 import * as fs from "node:fs/promises"
-import { afterEach, beforeAll, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { memoryPath } from "@opencode-ai/core/session/checkpoint-paths"
@@ -23,7 +23,7 @@ const keyFor = (dir: string) =>
   `dir-${createHash("sha256").update(path.resolve(dir)).digest("hex").slice(0, 12)}`
 
 describe("checkpoint writer project-memory key", () => {
-  beforeAll(() => {
+  beforeEach(() => {
     useCheckpointHarness()
   })
   afterEach(() => {
@@ -63,7 +63,7 @@ describe("checkpoint writer project-memory key", () => {
         })
         expect(started).toBe("started")
 
-        const marker = "MUFIX_DIRECTORY_KEY_MARKER"
+        const marker = "DIRECTORY_KEY_MARKER"
         const expected = memoryPath(keyFor(getProofDir()))
         yield* Effect.promise(async () => {
           await fs.mkdir(path.dirname(expected), { recursive: true })
