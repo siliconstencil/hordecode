@@ -48,7 +48,9 @@ const { mkdtempTmp } = await import("../fixture/fixture")
 // Per-test mutable state for the controllable supervisor stub. Pushed to
 // from spawn, drained in afterEach.
 const spawned: Deferred.Deferred<AgentOutcome>[] = []
+let lastSpawnTask: string | undefined
 let freshCheckpointWrite = false
+export const getLastSpawnTask = () => lastSpawnTask
 export const useFreshCheckpointWrite = (enabled: boolean) => {
   freshCheckpointWrite = enabled
 }
@@ -80,8 +82,9 @@ const writeFreshCheckpoint = async (sessionID: SessionID) => {
 }
 
 const stubSupervisor: SupervisorInterface = {
-  spawn: (input: { sessionID: SessionID; parentSessionID?: SessionID }) =>
+  spawn: (input: { sessionID: SessionID; parentSessionID?: SessionID; task?: string }) =>
     Effect.gen(function* () {
+      lastSpawnTask = input.task
       if (freshCheckpointWrite) {
         yield* Effect.promise(() => writeFreshCheckpoint(input.parentSessionID ?? input.sessionID))
       }
@@ -148,6 +151,7 @@ export const resetCheckpointHarness = () => {
     Effect.runPromise(Deferred.succeed(d, { status: "cancelled" } as AgentOutcome)).catch(() => {})
   }
   spawned.length = 0
+  lastSpawnTask = undefined
 }
 
 // Seed the parent session + one user message + one part so tryStartCheckpointWriter

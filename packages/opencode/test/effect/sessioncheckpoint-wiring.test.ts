@@ -4,6 +4,8 @@ delete process.env["OPENCODE_DB"]
 
 import { describe, expect, it } from "bun:test"
 import fs from "fs/promises"
+import path from "node:path"
+import { createHash } from "node:crypto"
 
 // NOTE: imports must be SEQUENTIAL, not Promise.all. Concurrent dynamic
 // imports of checkpoint + app-runtime deadlock under the bun test runner
@@ -92,7 +94,8 @@ describe("sessioncheckpoint memory-dir proof", () => {
 
             const memoryRoot = Global.Path.memory
             const sessMemDir = `${memoryRoot}/sessions/${sessionID}`
-            const projectMemDir = `${memoryRoot}/projects/${ProjectID.global}`
+            const key = `dir-${createHash("sha256").update(path.resolve(proofDir)).digest("hex").slice(0, 12)}`
+            const projectMemDir = `${memoryRoot}/projects/${key}`
             const sessExists = yield* Effect.promise(() => fs.stat(sessMemDir).then(() => true, () => false))
             const projExists = yield* Effect.promise(() => fs.stat(projectMemDir).then(() => true, () => false))
             expect(sessExists).toBe(true)

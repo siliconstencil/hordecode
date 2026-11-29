@@ -928,21 +928,12 @@ export const layer = Layer.effect(
 
       // v5 paths: single checkpoint.md per session, single memory.md per
       // project (carries across sessions in the same repo), task narrative
-      // under <sid>/tasks/<id>/. Resolve projectID once HERE -- Instance.current
-      // is ALS-bound and lost once the writer subagent fiber detaches.
-      const resolved = yield* Effect.try({
-        try: () => ({
-          id: Instance.current?.project?.id as ProjectID | undefined,
-          directory: Instance.current?.directory as string | undefined,
-        }),
-        catch: () => ({ id: undefined, directory: undefined }),
-      }).pipe(Effect.orElseSucceed(() => ({ id: undefined, directory: undefined })))
-      const projectID = resolved.id ?? ProjectID.global
-      // SX2: git keeps the project id; a non-git project is keyed by its exact
-      // directory. Missing instance context keeps the legacy project key.
-      const memoryKey = resolved.directory
-        ? projectMemoryKey({ projectID, directory: resolved.directory })
-        : projectID
+      // under <sid>/tasks/<id>/. The session row is authoritative: the writer's
+      // detached fiber may not carry Instance.current, and falling back to
+      // "global" keys every non-git directory into one memory file.
+      const projectID = sessionInfo.projectID as ProjectID
+      // SX2: git keeps the project id; a non-git project is keyed by its exact directory.
+      const memoryKey = projectMemoryKey({ projectID, directory: sessionInfo.directory })
       const sessMemDir = metaDir(input.sessionID)
       const projectMemDir = path.join(Global.Path.memory, "projects", memoryKey)
       const checkpointFile = checkpointPath(input.sessionID)
@@ -1750,21 +1741,13 @@ export const layer = Layer.effect(
 
       const sessMemDir = path.join(memoryRoot, "sessions", sessionID)
 
-      // Resolve the project identity once. Used by Section 7 (project memory
-      // read) and Section 8 (FTS scope filter). ALS-bound -- must be resolved
-      // before any deferred work.
-      const resolved = yield* Effect.try({
-        try: () => ({
-          id: Instance.current?.project?.id as ProjectID | undefined,
-          directory: Instance.current?.directory as string | undefined,
-        }),
-        catch: () => ({ id: undefined, directory: undefined }),
-      }).pipe(Effect.catch(() => Effect.succeed({ id: undefined, directory: undefined })))
-      const projectID = resolved.id ?? ProjectID.global
+      // Resolve the project identity once, from the session row, for Section 7
+      // (project memory read) and Section 8 (FTS scope filter). The rebuild runs
+      // on the main agent, but the row is the same authority the writer used.
+      const sessionInfo = yield* session.get(sessionID)
+      const projectID = sessionInfo.projectID as ProjectID
       // SX2: same per-directory key as the writer; git keeps the project id.
-      const memoryKey = resolved.directory
-        ? projectMemoryKey({ projectID, directory: resolved.directory })
-        : projectID
+      const memoryKey = projectMemoryKey({ projectID, directory: sessionInfo.directory })
 
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
