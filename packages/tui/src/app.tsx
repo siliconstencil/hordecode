@@ -66,6 +66,7 @@ import { DialogAlert } from "./ui/dialog-alert"
 import { DialogConfirm } from "./ui/dialog-confirm"
 import { ToastProvider, useToast } from "./ui/toast"
 import { isDefaultTitle } from "./util/session"
+import { autoReplyPermission } from "./util/permission-auto"
 import { latestRootSessionID } from "./util/session-directory"
 import { KVProvider, useKV } from "./context/kv"
 import { LanguageProvider } from "./context/language"
@@ -522,34 +523,38 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     toast.show({ variant: "warning", message: "Careful mode restored for this project", duration: 3000 })
   })
 
-  // Auto-approve permission requests when permission.mode === "auto". Forced-ask permissions
-  // (the server's FORCED_ASK set, opencode/src/permission/index.ts) are left to the user: the
-  // server never pre-approves them and times them out with a skip message under skip-all.
-  const FORCED_ASK = new Set(["bash_delete"])
+  // Auto-approve non-forced permission requests when permission.mode === "auto". A forced ask
+  // always needs a human; the server marks it on the request, not in a client-side name list.
   event.on("permission.asked", (evt) => {
-    if (permission.mode !== "auto") return
-    if (FORCED_ASK.has(evt.properties.permission)) return
-    void sdk.client.permission
-      .reply({
-        requestID: evt.properties.id,
-        reply: "once",
-        workspace: project.workspace.current(),
-      })
-      .catch(() => {})
+    autoReplyPermission({
+      mode: permission.mode,
+      permission: evt.properties,
+      reply: (reply) =>
+        void sdk.client.permission
+          .reply({
+            requestID: evt.properties.id,
+            reply,
+            workspace: project.workspace.current(),
+          })
+          .catch(() => {}),
+    })
   })
   createEffect(() => {
-    if (permission.mode !== "auto") return
     const all = Object.values(sync.data.permission).flat()
     if (all.length === 0) return
     for (const req of all) {
-      if (FORCED_ASK.has(req.permission)) continue
-      void sdk.client.permission
-        .reply({
-          requestID: req.id,
-          reply: "once",
-          workspace: project.workspace.current(),
-        })
-        .catch(() => {})
+      autoReplyPermission({
+        mode: permission.mode,
+        permission: req,
+        reply: (reply) =>
+          void sdk.client.permission
+            .reply({
+              requestID: req.id,
+              reply,
+              workspace: project.workspace.current(),
+            })
+            .catch(() => {}),
+      })
     }
   })
 
