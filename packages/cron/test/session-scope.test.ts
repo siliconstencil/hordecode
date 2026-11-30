@@ -80,7 +80,7 @@ describe("session-scoped cron isolation", () => {
         session_id: "p7-A",
         cron: "* * * * *",
         prompt: "p7 a prompt",
-        recurring: false,
+        recurring: true,
         durable: false,
       }),
     )) as { id: string }
@@ -90,17 +90,22 @@ describe("session-scoped cron isolation", () => {
     expect(fires).toEqual([])
     expect(getSessionCronTasks().some((x) => x.id === t.id)).toBe(true)
 
+    // Switch back in the same process: the scheduler re-binds to A.
+    await startSession(dir, "p7-A", fires)
+    await tickAt()
+    expect(fires.filter((x) => x === t.id)).toHaveLength(1)
+
     await stopSched()
     clearSessionCronTasks()
     await startSession(dir, "p7-B", fires)
     await tickAt()
-    expect(fires).toEqual([])
+    expect(fires.filter((x) => x === t.id)).toHaveLength(1)
 
     await stopSched()
     clearSessionCronTasks()
     await startSession(dir, "p7-A", fires)
     await tickAt()
-    expect(fires).toContain(t.id)
+    expect(fires.filter((x) => x === t.id)).toHaveLength(2)
   })
 
   it("keeps a session task without a creator dormant", async () => {
