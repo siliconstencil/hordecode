@@ -136,6 +136,41 @@ it.instance(
   { git: true },
 )
 
+it.instance(
+  "asked event carries forced=true for forced permissions and false for an ordinary ask",
+  () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2Bridge.Service
+      const seen: PermissionV1.Request[] = []
+      const unsub = yield* events.listen((event) => {
+        if (event.type === Permission.Event.Asked.type) seen.push(event.data as PermissionV1.Request)
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsub)
+
+      for (const permission of ["bash_delete", "memory_forget", "bash"] as const) {
+        const fiber = yield* ask({
+          sessionID: SessionID.make("session_test"),
+          permission,
+          patterns: ["target"],
+          metadata: {},
+          always: [],
+          ruleset: [],
+        }).pipe(Effect.forkScoped)
+        yield* waitForPending(1)
+        yield* rejectAll()
+        yield* Fiber.await(fiber)
+      }
+
+      expect(seen.map((request) => [request.permission, request.forced])).toEqual([
+        ["bash_delete", true],
+        ["memory_forget", true],
+        ["bash", false],
+      ])
+    }),
+  { git: true },
+)
+
 // Explicit deny still wins over a forced-ask permission, just like any other
 // permission.
 it.instance(
