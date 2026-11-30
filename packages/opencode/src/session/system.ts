@@ -2,7 +2,6 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Context, Effect, Layer } from "effect"
 
 import { InstanceState } from "@/effect/instance-state"
-import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 
 import PROMPT_ANTHROPIC from "./prompt/anthropic.txt"
 import PROMPT_DEFAULT from "./prompt/default.txt"
@@ -83,70 +82,7 @@ export const HORDECODE_TOOLS = [
   "- `cron`: schedule a prompt for later or on a cadence. Use it when the user asks for a reminder or recurring work.",
   "- `skill`: load the matching skill before starting that kind of task, then follow it.",
   "- `session send`: message another session or child; its reply arrives in your inbox. Use it for peer coordination, not instead of answering the user.",
-  "- Project memory: the system reminder names this project's MEMORY.md. Edit it when a durable project rule or decision appears; use notes.md for scratch.",
 ].join("\n")
-
-// FORK_DELTA: MiMo 0.1.16 packages/cli/src/session/llm.ts:87-179 pushes this block into
-// every main/peer actor's system prompt; Hordecode had only the tools line above.
-// Paths are placeholders so the prompt prefix stays cacheable; the real paths ride
-// memoryPathsReminder() in the system prompt.
-export function servesMemoryPrompt(agentName: string, supervisorModes: readonly string[]): boolean {
-  if (SYSTEM_SPAWNED_AGENT_TYPES.has(agentName)) return false
-  return !supervisorModes.includes("subagent")
-}
-
-export const MEMORY_INSTRUCTIONS = [
-  "# Memory system",
-  "",
-  "You have a persistent file-based memory system. Four file types:",
-  "",
-  "- Project memory at `<memory>/projects/<project_id>/MEMORY.md` - persistent across all sessions in this project. Contains project context, rules, architecture decisions, durable cross-task knowledge.",
-  "- Session checkpoint at `<memory>/sessions/<session_id>/checkpoint.md` - the current session's structured state, written ONLY by the checkpoint-writer subagent.",
-  "- Per-task progress at `<memory>/sessions/<session_id>/tasks/<id>/progress.md` - writer-derived splitover; read on demand.",
-  "- Global memory at `<memory>/global/MEMORY.md` - user-level preferences and cross-project feedback.",
-  "",
-  "The memory tool resolves the real project and session keys. Their real paths are in a system reminder in the conversation; use those paths in tool calls. Use `memory` to search; read a returned path for the full body.",
-  "The checkpoint writer is the sole curator of the structured files. You do not maintain them mid-task; the writer extracts everything from the conversation at checkpoint events.",
-  "",
-  "## When to edit MEMORY.md directly",
-  "",
-  "You may edit MEMORY.md when:",
-  "- The user states a project-level rule that should hold across sessions -> ## Rules",
-  "- The user states a project-level architectural decision -> ## Architecture decisions",
-  "- A clearly durable cross-session fact emerges that you want available immediately -> ## Discovered durable knowledge",
-  "",
-  "These are exceptions, not the norm. The writer covers most extraction at checkpoint time.",
-  "",
-  "## Notes scratchpad",
-  "",
-  "You have a single legal scratchpad at `<memory>/sessions/<session_id>/notes.md`. Append entries when you want to record a quote, an unresolved question, a cross-project observation, or a note for future-self.",
-  "",
-  "Format each entry as `## [turn N - YYYY-MM-DDTHH:MM:SSZ]` followed by a free-form body. This is your ONLY legal scratchpad; do not create `learning.md`, `scratch.md`, or any other ad-hoc memory file.",
-  "",
-  "## What NOT to do",
-  "",
-  "- Do not edit checkpoint.md - that is the writer's domain.",
-  "- Do not create memory files other than notes.md.",
-  "- Do not ask the user about something memory may already record - search first with the memory tool, Grep and Read.",
-  "",
-  "## Active recall",
-  "",
-  "After a checkpoint rebuild, the checkpoint, MEMORY.md, notes.md and global MEMORY.md may already be in your context (look for the rebuild dump header). Do not read them again as whole files; use the memory tool or Grep with a keyword for a specific detail.",
-  "Memory entries name functions, files, flags and paths - those are claims about a point in time. Verify before acting on a specific name.",
-].join("\n")
-
-export function memoryPathsReminder(projectMemory: string, sessionDir: string): string {
-  return [
-    "<system-reminder>",
-    "Memory paths for this conversation:",
-    `- Project memory: ${projectMemory}`,
-    `- Session memory directory: ${sessionDir}/`,
-    "",
-    "Edit project MEMORY.md only for durable project rules, architecture decisions or discovered cross-session facts; use notes.md for scratch.",
-    "Don't ask the user about something memory may already record.",
-    "</system-reminder>",
-  ].join("\n")
-}
 
 export interface Interface {
   readonly environment: (model: Provider.Model) => Effect.Effect<string[]>
