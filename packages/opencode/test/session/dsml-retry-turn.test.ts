@@ -616,7 +616,9 @@ it.instance("with salvage off the only change from 0.1.5 is the visible notice (
       return {
         chat,
         history: yield* normalized(chat.id),
-        followUp: JSON.stringify((inputs[before] as { messages?: unknown }).messages),
+        // The system prompt carries the real session memory path, so the two scenario
+        // sessions differ by exactly that id; normalize it before comparing.
+        followUp: JSON.stringify((inputs[before] as { messages?: unknown }).messages).replaceAll(chat.id, "<session>"),
         errors: yield* assistantErrors(chat.id),
         events: seen.length,
         notices: (yield* MessageV2.filterCompactedEffect(chat.id))

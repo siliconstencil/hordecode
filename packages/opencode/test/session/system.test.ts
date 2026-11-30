@@ -225,6 +225,30 @@ describe("session.system", () => {
       expect(SystemPrompt.HORDECODE_TOOLS).toContain(name)
   })
 
+  test("the memory instructions name the project file and the edit duty", () => {
+    expect(SystemPrompt.MEMORY_INSTRUCTIONS).toContain("<project_id>/MEMORY.md")
+    expect(SystemPrompt.MEMORY_INSTRUCTIONS).toContain("## When to edit MEMORY.md directly")
+    expect(SystemPrompt.MEMORY_INSTRUCTIONS.length).toBeLessThan(5000)
+  })
+
+  test("memory instructions serve main and peer actors, not subagents or system spawns", () => {
+    expect(SystemPrompt.servesMemoryPrompt("build", [])).toBe(true)
+    expect(SystemPrompt.servesMemoryPrompt("general", ["peer"])).toBe(true)
+    expect(SystemPrompt.servesMemoryPrompt("general", ["subagent"])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("checkpoint-writer", [])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("dream", [])).toBe(false)
+    expect(SystemPrompt.servesMemoryPrompt("distill", ["peer"])).toBe(false)
+  })
+
+  test("the memory paths reminder carries the real project and session paths", () => {
+    const text = SystemPrompt.memoryPathsReminder(
+      "/data/memory/projects/dir-abc/MEMORY.md",
+      "/data/memory/sessions/ses_x",
+    )
+    expect(text).toContain("/data/memory/projects/dir-abc/MEMORY.md")
+    expect(text).toContain("/data/memory/sessions/ses_x/")
+  })
+
   it.effect("environment output carries the Hordecode tools block", () =>
     Effect.gen(function* () {
       const prompt = yield* SystemPrompt.Service
