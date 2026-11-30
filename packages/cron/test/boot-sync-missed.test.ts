@@ -135,6 +135,7 @@ describe("boot / sync / missed-task", () => {
         prompt: "peer probe",
         createdAt: Date.now() - 120_000,
         recurring: false as const,
+        createdBySessionId: "p0-3-sync",
       }
       yield* writeSessionCronTasks([peerTask as any], dir)
       // In-memory is still empty before sync; tick's first step is syncSessionStoreFromFile
