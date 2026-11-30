@@ -158,6 +158,7 @@ const newId = () => randomUUID().replace(/-/g, "").slice(0, 8)
 const makeImpl = (): Interface => {
   let rt: Runtime | null = null
   let bootSkipLogged = false
+  const skippedSessionTasks = new Set<string>()
 
   // Boot-time rt -- keeps tick loop alive before any session or prompt.
   // Lock is not acquired at boot (isOwner=false) so the tick scans only
@@ -247,6 +248,31 @@ const makeImpl = (): Interface => {
         if (rt.opts.isKilled()) break
         if (rt.inFlight.has(task.id)) continue
 
+        // Routing is by identity (file vs session origin), not by the `durable`
+        // field: tasks written to disk before the stripRuntime fix may have
+        // `durable: undefined` even though they live on disk. Looking up
+        // session-store membership is the durable-only-on-disk signal we can
+        // actually trust.
+        const isFileTask = !sessionIds.has(task.id)
+
+        // A session-scoped task belongs to the session that created it. The
+        // session store is a directory file shared by every process, so
+        // without this check every horde process in the directory fires every
+        // task. Skipped tasks stay on disk (dormant) and re-attach when their
+        // creator becomes the active session again. Durable file tasks are not
+        // filtered.
+        if (!isFileTask && task.createdBySessionId !== rt.opts.sessionID) {
+          if (!skippedSessionTasks.has(task.id)) {
+            skippedSessionTasks.add(task.id)
+            log.debug("session task skipped: creator is not the current session", {
+              taskId: task.id,
+              creator: task.createdBySessionId ?? null,
+              current: rt.opts.sessionID,
+            })
+          }
+          continue
+        }
+
         if (!rt.nextFireAt.has(task.id)) {
           const anchor = task.lastFiredAt ?? task.createdAt
           rt.nextFireAt.set(task.id, computeNextFireFor(task, anchor, rt.cfg))
@@ -259,13 +285,6 @@ const makeImpl = (): Interface => {
           task.recurring === true &&
           task.permanent !== true &&
           now - task.createdAt >= rt.cfg.recurringMaxAgeMs
-
-        // Routing is by identity (file vs session origin), not by the `durable`
-        // field: tasks written to disk before the stripRuntime fix may have
-        // `durable: undefined` even though they live on disk. Looking up
-        // session-store membership is the durable-only-on-disk signal we can
-        // actually trust.
-        const isFileTask = !sessionIds.has(task.id)
 
         rt.opts.onFire(task)
         firedThisTick = true
@@ -483,6 +502,7 @@ const makeImpl = (): Interface => {
       const owned = rt.isOwner
       const dir = rt.opts.dir
       rt = null
+      skippedSessionTasks.clear()
       if (owned) {
         yield* releaseSchedulerLock({ dir }).pipe(Effect.orElseSucceed(() => undefined))
       }
@@ -502,7 +522,7 @@ const makeImpl = (): Interface => {
         createdAt: Date.now(),
         recurring: input.recurring,
         ...(input.kind ? { kind: input.kind } : {}),
-        ...(input.session_id ? { createdBySessionId: input.session_id } : {}),
+        ...(input.session_id ? { createdBySessionId: input.session_id } : rt?.opts.sessionID ? { createdBySessionId: rt.opts.sessionID } : {}),
         durable: input.durable,
         ...(input.permanent ? { permanent: true } : {}),
         ...(input.shell ? { shell: input.shell } : {}),
@@ -657,6 +677,7 @@ const makeImpl = (): Interface => {
         }),
       ).pipe(Effect.orElseSucceed(() => undefined))
       if (!rt || rt.opts.isKilled()) return null
+      const creator = input.session_id ?? rt.opts.sessionID
       const cfg = rt?.cfg ?? DEFAULT_JITTER
       const now = Date.now()
       const existing = LoopState.getLoopState(input.prompt)
@@ -668,7 +689,7 @@ const makeImpl = (): Interface => {
         // armLoop again, and a fresh LoopState{startedAt:now} is created --
         // the max-age cap is defeated and the loop runs forever.
         const stalePrior = getSessionCronTasks().filter(
-          (t) => t.kind === "loop" && t.prompt === input.prompt,
+          (t) => t.kind === "loop" && t.prompt === input.prompt && t.createdBySessionId === creator,
         )
         if (stalePrior.length > 0) {
           removeSessionCronTasks(stalePrior.map((p) => p.id))
@@ -689,7 +710,7 @@ const makeImpl = (): Interface => {
       if (target.getTime() <= now) target.setUTCMinutes(target.getUTCMinutes() + 1)
 
       const prior = getSessionCronTasks().filter(
-        (t) => t.kind === "loop" && t.prompt === input.prompt,
+        (t) => t.kind === "loop" && t.prompt === input.prompt && t.createdBySessionId === creator,
       )
       if (prior.length > 0) {
         removeSessionCronTasks(prior.map((p) => p.id))
@@ -707,7 +728,7 @@ const makeImpl = (): Interface => {
         createdAt: now,
         kind: "loop",
         recurring: false,
-        ...(input.session_id ? { createdBySessionId: input.session_id } : {}),
+        createdBySessionId: creator,
         ...(input.shell ? { shell: input.shell } : {}),
       })
       yield* persistSessionStore(rt?.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
@@ -754,7 +775,7 @@ const makeImpl = (): Interface => {
   const endLoop: Interface["endLoop"] = (prompt, reason, opts) =>
     Effect.gen(function* () {
       const prior = getSessionCronTasks().filter(
-        (t) => t.kind === "loop" && t.prompt === prompt,
+        (t) => t.kind === "loop" && t.prompt === prompt && t.createdBySessionId === rt?.opts.sessionID,
       )
       if (prior.length > 0) {
         removeSessionCronTasks(prior.map((p) => p.id))

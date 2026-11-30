@@ -601,7 +601,11 @@ const layer = Layer.effect(
 
     const cronLog = Log.create({ service: "cron-bridge" })
 
-    const cronStartedForSession = new Set<SessionID>()
+    // The scheduler is one process-wide slot, so remember the session it is
+    // currently bound to. A different root session must re-bind it (the
+    // scheduler's same-dir start upgrades its callbacks) or that session's
+    // jobs would stay dormant after a switch back.
+    let cronStartedForSession: SessionID | undefined
 
     const isCronDisabled = () => {
       const v = process.env.HORDECODE_DISABLE_CRON
@@ -614,8 +618,8 @@ const layer = Layer.effect(
       sessionID: SessionID,
       directory: string,
     ) => {
-      if (cronStartedForSession.has(sessionID)) return Effect.void
-      cronStartedForSession.add(sessionID)
+      if (cronStartedForSession === sessionID) return Effect.void
+      cronStartedForSession = sessionID
       cronLog.info("starting cron", { sessionID, directory })
 
       // Fires run detached on AppRuntime, outside the instance that started the

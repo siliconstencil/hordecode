@@ -120,6 +120,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Session-scoped cron and loop tasks now fire only in the session that created them. A task created
+  by session A is skipped by every other session in the same directory and stays dormant until A
+  starts or becomes the active session again; an unmarked legacy task is left dormant rather than
+  fired into another session. Durable project tasks are unchanged. Previously every horde process in
+  the directory hydrated `session_scheduled_tasks.json` and fired every task, so stale loops leaked
+  into unrelated sessions.
 - Forced-ask permission requests now carry a `forced` flag from the server. TUI auto mode, app
   auto-accept, CLI run auto mode and ACP no longer answer them, and the TUI dialog hides
   "Allow always"; a blanket allow or dangerous flag cannot bypass `bash_delete` or
