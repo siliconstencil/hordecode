@@ -419,22 +419,8 @@ const layer = Layer.effect(
         ]).pipe(
           Effect.catchCause(() => Effect.succeed([undefined, [] as string[], [] as string[], undefined] as const)),
         )
-        // FORK_DELTA: same gate as the parent run loop; the checkpoint-writer is a
-        // system-spawned actor, so it does not receive the main/peer memory block.
-        const memorySystem = SystemPrompt.servesMemoryPrompt(ag.name, [])
-          ? [
-              SystemPrompt.MEMORY_INSTRUCTIONS,
-              SystemPrompt.memoryPathsReminder(
-                memoryPath(
-                  projectMemoryKey({ projectID: captureSession.projectID, directory: captureSession.directory }),
-                ),
-                metaDir(input.sessionID),
-              ),
-            ]
-          : []
         const system = [
           ...env,
-          ...memorySystem,
           ...instructions,
           ...(mcpInstructions ? [mcpInstructions] : []),
           ...(skills ? [skills] : []),
@@ -2325,6 +2311,32 @@ const layer = Layer.effect(
             Effect.provideService(Session.Service, sessions),
           )
 
+          // FORK_DELTA: port of core/src/session/prompt.ts:2177-2205 (active recall
+          // reminder) after the user turn. In-memory only: msgs is re-read each step.
+          if (yield* checkpoint.hasMemoryOrTasks(sessionID).pipe(Effect.catch(() => Effect.succeed(false)))) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            const sessMemDir = metaDir(sessionID)
+            target?.parts.push({
+              id: PartID.ascending(),
+              messageID: target.info.id,
+              sessionID: target.info.sessionID,
+              type: "text",
+              synthetic: true,
+              text: [
+                "<system-reminder>",
+                `This session has memory at ${sessMemDir}/. Recall content`,
+                "not in your context with:",
+                `- memory({ operation: "search", query: "<keyword>" })`,
+                `- task({ operation: "list" })`,
+                `- supervisor({ operation: "status", supervisor_id: "<id>" })`,
+                `- Read(file_path="${sessMemDir}/...")`,
+                "",
+                "Don't ask the user about something memory may already record.",
+                "</system-reminder>",
+              ].join("\n"),
+            })
+          }
+
           const msg: SessionV1.Assistant = {
             id: MessageID.ascending(),
             parentID: lastUser.id,
@@ -2745,28 +2757,8 @@ const layer = Layer.effect(
                 yield* bus.publish(TuiEvent.InstructionsLoaded, { files }).pipe(Effect.ignore)
               }
             }
-            // FORK_DELTA: MiMo 0.1.16 packages/cli/src/session/llm.ts:87-179 and
-            // packages/cli/src/session/prompt.ts:219-229. The real paths ride the system
-            // prompt, so a fresh main/peer session learns the project memory path on turn
-            // one instead of waiting for the session to already have memory or tasks.
-            const supervisorModes = yield* supervisorRegistry.listBySession(sessionID).pipe(
-              Effect.map((rows) => rows.map((row) => row.mode)),
-              Effect.catch(() => Effect.succeed([] as string[])),
-            )
-            const memorySystem = SystemPrompt.servesMemoryPrompt(agent.name, supervisorModes)
-              ? [
-                  SystemPrompt.MEMORY_INSTRUCTIONS,
-                  SystemPrompt.memoryPathsReminder(
-                    memoryPath(
-                      projectMemoryKey({ projectID: session.projectID, directory: session.directory }),
-                    ),
-                    metaDir(sessionID),
-                  ),
-                ]
-              : []
             const system = [
               ...env,
-              ...memorySystem,
               ...instructions,
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(skills ? [skills] : []),
