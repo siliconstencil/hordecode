@@ -60,7 +60,7 @@ export const MemoryAddTool = Tool.define(
             scope: input.scope,
             scope_id: input.scope_id,
             sessionID: ctx.sessionID,
-            projectKey: yield* currentProjectKey,
+            projectKey: yield* currentProjectKey(ctx.sessionID, sessions),
             sessionIDs,
           })
           const result = yield* memory.add({

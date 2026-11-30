@@ -56,7 +56,7 @@ export const MemoryForgetTool = Tool.define(
             mode: input.mode,
             reason: input.reason,
             confirmForeign: input.confirm_foreign,
-            projectKey: yield* currentProjectKey,
+            projectKey: yield* currentProjectKey(ctx.sessionID, sessions),
             sessionIDs: [...ids],
             agent: ctx.agent,
             sessionID: ctx.sessionID,
