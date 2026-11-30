@@ -71,3 +71,6 @@ they become recallable from any hordecode agent — including subagents
 that may be exposed to prompt-injected content. If that's not desired,
 keep cc_index disabled or filter `type` at search time to exclude
 the more sensitive categories.
+
+To remove one record, use memory_forget (single id; archive by default;
+index removal, not a privacy wipe).

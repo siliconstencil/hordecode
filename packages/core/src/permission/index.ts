@@ -162,7 +162,7 @@ export function toV2Ruleset(rules: Ruleset): PermissionV2.Ruleset {
   return rules.map((rule) => ({ action: rule.permission, resource: rule.pattern, effect: rule.action }))
 }
 
-const FORCED_ASK = new Set(["bash_delete"])
+const FORCED_ASK = new Set(["bash_delete", "memory_forget"])
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 

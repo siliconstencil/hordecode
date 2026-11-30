@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `memory_forget` removes one memory record by id: archive by default (the markdown file moves
+  under `memory/.archive/` with a JSON sidecar and the index row is deleted) or hard when named
+  explicitly. Every removal needs a forced human confirmation; the current project and current
+  session tree are allowed, while global and foreign rows also need `confirm_foreign`. Episodic
+  and cc rows are refused in v1.
+  It is index removal, not a privacy wipe: checkpoints, `MEMORY.md`, dream output and the archived
+  copy are not cascaded.
+
 - Read reuse works in a live session again. The digest that proves the earlier read is still
   intact now covers the file content the model read instead of the wrapper text around it, so a
   plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no
