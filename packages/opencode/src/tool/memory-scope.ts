@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { InstanceState } from "@/effect/instance-state"
+import { Session } from "@/session/session"
 import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { memoryScopeFor, type DreamMemoryScope } from "@opencode-ai/core/session/dream-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
@@ -10,8 +11,15 @@ export const WRITE_SCOPES = ["global", "projects", "sessions"] as const
 export type WriteScope = (typeof WRITE_SCOPES)[number]
 
 // Same project key the checkpoint writer uses (core/src/session/checkpoint.ts:895),
-// so an agent-written row and the injected project memory never split.
-export const currentProjectKey = Effect.gen(function* () {
+// so an agent-written row and the injected project memory never split. The
+// session row is the source: a child spawned with its own directory, or a row
+// from another cwd, can differ from the live instance directory.
+export const currentProjectKey = Effect.fn("Memory.currentProjectKey")(function* (
+  sessionID: Session.Info["id"],
+  sessions: Session.Interface,
+) {
+  const info = yield* sessions.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+  if (info) return projectMemoryKey({ projectID: info.projectID, directory: info.directory })
   const ctx = yield* InstanceState.context
   return projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
 })

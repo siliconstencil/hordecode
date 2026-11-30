@@ -1,12 +1,54 @@
 import { describe, expect, test } from "bun:test"
-import { Schema } from "effect"
+import { createHash } from "crypto"
+import { Effect, Schema } from "effect"
+import path from "path"
+import { InstanceRef } from "../../src/effect/instance-ref"
+import { Session } from "../../src/session/session"
 import { Parameters } from "../../src/tool/memory-add"
-import { resolveAddScope } from "../../src/tool/memory-scope"
+import { currentProjectKey, resolveAddScope } from "../../src/tool/memory-scope"
 
 const base = {
   sessionID: "ses_current",
   projectKey: "project-current",
 }
+
+const dirKey = (directory: string) =>
+  "dir-" + createHash("sha256").update(path.resolve(directory)).digest("hex").slice(0, 12)
+
+describe("current project key", () => {
+  test("follows the session row, not the live instance", async () => {
+    const sessions = {
+      get: () => Effect.succeed({ projectID: "global", directory: "/scratch/row-dir" } as never),
+    } as unknown as Session.Interface
+    const key = await Effect.runPromise(
+      currentProjectKey("ses_row" as never, sessions).pipe(
+        Effect.provideService(InstanceRef, {
+          directory: "/scratch/live-dir",
+          worktree: "/scratch/live-dir",
+          project: { id: "global", directory: "/scratch/live-dir", worktree: "/scratch/live-dir" },
+        } as never),
+      ),
+    )
+    expect(key).toBe(dirKey("/scratch/row-dir"))
+    expect(key).not.toBe(dirKey("/scratch/live-dir"))
+  })
+
+  test("uses the row project id for a git session", async () => {
+    const sessions = {
+      get: () => Effect.succeed({ projectID: "git-project-id", directory: "/scratch/repo" } as never),
+    } as unknown as Session.Interface
+    const key = await Effect.runPromise(
+      currentProjectKey("ses_row" as never, sessions).pipe(
+        Effect.provideService(InstanceRef, {
+          directory: "/scratch/live-dir",
+          worktree: "/scratch/live-dir",
+          project: { id: "global", directory: "/scratch/live-dir", worktree: "/scratch/live-dir" },
+        } as never),
+      ),
+    )
+    expect(key).toBe("git-project-id")
+  })
+})
 
 describe("memory_add scope defaults", () => {
   test("no scope writes to the current project", () => {

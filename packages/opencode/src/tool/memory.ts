@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import DESCRIPTION from "./memory.txt"
 import { Memory } from "@opencode-ai/memory"
+import { Session } from "@/session/session"
 import { assertDreamScopeTarget, currentProjectKey, dreamMemoryScope } from "./memory-scope"
 import { dreamMemoryPathAllowed } from "@opencode-ai/core/tool/memory-path-guard"
 
@@ -28,6 +29,7 @@ export const MemoryTool = Tool.define(
   "memory",
   Effect.gen(function* () {
     const memory = yield* Memory.Service
+    const sessions = yield* Session.Service
     return {
       description: DESCRIPTION,
       parameters: Parameters,
@@ -45,7 +47,7 @@ export const MemoryTool = Tool.define(
             query: input.query,
             scope: input.scope,
             scope_id: input.scope_id,
-            defaultProjectId: yield* currentProjectKey,
+            defaultProjectId: yield* currentProjectKey(ctx.sessionID, sessions),
             type: input.type,
             limit: input.limit,
           })
