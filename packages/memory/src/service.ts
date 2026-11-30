@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "crypto"
 import { Global } from "@opencode-ai/core/global"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
+import { Log } from "@opencode-ai/core/util"
 import { MemoryFtsTable } from "./fts.sql"
 import { reconcileMemory, recordGcTombstones } from "./reconcile"
 import { WRITE_SCOPES, assertInsideRoot, assertSegment } from "./paths"
@@ -17,6 +18,8 @@ import { Service as VectorStoreService, type Interface as VectorStoreInterface }
 import { isMemoryWriteEnabled, type MemoryWriteConfig } from "./write-gate"
 import { selectRetentionVictims } from "./retention"
 import { ENTITY_BOOST, expandContext, extractEntities } from "./entities"
+
+const log = Log.create({ service: "memory.search" })
 
 type SearchRow = {
   id: number
@@ -336,7 +339,10 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
 
       const limit = input.limit ?? 10
       const ftsQuery = buildFtsQuery(input.query)
-      if (!ftsQuery) return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      if (!ftsQuery) {
+        log.info("search", { mode: "bm25", vectorLane: vectorStore ? vectorStore.size() : 0, vectorHits: 0 })
+        return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      }
 
       const floorRatio = input.scoreFloor ?? cfg.checkpoint?.memory_search_score_floor ?? 0.15
       const distanceThreshold = input.distanceThreshold ?? 0.35
@@ -384,13 +390,33 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           queryVec = yield* embedding.embed(input.query).pipe(Effect.orDie)
           if (queryVec && queryVec.length > 0) {
             const hits = vectorStore.search(queryVec, fetchLimit)
+            const hitIds = hits.map((h) => Number(h.id)).filter((id) => Number.isInteger(id))
+            const staleIds = new Set<number>()
+            if (hitIds.length > 0) {
+              const staleRows = yield* database.db
+                .all<{ id: number }>(
+                  sql`SELECT id FROM memory_fts WHERE id IN (${sql.join(
+                    hitIds.map((id) => sql`${id}`),
+                    sql`, `,
+                  )}) AND ${MemoryFtsTable.embedding_stale} = 1`,
+                )
+                .pipe(Effect.orDie)
+              for (const row of staleRows) staleIds.add(row.id)
+            }
             for (let i = 0; i < hits.length; i++) {
+              if (staleIds.has(Number(hits[i]!.id))) continue
               vecRanks.set(hits[i]!.id, i)
               vecScores.set(hits[i]!.id, hits[i]!.score)
             }
           }
         }
       }
+
+      log.info("search", {
+        mode: vecRanks.size > 0 ? "hybrid" : "bm25",
+        vectorLane: vectorStore ? vectorStore.size() : 0,
+        vectorHits: vecRanks.size,
+      })
 
       // Adaptive IDF-RRF: cached fts5vocab SELECT (sigmoid-weighted), fallback flat
       // In this build, fts5vocab virtual table is not available (SQLite without fts5vocab support) -- fallback flat weight 1.
@@ -872,21 +898,18 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
             }
           }
         }
-        if (vector === null && embeddingBlob === undefined) {
-          // no embedding service, keep existing embedding untouched
-        }
       }
       if (input.body !== undefined && input.type !== undefined) {
-        if (embeddingBlob !== undefined) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer | null} WHERE id = ${input.id}`).pipe(Effect.orDie)
+        if (vector && embeddingBlob) {
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now} WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
       } else if (input.body !== undefined) {
-        if (embeddingBlob !== undefined) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer | null} WHERE id = ${input.id}`).pipe(Effect.orDie)
+        if (vector && embeddingBlob) {
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now} WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
       } else {
         yield* database.db.run(sql`UPDATE memory_fts SET type = ${input.type}, last_indexed_at = ${now} WHERE id = ${input.id}`).pipe(Effect.orDie)
@@ -894,7 +917,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       if (vector) {
         const { vecOpt: vecOpt2 } = yield* embedDeps()
         if (Option.isSome(vecOpt2)) vecOpt2.value.upsert(String(input.id), vector)
-      } else if (input.body !== undefined && embeddingBlob === null) {
+      } else if (input.body !== undefined) {
         const { vecOpt: vecOpt2 } = yield* embedDeps()
         if (Option.isSome(vecOpt2)) vecOpt2.value.invalidate(String(input.id))
       }
