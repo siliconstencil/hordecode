@@ -818,7 +818,8 @@ export const RunCommand = effectCmd({
               const permission = event.properties
               if (!sessions.has(permission.sessionID)) continue
 
-              if (auto) {
+              const forced = "forced" in permission && permission.forced === true
+              if (auto && !forced) {
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "once",
@@ -827,7 +828,9 @@ export const RunCommand = effectCmd({
                 UI.println(
                   UI.Style.TEXT_WARNING_BOLD + "!",
                   UI.Style.TEXT_NORMAL +
-                    `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); auto-rejecting`,
+                    `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); ${
+                      forced ? "forced ask cannot be auto-approved" : "auto-rejecting"
+                    }`,
                 )
                 await client.permission.reply({
                   requestID: permission.id,

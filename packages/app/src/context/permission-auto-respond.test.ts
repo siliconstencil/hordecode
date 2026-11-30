@@ -9,10 +9,11 @@ const session = (input: { id: string; parentID?: string }) =>
     parentID: input.parentID,
   }) as Session
 
-const permission = (sessionID: string) =>
+const permission = (sessionID: string, forced = false) =>
   ({
     sessionID,
-  }) as Pick<PermissionRequest, "sessionID">
+    forced,
+  }) as Pick<PermissionRequest, "sessionID"> & { forced?: boolean }
 
 describe("autoRespondsPermission", () => {
   test("uses a parent session's directory-scoped auto-accept", () => {
@@ -103,6 +104,17 @@ describe("autoRespondsPermission", () => {
     }
 
     expect(autoRespondsPermission(autoAccept, sessions, permission("child"), directory)).toBe(true)
+  })
+
+  test("never auto-responds to a forced ask", () => {
+    const directory = "/tmp/project"
+    const sessions = [session({ id: "root" })]
+    const autoAccept = {
+      [`${base64Encode(directory)}/*`]: true,
+    }
+
+    expect(autoRespondsPermission(autoAccept, sessions, permission("root", true), directory)).toBe(false)
+    expect(autoRespondsPermission(autoAccept, sessions, permission("root"), directory)).toBe(true)
   })
 })
 

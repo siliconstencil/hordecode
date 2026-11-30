@@ -120,6 +120,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Forced-ask permission requests now carry a `forced` flag from the server. TUI auto mode, app
+  auto-accept, CLI run auto mode and ACP no longer answer them, and the TUI dialog hides
+  "Allow always"; a blanket allow or dangerous flag cannot bypass `bash_delete` or
+  `memory_forget`.
 - Memory re-index no longer deletes a row's embedding when the model is not ready. The previous
   blob is kept, the row is flagged `embedding_stale`, the vector lane skips it, and a later pass
   re-embeds and clears the flag. Backfill drains stale rows before NULL rows, with a 1500 ms

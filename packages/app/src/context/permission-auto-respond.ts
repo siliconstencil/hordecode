@@ -40,9 +40,11 @@ function sessionLineage(session: { id: string; parentID?: string }[], sessionID:
 export function autoRespondsPermission(
   autoAccept: Record<string, boolean>,
   session: { id: string; parentID?: string }[],
-  permission: { sessionID: string },
+  permission: { sessionID: string; forced?: boolean },
   directory?: string,
 ) {
+  // fork: differs from opencode 1.19.3 permission-auto-respond.ts, which has no forced flag.
+  if (permission.forced) return false
   const value = sessionAutoAccept(autoAccept, session, permission, directory)
   if (value !== undefined) return value
   return directory ? isDirectoryAutoAccepting(autoAccept, directory) : false
