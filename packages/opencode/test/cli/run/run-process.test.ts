@@ -261,7 +261,7 @@ describe("opencode run (non-interactive subprocess)", () => {
         expect(denied.stdout).toBe("")
 
         yield* llm.reset
-        yield* llm.tool("bash", { command: "rm -f allowed-file", description: "Remove a test file" })
+        yield* llm.tool("bash", { command: "printf allowed-file", description: "Print a test marker" })
         yield* llm.text("continued after approval")
         const allowed = yield* opencode.run("request permission", {
           permission: { bash: "ask" },
@@ -270,6 +270,17 @@ describe("opencode run (non-interactive subprocess)", () => {
         opencode.expectExit(allowed, 0)
         expect(allowed.stderr).not.toContain("permission requested: bash")
         expect(allowed.stdout).toContain("continued after approval")
+
+        yield* llm.reset
+        yield* llm.tool("bash", { command: "rm -f forced-file", description: "Remove a forced file" })
+        yield* llm.text("continued after forced rejection")
+        const forced = yield* opencode.run("request forced permission", {
+          permission: { bash: "ask" },
+          extraArgs: ["--dangerously-skip-permissions"],
+        })
+        opencode.expectExit(forced, 0)
+        expect(forced.stderr).toContain("forced ask cannot be auto-approved")
+        expect(yield* Effect.promise(() => Bun.file(`${home}/forced-file`).exists())).toBe(false)
 
         yield* llm.reset
         yield* llm.tool("bash", { command: "touch explicitly-denied", description: "Create a denied marker" })

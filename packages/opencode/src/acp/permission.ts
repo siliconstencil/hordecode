@@ -58,6 +58,11 @@ export class Handler {
       return
     }
 
+    // fork: forced asks never persist "always", so do not offer it (opencode 1.19.3 acp/permission.ts).
+    const options =
+      "forced" in permission && permission.forced === true
+        ? permissionOptions.filter((option) => option.optionId !== "always")
+        : permissionOptions
     const result = await this.input.connection
       .requestPermission({
         sessionId: permission.sessionID,
@@ -66,7 +71,7 @@ export class Handler {
           toolName: permission.permission,
           input: permission.metadata,
         }),
-        options: permissionOptions,
+        options,
       })
       .catch(async () => {
         await this.reply(permission.id, "reject", session.cwd)

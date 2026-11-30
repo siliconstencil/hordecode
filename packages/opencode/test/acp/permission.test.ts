@@ -105,6 +105,7 @@ function permissionAsked(
     permission?: string
     metadata?: Record<string, unknown>
     tool?: { messageID: string; callID: string }
+    forced?: boolean
   } = {},
 ) {
   return {
@@ -118,6 +119,7 @@ function permissionAsked(
       metadata: input.metadata ?? { command: "printf hello" },
       always: [],
       ...(input.tool ? { tool: input.tool } : {}),
+      ...(input.forced ? { forced: true } : {}),
     },
   } as PermissionEvent
 }
@@ -181,6 +183,23 @@ describe("acp permissions", () => {
       ],
     })
     expect(harness.replies).toEqual([{ requestID: "perm_1", reply: "once", directory: "/workspace" }])
+  })
+
+  it("offers no always option for a forced permission", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_a")
+
+    harness.subscription.handle(
+      permissionAsked("ses_a", "perm_forced", { permission: "memory_forget", forced: true }),
+    )
+
+    await pollUntil(() => harness.replies.length === 1, "forced permission was never replied")
+
+    expect(harness.requests[0]?.options).toEqual([
+      { optionId: "once", kind: "allow_once", name: "Allow once" },
+      { optionId: "reject", kind: "reject_once", name: "Reject" },
+    ])
+    expect(harness.replies).toEqual([{ requestID: "perm_forced", reply: "once", directory: "/workspace" }])
   })
 
   it("uses permission metadata for non-shell titles", async () => {

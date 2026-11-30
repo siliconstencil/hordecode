@@ -8,6 +8,7 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Question } from "@/question"
 import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
+import { isForcedAsk } from "@opencode-ai/core/permission/forced-ask"
 import { PermissionAudit } from "./audit"
 import { PermissionHook } from "./hook"
 import { toolPermission } from "./tool-permission"
@@ -87,8 +88,6 @@ export function evaluate(permission: string, pattern: string, ...rulesets: Permi
 // point of a forced-ask permission is that the intent to perform an irreversible
 // action (e.g. bash_delete) must be recorded in-band, not inherited from a broad
 // blanket rule. Explicit deny still wins; no allow rule silently pre-approves it.
-const FORCED_ASK = new Set(["bash_delete", "memory_forget"])
-
 // Permissions that the careful guardrail turns into asks when a ruleset allows them. Names are
 // the ones the tools ask with: edit/write/multiedit/apply_patch all ask "edit"
 // (tool/external-directory.ts:150, tool/apply_patch.ts:222), shell asks "bash"
@@ -129,7 +128,7 @@ const layer = Layer.effect(
       const { approved, pending } = s
       const { ruleset, ...request } = input
       let needsAsk = false
-      const forced = FORCED_ASK.has(request.permission)
+      const forced = isForcedAsk(request.permission)
 
       // XH slice 3 (authority): a peer message never counts as consent. A turn
       // triggered by one starts with no in-session approvals, so an "always
@@ -261,6 +260,7 @@ const layer = Layer.effect(
         metadata: request.metadata,
         always: request.always,
         tool: request.tool,
+        forced,
       }
       yield* Effect.logInfo("asking", { id, permission: info.permission, patterns: info.patterns })
 
@@ -378,7 +378,7 @@ const layer = Layer.effect(
       // "human must confirm every time" trumps an `always` reply. Treating
       // "always" as "once" for these keeps the reply path a no-op instead of
       // writing a rule that ask()'s forced branch would just ignore next call.
-      if (FORCED_ASK.has(existing.info.permission)) return
+      if (isForcedAsk(existing.info.permission)) return
 
       for (const pattern of existing.info.always) {
         approved.push({
@@ -423,7 +423,7 @@ const layer = Layer.effect(
       // stay: they must always be answered by a human (MiMo Code 0.1.11 permission/index.ts:577-595).
       if (!enabled) return
       for (const [id, item] of s.pending.entries()) {
-        if (FORCED_ASK.has(item.info.permission)) continue
+        if (isForcedAsk(item.info.permission)) continue
         s.pending.delete(id)
         yield* events.publish(Event.Replied, {
           sessionID: item.info.sessionID,

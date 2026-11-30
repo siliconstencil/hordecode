@@ -15,6 +15,7 @@ import { evaluate as evalRule } from "./evaluate"
 import { EDIT_TOOLS } from "./edit-tools"
 import { PermissionID } from "./schema"
 import { forwardRef } from "./permission-forward-ref"
+import { isForcedAsk } from "./forced-ask"
 import { inboxServiceRef } from "@opencode-ai/inbox/inbox-ref"
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { Permission as PermissionV2 } from "@opencode-ai/schema/permission"
@@ -55,6 +56,7 @@ export class Request extends Schema.Class<Request>("PermissionRequest")({
       callID: Schema.String,
     }),
   ),
+  forced: Schema.optional(Schema.Boolean),
 }) {
   static readonly zod = zod(this)
 }
@@ -162,8 +164,6 @@ export function toV2Ruleset(rules: Ruleset): PermissionV2.Ruleset {
   return rules.map((rule) => ({ action: rule.permission, resource: rule.pattern, effect: rule.action }))
 }
 
-const FORCED_ASK = new Set(["bash_delete", "memory_forget"])
-
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 
 export const layer = Layer.effect(
@@ -206,7 +206,7 @@ export const layer = Layer.effect(
       const { ruleset, ...request } = input
       let needsAsk = false
 
-      const forced = FORCED_ASK.has(request.permission)
+      const forced = isForcedAsk(request.permission)
 
       for (const pattern of request.patterns) {
         const ruleAction = evaluate(request.permission, pattern, ruleset).action
@@ -236,6 +236,7 @@ export const layer = Layer.effect(
       const info = Schema.decodeUnknownSync(Request)({
         id,
         ...request,
+        forced,
       })
       log.info("asking", { id, permission: info.permission, patterns: info.patterns })
 
@@ -358,7 +359,7 @@ export const layer = Layer.effect(
 
       yield* Deferred.succeed(existing.deferred, undefined)
       if (input.reply === "once") return
-      if (FORCED_ASK.has(existing.info.permission)) return
+      if (isForcedAsk(existing.info.permission)) return
 
       for (const pattern of existing.info.always) {
         approved.push({
