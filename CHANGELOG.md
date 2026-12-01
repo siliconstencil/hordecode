@@ -139,6 +139,11 @@ All notable changes to this project will be documented in this file.
   rather than the live instance directory, so a child session or a session row from another
   directory uses the memory of its own directory.
 
+- File search in a directory that is not a git repository (or in the home directory) now uses
+  ripgrep instead of the fff index. fff watches its whole base path with inotify, so the first
+  file search in a large non-git tree could use up the system's inotify watch limit and break other
+  programs on the machine. Git projects keep the fff index.
+
 - Session-scoped cron and loop tasks now fire only in the session that created them. A task created
   by session A is skipped by every other session in the same directory and stays dormant until A
   starts or becomes the active session again; an unmarked legacy task is left dormant rather than
