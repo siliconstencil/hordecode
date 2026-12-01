@@ -109,6 +109,18 @@ function TextBody(props: { title: string; description?: string; icon?: string })
   )
 }
 
+function textValue(value: unknown) {
+  return typeof value === "string" ? value : ""
+}
+
+function numberValue(value: unknown) {
+  return typeof value === "number" ? String(value) : ""
+}
+
+function displayValue(value: unknown) {
+  return typeof value === "string" ? value : JSON.stringify(value)
+}
+
 export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
   const sdk = useSDK()
   const project = useProject()
@@ -298,13 +310,64 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               }
             }
 
+            // Forced-ask memory removal (opencode/src/tool/memory-forget.ts): the ask carries
+            // the row identity and the exact path. Show every field a human needs to judge it.
+            if (permission === "memory_forget") {
+              const meta = props.request.metadata ?? {}
+              const id = numberValue(meta.id)
+              const mode = textValue(meta.mode) || "archive"
+              const scope = textValue(meta.scope)
+              const scopeID = textValue(meta.scope_id)
+              const type = textValue(meta.type)
+              const path = textValue(meta.path)
+              const bytes = numberValue(meta.bytes)
+              const archived = textValue(meta.archived_path)
+              const reason = textValue(meta.reason)
+              return {
+                icon: "#",
+                title: `Forget memory${id ? " #" + id : ""}`,
+                body: (
+                  <box paddingLeft={1} flexDirection="column" gap={1}>
+                    <Show when={path}>
+                      <text fg={theme.text}>{"Path: " + pathFormatter.format(path)}</text>
+                    </Show>
+                    <Show when={id}>
+                      <text fg={theme.textMuted}>{"Id: " + id}</text>
+                    </Show>
+                    <Show when={scope}>
+                      <text fg={theme.textMuted}>{"Scope: " + scope}</text>
+                    </Show>
+                    <Show when={scopeID}>
+                      <text fg={theme.textMuted}>{"Scope ID: " + scopeID}</text>
+                    </Show>
+                    <Show when={type}>
+                      <text fg={theme.textMuted}>{"Type: " + type}</text>
+                    </Show>
+                    <Show when={bytes}>
+                      <text fg={theme.textMuted}>{"Bytes: " + bytes}</text>
+                    </Show>
+                    <text fg={theme.textMuted}>{"Mode: " + mode}</text>
+                    <Show when={archived}>
+                      <text fg={theme.textMuted}>{"Archived to: " + pathFormatter.format(archived)}</text>
+                    </Show>
+                    <Show when={reason}>
+                      <text fg={theme.textMuted}>{"Reason: " + reason}</text>
+                    </Show>
+                  </box>
+                ),
+              }
+            }
+
             // Forced-ask delete confirmation (opencode/src/tool/shell.ts askDelete): the ask carries
-            // the full command and the paths it removes, so show both like the bash branch above.
+            // the full command and the paths it removes in metadata, so show both like the bash branch above.
             if (permission === "bash_delete") {
-              const command = typeof data.command === "string" ? data.command : ""
-              const deletes = Array.isArray(data.deletes)
-                ? data.deletes.filter((p): p is string => typeof p === "string")
-                : []
+              const meta = props.request.metadata ?? {}
+              const command = textValue(meta.command) || textValue(data.command)
+              const deletes = Array.isArray(meta.deletes)
+                ? meta.deletes.filter((p): p is string => typeof p === "string")
+                : Array.isArray(data.deletes)
+                  ? data.deletes.filter((p): p is string => typeof p === "string")
+                  : (props.request.patterns ?? []).filter((p): p is string => typeof p === "string")
               return {
                 icon: "#",
                 title: "Deleting shell command",
@@ -410,12 +473,28 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               }
             }
 
+            const meta = props.request.metadata ?? {}
+            const entries = Object.entries(meta).filter(
+              ([, value]) => value !== null && value !== undefined && value !== "",
+            )
+            const patterns = (props.request.patterns ?? []).filter((p): p is string => typeof p === "string")
             return {
               icon: "⚙",
               title: `Call tool ${permission}`,
               body: (
-                <box paddingLeft={1}>
-                  <text fg={theme.textMuted}>{"Tool: " + permission}</text>
+                <box paddingLeft={1} flexDirection="column" gap={1}>
+                  <Show when={patterns.length > 0}>
+                    <box flexDirection="column">
+                      <text fg={theme.textMuted}>Patterns</text>
+                      <For each={patterns}>{(pattern) => <text fg={theme.text}>{"- " + pattern}</text>}</For>
+                    </box>
+                  </Show>
+                  <For each={entries}>
+                    {([key, value]) => <text fg={theme.textMuted}>{key + ": " + displayValue(value)}</text>}
+                  </For>
+                  <Show when={patterns.length === 0 && entries.length === 0}>
+                    <text fg={theme.textMuted}>No request details were provided.</text>
+                  </Show>
                 </box>
               ),
             }
