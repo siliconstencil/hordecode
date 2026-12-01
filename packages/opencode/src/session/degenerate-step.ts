@@ -9,12 +9,18 @@ export const DOMINANCE = 0.5
 
 const FRAGMENT = /^\s*(?:<\/?[a-zA-Z][^<>]{0,80}>?)+\s*$/
 
-export type DegenerateKind = "fragment" | "repetition"
+export type DegenerateKind = "fragment" | "repetition" | "empty" | "think-only"
 
 export type DegenerateInput = {
   finish?: string
   error?: unknown
-  parts: ReadonlyArray<{ type: string; text?: string; metadata?: { repetitionCut?: boolean } }>
+  parts: ReadonlyArray<{
+    type: string
+    text?: string
+    synthetic?: boolean
+    ignored?: boolean
+    metadata?: { repetitionCut?: boolean }
+  }>
 }
 
 export type Degenerate = {
@@ -97,5 +103,12 @@ export function degenerateStep(input: DegenerateInput): Degenerate | undefined {
   if (text.length === 0 && trimmedReasoning.length <= FRAGMENT_MAX && isToolMarkupFragment(trimmedReasoning))
     return { kind: "fragment", text: trimmedReasoning }
   if (reasoningTailRepeats(reasoning) || reasoningTailRepeats(text)) return { kind: "repetition", text }
+  const usableText = input.parts
+    .filter((part) => part.type === "text" && !part.synthetic && !part.ignored)
+    .map((part) => part.text ?? "")
+    .join("\n")
+    .trim()
+  if (usableText.length === 0 && trimmedReasoning.length === 0) return { kind: "empty", text: "" }
+  if (usableText.length === 0) return { kind: "think-only", text: "" }
   return undefined
 }

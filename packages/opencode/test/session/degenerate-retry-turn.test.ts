@@ -260,7 +260,7 @@ const reminders = Effect.fn("degenerate-retry.reminders")(function* (sessionID: 
       (p) =>
         p.type === "text" &&
         p.synthetic === true &&
-        (p.text.includes("tool call") || p.text.includes("repeating")),
+        (p.text.includes("tool call") || p.text.includes("repeating") || p.text.includes("no usable answer")),
     )
 })
 
@@ -546,6 +546,63 @@ const dsmlCall = [
   `</${D} invoke>`,
   `</${D} calls>`,
 ].join("\n")
+
+it.instance("an empty stop is retried once with a usable-answer reminder", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "empty retry", permission: allowAll })
+
+    yield* llm.push(reply().stop())
+    yield* llm.text("Done.")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* reminders(chat.id)).toHaveLength(1)
+    expect(((yield* reminders(chat.id))[0] as { text?: string }).text ?? "").toContain("no usable answer")
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Done."))).toBe(true)
+  }),
+)
+
+it.instance("a reasoning-only stop is retried once with a usable-answer reminder", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "think-only retry", permission: allowAll })
+
+    yield* llm.reason("I should answer but produced no text.")
+    yield* llm.text("Done.")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* reminders(chat.id)).toHaveLength(1)
+    expect(((yield* reminders(chat.id))[0] as { text?: string }).text ?? "").toContain("no usable answer")
+  }),
+)
+
+it.instance("a second empty stop is bounded at two calls", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "empty cap", permission: allowAll })
+
+    yield* llm.push(reply().stop())
+    yield* llm.push(reply().stop())
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    const errors = yield* assistantErrors(chat.id)
+    expect(errors).toHaveLength(1)
+    expect(JSON.stringify(errors[0])).toContain("no usable answer")
+  }),
+)
 
 it.instance("a DSML reentry keeps the supervisor agentID", () =>
   Effect.gen(function* () {

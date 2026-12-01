@@ -1927,7 +1927,9 @@ const layer = Layer.effect(
                   text:
                     degenerate.kind === "repetition"
                       ? "The model repeated itself; the step was stopped and retried once."
-                      : "The model ended the step without a tool call; retrying once.",
+                      : degenerate.kind === "fragment"
+                        ? "The model ended the step without a tool call; retrying once."
+                        : "The model returned no usable answer (reasoning only or empty); retrying once.",
                   synthetic: true,
                   ignored: true,
                   time: { start: now, end: now },
@@ -1958,14 +1960,32 @@ const layer = Layer.effect(
                   "<system-reminder>",
                   degenerate.kind === "fragment"
                     ? "Your previous response ended with a stray tool-markup fragment and the tool call it was making was lost."
-                    : "Your previous reasoning was repeating and the step was cut.",
+                    : degenerate.kind === "repetition"
+                      ? "Your previous reasoning was repeating and the step was cut."
+                      : "Your previous response contained no usable answer (it had only reasoning, or was empty).",
                   degenerate.kind === "fragment"
                     ? "Re-issue it through the real tool channel; do not paste markup as text."
-                    : "Continue the task from where it stopped; do not repeat the same reasoning.",
+                    : degenerate.kind === "repetition"
+                      ? "Continue the task from where it stopped; do not repeat the same reasoning."
+                      : "Provide a final answer to the user now, or call a valid tool to make progress on the task. Do not respond with only reasoning/thinking.",
                   "</system-reminder>",
                 ].join("\n"),
               } satisfies SessionV1.TextPart)
               continue
+            }
+            if (
+              degenerate &&
+              degenerateRetries > 0 &&
+              (degenerate.kind === "empty" || degenerate.kind === "think-only") &&
+              lastAssistantMsg
+            ) {
+              const error = new NamedError.Unknown({
+                message: "Model returned no usable answer (reasoning only or empty) after one retry.",
+              }).toObject()
+              lastAssistant.error = error
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error })
+              break
             }
             if (dsmlToolCallStop && textToolCallRetries < Flag.HORDECODE_TEXT_TOOL_CALL_RETRY_LIMIT) {
               textToolCallRetries++

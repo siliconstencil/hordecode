@@ -395,6 +395,66 @@ describe("session.retry.retryable", () => {
     expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
   })
 
+  test("does not retry a 429 insufficient_quota response", () => {
+    const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Quota exceeded. Check your plan and billing details.",
+        isRetryable: true,
+        statusCode: 429,
+        responseBody: JSON.stringify({
+          type: "error",
+          error: { code: "insufficient_quota", message: "Quota exceeded. Check your plan and billing details." },
+        }),
+      }).toObject(),
+    )
+    expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
+  })
+
+  test("does not retry a MiniMax token-plan usage limit", () => {
+    const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)",
+        isRetryable: true,
+        statusCode: 429,
+        responseBody: JSON.stringify({
+          type: "error",
+          error: {
+            type: "rate_limit_error",
+            message: "Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage.",
+          },
+        }),
+      }).toObject(),
+    )
+    expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
+  })
+
+  test("still retries a plain 429 rate limit", () => {
+    const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Too Many Requests",
+        isRetryable: true,
+        statusCode: 429,
+      }).toObject(),
+    )
+    expect(SessionRetry.retryable(error, retryProvider)).toEqual({ message: "Too Many Requests" })
+  })
+
+  test("still retries a per-minute quota 429", () => {
+    const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Quota exceeded for quota metric 'requests per minute'",
+        isRetryable: true,
+        statusCode: 429,
+        responseBody: JSON.stringify({
+          error: { code: "quota_exceeded", message: "Quota exceeded for quota metric 'requests per minute'" },
+        }),
+      }).toObject(),
+    )
+    expect(SessionRetry.retryable(error, retryProvider)).toEqual({
+      message: "Quota exceeded for quota metric 'requests per minute'",
+    })
+  })
+
   test("still retries a 503 that says a model is temporarily unavailable", () => {
     const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
       new SessionV1.APIError({

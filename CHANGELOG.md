@@ -143,6 +143,11 @@ All notable changes to this project will be documented in this file.
   rather than the live instance directory, so a child session or a session row from another
   directory uses the memory of its own directory.
 
+- A turn that ends with only reasoning or no content is retried once with a corrective reminder
+  instead of ending empty; a second empty step ends with a terminal error. Terminal quota responses
+  (429 `insufficient_quota` or `Token Plan usage limit`) are no longer retried, so a plan limit
+  stops immediately while a plain 429 rate limit and per-minute quota still retry.
+
 - File search in a directory that is not a git repository (or in the home directory) now uses
   ripgrep instead of the fff index. fff watches its whole base path with inotify, so the first
   file search in a large non-git tree could use up the system's inotify watch limit and break other
