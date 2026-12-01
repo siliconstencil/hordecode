@@ -107,11 +107,11 @@ All notable changes to this project will be documented in this file.
   project, instead of at the start of the next one.
 - Distill installs the skills it creates under `<project>/.hordecode/skills/<name>/SKILL.md` and
   must extend an existing skill instead of replacing it.
-- The live system prompt names Hordecode in every model prompt, selects the smaller deepseek and minimax prompts (which name memory and history), and appends a 14-line when-to-use block for memory, `memory_add`, history, checkpoint/rebuild, supervisor, task/todo, workflow, cron, skill and session inbox.
+- The live system prompt names Hordecode in every model prompt, selects the smaller model prompts (which name memory and history), and appends a 14-line when-to-use block for memory, `memory_add`, history, checkpoint/rebuild, supervisor, task/todo, workflow, cron, skill and session inbox.
 - After a user turn, a session that has memory or tasks gets a synthetic recall reminder naming `memory`, `task`, `supervisor` and the session memory directory, ported from the core V2 loop.
-- Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the xAI referrer say hordecode.
+- Outbound identity is Hordecode: model requests send `User-Agent: hordecode/<version>` with an `x-hordecode-client` header, plugin and provider user agents use the same prefix, MCP registers as `hordecode`, OAuth uses the `Hordecode` client name, ACP advertises `Hordecode`, and provider titles and the provider referrer identity say hordecode.
 - The README lists the seven tools that stay off by default (`search`, `execute`, `hashline_read`, `hashline_edit`, `lsp`, `plan`, `plan_enter`) and the exact flag or switch that enables each. A TUI test fails when an i18n key can no longer be produced by a static reference or a known composer.
-- The tool-to-permission mapping the product asks permission for lives in one exported place (`packages/opencode/src/permission/tool-permission.ts`); the tool-hiding rule and the system-agent tool-use release gate read it, so edit aliases (`multiedit`, `write`, `apply_patch`, `hashline_edit`) count as in-contract for dream and distill.
+- The tool-to-permission mapping the product asks permission for lives in one exported place; the tool-hiding rule and the system-agent tool-use release gate read it, so edit aliases (`multiedit`, `write`, `apply_patch`, `hashline_edit`) count as in-contract for dream and distill.
 - A prune pass now records what it did. The log names the level it works at, then the parts it
   found and the total, then a result line with the parts, bytes and token estimate it removed and
   the session id, and every pruned tool part keeps its original output size in
@@ -129,6 +129,15 @@ All notable changes to this project will be documented in this file.
   the files under `projects/<old>/` move to `projects/<new>/`, with collision suffixes, an archive
   sidecar and a reconcile. `hordecode memory migrate-project <old> <new>` prints the plan and only
   applies with `--apply`.
+
+- The checkpoint writer and the manual rebuild resolve project memory from the session row's
+  project id and directory, so a non-git project writes `projects/dir-<hash>/MEMORY.md` instead of
+  the shared `projects/global` fallback when the writer's detached fiber has no live instance
+  context.
+
+- `memory`, `memory_add` and `memory_forget` resolve the current project key from the session row
+  rather than the live instance directory, so a child session or a session row from another
+  directory uses the memory of its own directory.
 
 - Session-scoped cron and loop tasks now fire only in the session that created them. A task created
   by session A is skipped by every other session in the same directory and stays dormant until A
@@ -166,11 +175,11 @@ All notable changes to this project will be documented in this file.
 - `hordecode export <partial-id>` looks the id up in SQL instead of scanning a row page, so an older in-directory session resolves even when that directory or other directories hold hundreds of newer sessions; candidate admission keeps the SX3 root-ancestor and symlinked-directory rule.
 - The research bundle's `marker-snapshot.sh` counts markers in its own script directory instead of the retired `research/pipeline/scripts` path.
 - `/btw` refuses an empty question and the bare `/btw` token: the server route answers 400 and neither TUI entry point sends a request.
-- Removed 336 unreachable i18n keys from every locale that carried them (503 to 181 in the English table), plus the unused `BashInteractive` import and the zero-consumer GPT model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
+- Removed 336 unreachable i18n keys from every locale that carried them (503 to 181 in the English table), plus the unused `BashInteractive` import and the zero-consumer legacy model helpers. The product guide's `/rebuild` card now describes the wired manual rebuild.
 - `memory_add` defaults its scope to the current project (or the current session when asked) and rejects an unknown scope value, so an agent can no longer write rows to guessed scopes like `free` or `decision` or to another project.
 - `memory` search with no scope now covers the current project plus global memory instead of every project on the machine; an explicit `scope: "projects"` without a `scope_id` means the current project, and another project needs its explicit `scope_id`.
 - `memory_add` rejects an explicit `scope_id` that is not the current project key, accepts `sessions` only for the current session or its parent chain, and rejects `cc` because CC memory is read-only.
-- Prompt identity links point at `hordecode.com/docs` and `github.com/siliconstencil/hordecode/issues`, and the deepseek/minimax prompts no longer carry this repository's typecheck and test commands or its Bun/Drizzle rules.
+- Prompt identity links point at `hordecode.com/docs` and `github.com/siliconstencil/hordecode/issues`, and the smaller model prompts no longer carry this repository's typecheck and test commands or its Bun/Drizzle rules.
 - Autonomous database upkeep: when no turn is running and every session has been idle for the
   configured window, a single lease holder deletes superseded snapshots from the `event` log
   (newest row per part, message, session and tool call is kept; tombstones, `session.created` and
@@ -227,7 +236,7 @@ All notable changes to this project will be documented in this file.
   suggested palette row, the blank debug memory line for the first three seconds and the variant
   cycle on models without variants are fixed; an interrupted shell call with no streamed command
   reads "interrupted" instead of a bare `$`; the dead `session_share` keybind no longer binds; and
-  the GPT-Astra prompt names Hordecode. A headless palette and slash inventory test now runs against
+  the legacy variant prompt names Hordecode. A headless palette and slash inventory test now runs against
   the live keymap registry, and the README lists the seven shipped memory tools.
 - Non-git projects resolve `.hordecode` against the instance directory instead of the filesystem
   root (`worktree: "/"`), so a distill run can write its skills; a root worktree without an
@@ -238,7 +247,7 @@ All notable changes to this project will be documented in this file.
 - The generated scope is windowed (7 days for dream, 30 for distill) and lists only checkpoint
   files that exist.
 - `dream.auto` documentation now says the default is false, matching the code.
-- Provider guides say OpenCode Console and link to the Console API keys page instead of OpenCode Zen.
+- The connect surface links to the Console API keys page and uses the Console name consistently.
 - LLM refusal messages such as "model isn't included in your plan" or "model is not available" are classified non-retryable instead of being retried with backoff; temporarily unavailable, overloaded and 5xx responses still retry.
 - Release `preflight` passes when the changelog or package version match sits near the top of a large
   file, and `npm publish` gets a configurable fetch timeout plus a longer registry poll window.
@@ -254,7 +263,7 @@ All notable changes to this project will be documented in this file.
   move a session across directories, so they now require a configured credential and answer 401
   otherwise (AT-9). `/sync/start` and `/sync/history` keep the ordinary pass-through behavior.
 - Sessions are isolated per exact directory: the list, `-c` and every session route (including workflow and TUI select) show and open only sessions created in the directory the instance runs in; parent, subdirectory and other directories are refused by the server, and the old "disable session directory filtering" toggle no longer widens the list.
-- The CLI `export`, `import`, `session delete`, the external `import-claude|codex|opencode` commands and every session-tool action that names a session apply the same exact-directory rule: a foreign id is not found, a `--dir` child under the caller stays reachable, and importing an id that already lives in another directory is refused instead of moving that session.
+- The CLI `export`, `import`, `session delete`, the external importer commands and every session-tool action that names a session apply the same exact-directory rule: a foreign id is not found, a `--dir` child under the caller stays reachable, and importing an id that already lives in another directory is refused instead of moving that session.
 - Checkpoint writer: tools outside its read/write/edit/glob/grep/task contract are refused at execution, and a child it spawns cannot write outside the memory tree.
 - Saved permissions ("Allow always") are keyed by exact directory for non-git projects; git projects keep the project-wide key. Legacy grants saved without a directory are not applied in a non-git project (the user is asked once more); the rows are left in place.
 - Project memory (Tier 1) is keyed by a directory-derived id for non-git projects, so one directory no longer feeds another; an older shared `projects/global/MEMORY.md` stays on disk and is no longer loaded.
