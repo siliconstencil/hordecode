@@ -106,6 +106,8 @@ await $`mkdir -p ./dist/${pkg.name}`
 await $`mkdir -p ./dist/${pkg.name}/bin`
 await $`cp ./script/postinstall.mjs ./dist/${pkg.name}/postinstall.mjs`
 await Bun.file(`./dist/${pkg.name}/LICENSE`).write(await Bun.file("../../LICENSE").text())
+// MiMo Code ships MIT plus USE_RESTRICTIONS.md (MiMo-Code repo root); derived work carries it unchanged.
+await Bun.file(`./dist/${pkg.name}/USE_RESTRICTIONS.md`).write(await Bun.file("../../USE_RESTRICTIONS.md").text())
 // npm renders the package page from the tarball's README.md (MiMo publish.ts:38 ships one; upstream
 // publish.ts:37 ships only LICENSE). Relative repo links do not resolve on npmjs.com, so point them at GitHub.
 const repoRaw = "https://raw.githubusercontent.com/siliconstencil/hordecode/main/"

@@ -61,6 +61,9 @@ How Hordecode follows upstream releases is in [ROADMAP.md](ROADMAP.md).
 Credits: the supervisor and harness designs are customized ports of
 [MiMo Code](https://github.com/XiaomiMiMo/MiMo-Code) (MIT); its copyright notice is kept in
 [LICENSE](LICENSE).
+MiMo Code is published under the MIT License together with Xiaomi's
+[Use Restrictions](USE_RESTRICTIONS.md), which apply to MiMo Code and its derivatives;
+Hordecode carries that file unchanged.
 
 ---
 
