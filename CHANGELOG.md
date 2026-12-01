@@ -120,6 +120,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A project id migration now moves project memory with the id: `memory_fts` rows are re-keyed and
+  the files under `projects/<old>/` move to `projects/<new>/`, with collision suffixes, an archive
+  sidecar and a reconcile. `hordecode memory migrate-project <old> <new>` prints the plan and only
+  applies with `--apply`.
+
 - Session-scoped cron and loop tasks now fire only in the session that created them. A task created
   by session A is skipped by every other session in the same directory and stays dormant until A
   starts or becomes the active session again; an unmarked legacy task is left dormant rather than

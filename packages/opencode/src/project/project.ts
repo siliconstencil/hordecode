@@ -1,5 +1,10 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { and, eq, sql } from "drizzle-orm"
+import os from "os"
+import path from "path"
+import { Config } from "@/config/config"
+import { Global } from "@opencode-ai/core/global"
+import { migrateProjectMemoryKey } from "@opencode-ai/memory/migrate-project"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProjectDirectoryTable, ProjectTable } from "@opencode-ai/core/project/sql"
 import { ProjectDirectories } from "@opencode-ai/core/project/directories"
@@ -112,6 +117,7 @@ const layer = Layer.effect(
     const projectDirectories = yield* ProjectDirectories.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+    const config = yield* Config.Service
     const { db } = yield* Database.Service
 
     const git = Effect.fnUntraced(
@@ -190,6 +196,28 @@ const layer = Layer.effect(
           { behavior: "immediate" },
         )
         .pipe(Effect.orDie)
+
+      // The project row and sessions now point at newID. Move the memory rows
+      // and files with them; a failure is logged because the id change is
+      // already committed and `hordecode memory migrate-project` can repair it.
+      const cfg = yield* config.get()
+      const cc = cfg.memory?.cc_index ? path.join(os.homedir(), ".claude", "projects") : undefined
+      yield* Effect.tryPromise({
+        try: () =>
+          migrateProjectMemoryKey({
+            db,
+            root: Global.Path.memory,
+            oldID,
+            newID,
+            dryRun: false,
+            cc,
+          }),
+        catch: (e) => e as Error,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("project memory migration failed", { oldID, newID, cause }),
+        ),
+      )
     })
 
     const saveProjectDirectory = Effect.fn("Project.saveProjectDirectory")(function* (input: {
@@ -476,6 +504,7 @@ export const node = LayerNode.make({
     ProjectDirectories.node,
     EventV2Bridge.node,
     RuntimeFlags.node,
+    Config.node,
     Database.node,
   ],
 })
