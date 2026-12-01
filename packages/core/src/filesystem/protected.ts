@@ -38,6 +38,11 @@ export function names(): ReadonlySet<string> {
   return new Set()
 }
 
+/** Whether the directory is the user's home directory. */
+export function isHome(directory: string) {
+  return path.resolve(directory) === path.resolve(home)
+}
+
 /** Absolute paths that should never be watched, stated, or scanned. */
 export function paths(): string[] {
   if (process.platform === "darwin")
