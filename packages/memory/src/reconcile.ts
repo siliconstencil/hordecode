@@ -18,6 +18,7 @@ type ReconcileDeps = {
 
 export function walkMemoryDir(root: string): Promise<string[]> {
   const out: string[] = []
+  const archiveRoot = path.join(root, ".archive")
   async function recurse(dir: string) {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
       if (e.code === "ENOENT") return [] as import("fs").Dirent[]
@@ -25,8 +26,14 @@ export function walkMemoryDir(root: string): Promise<string[]> {
     })
     for (const entry of entries) {
       const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) await recurse(full)
-      else if (entry.isFile() && /\.md$/i.test(full)) out.push(full)
+      if (entry.isDirectory()) {
+        // The memory root's .archive is a recovery artifact, not live memory.
+        // Walking it makes reconcile log one "path outside memory layout" per
+        // file on every pass. Only the root directory is skipped: a nested
+        // .archive can be a user-supplied memory_add type path and stays live.
+        if (full === archiveRoot) continue
+        await recurse(full)
+      } else if (entry.isFile() && /\.md$/i.test(full)) out.push(full)
     }
   }
   return recurse(root).then(() => out)

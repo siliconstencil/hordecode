@@ -120,6 +120,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Reconcile no longer walks the memory root's `.archive` subtree. MIGMEM project-migration
+  archives use `.md` files there, so every pass logged "path outside memory layout" per file;
+  `memory_forget` archives as `.md.archived`. Nested `.archive` path segments remain live because
+  `memory_add` accepts free-form type paths.
+
 - A project id migration now moves project memory with the id: `memory_fts` rows are re-keyed and
   the files under `projects/<old>/` move to `projects/<new>/`, with collision suffixes, an archive
   sidecar and a reconcile. `hordecode memory migrate-project <old> <new>` prints the plan and only
