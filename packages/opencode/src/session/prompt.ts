@@ -1985,6 +1985,7 @@ const layer = Layer.effect(
               lastAssistant.error = error
               yield* sessions.updateMessage(lastAssistant)
               yield* events.publish(Session.Event.Error, { sessionID, error })
+              break
             }
             if (dsmlToolCallStop && textToolCallRetries < Flag.HORDECODE_TEXT_TOOL_CALL_RETRY_LIMIT) {
               textToolCallRetries++
