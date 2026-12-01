@@ -1,5 +1,8 @@
 import type { Argv } from "yargs"
+import os from "node:os"
+import path from "node:path"
 import { Effect } from "effect"
+import { Config } from "@/config/config"
 import { Database } from "@opencode-ai/core/database/database"
 import { Global } from "@opencode-ai/core/global"
 import { migrateProjectMemoryKey } from "@opencode-ai/memory/migrate-project"
@@ -33,6 +36,9 @@ const MigrateProjectCommand = effectCmd({
     apply: boolean
   }) {
     const { db } = yield* Database.Service
+    const config = yield* Config.Service
+    const cfg = yield* config.get()
+    const cc = cfg.memory?.cc_index ? path.join(os.homedir(), ".claude", "projects") : undefined
     const result = yield* Effect.tryPromise({
       try: () =>
         migrateProjectMemoryKey({
@@ -41,6 +47,7 @@ const MigrateProjectCommand = effectCmd({
           oldID: args.oldID,
           newID: args.newID,
           dryRun: !args.apply,
+          cc,
         }),
       catch: (e) => e as Error,
     }).pipe(Effect.catch((e) => fail(String(e))))

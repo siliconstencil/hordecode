@@ -6,7 +6,7 @@ import { Effect } from "effect"
 import type { Database } from "@opencode-ai/core/database/database"
 import { MemoryFtsTable } from "./fts.sql"
 import { assertInsideRoot, assertSegment } from "./paths"
-import { reconcileMemory } from "./reconcile"
+import { ensureGcTombstones, reconcileMemory } from "./reconcile"
 
 export type MigrateProjectMemoryInput = {
   db: Database.Interface["db"]
@@ -14,6 +14,7 @@ export type MigrateProjectMemoryInput = {
   oldID: string
   newID: string
   dryRun?: boolean
+  cc?: string
 }
 
 type FileMove = {
@@ -134,6 +135,24 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
     ).map((row) => row.path),
   )
 
+  const oldRows = await Effect.runPromise(
+    input.db
+      .select({
+        id: MemoryFtsTable.id,
+        path: MemoryFtsTable.path,
+        type: MemoryFtsTable.type,
+        fingerprint: MemoryFtsTable.fingerprint,
+      })
+      .from(MemoryFtsTable)
+      .where(and(eq(MemoryFtsTable.scope, "projects"), eq(MemoryFtsTable.scope_id, oldID)))
+      .all(),
+  )
+  const oldRels = new Set(
+    oldRows
+      .map((row) => relativeInside(oldDir, row.path))
+      .filter((rel): rel is string => Boolean(rel)),
+  )
+
   const files: FileMove[] = []
   const byRel = new Map<string, string>()
   for (const source of sourceFiles) {
@@ -143,15 +162,21 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
     const sourceHash = await sha256(source)
     const candidate = path.join(newDir, rel)
     const occupiedTarget = occupied.has(candidate)
+    const hasOldRow = oldRels.has(rel)
     let target = candidate
     let action: FileMove["action"] = "copy"
     let collision = occupiedTarget
 
-    if (!occupiedTarget) {
+    // When the old row is already gone, the file at the candidate may be the
+    // copy from a run that crashed before the archive step. Reuse it instead of
+    // creating a second history-suffixed copy.
+    if (!occupiedTarget || !hasOldRow) {
       try {
         const stat = await fs.stat(candidate)
-        if (stat.isFile() && (await sha256(candidate)) === sourceHash) action = "reuse"
-        else collision = true
+        if (stat.isFile() && (await sha256(candidate)) === sourceHash) {
+          action = "reuse"
+          collision = false
+        } else collision = true
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e
       }
@@ -167,19 +192,6 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
     byRel.set(rel, target)
     files.push({ from: source, to: target, bytes, collision, action })
   }
-
-  const oldRows = await Effect.runPromise(
-    input.db
-      .select({
-        id: MemoryFtsTable.id,
-        path: MemoryFtsTable.path,
-        type: MemoryFtsTable.type,
-        fingerprint: MemoryFtsTable.fingerprint,
-      })
-      .from(MemoryFtsTable)
-      .where(and(eq(MemoryFtsTable.scope, "projects"), eq(MemoryFtsTable.scope_id, oldID)))
-      .all(),
-  )
 
   const rows: RowMove[] = oldRows.map((row) => {
     const rel = relativeInside(oldDir, row.path)
@@ -216,6 +228,19 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
     const targetHash = await sha256(file.to)
     if (targetHash !== (await sha256(file.from)))
       throw new Error(`project memory migration: hash mismatch for ${file.to}`)
+  }
+
+  // A crash after the row commit but before the archive would let the next
+  // ordinary reconcile re-index the old files under oldID. Tombstone those
+  // paths first so they stay out of the index until the archive moves them.
+  await Effect.runPromise(ensureGcTombstones(input.db))
+  for (const file of files) {
+    const stat = await fs.stat(file.from)
+    await Effect.runPromise(
+      input.db.run(
+        sql`INSERT OR REPLACE INTO memory_gc_tombstones (path, fingerprint, removed_at) VALUES (${file.from}, ${`${stat.size}-${stat.mtimeMs}`}, ${Date.now()})`,
+      ),
+    )
   }
 
   await Effect.runPromise(
@@ -290,6 +315,6 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
     result.sidecar_path = sidecar
   }
 
-  result.reconciled = await Effect.runPromise(reconcileMemory({ hordecode: root }, input.db))
+  result.reconciled = await Effect.runPromise(reconcileMemory({ hordecode: root, cc: input.cc }, input.db))
   return result
 }

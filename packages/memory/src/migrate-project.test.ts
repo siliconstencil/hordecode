@@ -5,11 +5,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "fs"
 import * as fs from "fs/promises"
 import { tmpdir } from "os"
 import path from "path"
+import { eq, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
 import { migrateProjectMemoryKey } from "./migrate-project"
+import { reconcileMemory } from "./reconcile"
 
 const OLD = "a".repeat(40)
 const NEW = "b".repeat(40)
@@ -124,8 +126,7 @@ describe("project memory id migration", () => {
     await run(async ({ db }) => {
       const root = caseRoot("collision")
       const target = path.join(root, "projects", NEW, "MEMORY.md")
-      await fs.mkdir(path.dirname(target), { recursive: true })
-      await fs.writeFile(target, "target", "utf8")
+      await seed(root, db, "MEMORY.md", "target", NEW)
       await seed(root, db, "MEMORY.md", "incoming")
       const suffixed = path.join(root, "projects", NEW, `MEMORY-history-${OLD.slice(0, 8)}.md`)
 
@@ -134,7 +135,9 @@ describe("project memory id migration", () => {
       expect(await fs.readFile(target, "utf8")).toBe("target")
       expect(await fs.readFile(suffixed, "utf8")).toBe("incoming")
       const rows = await Effect.runPromise(db.select().from(MemoryFtsTable).all())
-      expect(rows[0].path).toBe(suffixed)
+      expect(rows).toHaveLength(2)
+      expect(rows.some((row) => row.path === target)).toBe(true)
+      expect(rows.some((row) => row.path === suffixed)).toBe(true)
     })
   })
 
@@ -169,6 +172,65 @@ describe("project memory id migration", () => {
       const rows = await Effect.runPromise(db.select().from(MemoryFtsTable).all())
       expect(rows).toHaveLength(1)
       expect(rows[0].scope_id).toBe(NEW)
+    })
+  })
+
+  test("keeps cc rows when a cc root is passed", async () => {
+    await run(async ({ db }) => {
+      const root = caseRoot("cc")
+      const ccBase = path.join(caseRoot("cc-src"), ".claude", "projects")
+      const ccFile = path.join(ccBase, "slug", "memory", "note.md")
+      await fs.mkdir(path.dirname(ccFile), { recursive: true })
+      await fs.writeFile(ccFile, "cc body", "utf8")
+      await Effect.runPromise(
+        db
+          .insert(MemoryFtsTable)
+          .values({
+            path: ccFile,
+            scope: "cc",
+            scope_id: "slug",
+            type: "free",
+            body: "cc body",
+            fingerprint: "fp-cc",
+            last_indexed_at: Date.now(),
+            embedding: null,
+          })
+          .run(),
+      )
+      await seed(root, db, "MEMORY.md", "project body")
+
+      const result = await migrateProjectMemoryKey({ db, root, oldID: OLD, newID: NEW, cc: ccBase, dryRun: false })
+      const rows = await Effect.runPromise(db.select().from(MemoryFtsTable).where(eq(MemoryFtsTable.scope, "cc")).all())
+      expect(rows).toHaveLength(1)
+      expect(result.reconciled?.pruned).toBe(0)
+    })
+  })
+
+  test("reuses the copied file after a crash before archive", async () => {
+    await run(async ({ db }) => {
+      const root = caseRoot("recover")
+      const oldFile = await seed(root, db, "MEMORY.md", "recover body")
+      const first = await migrate(root, db)
+      const oldDir = path.join(root, "projects", OLD)
+      await fs.mkdir(path.dirname(oldFile), { recursive: true })
+      await fs.copyFile(path.join(first.archived_path!, "MEMORY.md"), oldFile)
+
+      const stat = await fs.stat(oldFile)
+      await Effect.runPromise(
+        db.run(
+          sql`INSERT OR REPLACE INTO memory_gc_tombstones (path, fingerprint, removed_at) VALUES (${oldFile}, ${`${stat.size}-${stat.mtimeMs}`}, ${Date.now()})`,
+        ),
+      )
+      await Effect.runPromise(reconcileMemory({ hordecode: root }, db))
+      const afterReconcile = await Effect.runPromise(db.select().from(MemoryFtsTable).all())
+      expect(afterReconcile.filter((row) => row.scope_id === OLD)).toHaveLength(0)
+
+      const second = await migrate(root, db)
+      expect(second.files).toHaveLength(1)
+      expect(second.files[0]!.action).toBe("reuse")
+      expect(second.collisions).toHaveLength(0)
+      const names = await fs.readdir(path.join(root, "projects", NEW))
+      expect(names.filter((name) => name.includes("history"))).toHaveLength(0)
     })
   })
 })
