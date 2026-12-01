@@ -195,6 +195,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Session-scoped cron and loop jobs bind the process-wide scheduler only on an explicit user-turn activation. Creating or reading a root session no longer re-binds it, so a background read of another session cannot steal the active session's jobs. Loop keepalive state is keyed by (session, prompt), with legacy prompt-keyed entries claimed on first read.
 - The dream and distill permission ruleset is built from one exported tool list that the G2 release gate also reads, so the gate cannot report a different contract than the agents enforce. The resulting ruleset is unchanged.
 - The dream and distill agents no longer have bash: their prompts and slash-command templates use the memory tool plus read, glob and grep for the memory tree and Scope-block artifacts. An executed bash call is now out of contract in gate G2. The gate accepts repeatable `--allow-tool <name>` entries, for example DCP's `compress`; the names are reported separately and do not fail the gate, and the gate does not check that a named tool is installed.
 - Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable

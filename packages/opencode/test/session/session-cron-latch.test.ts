@@ -91,7 +91,7 @@ describe("cron tick after cancel does not fire; user-source clear restores fire"
       expect(fires.length).toBe(0)
 
       // The task is re-armed to the next minute; verify it remains armed.
-      const state = LoopState.getLoopState("d7 t2 probe")
+      const state = LoopState.getLoopState(sessionID, "d7 t2 probe")
       expect(state).not.toBeNull()
       const nextFireAt = state!.lastScheduledFor
 

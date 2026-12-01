@@ -62,10 +62,10 @@ describe("loop re-arm", () => {
       const after = getSessionCronTasks()
       expect(after.length).toBe(1)
       expect(after[0]!.id).toBe(idBefore)
-      expect(LoopState.getLoopState("loop probe A")).not.toBeNull()
-      expect(LoopState.getLoopState("loop probe A")!.clampedDelaySeconds).toBe(60)
+      expect(LoopState.getLoopState("test-sess-1", "loop probe A")).not.toBeNull()
+      expect(LoopState.getLoopState("test-sess-1", "loop probe A")!.clampedDelaySeconds).toBe(60)
       // nextFireAt should be > scheduledFor
-      const stateAfter = LoopState.getLoopState("loop probe A")!
+      const stateAfter = LoopState.getLoopState("test-sess-1", "loop probe A")!
       expect(stateAfter.lastScheduledFor).toBeGreaterThan(scheduledFor)
       const sched2 = yield* Scheduler
       yield* sched2.stop()
@@ -108,7 +108,7 @@ describe("loop re-arm", () => {
         const after = getSessionCronTasks().find((t) => t.prompt === "loop probe B")
         expect(after).toBeDefined()
         expect(after!.id).toBe(idBefore)
-        scheduledFor = LoopState.getLoopState("loop probe B")!.lastScheduledFor
+        scheduledFor = LoopState.getLoopState("test-sess-2", "loop probe B")!.lastScheduledFor
       }
       const sched2 = yield* Scheduler
       yield* sched2.stop()
@@ -186,7 +186,7 @@ describe("loop re-arm", () => {
       const idBefore = getSessionCronTasks().find((t) => t.prompt === "loop probe aged")!.id
       const scheduledFor = res!.scheduledFor
       // Age the loop beyond 7d by mutating LoopState startedAt
-      const cur = LoopState.getLoopState("loop probe aged")!
+      const cur = LoopState.getLoopState("test-sess-4", "loop probe aged")!
       LoopState.setLoopState({ ...cur, startedAt: Date.now() - 8 * 24 * 60 * 60 * 1000 })
       // Persist mutated state so the bridge's tick sync (which reloads from file) sees the aged value.
       yield* LoopState.persistLoopState().pipe(Effect.orElseSucceed(() => undefined))
@@ -202,7 +202,7 @@ describe("loop re-arm", () => {
       expect(fires.length).toBe(1)
       expect(fires[0]).toBe(idBefore)
       expect(getSessionCronTasks().find((t) => t.id === idBefore)).toBeUndefined()
-      expect(LoopState.getLoopState("loop probe aged")).toBeNull()
+      expect(LoopState.getLoopState("test-sess-4", "loop probe aged")).toBeNull()
       expect(loopEnded).toContain("aged_out")
       const sched2 = yield* Scheduler
       yield* sched2.stop()

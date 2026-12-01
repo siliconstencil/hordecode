@@ -122,14 +122,16 @@ export interface Interface {
   readonly list: (filter: ListFilter) => Effect.Effect<CronTask[]>
   readonly get: (id: string, opts?: { session_id?: string }) => Effect.Effect<CronTask | null>
   readonly armLoop: (input: ArmLoopInput) => Effect.Effect<ArmLoopResult | null>
-  readonly resetKeepaliveStrikes: (prompt: string) => Effect.Effect<void>
-  readonly incrementKeepaliveStrikes: (prompt: string) => Effect.Effect<void>
+  readonly resetKeepaliveStrikes: (prompt: string, session_id?: string) => Effect.Effect<void>
+  readonly incrementKeepaliveStrikes: (prompt: string, session_id?: string) => Effect.Effect<void>
   readonly endLoop: (
     prompt: string,
     reason: LoopEndedReason,
     opts?: { via_keepalive?: boolean },
   ) => Effect.Effect<void>
   readonly nextFireTime: () => Effect.Effect<number | null>
+  /** The session the scheduler is currently bound to; null before any start. */
+  readonly activeSessionID: () => Effect.Effect<string | null>
   /**
    * Test-only seam: runs one iteration of the same tick body the setInterval
    * driver calls, synchronously inside the caller's Effect. Production code
@@ -290,7 +292,7 @@ const makeImpl = (): Interface => {
         firedThisTick = true
 
         if (task.kind === "loop") {
-          const state = LoopState.getLoopState(task.prompt)
+          const state = LoopState.getLoopState(task.createdBySessionId, task.prompt)
           const delay = state?.clampedDelaySeconds ?? 60
           const agedLoop = !!state && now - state.startedAt >= rt.cfg.recurringMaxAgeMs
           if (agedLoop || !state) {
@@ -306,7 +308,7 @@ const makeImpl = (): Interface => {
               yield* persistSessionStore(rt.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
             }
             if (state) {
-              LoopState.deleteLoopState(task.prompt)
+              LoopState.deleteLoopState(task.createdBySessionId, task.prompt)
               yield* LoopState.persistLoopState(rt.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
             }
             if (agedLoop) rt.opts.onLoopEnded({ reason: "aged_out", prompt: task.prompt })
@@ -680,7 +682,7 @@ const makeImpl = (): Interface => {
       const creator = input.session_id ?? rt.opts.sessionID
       const cfg = rt?.cfg ?? DEFAULT_JITTER
       const now = Date.now()
-      const existing = LoopState.getLoopState(input.prompt)
+      const existing = LoopState.getLoopState(creator, input.prompt)
 
       if (existing && now - existing.startedAt >= cfg.recurringMaxAgeMs) {
         // PR #1479 finding #5: clear any prior loop task and the LoopState
@@ -696,7 +698,7 @@ const makeImpl = (): Interface => {
           yield* persistSessionStore(rt?.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
           if (rt) for (const p of stalePrior) rt.nextFireAt.delete(p.id)
         }
-        LoopState.deleteLoopState(input.prompt)
+        LoopState.deleteLoopState(creator, input.prompt)
         yield* LoopState.persistLoopState(rt?.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
         rt.opts.onLoopEnded({ reason: "aged_out", prompt: input.prompt })
         return null
@@ -743,6 +745,7 @@ const makeImpl = (): Interface => {
       if (rt) rt.nextFireAt.set(id, target.getTime())
 
       LoopState.setLoopState({
+        createdBySessionId: creator,
         prompt: input.prompt,
         startedAt: existing?.startedAt ?? now,
         lastScheduledFor: target.getTime(),
@@ -763,12 +766,12 @@ const makeImpl = (): Interface => {
       }
     })
 
-  const resetKeepaliveStrikes: Interface["resetKeepaliveStrikes"] = (prompt) =>
-    Effect.sync(() => LoopState.resetStrikes(prompt))
+  const resetKeepaliveStrikes: Interface["resetKeepaliveStrikes"] = (prompt, session_id) =>
+    Effect.sync(() => LoopState.resetStrikes(session_id ?? rt?.opts.sessionID, prompt))
 
-  const incrementKeepaliveStrikes: Interface["incrementKeepaliveStrikes"] = (prompt) =>
+  const incrementKeepaliveStrikes: Interface["incrementKeepaliveStrikes"] = (prompt, session_id) =>
     Effect.sync(() => {
-      LoopState.incrementStrikes(prompt)
+      LoopState.incrementStrikes(session_id ?? rt?.opts.sessionID, prompt)
       log.info("loop_keepalive_fired", { prompt_is_sentinel: isSentinel(prompt) })
     })
 
@@ -782,7 +785,7 @@ const makeImpl = (): Interface => {
         yield* persistSessionStore(rt?.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
         if (rt) for (const p of prior) rt.nextFireAt.delete(p.id)
       }
-      LoopState.deleteLoopState(prompt)
+      LoopState.deleteLoopState(rt?.opts.sessionID, prompt)
       yield* LoopState.persistLoopState(rt?.opts.dir).pipe(Effect.orElseSucceed(() => undefined))
       if (rt) {
         rt.opts.onLoopEnded({
@@ -801,6 +804,9 @@ const makeImpl = (): Interface => {
       return Math.min(...values)
     })
 
+  const activeSessionID: Interface["activeSessionID"] = () =>
+    Effect.sync(() => (!rt || rt.isBoot ? null : rt.opts.sessionID))
+
   const tickOnce: Interface["tickOnce"] = () => tick()
 
   return {
@@ -817,6 +823,7 @@ const makeImpl = (): Interface => {
     incrementKeepaliveStrikes,
     endLoop,
     nextFireTime,
+    activeSessionID,
     tickOnce,
   }
 }
