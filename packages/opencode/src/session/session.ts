@@ -90,7 +90,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types } from "effect"
+import { Effect, Layer, Option, Context, Schema, Types, Exit } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -523,6 +523,9 @@ export interface Interface {
   readonly fork: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Info, NotFound>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
+  /** Bind the cron scheduler to this root session. Called only on an explicit
+   * activation (a user turn), never on a background or tool read. */
+  readonly activate: (id: SessionID) => Effect.Effect<void>
   readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
@@ -597,6 +600,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const cronSched = yield* Scheduler.Scheduler
+    const bootCtx = yield* InstanceState.context
     const supervisorReg = yield* SupervisorRegistryService.Service
 
     const cronLog = Log.create({ service: "cron-bridge" })
@@ -716,6 +720,13 @@ const layer = Layer.effect(
         onLoopEnded,
       }))).pipe(
         Effect.tapError((e) => Effect.logWarning(`[cron start] ${e}`)),
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            : Effect.sync(() => {
+                if (cronStartedForSession === sessionID) cronStartedForSession = undefined
+              }),
+        ),
         // No fork: scheduler.start yields directly into the caller. Cron
         // hydration (lock acquire, hydrate, missed-task backfill) takes a
         // few hundred ms; Session.create is already a synchronous operation
@@ -729,6 +740,12 @@ const layer = Layer.effect(
         Effect.asVoid,
       )
     }
+
+    // Durable file crons are project-wide and must keep firing without a user
+    // prompt. Start one file-only runtime at service build; its synthetic id
+    // owns no session tasks, so legacy/session tasks stay dormant until a user
+    // turn activates their real session.
+    yield* startCronForSession("__file_cron__" as SessionID, bootCtx.directory)
 
     const createNext = Effect.fn("Session.createNext")(function* (input: {
       id?: SessionID
@@ -799,11 +816,10 @@ const layer = Layer.effect(
         tools: "INHERIT",
       }).pipe(Effect.ignore)
 
-      // Root sessions start the Scheduler tick loop with proper callbacks
-      // so disk-persisted cron jobs fire without needing a user prompt.
-      if (!result.parentID && !isCronDisabled()) {
-        yield* startCronForSession(result.id, result.directory)
-      }
+      // Root sessions no longer bind the Scheduler on create: binding is an
+      // explicit activation (Session.activate), called from a user turn. A
+      // background create must not take the process-wide scheduler away from
+      // the session the user is actually prompting.
 
       return result
     })
@@ -812,10 +828,14 @@ const layer = Layer.effect(
       const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(Effect.orDie)
       if (!row) return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${id}` }))
       const info = fromRow(row)
-      if (!info.parentID && !isCronDisabled()) {
-        yield* startCronForSession(info.id, info.directory)
-      }
       return info
+    })
+
+    const activate = Effect.fn("Session.activate")(function* (id: SessionID) {
+      if (isCronDisabled()) return
+      const info = yield* get(id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (!info || info.parentID) return
+      yield* startCronForSession(info.id, info.directory)
     })
 
     const list = Effect.fn("Session.list")(function* (input?: ListInput) {
@@ -1282,6 +1302,7 @@ const layer = Layer.effect(
       fork,
       touch,
       get,
+      activate,
       setTitle,
       setArchived,
       setMetadata,

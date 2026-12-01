@@ -172,4 +172,57 @@ describe("session-scoped cron isolation", () => {
     )
     expect(getSessionCronTasks().some((x) => x.id === a!.id)).toBe(true)
   })
+
+  it("persists a separate loop state for each session", async () => {
+    const dir = await mkDir()
+    const fires: string[] = []
+    await startSession(dir, "p7b-A", fires)
+    const a = await withSched((s) =>
+      s.armLoop({
+        prompt: "shared loop state",
+        delay_seconds: 60,
+        reason_length: 1,
+        session_id: "p7b-A",
+      }),
+    )
+    expect(a).not.toBeNull()
+    await startSession(dir, "p7b-B", fires)
+    const b = await withSched((s) =>
+      s.armLoop({
+        prompt: "shared loop state",
+        delay_seconds: 60,
+        reason_length: 1,
+        session_id: "p7b-B",
+      }),
+    )
+    expect(b).not.toBeNull()
+    const states = await Effect.runPromise(LoopState.readLoopStates(dir))
+    const shared = states.filter((s) => s.prompt === "shared loop state")
+    expect(shared).toHaveLength(2)
+    expect(shared.map((s) => s.createdBySessionId).sort()).toEqual(["p7b-A", "p7b-B"])
+  })
+
+  it("does not let a new session claim a legacy loop state on arm", async () => {
+    const dir = await mkDir()
+    LoopState.setLoopState({
+      prompt: "legacy shared",
+      startedAt: 1,
+      lastScheduledFor: 2,
+      keepaliveStrikes: 0,
+      clampedDelaySeconds: 60,
+    })
+    await startSession(dir, "p7b-C", [])
+    await withSched((s) =>
+      s.armLoop({
+        prompt: "legacy shared",
+        delay_seconds: 60,
+        reason_length: 1,
+        session_id: "p7b-C",
+      }),
+    )
+    const states = await Effect.runPromise(LoopState.readLoopStates(dir))
+    const same = states.filter((s) => s.prompt === "legacy shared")
+    expect(same.some((s) => s.createdBySessionId === undefined)).toBe(true)
+    expect(same.some((s) => s.createdBySessionId === "p7b-C")).toBe(true)
+  })
 })

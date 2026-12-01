@@ -5,6 +5,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Session } from "@/session/session"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Scheduler } from "@opencode-ai/cron"
 import { layer as schedLayer } from "@opencode-ai/cron/scheduler"
 import { TestInstance } from "../fixture/fixture"
@@ -30,7 +31,7 @@ const spySchedulerLayer = Layer.succeed(
 )
 
 const env = AppNodeBuilder.build(
-  LayerNode.group([Session.node, EventV2Bridge.node, Database.node]),
+  LayerNode.group([Session.node, SessionProjector.node, EventV2Bridge.node, Database.node]),
   [[Scheduler.node as any, spySchedulerLayer]],
 )
 const it = testEffect(env)
@@ -46,15 +47,24 @@ beforeEach(async () => {
 })
 
 describe("session cron arming", () => {
-  it.instance("root session arms cron; boot/child session does not", () =>
+  it.instance("root session arms cron on activation; create/boot/child does not", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
       const dir = test.directory
       const session = yield* Session.Service
+      // Durable project crons must keep a runtime without a user turn; the
+      // file-only boot start owns no session tasks.
+      expect(armedSessionIDs).toContain("__file_cron__")
       const root = yield* session.create({ parentID: undefined as any })
+      // Creating or reading a root session is not an activation: a background
+      // create must not take the process-wide scheduler.
+      expect(armedSessionIDs).not.toContain(root.id)
+
+      yield* session.activate(root.id)
       expect(armedSessionIDs).toContain(root.id)
 
       const child = yield* session.create({ parentID: root.id as any })
+      yield* session.activate(child.id)
       expect(armedSessionIDs).not.toContain(child.id)
     }),
   )

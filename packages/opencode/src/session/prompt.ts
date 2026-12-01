@@ -1475,6 +1475,11 @@ const layer = Layer.effect(
         clearInterrupted(input.sessionID)
       }
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      // Explicit activation: a user turn makes this session the active prompt
+      // target and binds the process-wide scheduler to it. Internal turns
+      // (cron hook, supervisor spawn) and background Session.get reads never
+      // re-bind the scheduler.
+      if (!internal) yield* sessions.activate(input.sessionID)
       if (!internal) yield* revert.cleanup(session)
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
