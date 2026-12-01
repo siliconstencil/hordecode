@@ -25,8 +25,13 @@ export function walkMemoryDir(root: string): Promise<string[]> {
     })
     for (const entry of entries) {
       const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) await recurse(full)
-      else if (entry.isFile() && /\.md$/i.test(full)) out.push(full)
+      if (entry.isDirectory()) {
+        // Archived memory is a recovery artifact, not live memory. Walking it
+        // makes reconcile log one "path outside memory layout" per file on
+        // every pass; no index row can be produced from it anyway.
+        if (entry.name === ".archive") continue
+        await recurse(full)
+      } else if (entry.isFile() && /\.md$/i.test(full)) out.push(full)
     }
   }
   return recurse(root).then(() => out)

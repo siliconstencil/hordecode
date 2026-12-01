@@ -120,6 +120,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Reconcile no longer walks the `memory/.archive` subtree. Archived files from `memory_forget`
+  and project-id migration are recovery artifacts: they are neither indexed nor logged as
+  "path outside memory layout" on every pass.
+
 - A project id migration now moves project memory with the id: `memory_fts` rows are re-keyed and
   the files under `projects/<old>/` move to `projects/<new>/`, with collision suffixes, an archive
   sidecar and a reconcile. `hordecode memory migrate-project <old> <new>` prints the plan and only
