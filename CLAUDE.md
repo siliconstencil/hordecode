@@ -14,7 +14,8 @@ features. Primary command `horde`, alias `hordecode`, npm package `hordecode`, G
 `siliconstencil/hordecode`. Not affiliated with either upstream.
 
 - Starting bases: opencode 1.17.18 (git ancestor tag `v1.17.18`) and MiMo Code 0.1.5.
-- Base: opencode 1.19.6 (the last 1.x release) for `core`, `opencode`, `tui`, `cli`, `server`,
+- Base: opencode 1.19.6 code (the last 1.x release; per-package `hordecodeBase` markers lag, see
+  Known open items) for `core`, `opencode`, `tui`, `cli`, `server`,
   the small packages and the UI packages (`app`, `desktop`, `ui`, `session-ui`, `web`). `enterprise` and
   `function` keep the 1.17.18 base (only enterprise `app.tsx` was ported). MiMo Code
   base 0.1.11; from 0.1.12 MiMo changed its orchestrator, so MiMo updates are selective.
@@ -116,8 +117,9 @@ ever made, it is complete only when all three land together: the code, the `hord
 ## Known open items
 
 - `hordecodeBase` is 1.19.6 for the root and `packages/opencode`. The other package markers
-  still read 1.19.5: v1.19.6 changed code only in `app`, `desktop`, `llm` and `opencode`; `llm`
-  matches v1.19.6, and `app`/`desktop` carry v1.19.6 except upstream's opencode 2.0 upgrade
+  still read 1.19.5 (`packages/sdk/js` reads 1.19.4): v1.19.5..v1.19.6 changed no SDK code and
+  v1.19.6 changed code only in `app`, `desktop`, `llm` and `opencode`; the `llm` code matches
+  v1.19.6, and the `app`/`desktop` code carries v1.19.6 except upstream's opencode 2.0 upgrade
   prompt and updater, which are not taken. `enterprise` and `function` keep 1.17.18. Marker commits for `v1.18.34`, `v1.19.0`, `v1.19.3`, `v1.19.4`, `v1.19.5` and `v1.19.6` are recorded.
   Upstream tracking policy is in ROADMAP.md: upstream and MiMo releases are reviewed and taken
   selectively. Not carried on purpose: c28b6a0a3b (`upgrade --major`), 9c97b807d0
