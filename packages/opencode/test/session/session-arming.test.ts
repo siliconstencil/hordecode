@@ -52,6 +52,9 @@ describe("session cron arming", () => {
       const test = yield* TestInstance
       const dir = test.directory
       const session = yield* Session.Service
+      // Durable project crons must keep a runtime without a user turn; the
+      // file-only boot start owns no session tasks.
+      expect(armedSessionIDs).toContain("__file_cron__")
       const root = yield* session.create({ parentID: undefined as any })
       // Creating or reading a root session is not an activation: a background
       // create must not take the process-wide scheduler.

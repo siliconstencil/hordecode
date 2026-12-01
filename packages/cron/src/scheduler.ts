@@ -682,7 +682,7 @@ const makeImpl = (): Interface => {
       const creator = input.session_id ?? rt.opts.sessionID
       const cfg = rt?.cfg ?? DEFAULT_JITTER
       const now = Date.now()
-      const existing = LoopState.getLoopState(creator, input.prompt)
+      const existing = LoopState.getLoopState(creator, input.prompt, false)
 
       if (existing && now - existing.startedAt >= cfg.recurringMaxAgeMs) {
         // PR #1479 finding #5: clear any prior loop task and the LoopState

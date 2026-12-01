@@ -201,4 +201,28 @@ describe("session-scoped cron isolation", () => {
     expect(shared).toHaveLength(2)
     expect(shared.map((s) => s.createdBySessionId).sort()).toEqual(["p7b-A", "p7b-B"])
   })
+
+  it("does not let a new session claim a legacy loop state on arm", async () => {
+    const dir = await mkDir()
+    LoopState.setLoopState({
+      prompt: "legacy shared",
+      startedAt: 1,
+      lastScheduledFor: 2,
+      keepaliveStrikes: 0,
+      clampedDelaySeconds: 60,
+    })
+    await startSession(dir, "p7b-C", [])
+    await withSched((s) =>
+      s.armLoop({
+        prompt: "legacy shared",
+        delay_seconds: 60,
+        reason_length: 1,
+        session_id: "p7b-C",
+      }),
+    )
+    const states = await Effect.runPromise(LoopState.readLoopStates(dir))
+    const same = states.filter((s) => s.prompt === "legacy shared")
+    expect(same.some((s) => s.createdBySessionId === undefined)).toBe(true)
+    expect(same.some((s) => s.createdBySessionId === "p7b-C")).toBe(true)
+  })
 })

@@ -24,14 +24,21 @@ const loopKey = (sessionId: string | undefined, prompt: string) => `${sessionId 
 
 const stateOf = (s: LoopState) => s.createdBySessionId || undefined
 
-export const getLoopState = (sessionId: string | undefined, prompt: string): LoopState | null => {
+export const getLoopState = (
+  sessionId: string | undefined,
+  prompt: string,
+  claimLegacy = true,
+): LoopState | null => {
   const direct = STATE.get(loopKey(sessionId, prompt))
   if (direct) return direct
   const legacy = STATE.get(loopKey(undefined, prompt))
   if (!legacy) return null
   // Legacy state written before the composite key. Claim it for the first
-  // session that asks so an upgrade does not orphan a live loop.
+  // session that asks so an upgrade does not orphan a live loop. armLoop
+  // passes claimLegacy=false so a different session arming the same prompt
+  // cannot inherit or delete another session's legacy state.
   if (!sessionId) return legacy
+  if (!claimLegacy) return null
   const migrated = { ...legacy, createdBySessionId: sessionId }
   STATE.delete(loopKey(undefined, prompt))
   STATE.set(loopKey(sessionId, prompt), migrated)
@@ -44,13 +51,12 @@ export const setLoopState = (s: LoopState): void => {
     const oldest = STATE.keys().next().value as string | undefined
     if (oldest) STATE.delete(oldest)
   }
-  if (s.createdBySessionId) STATE.delete(loopKey(undefined, s.prompt))
   STATE.set(k, s)
 }
 
 export const deleteLoopState = (sessionId: string | undefined, prompt: string): void => {
   STATE.delete(loopKey(sessionId, prompt))
-  if (sessionId) STATE.delete(loopKey(undefined, prompt))
+  if (!sessionId) STATE.delete(loopKey(undefined, prompt))
 }
 
 export const listLoopStates = (): LoopState[] => [...STATE.values()]

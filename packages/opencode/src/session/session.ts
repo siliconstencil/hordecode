@@ -90,7 +90,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types } from "effect"
+import { Effect, Layer, Option, Context, Schema, Types, Exit } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -600,6 +600,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const cronSched = yield* Scheduler.Scheduler
+    const bootCtx = yield* InstanceState.context
     const supervisorReg = yield* SupervisorRegistryService.Service
 
     const cronLog = Log.create({ service: "cron-bridge" })
@@ -719,6 +720,13 @@ const layer = Layer.effect(
         onLoopEnded,
       }))).pipe(
         Effect.tapError((e) => Effect.logWarning(`[cron start] ${e}`)),
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            : Effect.sync(() => {
+                if (cronStartedForSession === sessionID) cronStartedForSession = undefined
+              }),
+        ),
         // No fork: scheduler.start yields directly into the caller. Cron
         // hydration (lock acquire, hydrate, missed-task backfill) takes a
         // few hundred ms; Session.create is already a synchronous operation
@@ -732,6 +740,12 @@ const layer = Layer.effect(
         Effect.asVoid,
       )
     }
+
+    // Durable file crons are project-wide and must keep firing without a user
+    // prompt. Start one file-only runtime at service build; its synthetic id
+    // owns no session tasks, so legacy/session tasks stay dormant until a user
+    // turn activates their real session.
+    yield* startCronForSession("__file_cron__" as SessionID, bootCtx.directory)
 
     const createNext = Effect.fn("Session.createNext")(function* (input: {
       id?: SessionID
