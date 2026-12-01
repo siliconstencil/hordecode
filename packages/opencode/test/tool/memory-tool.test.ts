@@ -2,12 +2,29 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { readFileSync, readdirSync } from "node:fs"
 import path from "node:path"
-import { Parameters } from "../../src/tool/memory"
+import { hitMetadata, Parameters } from "../../src/tool/memory"
 
 describe("memory tool parameters", () => {
   test("accepts the read-only episodic scope", () => {
     const decoded = Schema.decodeUnknownSync(Parameters)({ query: "x", scope: "episodic" })
     expect(decoded.scope).toBe("episodic")
+  })
+})
+
+describe("memory hit metadata", () => {
+  test("records every returned hit id and path", () => {
+    const meta = hitMetadata([
+      { id: 7, path: "/memory/projects/p/a.md", scope: "projects", scope_id: "p", type: "fact", score: 0.5 },
+      { id: 9, path: "/memory/global/b.md", scope: "global", scope_id: "", type: "decision", score: 0.25 },
+    ])
+    expect(meta.hits).toEqual([
+      { id: 7, path: "/memory/projects/p/a.md", scope: "projects", scope_id: "p", type: "fact", score: 0.5 },
+      { id: 9, path: "/memory/global/b.md", scope: "global", scope_id: "", type: "decision", score: 0.25 },
+    ])
+  })
+
+  test("is empty for no results", () => {
+    expect(hitMetadata([])).toEqual({ hits: [] })
   })
 })
 

@@ -82,6 +82,20 @@ describe("hybrid recall — memory_entities shadow table", () => {
   })
 })
 
+describe("hybrid recall — result identity", () => {
+  test("search returns the indexed row id", async () => {
+    await withMemoryService((memory) =>
+      Effect.gen(function* () {
+        const added = yield* (memory as any).add({ scope: "global", type: "concept", body: "hit identity signal token" })
+        const hits = yield* (memory as any).search({ query: "hit identity signal token" })
+        expect(hits.length).toBeGreaterThan(0)
+        expect(typeof hits[0]!.id).toBe("number")
+        expect(hits[0]!.id).toBe(added.id)
+      }),
+    )
+  })
+})
+
 describe("hybrid recall — ADF-RRF adaptive weighting", () => {
   test("fuseRrf flat baseline", async () => {
     const fts = new Map([["a", 0],["b",1]])
