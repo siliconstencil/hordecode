@@ -53,6 +53,18 @@ function matchesNonRetryableMessage(value: unknown) {
   return NON_RETRYABLE_MESSAGE_PATTERNS.some((pattern) => pattern.test(value))
 }
 
+const TERMINAL_QUOTA_PATTERNS = [
+  /insufficient[-_\s]?quota/i,
+  /quota[-_\s]?exceeded/i,
+  /token plan usage limit/i,
+]
+
+function matchesTerminalQuota(value: unknown) {
+  if (typeof value !== "string") return false
+  if (value.includes("FreeUsageLimitError") || value.includes("GoUsageLimitError")) return false
+  return TERMINAL_QUOTA_PATTERNS.some((pattern) => pattern.test(value))
+}
+
 function cap(ms: number) {
   return Math.min(ms, RETRY_MAX_DELAY)
 }
@@ -159,12 +171,14 @@ export function retryable(error: Err, provider: string) {
         },
       }
     }
+    if (matchesTerminalQuota(error.data.message) || matchesTerminalQuota(error.data.responseBody)) return undefined
     return { message: error.data.message.includes("Overloaded") ? "Provider is overloaded" : error.data.message }
   }
 
   const message = isRecord(error.data) ? error.data.message : undefined
   if (typeof message !== "string") return undefined
   if (matchesNonRetryableMessage(message)) return undefined
+  if (matchesTerminalQuota(message)) return undefined
   const lower = message.toLowerCase()
   if (lower.includes("too_many_requests")) return { message: "Too Many Requests" }
   if (lower.includes("exhausted") || lower.includes("unavailable")) return { message: "Provider is overloaded" }
