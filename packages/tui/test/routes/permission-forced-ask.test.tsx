@@ -36,7 +36,7 @@ function request(permission: string, metadata: Record<string, unknown>): Permiss
   } as unknown as PermissionRequest
 }
 
-async function mountPermission(permission: string, metadata: Record<string, unknown>, width = 120) {
+async function mountPermission(permission: string, metadata: Record<string, unknown>, width = 120, height = 30) {
   await mkdir(directory + "/home", { recursive: true })
   await mkdir(directory + "/state", { recursive: true })
   await Bun.write(directory + "/state/kv.json", "{}")
@@ -84,7 +84,7 @@ async function mountPermission(permission: string, metadata: Record<string, unkn
         </TestTuiContexts>
       )
     },
-    { width, height: 30 },
+    { width, height },
   )
   try {
     const deadline = Date.now() + 3000
@@ -148,6 +148,34 @@ test("memory_forget path stays readable at 80 columns", async () => {
     expect(frame).toContain("Path:")
     expect(frame).toContain("projects/dir-x/p13-live-note.md")
     expect(frame).toContain("File: p13-live-note.md")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("project UUID path and reason fit an 80x24 dialog", async () => {
+  const app = await mountPermission(
+    "memory_forget",
+    {
+      id: 7,
+      mode: "archive",
+      scope: "projects",
+      scope_id: "01234567-89ab-cdef-0123-456789abcdef",
+      type: "decision",
+      path: "/home/hank/.local/share/hordecode/memory/projects/01234567-89ab-cdef-0123-456789abcdef/p13-uuid-note.md",
+      bytes: 64,
+      reason: "keep this row for audit until 2026-12-31",
+    },
+    80,
+    24,
+  )
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Path:")
+    expect(frame).toContain("01234567-89ab-cdef-0123-456789abcdef")
+    expect(frame).toContain("p13-uuid-note.md")
+    expect(frame).toContain("Reason:")
+    expect(frame).toContain("keep this row")
   } finally {
     app.renderer.destroy()
   }
