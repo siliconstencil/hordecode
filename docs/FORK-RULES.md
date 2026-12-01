@@ -13,14 +13,14 @@ one of them:
 
 | Layer | Owner | Goal |
 |---|---|---|
-| Base (opencode 1.19.5) | Hordecode | Maintained by Hordecode. Upstream 1.x/2.x and MiMo are references: take, customize or replace when a measurement says so. |
+| Base (opencode 1.19.6) | Hordecode | Maintained by Hordecode. Upstream 1.x/2.x and MiMo are references: take, customize or replace when a measurement says so. |
 | MiMo Code delta-port | Hordecode, ported from MiMo | Bring selected MiMo behavior (supervisor, harness, memory, cron...) as a customized port, not a copy. |
 | Hordecode features | Hordecode | Own design, own packages, own tests. |
 
 Constitution: stable, robust, current, efficient, sustainable. A change that does not serve one
 of these five words is not made.
 
-opencode 1.x has had no release after v1.19.5, so the base is maintained by Hordecode. The goal
+opencode 1.x has had no release after v1.19.6, so the base is maintained by Hordecode. The goal
 is a stable, consistent and current product, not a small diff. Upstream and MiMo stay the first
 place to look: when their solution fits it is taken, when it does not, Hordecode builds a better
 one. Every change states its expected effect and is measured (test, lab run or field data).
