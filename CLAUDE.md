@@ -115,8 +115,10 @@ ever made, it is complete only when all three land together: the code, the `hord
 
 ## Known open items
 
-- `hordecodeBase` is 1.19.6 for the root and all packages except `enterprise` and `function`
-  (1.17.18). Marker commits for `v1.18.34`, `v1.19.0`, `v1.19.3`, `v1.19.4`, `v1.19.5` and `v1.19.6` are recorded.
+- `hordecodeBase` is 1.19.6 for the root and `packages/opencode`. The other package markers
+  still read 1.19.5: v1.19.6 changed code only in `app`, `desktop`, `llm` and `opencode`; `llm`
+  matches v1.19.6, and `app`/`desktop` carry v1.19.6 except upstream's opencode 2.0 upgrade
+  prompt and updater, which are not taken. `enterprise` and `function` keep 1.17.18. Marker commits for `v1.18.34`, `v1.19.0`, `v1.19.3`, `v1.19.4`, `v1.19.5` and `v1.19.6` are recorded.
   Upstream tracking policy is in ROADMAP.md: upstream and MiMo releases are reviewed and taken
   selectively. Not carried on purpose: c28b6a0a3b (`upgrade --major`), 9c97b807d0
   (update dialog) and 3be039593a (1.x update discovery through opencode's npm package and
