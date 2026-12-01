@@ -12,6 +12,7 @@ import { Location } from "../location"
 import { Ripgrep } from "../ripgrep"
 import { RelativePath } from "../schema"
 import { Flag } from "../flag/flag"
+import { Protected } from "./protected"
 
 export interface Interface {
   readonly find: (input: FileSystem.FindInput) => Effect.Effect<FileSystem.Entry[]>
@@ -233,7 +234,30 @@ export const fffLayer = Layer.effect(
   }),
 )
 
-const layer = Layer.unwrap(Effect.sync(() => (Flag.OPENCODE_DISABLE_FFF || !Fff.available() ? ripgrepLayer : fffLayer)))
+// FORK_DELTA: port of opencode 2.2.5 packages/core/src/filesystem/search.ts:233 - fff (which
+// recursively inotify-watches its base path) only for a VCS location outside home; ripgrep
+// otherwise. 1.19.3 used fff everywhere and exhausted the inotify quota on large non-git dirs (P12).
+export function shouldUseFff(input: {
+  vcs?: { type: string }
+  directory: string
+  disabled: boolean
+  available: boolean
+}) {
+  return input.available && !input.disabled && Boolean(input.vcs) && !Protected.isHome(input.directory)
+}
+
+const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const useFff = shouldUseFff({
+      vcs: location.vcs,
+      directory: location.directory,
+      disabled: Flag.OPENCODE_DISABLE_FFF,
+      available: Fff.available(),
+    })
+    return useFff ? fffLayer : ripgrepLayer
+  }),
+)
 
 export const locationLayer = layer
 
