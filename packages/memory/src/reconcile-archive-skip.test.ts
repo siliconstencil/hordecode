@@ -1,16 +1,19 @@
 // @ts-nocheck
-// MIGMEM and memory_forget move archived files under memory/.archive/. reconcile()
+// MIGMEM moves a retired project directory under memory/.archive/. reconcile()
 // walked that subtree, parsePath rejected it, and every pass logged
-// "path outside memory layout, skipping" once per archived file. This test pins
-// the fix: the archive subtree is not walked, so it is neither indexed nor logged.
+// "path outside memory layout, skipping" once per archived .md file. This test
+// pins the fix: the memory-root archive subtree is not walked, so it is neither
+// indexed nor logged. A nested .archive directory is NOT the archive root and
+// stays visible, because memory_add accepts free-form type path segments.
 import { describe, expect, test, spyOn } from "bun:test"
 import { Effect, Layer } from "effect"
-import fs from "fs/promises"
+import { mkdtemp, mkdir, rm, writeFile } from "fs/promises"
+import { tmpdir } from "os"
 import path from "path"
-import { Global } from "@opencode-ai/core/global"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import * as MemoryModule from "./service"
+import { reconcileMemory } from "./reconcile"
 import { MemoryFtsTable } from "./fts.sql"
 
 const Memory = { Service: MemoryModule.Service, layer: MemoryModule.layer }
@@ -29,27 +32,31 @@ function makeConfigLayer() {
 }
 
 describe("reconcile archive skip", () => {
-  test("an archived file is neither indexed nor logged", async () => {
+  test("an archived file is neither indexed nor logged, but a nested .archive stays visible", async () => {
+    const root = await mkdtemp(path.join(process.env.HORDECODE_TEST_TMP || tmpdir(), "arcskip-"))
+    const memoryRoot = path.join(root, "memory")
+    const normal = path.join(memoryRoot, "projects", "dir-arcskip", "MEMORY.md")
+    const nested = path.join(memoryRoot, "projects", "dir-arcskip", ".archive", "typed.md")
+    const archiveDir = path.join(memoryRoot, ".archive", "arcskip-archive")
+    const archived = path.join(archiveDir, "MEMORY.md")
+    await mkdir(path.dirname(normal), { recursive: true })
+    await mkdir(path.dirname(nested), { recursive: true })
+    await mkdir(archiveDir, { recursive: true })
+    await writeFile(normal, "# Arcskip normal project memory\n")
+    await writeFile(nested, "# Arcskip nested type path\n")
+    await writeFile(archived, "# Arcskip archived project memory\n")
+
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer()
     const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
-    const root = Global.Path.memory
-    const normal = path.join(root, "projects", "dir-arcskip", "MEMORY.md")
-    const archiveDir = path.join(root, ".archive", "arcskip-archive")
-    const archived = path.join(archiveDir, "MEMORY.md")
-    await fs.mkdir(path.dirname(normal), { recursive: true })
-    await fs.mkdir(archiveDir, { recursive: true })
-    await fs.writeFile(normal, "# Arcskip normal project memory\n")
-    await fs.writeFile(archived, "# Arcskip archived project memory\n")
-
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
     try {
       const program = Effect.gen(function* () {
-        const mem = yield* Memory.Service
-        yield* (mem as unknown as { reconcile: () => Effect.Effect<unknown> }).reconcile()
+        yield* Memory.Service
         const db = (yield* Database.Service).db
+        yield* reconcileMemory({ hordecode: memoryRoot }, db)
         return yield* db
           .select({ path: MemoryFtsTable.path })
           .from(MemoryFtsTable)
@@ -61,6 +68,7 @@ describe("reconcile archive skip", () => {
       const paths = rows.map((r: { path: string }) => r.path)
 
       expect(paths).toContain(normal)
+      expect(paths).toContain(nested)
       expect(paths).not.toContain(archived)
       const offending = warnSpy.mock.calls.filter((args) =>
         args.some((a) => typeof a === "string" && a.includes("path outside memory layout")),
@@ -68,8 +76,7 @@ describe("reconcile archive skip", () => {
       expect(offending.length).toBe(0)
     } finally {
       warnSpy.mockRestore()
-      await fs.rm(archiveDir, { recursive: true, force: true }).catch(() => {})
-      await fs.rm(normal, { force: true }).catch(() => {})
+      await rm(root, { recursive: true, force: true }).catch(() => {})
     }
   })
 })
