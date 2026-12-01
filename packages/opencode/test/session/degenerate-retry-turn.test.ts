@@ -598,6 +598,9 @@ it.instance("a second empty stop is bounded at two calls", () =>
     yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
 
     expect(yield* llm.calls).toBe(2)
+    const errors = yield* assistantErrors(chat.id)
+    expect(errors).toHaveLength(1)
+    expect(JSON.stringify(errors[0])).toContain("no usable answer")
   }),
 )
 

@@ -55,7 +55,6 @@ function matchesNonRetryableMessage(value: unknown) {
 
 const TERMINAL_QUOTA_PATTERNS = [
   /insufficient[-_\s]?quota/i,
-  /quota[-_\s]?exceeded/i,
   /token plan usage limit/i,
 ]
 

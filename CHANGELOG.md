@@ -144,9 +144,9 @@ All notable changes to this project will be documented in this file.
   directory uses the memory of its own directory.
 
 - A turn that ends with only reasoning or no content is retried once with a corrective reminder
-  instead of ending empty; the existing one-retry cap keeps it bounded. Terminal quota responses
-  (429 `insufficient_quota`, `quota_exceeded`, or `Token Plan usage limit`) are no longer retried,
-  so a plan limit stops immediately while a plain 429 rate limit still retries.
+  instead of ending empty; a second empty step ends with a terminal error. Terminal quota responses
+  (429 `insufficient_quota` or `Token Plan usage limit`) are no longer retried, so a plan limit
+  stops immediately while a plain 429 rate limit and per-minute quota still retry.
 
 - File search in a directory that is not a git repository (or in the home directory) now uses
   ripgrep instead of the fff index. fff watches its whole base path with inotify, so the first

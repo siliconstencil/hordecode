@@ -1973,6 +1973,19 @@ const layer = Layer.effect(
               } satisfies SessionV1.TextPart)
               continue
             }
+            if (
+              degenerate &&
+              degenerateRetries > 0 &&
+              (degenerate.kind === "empty" || degenerate.kind === "think-only") &&
+              lastAssistantMsg
+            ) {
+              const error = new NamedError.Unknown({
+                message: "Model returned no usable answer (reasoning only or empty) after one retry.",
+              }).toObject()
+              lastAssistant.error = error
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error })
+            }
             if (dsmlToolCallStop && textToolCallRetries < Flag.HORDECODE_TEXT_TOOL_CALL_RETRY_LIMIT) {
               textToolCallRetries++
               lastAssistant.error = new NamedError.Unknown({
