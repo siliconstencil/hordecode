@@ -49,7 +49,7 @@ plugin process.
 
 | Part | Follows | Notes |
 | --- | --- | --- |
-| core, CLI, server, TUI, SDK and the small packages | opencode 1.19.6 | ported as a whole at each base bump |
+| core, CLI, server, TUI, SDK and the small packages | opencode 1.19.6 (code; some package markers still read 1.19.4/1.19.5) | ported as a whole at each base bump |
 | web, desktop and shared UI packages | opencode 1.19.6 | ported in their own step; upstream's opencode 2.0 upgrade prompt and updater are not taken |
 | supervisor, harness, memory, inbox, cron, workflow, skill, task and the other fork packages | Hordecode | fork-only; supervisor and harness are customized ports of the MiMo Code designs (parity 0.1.11) |
 

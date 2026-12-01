@@ -2,7 +2,7 @@
 
 ## Upstream tracking
 
-- **opencode 1.x.** The base is opencode 1.19.5, the last 1.x release; Hordecode maintains it.
+- **opencode 1.x.** The base is opencode 1.19.6, the last 1.x release; Hordecode maintains it.
   A later 1.x release, if one appears, is reviewed and taken selectively.
 - **opencode 2.x.** A reference source. Parts of it may be taken or customized when a
   measurement shows they help; building a whole Hordecode line on it is a separate decision.
