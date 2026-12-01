@@ -34,6 +34,7 @@ import { WebCommand } from "./cli/cmd/web"
 import { PrCommand } from "./cli/cmd/pr"
 import { SessionCommand } from "./cli/cmd/session"
 import { DbCommand } from "./cli/cmd/db"
+import { MemoryCommand } from "./cli/cmd/memory"
 import { PeerCommand } from "./cli/cmd/peer"
 import { errorMessage } from "./util/error"
 import { PluginCommand } from "./cli/cmd/plug"
@@ -126,6 +127,7 @@ const cli = yargs(args)
   .command(SessionCommand)
   .command(PluginCommand)
   .command(DbCommand)
+  .command(MemoryCommand)
   .command(PeerCommand)
   .fail((msg, err) => {
     if (
