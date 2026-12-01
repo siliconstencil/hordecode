@@ -14,6 +14,10 @@ All notable changes to this project will be documented in this file.
   It is index removal, not a privacy wipe: checkpoints, `MEMORY.md`, dream output and the archived
   copy are not cascaded.
 
+- Memory search tool parts record every returned hit's id, path, scope, scope_id, type and score
+  under `state.metadata.hits`. The model-facing output is unchanged; MEMTEL G2 can join this
+  metadata against later reads to measure hit use deterministically.
+
 - Read reuse works in a live session again. The digest that proves the earlier read is still
   intact now covers the file content the model read instead of the wrapper text around it, so a
   plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no

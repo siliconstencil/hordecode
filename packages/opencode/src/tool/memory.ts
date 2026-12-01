@@ -25,6 +25,28 @@ export const Parameters = Schema.Struct({
   }),
 })
 
+export type MemoryHit = {
+  id: number
+  path: string
+  scope: string
+  scope_id: string
+  type: string
+  score: number
+}
+
+export function hitMetadata(hits: readonly MemoryHit[]) {
+  return {
+    hits: hits.map((hit) => ({
+      id: hit.id,
+      path: hit.path,
+      scope: hit.scope,
+      scope_id: hit.scope_id,
+      type: hit.type,
+      score: hit.score,
+    })),
+  }
+}
+
 export const MemoryTool = Tool.define(
   "memory",
   Effect.gen(function* () {
@@ -73,7 +95,7 @@ export const MemoryTool = Tool.define(
                 `   conversation), which keeps original messages.`,
                 `Widen scope progressively: session → project → global → history.`,
               ].join("\n"),
-              metadata: {},
+              metadata: hitMetadata([]),
             }
           }
           const lines = [
@@ -94,7 +116,7 @@ export const MemoryTool = Tool.define(
           return {
             title: `memory: ${input.query}`,
             output: lines.join("\n"),
-            metadata: {},
+            metadata: hitMetadata(results),
           }
         }).pipe(Effect.orDie),
     }
