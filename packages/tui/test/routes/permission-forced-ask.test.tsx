@@ -109,18 +109,21 @@ test("memory_forget dialog shows id, path, scope, type, bytes and mode", async (
     type: "fact",
     path: "/home/hank/.local/share/hordecode/memory/projects/dir-x/note.md",
     bytes: 1234,
-    archived_path: "/home/hank/.local/share/hordecode/memory/.archive/uuid/note.md.archived",
+    reason: "keep audit",
   })
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("Forget memory #42")
+    expect(frame).toContain("Path:")
+    expect(frame).toContain("projects/dir-x/note.md")
+    expect(frame).toContain("note.md")
     expect(frame).toContain("Id: 42")
-    expect(frame).toContain("Path: /home/hank/.local/share/hordecode/memory/projects/dir-x/note.md")
     expect(frame).toContain("Scope: projects")
     expect(frame).toContain("Scope ID: dir-x")
     expect(frame).toContain("Type: fact")
     expect(frame).toContain("Bytes: 1234")
     expect(frame).toContain("Mode: archive")
+    expect(frame).toContain("Reason: keep audit")
   } finally {
     app.renderer.destroy()
   }
@@ -141,7 +144,10 @@ test("memory_forget path stays readable at 80 columns", async () => {
     80,
   )
   try {
-    expect(app.captureCharFrame()).toContain("File: p13-live-note.md")
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Path:")
+    expect(frame).toContain("projects/dir-x/p13-live-note.md")
+    expect(frame).toContain("File: p13-live-note.md")
   } finally {
     app.renderer.destroy()
   }
@@ -154,9 +160,10 @@ test("bash_delete dialog shows the command and deletion paths from ask metadata"
   })
   try {
     const frame = app.captureCharFrame()
-    expect(frame).toContain("$ rm -rf /home/hank/Desktop/developer/build-worktrees/tmp/p13-delete")
+    expect(frame).toContain("$ rm -rf")
+    expect(frame).toContain("p13-delete")
     expect(frame).toContain("Removes")
-    expect(frame).toContain("- rm -rf /home/hank/Desktop/developer/build-worktrees/tmp/p13-delete")
+    expect(frame).toContain("- rm -rf")
   } finally {
     app.renderer.destroy()
   }

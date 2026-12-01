@@ -121,6 +121,27 @@ function displayValue(value: unknown) {
   return typeof value === "string" ? value : JSON.stringify(value)
 }
 
+function wrapText(value: string, width = 48) {
+  const lines: string[] = []
+  for (let index = 0; index < value.length; index += width) lines.push(value.slice(index, index + width))
+  return lines
+}
+
+function wrapPath(value: string, width = 48) {
+  const segments = value.replace(/\\/g, "/").split("/")
+  const lines: string[] = []
+  let line = ""
+  for (const segment of segments) {
+    const next = line + (line && segment ? "/" : "") + segment
+    if (line && next.length > width) {
+      lines.push(line)
+      line = segment
+    } else line = next
+  }
+  if (line) lines.push(line)
+  return lines
+}
+
 export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
   const sdk = useSDK()
   const project = useProject()
@@ -323,45 +344,31 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               const formattedPath = path ? pathFormatter.format(path) : ""
               const file = formattedPath.split(/[\\/]/).pop() ?? ""
               const bytes = numberValue(meta.bytes)
-              const archived = textValue(meta.archived_path)
               const reason = textValue(meta.reason)
+              const pathLines = wrapPath("Path: " + formattedPath)
+              const identity = [id && "Id: " + id, scope && "Scope: " + scope, scopeID && "Scope ID: " + scopeID]
+                .filter(Boolean)
+                .join("  ")
+              const facts = [type && "Type: " + type, bytes && "Bytes: " + bytes].filter(Boolean).join("  ")
               return {
                 icon: "#",
                 title: `Forget memory${id ? " #" + id : ""}`,
                 body: (
-                  <box paddingLeft={1} flexDirection="column" gap={1}>
-                    <Show when={path}>
-                      <text fg={theme.text} wrapMode="char" width="100%">
-                        {"Path: " + formattedPath}
-                      </text>
-                    </Show>
+                  <box paddingLeft={1} flexDirection="column">
+                    <For each={pathLines}>{(line) => <text fg={theme.text}>{line}</text>}</For>
                     <Show when={file}>
                       <text fg={theme.text}>{"File: " + file}</text>
                     </Show>
-                    <Show when={id}>
-                      <text fg={theme.textMuted}>{"Id: " + id}</text>
+                    <Show when={identity}>
+                      <For each={wrapText(identity)}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
                     </Show>
-                    <Show when={scope}>
-                      <text fg={theme.textMuted}>{"Scope: " + scope}</text>
-                    </Show>
-                    <Show when={scopeID}>
-                      <text fg={theme.textMuted}>{"Scope ID: " + scopeID}</text>
-                    </Show>
-                    <Show when={type}>
-                      <text fg={theme.textMuted}>{"Type: " + type}</text>
-                    </Show>
-                    <Show when={bytes}>
-                      <text fg={theme.textMuted}>{"Bytes: " + bytes}</text>
+                    <Show when={facts}>
+                      <For each={wrapText(facts)}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
                     </Show>
                     <text fg={theme.textMuted}>{"Mode: " + mode}</text>
-                    <Show when={archived}>
-                      <text fg={theme.textMuted} wrapMode="char" width="100%">
-                        {"Archived to: " + pathFormatter.format(archived)}
-                      </text>
-                    </Show>
-                    <Show when={reason}>
-                      <text fg={theme.textMuted}>{"Reason: " + reason}</text>
-                    </Show>
+                    <For each={reason ? wrapText("Reason: " + reason) : []}>
+                      {(line) => <text fg={theme.textMuted}>{line}</text>}
+                    </For>
                   </box>
                 ),
               }
@@ -381,15 +388,13 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 icon: "#",
                 title: "Deleting shell command",
                 body: (
-                  <box paddingLeft={1} flexDirection="column" gap={1}>
-                    <Show when={command}>
-                      <text fg={theme.text}>{"$ " + command}</text>
-                    </Show>
+                  <box paddingLeft={1} flexDirection="column">
+                    <For each={wrapText("$ " + command)}>{(line) => <text fg={theme.text}>{line}</text>}</For>
                     <Show when={deletes.length > 0}>
-                      <box flexDirection="column">
-                        <text fg={theme.textMuted}>Removes</text>
-                        <For each={deletes}>{(p) => <text fg={theme.text}>{"- " + p}</text>}</For>
-                      </box>
+                      <text fg={theme.textMuted}>Removes</text>
+                      <For each={deletes.flatMap((p) => wrapText("- " + p))}>
+                        {(line) => <text fg={theme.text}>{line}</text>}
+                      </For>
                     </Show>
                   </box>
                 ),
