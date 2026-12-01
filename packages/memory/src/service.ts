@@ -33,6 +33,16 @@ type SearchRow = {
   last_indexed_at: number
 }
 
+type MemorySearchResult = {
+  id: number
+  path: string
+  snippet: string
+  score: number
+  scope: string
+  scope_id: string
+  type: string
+}
+
 export type MemoryStatus = {
   fileCounts: { total: number; byScope: Record<string, number>; byType: Record<string, number> }
   health: { warn: number; stale: number; missing: number }
@@ -116,7 +126,7 @@ export interface Interface {
     distanceThreshold?: number
     includeEntities?: boolean
   }) => Effect.Effect<
-    Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+    Array<MemorySearchResult>
   >
   readonly recall: (input: {
     query: string
@@ -130,7 +140,7 @@ export interface Interface {
     distanceThreshold?: number
     includeEntities?: boolean
   }) => Effect.Effect<
-    Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+    Array<MemorySearchResult>
   >
   readonly status: () => Effect.Effect<MemoryStatus>
   readonly dump: (input?: {
@@ -353,7 +363,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       const ftsQuery = buildFtsQuery(input.query)
       if (!ftsQuery) {
         log.info("search", { mode: "bm25", vectorLane: vectorStore ? vectorStore.size() : 0, vectorHits: 0 })
-        return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+        return [] as Array<MemorySearchResult>
       }
 
       const floorRatio = input.scoreFloor ?? cfg.checkpoint?.memory_search_score_floor ?? 0.15
@@ -538,7 +548,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           .filter((x): x is NonNullable<typeof x> => x !== null)
       }
 
-      if (candidates.length === 0) return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      if (candidates.length === 0) return [] as Array<MemorySearchResult>
 
       // Distance gate: abstain/deprioritize if vector distance indicates irrelevance
       if (vecScores.size > 0 && queryVec) {
@@ -549,7 +559,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           // best is too distant => gate whole result set to empty (abstention)
           // but keep at least BM25-only fallback if FTS strong? We choose to return empty to signal no relevant memory
           // To avoid always empty when threshold strict, only gate if also FTS top score weak? For now strict gate
-          return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+          return [] as Array<MemorySearchResult>
         }
         // per-item gate: drop items with cosine below threshold when we have per-item scores
         const beforeLen = candidates.length
@@ -559,13 +569,13 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           return !distanceGate(cos, distanceThreshold)
         })
         // if filtering removed everything, abstain
-        if (filtered.length === 0 && beforeLen > 0) return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+        if (filtered.length === 0 && beforeLen > 0) return [] as Array<MemorySearchResult>
         if (filtered.length > 0) candidates = filtered
       }
 
       // Score floor
       const sortedByScore = [...candidates].sort((a, b) => b.score - a.score)
-      if (sortedByScore.length === 0) return [] as Array<{ path: string; snippet: string; score: number; scope: string; scope_id: string; type: string }>
+      if (sortedByScore.length === 0) return [] as Array<MemorySearchResult>
       const topScore = sortedByScore[0]!.score
       let floored = sortedByScore.filter((r, i) => i === 0 || r.score >= topScore * floorRatio)
       if (floored.length === 0) floored = sortedByScore.slice(0, 1)
@@ -591,7 +601,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         const exp = expandContext(r.body, r.snippet)
         // if expansion longer, use it; else keep snippet
         const snippet = exp.length > r.snippet.length ? exp : r.snippet
-        return { path: r.path, snippet, score: r.score, scope: r.scope, scope_id: r.scope_id, type: r.type }
+        return { id: Number(r.id), path: r.path, snippet, score: r.score, scope: r.scope, scope_id: r.scope_id, type: r.type }
       })
 
       return expanded
