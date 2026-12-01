@@ -36,7 +36,7 @@ function request(permission: string, metadata: Record<string, unknown>): Permiss
   } as unknown as PermissionRequest
 }
 
-async function mountPermission(permission: string, metadata: Record<string, unknown>) {
+async function mountPermission(permission: string, metadata: Record<string, unknown>, width = 120) {
   await mkdir(directory + "/home", { recursive: true })
   await mkdir(directory + "/state", { recursive: true })
   await Bun.write(directory + "/state/kv.json", "{}")
@@ -84,7 +84,7 @@ async function mountPermission(permission: string, metadata: Record<string, unkn
         </TestTuiContexts>
       )
     },
-    { width: 120, height: 30 },
+    { width, height: 30 },
   )
   try {
     const deadline = Date.now() + 3000
@@ -121,6 +121,27 @@ test("memory_forget dialog shows id, path, scope, type, bytes and mode", async (
     expect(frame).toContain("Type: fact")
     expect(frame).toContain("Bytes: 1234")
     expect(frame).toContain("Mode: archive")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("memory_forget path stays readable at 80 columns", async () => {
+  const app = await mountPermission(
+    "memory_forget",
+    {
+      id: 42,
+      mode: "archive",
+      scope: "projects",
+      scope_id: "dir-x",
+      type: "fact",
+      path: "/home/hank/.local/share/hordecode/memory/projects/dir-x/p13-live-note.md",
+      bytes: 1234,
+    },
+    80,
+  )
+  try {
+    expect(app.captureCharFrame()).toContain("File: p13-live-note.md")
   } finally {
     app.renderer.destroy()
   }

@@ -320,6 +320,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               const scopeID = textValue(meta.scope_id)
               const type = textValue(meta.type)
               const path = textValue(meta.path)
+              const formattedPath = path ? pathFormatter.format(path) : ""
+              const file = formattedPath.split(/[\\/]/).pop() ?? ""
               const bytes = numberValue(meta.bytes)
               const archived = textValue(meta.archived_path)
               const reason = textValue(meta.reason)
@@ -329,7 +331,12 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 body: (
                   <box paddingLeft={1} flexDirection="column" gap={1}>
                     <Show when={path}>
-                      <text fg={theme.text}>{"Path: " + pathFormatter.format(path)}</text>
+                      <text fg={theme.text} wrapMode="char" width="100%">
+                        {"Path: " + formattedPath}
+                      </text>
+                    </Show>
+                    <Show when={file}>
+                      <text fg={theme.text}>{"File: " + file}</text>
                     </Show>
                     <Show when={id}>
                       <text fg={theme.textMuted}>{"Id: " + id}</text>
@@ -348,7 +355,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                     </Show>
                     <text fg={theme.textMuted}>{"Mode: " + mode}</text>
                     <Show when={archived}>
-                      <text fg={theme.textMuted}>{"Archived to: " + pathFormatter.format(archived)}</text>
+                      <text fg={theme.textMuted} wrapMode="char" width="100%">
+                        {"Archived to: " + pathFormatter.format(archived)}
+                      </text>
                     </Show>
                     <Show when={reason}>
                       <text fg={theme.textMuted}>{"Reason: " + reason}</text>
