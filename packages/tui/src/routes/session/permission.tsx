@@ -344,7 +344,6 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               const formattedPath = path ? pathFormatter.format(path) : ""
               const file = formattedPath.split(/[\\/]/).pop() ?? ""
               const bytes = numberValue(meta.bytes)
-              const reason = textValue(meta.reason)
               const pathLines = wrapPath("Path: " + formattedPath)
               const identity = [id && "Id: " + id, scope && "Scope: " + scope, scopeID && "Scope ID: " + scopeID]
                 .filter(Boolean)
@@ -366,9 +365,6 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                       <For each={wrapText(facts)}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
                     </Show>
                     <text fg={theme.textMuted}>{"Mode: " + mode}</text>
-                    <For each={reason ? wrapText("Reason: " + reason) : []}>
-                      {(line) => <text fg={theme.textMuted}>{line}</text>}
-                    </For>
                   </box>
                 ),
               }

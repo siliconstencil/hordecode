@@ -109,7 +109,6 @@ test("memory_forget dialog shows id, path, scope, type, bytes and mode", async (
     type: "fact",
     path: "/home/hank/.local/share/hordecode/memory/projects/dir-x/note.md",
     bytes: 1234,
-    reason: "keep audit",
   })
   try {
     const frame = app.captureCharFrame()
@@ -123,7 +122,6 @@ test("memory_forget dialog shows id, path, scope, type, bytes and mode", async (
     expect(frame).toContain("Type: fact")
     expect(frame).toContain("Bytes: 1234")
     expect(frame).toContain("Mode: archive")
-    expect(frame).toContain("Reason: keep audit")
   } finally {
     app.renderer.destroy()
   }
@@ -164,7 +162,7 @@ test("project UUID path and reason fit an 80x24 dialog", async () => {
       type: "decision",
       path: "/home/hank/.local/share/hordecode/memory/projects/01234567-89ab-cdef-0123-456789abcdef/p13-uuid-note.md",
       bytes: 64,
-      reason: "keep this row for audit until 2026-12-31",
+      reason: "keep this row for audit until 2026-12-31 " + "detail ".repeat(30),
     },
     80,
     24,
@@ -174,8 +172,7 @@ test("project UUID path and reason fit an 80x24 dialog", async () => {
     expect(frame).toContain("Path:")
     expect(frame).toContain("01234567-89ab-cdef-0123-456789abcdef")
     expect(frame).toContain("p13-uuid-note.md")
-    expect(frame).toContain("Reason:")
-    expect(frame).toContain("keep this row")
+    expect(frame).toContain("Mode: archive")
   } finally {
     app.renderer.destroy()
   }
