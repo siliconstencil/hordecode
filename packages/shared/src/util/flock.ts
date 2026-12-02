@@ -340,6 +340,33 @@ export namespace Flock {
     }
   }
 
+  // MRACE FIX2: the Flock is a cross-process lock, not a fiber mutex. A second acquire
+  // in this process (same module instance) shares the lease already held instead
+  // of waiting on it; the in-process caller keeps fiber-level serialization (the
+  // migration path uses a Semaphore). Without this, a live owner that is slow or
+  // leaked blocked every other fiber of the process until timeoutMs (5 min by
+  // default), which stalled sessions that touch the same cache or trust store.
+  type Held = { count: number; lock: Owned }
+  const held = new Map<string, Held>()
+
+  function lease(lockfile: string, entry: Held): Lease {
+    let released = false
+    const release = async () => {
+      if (released) return
+      released = true
+      entry.count -= 1
+      if (entry.count > 0) return
+      held.delete(lockfile)
+      await entry.lock.release()
+    }
+    return {
+      release,
+      [Symbol.asyncDispose]() {
+        return release()
+      },
+    }
+  }
+
   export async function acquire(key: string, input: Options = {}): Promise<Lease> {
     input.signal?.throwIfAborted()
     const cfg: Opts = {
@@ -351,7 +378,13 @@ export namespace Flock {
     const dir = input.dir ?? root()
 
     await mkdir(dir, { recursive: true })
-    const lockfile = path.join(dir, Hash.fast(key) + ".lock")
+    const lockfile = path.resolve(dir, Hash.fast(key) + ".lock")
+    const active = held.get(lockfile)
+    if (active) {
+      active.count += 1
+      return lease(lockfile, active)
+    }
+
     const lock = await acquireLockDir(
       lockfile,
       {
@@ -363,13 +396,9 @@ export namespace Flock {
     )
     lock.startHeartbeat()
 
-    const release = () => lock.release()
-    return {
-      release,
-      [Symbol.asyncDispose]() {
-        return release()
-      },
-    }
+    const entry: Held = { count: 1, lock }
+    held.set(lockfile, entry)
+    return lease(lockfile, entry)
   }
 
   export async function withLock<T>(key: string, fn: () => Promise<T>, input: Options = {}) {

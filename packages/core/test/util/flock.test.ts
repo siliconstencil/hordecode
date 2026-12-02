@@ -3,6 +3,7 @@ import fs from "fs/promises"
 import { spawn } from "child_process"
 import path from "path"
 import os from "os"
+import { Effect, Fiber } from "effect"
 import { Flock } from "@opencode-ai/shared/util/flock"
 import { Hash } from "@opencode-ai/core/util/hash"
 
@@ -219,6 +220,46 @@ describe("util.flock", () => {
       await stopWorker(proc).catch(() => undefined)
     }
   }, 20_000)
+
+  test("does not wait on a lock held by another holder in this process", async () => {
+    await using tmp = await tmpdir()
+    const dir = path.join(tmp.path, "locks")
+    const key = "flock:same-process"
+    const lockDir = lock(dir, key)
+
+    const first = await Flock.acquire(key, { dir, staleMs: 1_000, timeoutMs: 3_000 })
+    expect(await exists(lockDir)).toBe(true)
+
+    const started = performance.now()
+    const second = await Flock.acquire(key, { dir, staleMs: 1_000, timeoutMs: 300 })
+    expect(performance.now() - started).toBeLessThan(250)
+
+    await second.release()
+    // The cross-process lock must stay while the first holder still needs it.
+    expect(await exists(lockDir)).toBe(true)
+
+    await first.release()
+    expect(await exists(lockDir)).toBe(false)
+  })
+
+  test("releases the lock when the holding fiber is interrupted", async () => {
+    await using tmp = await tmpdir()
+    const dir = path.join(tmp.path, "locks")
+    const key = "flock:interrupt"
+    const lockDir = lock(dir, key)
+
+    const fiber = Effect.runFork(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* Flock.effect(key, { dir, staleMs: 1_000, timeoutMs: 3_000 })
+          yield* Effect.never
+        }),
+      ),
+    )
+    await wait(lockDir)
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(await exists(lockDir)).toBe(false)
+  })
 
   test("recovers after a crashed lock owner", async () => {
     await using tmp = await tmpdir()

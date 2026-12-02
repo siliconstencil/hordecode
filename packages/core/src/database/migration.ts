@@ -140,7 +140,10 @@ export function apply(db: Database) {
 const SUPPORTED_RUNTIME_SCHEMA_VERSION = 3
 
 export function applyOnly(db: Database, input: Migration[]) {
-  return serialized(db, applyOnlyUnlocked(db, input))
+  // MRACE FIX2: the Flock serializes processes only; same-process acquires are now
+  // re-entrant, so the Semaphore must cover both entry points to keep in-process
+  // migrations serialized.
+  return lock.withPermit(serialized(db, applyOnlyUnlocked(db, input)))
 }
 
 function applyOnlyUnlocked(db: Database, input: Migration[]) {
