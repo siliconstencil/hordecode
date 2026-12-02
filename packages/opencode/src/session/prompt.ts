@@ -1697,6 +1697,11 @@ const layer = Layer.effect(
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
         let degenerateRetries = 0
+        // C4b: the degenerate retry below applies only to a step this loop call produced. A turn
+        // that finished before runLoop was entered (an idle session woken by an inbox/supervisor
+        // message) exits as before instead of starting a paid LLM retry on every wake.
+        let entryAssistantID: string | undefined
+        let entryAssistantCaptured = false
         const dropReplay = new Map<string, DegenerateKind>()
         let skipOverflowCheck = false
         const compactionGuard = CompactionGuard.make()
@@ -1863,6 +1868,13 @@ const layer = Layer.effect(
           const lastAssistantMsg = msgs.findLast(
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
+          // C4b: snapshot the assistant already present when this loop started; only a later one
+          // was produced by this call and is eligible for the degenerate retry.
+          if (!entryAssistantCaptured) {
+            entryAssistantID = lastAssistantMsg?.info.id
+            entryAssistantCaptured = true
+          }
+          const producedThisLoop = lastAssistantMsg !== undefined && lastAssistantMsg.info.id !== entryAssistantID
           // Some providers return "stop" even when the assistant message contains
           // tool calls. Keep the loop running so tool results can be sent back to
           // the model, but ignore cleanup-marked interrupted orphans.
@@ -1913,7 +1925,7 @@ const layer = Layer.effect(
               error: lastAssistant.error,
               parts: lastAssistantMsg?.parts ?? [],
             })
-            if (degenerate && !dsmlToolCallStop && degenerateRetries === 0 && lastAssistantMsg) {
+            if (degenerate && !dsmlToolCallStop && degenerateRetries === 0 && lastAssistantMsg && producedThisLoop) {
               degenerateRetries++
               dropReplay.set(lastAssistantMsg.info.id, degenerate.kind)
               const now = Date.now()
