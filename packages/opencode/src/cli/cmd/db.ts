@@ -116,6 +116,7 @@ const StatusCommand = effectCmd({
   }),
 })
 
+// Fork addition: upstream v1.19.6 cli/cmd/db.ts has no vacuum command.
 const VacuumCommand = effectCmd({
   command: "vacuum",
   describe: "rewrite the database to reclaim free pages (blocks writers; needs 2x file size in free disk)",
@@ -129,6 +130,16 @@ const VacuumCommand = effectCmd({
     console.log(
       `vacuum ${result.durationMs} ms: ${result.beforeBytes} -> ${result.afterBytes} bytes; free pages ${result.beforeFreePages} -> ${result.afterFreePages}; wal ${result.walBeforeBytes} -> ${result.walAfterBytes} bytes`,
     )
+    const checkpoint = result.checkpoint
+    if (checkpoint && !checkpoint.truncated) {
+      console.log(
+        `wal not truncated (busy ${checkpoint.busy}, log ${checkpoint.log} pages left in the wal): another session is reading the database, so the vacuumed pages stay in the wal and the main file does not shrink`,
+      )
+      console.log(
+        `next step: run \`horde db vacuum\` again when sessions are idle, or run \`horde db "PRAGMA wal_checkpoint(TRUNCATE)"\` to truncate it now`,
+      )
+      return yield* fail("vacuum finished but the wal was not truncated", 1)
+    }
   }),
 })
 
