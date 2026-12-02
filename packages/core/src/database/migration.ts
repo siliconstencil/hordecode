@@ -14,10 +14,10 @@ const lock = Semaphore.makeUnsafe(1)
 
 // MRACE: the longest migration step is the supervisor hard-cutover backup
 // (VACUUM INTO). Measured 62 s on the 4.4 GB live DB (2026-12-01) = ~14 s/GB, so
-// a 25 GB database would take ~350 s. A live owner is never treated as stale
-// (pid liveness), so staleMs is only a backstop for unknown owners; timeoutMs
+// a 25 GB database would take ~350 s. With ownerLiveness a live owner is never
+// treated as stale, so staleMs is only a backstop for unknown owners; timeoutMs
 // lets a contender wait for a live holder past that size.
-const MIGRATION_LOCK = { staleMs: 10 * 60_000, timeoutMs: 20 * 60_000 }
+const MIGRATION_LOCK = { staleMs: 10 * 60_000, timeoutMs: 20 * 60_000, ownerLiveness: true }
 
 // MRACE: cross-process serialization for schema bootstrap and migration. Two
 // processes starting on one fresh DB raced: one failed at journal_mode, others
