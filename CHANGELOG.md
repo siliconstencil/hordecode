@@ -4,6 +4,42 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed from 0.1.6
+
+- Scheduled tasks and loops created in one session could fire in every other session running in
+  the same directory, so a stale loop ran work that belonged to another conversation. A
+  session-scoped task now runs only in the session that created it and stays dormant until that
+  session is active again; durable project tasks are unchanged.
+
+- A forced confirmation for a destructive shell delete could be answered automatically in some
+  auto-approve clients. The forced flag now travels with the permission request and every auto
+  path honors it, so a delete that requires a person cannot be approved by auto mode, by a
+  blanket allow, or by the dangerous-flag setting.
+
+- File search in a large directory that is not a git repository, or anywhere in the home
+  directory, could use up the system's file-watch limit and make other programs on the machine
+  stop seeing file changes. Those locations now use the plain search path; the watch-based index
+  is kept for git projects outside the home directory.
+
+- Memory could be written under the wrong key and then be unreachable. The project key now comes
+  from the session's own record, so a child session or a session started from another directory
+  reads and writes the memory of its own project, and the checkpoint writer no longer falls back
+  to the shared global file. When a project id changes, its memory files and index rows move with
+  it instead of staying behind under the old key.
+
+- A quota limit that arrives as a 429 response could be treated as a transient rate limit and
+  retried, so a turn kept waiting on a limit that would not clear. A terminal quota response now
+  stops the turn at once with the provider's message, while a plain rate limit still retries.
+
+- A forced confirmation dialog for a destructive shell command could open with no command and no
+  paths, leaving the person to approve a delete without seeing what it removes. The dialog now
+  reads the request's own details and shows the command and every path it deletes.
+
+- Several Hordecode processes running in the same directory could each post a stalled-subagent
+  notice for the same subagent, so one stall produced duplicate notices. A stall notice is now
+  sent only by the process that owns the subagent, and a receiver that is stuck waiting is woken
+  when the row it waits for is registered.
+
 ### Added
 
 - `memory_forget` removes one memory record by id: archive by default (the markdown file moves
