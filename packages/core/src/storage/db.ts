@@ -49,21 +49,21 @@ export type Transaction = SQLiteTransaction<"sync", void>
 
 type Client = SQLiteBunDatabase
 
-// MRACE: the WAL switch takes an exclusive lock and SQLite can return
-// SQLITE_BUSY without waiting on busy_timeout while another process is doing
-// its first bootstrap. Retry briefly instead of failing the whole start.
+// MRACE: switch to WAL without blocking the event loop. journal_mode takes an
+// exclusive lock and SQLite can return SQLITE_BUSY at once; a synchronous retry
+// here blocked the loop for about 5 s per open while another connection held the
+// lock (full opencode suite timeouts, 2026-12-02). Fail fast and continue: the
+// winner sets WAL for the file and the migration Flock serializes migration work.
 function enableWal(db: Client) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    try {
-      db.run("PRAGMA journal_mode = WAL")
-      return
-    } catch (err) {
-      const cause = (err as { cause?: unknown }).cause
-      if (!/busy|locked/i.test(`${String(err)} ${cause ? String(cause) : ""}`)) throw err
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
-    }
+  db.run("PRAGMA busy_timeout = 0")
+  try {
+    db.run("PRAGMA journal_mode = WAL")
+  } catch (err) {
+    const cause = (err as { cause?: unknown }).cause
+    if (!/busy|locked/i.test(`${String(err)} ${cause ? String(cause) : ""}`)) throw err
+  } finally {
+    db.run("PRAGMA busy_timeout = 5000")
   }
-  db.run("PRAGMA journal_mode = WAL")
 }
 
 export const Client = lazy(() => {
@@ -71,9 +71,6 @@ export const Client = lazy(() => {
 
   const db = init(Path)
 
-  // MRACE: busy_timeout before journal_mode. Switching journal mode takes an
-  // exclusive lock; a concurrent first start must wait, not fail at once.
-  db.run("PRAGMA busy_timeout = 5000")
   enableWal(db)
   db.run("PRAGMA synchronous = NORMAL")
   db.run("PRAGMA cache_size = -64000")

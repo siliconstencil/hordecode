@@ -157,18 +157,13 @@ const nativeLayer = (config: Config) =>
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
       if (config.disableWAL !== true && config.readonly !== true) {
-        // MRACE: wait for a concurrent first-starter before switching journal
-        // mode; SQLite can return SQLITE_BUSY without invoking the busy handler,
-        // so retry briefly.
-        native.exec("PRAGMA busy_timeout = 5000;")
-        for (let attempt = 0; ; attempt++) {
-          try {
-            native.exec("PRAGMA journal_mode = WAL;")
-            break
-          } catch (err) {
-            if (attempt >= 100 || !/busy|locked/i.test(String(err))) throw err
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
-          }
+        // MRACE: fail fast instead of blocking the event loop; tolerate a
+        // concurrent first starter, a later open switches the file (2026-12-02).
+        // The configured timeout is left untouched.
+        try {
+          native.exec("PRAGMA journal_mode = WAL;")
+        } catch (err) {
+          if (!/busy|locked/i.test(String(err))) throw err
         }
       }
       return native

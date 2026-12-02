@@ -21,6 +21,21 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/storage/Database") {}
 
+// MRACE: the connection pragmas of the effect path. The journal mode switch
+// is not repeated here: the native connection layer performs it with
+// fail-fast semantics, and repeating it through the effect client blocks for
+// seconds in SQLite's WAL transition and then fails when another connection
+// holds the lock.
+export function configureConnection(db: DatabaseShape) {
+  return Effect.gen(function* () {
+    yield* db.run("PRAGMA synchronous = NORMAL")
+    yield* db.run("PRAGMA busy_timeout = 5000")
+    yield* db.run("PRAGMA cache_size = -64000")
+    yield* db.run("PRAGMA foreign_keys = ON")
+    yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
+  })
+}
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -40,14 +55,7 @@ const layer = Layer.effect(
     }) as typeof raw
 
     yield* assertSupportedRuntimeSchema(db)
-    // MRACE: busy_timeout first. journal_mode needs an exclusive lock, so a
-    // concurrent first start must wait instead of failing instantly.
-    yield* db.run("PRAGMA busy_timeout = 5000")
-    yield* db.run("PRAGMA journal_mode = WAL")
-    yield* db.run("PRAGMA synchronous = NORMAL")
-    yield* db.run("PRAGMA cache_size = -64000")
-    yield* db.run("PRAGMA foreign_keys = ON")
-    yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
+    yield* configureConnection(db)
     yield* DatabaseMigration.apply(db)
     const maintenance = DatabaseMaintenance.fromEnv()
     if (maintenance) yield* DatabaseMaintenance.run(db, maintenance)
