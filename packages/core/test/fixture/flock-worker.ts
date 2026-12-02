@@ -8,6 +8,7 @@ type Msg = {
   timeoutMs?: number
   baseDelayMs?: number
   maxDelayMs?: number
+  ownerLiveness?: boolean
   holdMs?: number
   syncHoldMs?: number
   ready?: string
@@ -69,6 +70,7 @@ async function main() {
     timeoutMs: msg.timeoutMs,
     baseDelayMs: msg.baseDelayMs,
     maxDelayMs: msg.maxDelayMs,
+    ownerLiveness: msg.ownerLiveness,
   })
 }
 

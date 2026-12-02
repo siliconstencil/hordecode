@@ -46,6 +46,9 @@ export namespace Flock {
     baseDelayMs?: number
     maxDelayMs?: number
     onWait?: Wait
+    // Opt-in: pid liveness decides staleness (live owner never stale, dead owner
+    // stale at once). Default is heartbeat/age, the pre-MRACE behaviour.
+    ownerLiveness?: boolean
   }
 
   type Opts = {
@@ -53,6 +56,7 @@ export namespace Flock {
     timeoutMs: number
     baseDelayMs: number
     maxDelayMs: number
+    ownerLiveness: boolean
   }
 
   type Owned = {
@@ -126,12 +130,10 @@ export namespace Flock {
 
   type OwnerState = "alive" | "dead" | "unknown"
 
-  // MRACE: age alone is not staleness. A live owner inside a synchronous
-  // SQLite call (the supervisor hard-cutover migration runs VACUUM INTO) cannot
-  // run the heartbeat timer, so its lock looked stale after staleMs and a second
-  // process broke it and migrated concurrently. Use the recorded pid for
-  // liveness; fall back to age only when the owner is unknown (missing or
-  // malformed meta, or another host).
+  // MRACE: pid liveness is opt-in (ownerLiveness). The migration lock needs it:
+  // a live owner inside the synchronous VACUUM INTO cannot refresh the heartbeat,
+  // so age alone would let a second process break it. Default callers keep the
+  // pre-MRACE age rule, which also recovers a same-process holder at staleMs.
   async function ownerState(metaPath: string): Promise<OwnerState> {
     try {
       const meta = JSON.parse(await readFile(metaPath, "utf8")) as { pid?: unknown; hostname?: unknown }
@@ -151,23 +153,22 @@ export namespace Flock {
     }
   }
 
-  async function stale(lockDir: string, heartbeatPath: string, metaPath: string, staleMs: number) {
-    // Stale detection allows automatic recovery after crashed owners. A live
-    // owner is never stale; a dead one is recovered at once; only an unknown
-    // owner falls back to the heartbeat/age heuristic.
-    const owner = await ownerState(metaPath)
-    if (owner === "alive") return false
-    if (owner === "dead") return true
+  async function stale(lockDir: string, heartbeatPath: string, metaPath: string, opts: Opts) {
+    if (opts.ownerLiveness) {
+      const owner = await ownerState(metaPath)
+      if (owner === "alive") return false
+      if (owner === "dead") return true
+    }
 
     const now = wall()
     const heartbeat = await stats(heartbeatPath)
     if (heartbeat) {
-      return now - heartbeat.mtimeMs > staleMs
+      return now - heartbeat.mtimeMs > opts.staleMs
     }
 
     const meta = await stats(metaPath)
     if (meta) {
-      return now - meta.mtimeMs > staleMs
+      return now - meta.mtimeMs > opts.staleMs
     }
 
     const dir = await stats(lockDir)
@@ -175,7 +176,7 @@ export namespace Flock {
       return false
     }
 
-    return now - dir.mtimeMs > staleMs
+    return now - dir.mtimeMs > opts.staleMs
   }
 
   async function tryAcquireLockDir(lockDir: string, opts: Opts): Promise<Owned | { acquired: false }> {
@@ -190,7 +191,7 @@ export namespace Flock {
         throw err
       }
 
-      if (!(await stale(lockDir, heartbeatPath, metaPath, opts.staleMs))) {
+      if (!(await stale(lockDir, heartbeatPath, metaPath, opts))) {
         return { acquired: false }
       }
 
@@ -216,7 +217,7 @@ export namespace Flock {
 
       try {
         // Breaker ownership ensures only one contender performs stale cleanup.
-        if (!(await stale(lockDir, heartbeatPath, metaPath, opts.staleMs))) {
+        if (!(await stale(lockDir, heartbeatPath, metaPath, opts))) {
           return { acquired: false }
         }
 
@@ -347,6 +348,7 @@ export namespace Flock {
       timeoutMs: input.timeoutMs ?? defaultOpts.timeoutMs,
       baseDelayMs: input.baseDelayMs ?? defaultOpts.baseDelayMs,
       maxDelayMs: input.maxDelayMs ?? defaultOpts.maxDelayMs,
+      ownerLiveness: input.ownerLiveness ?? false,
     }
     const dir = input.dir ?? root()
 

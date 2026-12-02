@@ -3,6 +3,7 @@ import fs from "fs/promises"
 import { spawn } from "child_process"
 import path from "path"
 import os from "os"
+import { Effect, Fiber } from "effect"
 import { Flock } from "@opencode-ai/shared/util/flock"
 import { Hash } from "@opencode-ai/core/util/hash"
 
@@ -13,6 +14,7 @@ type Msg = {
   timeoutMs?: number
   baseDelayMs?: number
   maxDelayMs?: number
+  ownerLiveness?: boolean
   holdMs?: number
   syncHoldMs?: number
   ready?: string
@@ -183,7 +185,7 @@ describe("util.flock", () => {
     }
   }, 15_000)
 
-  test("does not break a live owner while it cannot run the heartbeat", async () => {
+  test("does not break a live owner with ownerLiveness while it cannot run the heartbeat", async () => {
     await using tmp = await tmpdir()
     const dir = path.join(tmp.path, "locks")
     const key = "flock:sync-hold"
@@ -195,6 +197,7 @@ describe("util.flock", () => {
       syncHoldMs: 2_500,
       staleMs: 300,
       timeoutMs: 15_000,
+      ownerLiveness: true,
     })
 
     try {
@@ -206,19 +209,79 @@ describe("util.flock", () => {
         async () => {
           hit = true
         },
-        { dir, staleMs: 300, timeoutMs: 15_000 },
+        { dir, staleMs: 300, timeoutMs: 15_000, ownerLiveness: true },
       )
       const elapsed = performance.now() - start
 
       expect(hit).toBe(true)
       // The holder blocks the event loop for 2.5 s, so its heartbeat cannot
-      // refresh the 300 ms stale window. The contender must wait for release
-      // instead of breaking the live lock.
+      // refresh the 300 ms stale window. With ownerLiveness (the migration
+      // option) the contender waits for release instead of breaking the lock.
       expect(elapsed).toBeGreaterThan(1_500)
     } finally {
       await stopWorker(proc).catch(() => undefined)
     }
   }, 20_000)
+
+  test("releases the lock when the holding fiber is interrupted", async () => {
+    await using tmp = await tmpdir()
+    const dir = path.join(tmp.path, "locks")
+    const key = "flock:interrupt"
+    const lockDir = lock(dir, key)
+
+    const fiber = Effect.runFork(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* Flock.effect(key, { dir, staleMs: 1_000, timeoutMs: 3_000 })
+          yield* Effect.never
+        }),
+      ),
+    )
+    await wait(lockDir)
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(await exists(lockDir)).toBe(false)
+  })
+
+  test("keeps in-process exclusion for default callers", async () => {
+    await using tmp = await tmpdir()
+    const dir = path.join(tmp.path, "locks")
+    const key = "flock:in-process"
+    let active = 0
+    let max = 0
+    let release!: () => void
+    let started!: () => void
+    const acquired = new Promise<void>((resolve) => (started = resolve))
+    const hold = new Promise<void>((resolve) => (release = resolve))
+
+    const first = Flock.withLock(
+      key,
+      async () => {
+        active += 1
+        max = Math.max(max, active)
+        started()
+        await hold
+        active -= 1
+      },
+      { dir, staleMs: 1_000, timeoutMs: 3_000 },
+    )
+
+    await acquired
+    const second = Flock.withLock(
+      key,
+      async () => {
+        active += 1
+        max = Math.max(max, active)
+        await sleep(50)
+        active -= 1
+      },
+      { dir, staleMs: 1_000, timeoutMs: 3_000 },
+    )
+
+    await sleep(100)
+    release()
+    await Promise.all([first, second])
+    expect(max).toBe(1)
+  })
 
   test("recovers after a crashed lock owner", async () => {
     await using tmp = await tmpdir()
@@ -422,13 +485,6 @@ describe("util.flock", () => {
     if (!(err instanceof Error)) throw err
     expect(err.message).toContain("token mismatch")
     expect(await exists(lockDir)).toBe(true)
-
-    // MRACE: a live owner's lock is no longer broken by age alone. This orphaned
-    // lock is owned by the test process itself, so mark its owner unknown to
-    // exercise the age-based recovery path.
-    const orphan = await readJson<{ hostname?: string }>(meta)
-    orphan.hostname = "not-this-host"
-    await fs.writeFile(meta, JSON.stringify(orphan, null, 2))
 
     let hit = false
     await Flock.withLock(
