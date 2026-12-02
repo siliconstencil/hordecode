@@ -9,6 +9,7 @@ type Msg = {
   baseDelayMs?: number
   maxDelayMs?: number
   holdMs?: number
+  syncHoldMs?: number
   ready?: string
   active?: string
   done?: string
@@ -39,6 +40,12 @@ async function job(input: Msg) {
   }
 
   try {
+    // MRACE: simulate a synchronous SQLite call (VACUUM INTO) that blocks the
+    // event loop so the heartbeat timer cannot fire while the lock is held.
+    if (input.syncHoldMs && input.syncHoldMs > 0) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, input.syncHoldMs)
+    }
+
     if (input.holdMs && input.holdMs > 0) {
       await sleep(input.holdMs)
     }

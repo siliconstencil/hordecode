@@ -201,7 +201,23 @@ const nativeLayer = (config: Config) =>
         create: config.create ?? true,
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
-      if (config.disableWAL !== true) native.run("PRAGMA journal_mode = WAL;")
+      if (config.disableWAL !== true) {
+        // MRACE: wait for a concurrent first-starter before switching journal
+        // mode. journal_mode takes an exclusive lock; with the default 0ms
+        // busy_timeout a competing bootstrap made this PRAGMA fail at once
+        // (measured on a fresh DB, 2026-12-01). SQLite can also return
+        // SQLITE_BUSY without invoking the busy handler, so retry briefly.
+        native.run("PRAGMA busy_timeout = 5000;")
+        for (let attempt = 0; ; attempt++) {
+          try {
+            native.run("PRAGMA journal_mode = WAL;")
+            break
+          } catch (err) {
+            if (attempt >= 100 || !/busy|locked/i.test(String(err))) throw err
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+          }
+        }
+      }
       return native
     }),
   )

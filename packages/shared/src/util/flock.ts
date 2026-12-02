@@ -124,8 +124,41 @@ export namespace Flock {
     }
   }
 
+  type OwnerState = "alive" | "dead" | "unknown"
+
+  // MRACE: age alone is not staleness. A live owner inside a synchronous
+  // SQLite call (the supervisor hard-cutover migration runs VACUUM INTO) cannot
+  // run the heartbeat timer, so its lock looked stale after staleMs and a second
+  // process broke it and migrated concurrently. Use the recorded pid for
+  // liveness; fall back to age only when the owner is unknown (missing or
+  // malformed meta, or another host).
+  async function ownerState(metaPath: string): Promise<OwnerState> {
+    try {
+      const meta = JSON.parse(await readFile(metaPath, "utf8")) as { pid?: unknown; hostname?: unknown }
+      if (typeof meta?.pid !== "number" || !Number.isInteger(meta.pid) || meta.pid <= 0) return "unknown"
+      if (typeof meta.hostname !== "string" || meta.hostname !== os.hostname()) return "unknown"
+      try {
+        process.kill(meta.pid, 0)
+        return "alive"
+      } catch (err) {
+        const errCode = code(err)
+        if (errCode === "EPERM") return "alive"
+        if (errCode === "ESRCH") return "dead"
+        return "unknown"
+      }
+    } catch {
+      return "unknown"
+    }
+  }
+
   async function stale(lockDir: string, heartbeatPath: string, metaPath: string, staleMs: number) {
-    // Stale detection allows automatic recovery after crashed owners.
+    // Stale detection allows automatic recovery after crashed owners. A live
+    // owner is never stale; a dead one is recovered at once; only an unknown
+    // owner falls back to the heartbeat/age heuristic.
+    const owner = await ownerState(metaPath)
+    if (owner === "alive") return false
+    if (owner === "dead") return true
+
     const now = wall()
     const heartbeat = await stats(heartbeatPath)
     if (heartbeat) {

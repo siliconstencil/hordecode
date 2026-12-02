@@ -49,14 +49,33 @@ export type Transaction = SQLiteTransaction<"sync", void>
 
 type Client = SQLiteBunDatabase
 
+// MRACE: the WAL switch takes an exclusive lock and SQLite can return
+// SQLITE_BUSY without waiting on busy_timeout while another process is doing
+// its first bootstrap. Retry briefly instead of failing the whole start.
+function enableWal(db: Client) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      db.run("PRAGMA journal_mode = WAL")
+      return
+    } catch (err) {
+      const cause = (err as { cause?: unknown }).cause
+      if (!/busy|locked/i.test(`${String(err)} ${cause ? String(cause) : ""}`)) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  }
+  db.run("PRAGMA journal_mode = WAL")
+}
+
 export const Client = lazy(() => {
   log.info("opening database", { path: Path })
 
   const db = init(Path)
 
-  db.run("PRAGMA journal_mode = WAL")
-  db.run("PRAGMA synchronous = NORMAL")
+  // MRACE: busy_timeout before journal_mode. Switching journal mode takes an
+  // exclusive lock; a concurrent first start must wait, not fail at once.
   db.run("PRAGMA busy_timeout = 5000")
+  enableWal(db)
+  db.run("PRAGMA synchronous = NORMAL")
   db.run("PRAGMA cache_size = -64000")
   db.run("PRAGMA foreign_keys = ON")
   db.run("PRAGMA wal_checkpoint(PASSIVE)")

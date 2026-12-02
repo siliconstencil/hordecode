@@ -14,6 +14,7 @@ type Msg = {
   baseDelayMs?: number
   maxDelayMs?: number
   holdMs?: number
+  syncHoldMs?: number
   ready?: string
   active?: string
   done?: string
@@ -181,6 +182,43 @@ describe("util.flock", () => {
       await stopWorker(proc).catch(() => undefined)
     }
   }, 15_000)
+
+  test("does not break a live owner while it cannot run the heartbeat", async () => {
+    await using tmp = await tmpdir()
+    const dir = path.join(tmp.path, "locks")
+    const key = "flock:sync-hold"
+    const ready = path.join(tmp.path, "ready")
+    const proc = spawnWorker({
+      key,
+      dir,
+      ready,
+      syncHoldMs: 2_500,
+      staleMs: 300,
+      timeoutMs: 15_000,
+    })
+
+    try {
+      await wait(ready, 5_000)
+      const start = performance.now()
+      let hit = false
+      await Flock.withLock(
+        key,
+        async () => {
+          hit = true
+        },
+        { dir, staleMs: 300, timeoutMs: 15_000 },
+      )
+      const elapsed = performance.now() - start
+
+      expect(hit).toBe(true)
+      // The holder blocks the event loop for 2.5 s, so its heartbeat cannot
+      // refresh the 300 ms stale window. The contender must wait for release
+      // instead of breaking the live lock.
+      expect(elapsed).toBeGreaterThan(1_500)
+    } finally {
+      await stopWorker(proc).catch(() => undefined)
+    }
+  }, 20_000)
 
   test("recovers after a crashed lock owner", async () => {
     await using tmp = await tmpdir()
@@ -384,6 +422,13 @@ describe("util.flock", () => {
     if (!(err instanceof Error)) throw err
     expect(err.message).toContain("token mismatch")
     expect(await exists(lockDir)).toBe(true)
+
+    // MRACE: a live owner's lock is no longer broken by age alone. This orphaned
+    // lock is owned by the test process itself, so mark its owner unknown to
+    // exercise the age-based recovery path.
+    const orphan = await readJson<{ hostname?: string }>(meta)
+    orphan.hostname = "not-this-host"
+    await fs.writeFile(meta, JSON.stringify(orphan, null, 2))
 
     let hit = false
     await Flock.withLock(
