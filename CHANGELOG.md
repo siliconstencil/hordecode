@@ -42,6 +42,11 @@ All notable changes to this project will be documented in this file.
   sent only by the process that owns the subagent. A stuck-subagent notice now wakes the waiting
   session the same way other subagent notices do, unless the person stopped that session.
 
+- Opening several Hordecode terminals at the same moment on a new machine, or right after an
+  upgrade that changes the database, could make some of them exit at start with a database error,
+  because each one tried to set up or upgrade the database at the same time. Startup now waits
+  its turn: one process prepares the database and the others continue once it is done.
+
 ### Added
 
 - `memory_forget` removes one memory record by id: archive by default (the markdown file moves
