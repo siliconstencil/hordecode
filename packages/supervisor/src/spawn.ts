@@ -1,4 +1,4 @@
-import { Effect, Deferred, Context, Fiber, Layer, Scope, Cause, Schedule, Stream } from "effect"
+import { Effect, Deferred, Context, Fiber, Layer, Scope, Cause, Schedule } from "effect"
 import type { SessionID, MessageID } from "@opencode-ai/core/session/schema"
 import type { ProviderID, ModelID } from "@opencode-ai/core/provider/schema"
 import type { Tool as AITool, ModelMessage } from "ai"
@@ -19,12 +19,11 @@ import { runTurn } from "./turn"
 import { spawnRef } from "./spawn-ref"
 import { lookupFiber, lookupOutcome, trackFiber, trackOutcome, untrackOutcome } from "./outcome-ref"
 import { Bus } from "@opencode-ai/bus"
-import { SupervisorStalled, InboxArrived } from "./events"
+import { SupervisorStalled } from "./events"
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { MessageV2 } from "@opencode-ai/core/session/message-v2"
 import { SessionRetry } from "@opencode-ai/core/session/retry"
 import { Inbox } from "@opencode-ai/inbox"
-import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
 import { renderSupervisorNotification } from "@opencode-ai/inbox/render"
 import { PluginV2 as Plugin, HookEvent } from "@opencode-ai/core/plugin"
 import { parseReturnHeader, resolveReportedStatus, type ReturnStatus } from "./return-header"
@@ -36,7 +35,6 @@ import { SupervisorForkContextTable } from "./fork-context.sql"
 import { linkSupervisorTask } from "./task-link"
 import { Instance, type InstanceContext } from "@opencode-ai/project/instance"
 import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
-import * as InstanceState from "@opencode-ai/core/effect/instance-state"
 
 const log = Log.create({ service: "supervisor.spawn" })
 
@@ -1373,49 +1371,6 @@ export const layer = Layer.effect(
       Effect.repeat(Schedule.spaced(WATCHDOG_SCAN_INTERVAL_MS)),
       Effect.provideService(InstanceRef, watchdogInstance),
       Effect.ignore,
-      Effect.forkIn(scope),
-    )
-
-    // OC1/A2: inbox.send already wakes an idle parent through
-    // sessionPromptRef.loop (packages/inbox/src/inbox.ts:150-166). Rows inserted
-    // straight into the inbox table -- the registry stuck scan,
-    // registry.ts:959 -- publish InboxArrived without going through send, so
-    // mirror the same wake: drain the queued rows, then start the same loop.
-    // The bus is per-instance in-memory, so this reaches only same-process
-    // receivers (OD-4); the cross-process poller is 0.1.8. No prompt ref (test
-    // harnesses, non-session processes) is a no-op, exactly like inbox.send.
-    yield* bus.subscribe(InboxArrived).pipe(
-      Stream.runForEach((event) => {
-        const prompt = sessionPromptRef.current
-        if (!prompt) return Effect.void
-        return Effect.gen(function* () {
-          // OC1: the subscriber fiber outlives the layer-build ALS context, so
-          // resolve the instance the way InstanceState.context does (InstanceRef
-          // -> ALS -> cwd) and run the drain under it. A bare undefined
-          // InstanceRef made inbox.drain write its synthetic message and then
-          // die on the state update, leaving the row queued (live proof
-          // 2026-12-02, serve layers built before a project instance existed).
-          const instance = yield* InstanceState.context
-          yield* Effect.gen(function* () {
-            yield* inbox.drain(event.properties.receiverSessionID, event.properties.receiverSupervisorID).pipe(Effect.ignore)
-            yield* prompt
-              .loop({ sessionID: event.properties.receiverSessionID, agentID: event.properties.receiverSupervisorID })
-              .pipe(Effect.ignore)
-          }).pipe(Effect.provideService(InstanceRef, instance))
-        }).pipe(
-          // OC1: this subscription is long-lived. Effect.ignore drops failures
-          // but not defects (a missing provider/model on the wake loop dies),
-          // and a defect would terminate the stream and silence every later
-          // InboxArrived in this process. Catch the whole cause and keep the
-          // subscriber alive; the row stays durable for the next drain.
-          Effect.catchCause((cause) => Effect.logWarning(`[inbox wake] ${cause}`)),
-        )
-      }),
-      // OC1: key the bus subscription to the same instance the watchdog
-      // publishes under, so a project-scoped layer does not subscribe on the
-      // build-time cwd while publish lands on the project directory.
-      Effect.provideService(InstanceRef, watchdogInstance),
-      Effect.catchCause((cause) => Effect.logWarning(`[inbox wake] stream ${cause}`)),
       Effect.forkIn(scope),
     )
 

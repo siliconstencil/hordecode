@@ -12,6 +12,10 @@ import { SupervisorRegistered, SupervisorStatusChanged, SupervisorStuck, Registe
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { Log } from "@opencode-ai/core/util"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "@opencode-ai/agent/config"
+import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
+import { isInterrupted } from "@opencode-ai/inbox/interrupt-latch"
+import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
+import * as InstanceState from "@opencode-ai/core/effect/instance-state"
 
 const log = Log.create({ service: "supervisor.registry" })
 
@@ -863,6 +867,25 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
     // last_turn_time is the fallback for rows that have never had activity.
     // STUCK_THRESHOLD_MS stays at 5min; progress-based freshness fixes the
     // mechanism instead of widening the window.
+    // OC1 revision: the direct-insert path (Leg 3) wakes the receiver itself,
+    // mirroring Inbox.send (packages/inbox/src/inbox.ts:148-166): a user cancel
+    // wins, the loop is forked, and there is no out-of-turn drain -- the loop
+    // drains in runLoop. This scan fiber is detached from the layer-build ALS
+    // context, so resolve the instance the way InstanceState.context does
+    // (InstanceRef -> ALS -> cwd) before starting it.
+    const wakeStuckReceiver = (receiverSessionID: SessionID, receiverSupervisorID: string) =>
+      Effect.gen(function* () {
+        const prompt = sessionPromptRef.current
+        if (!prompt) return
+        if (isInterrupted(receiverSessionID)) return
+        const instance = yield* InstanceState.context
+        yield* prompt.loop({ sessionID: receiverSessionID, agentID: receiverSupervisorID }).pipe(
+          Effect.provideService(InstanceRef, instance),
+          Effect.catchCause((cause) => Effect.logWarning(`[supervisor.registry] stuck wake failed: ${cause}`)),
+          Effect.forkDetach,
+        )
+      })
+
     const scanStuck = Effect.gen(function* () {
       const cutoff = Date.now() - STUCK_THRESHOLD_MS
       const stuck = yield* Effect.sync(() =>
@@ -978,6 +1001,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
                 .run(),
             ),
           ).pipe(
+            Effect.tap(() => wakeStuckReceiver(receiverSessionID, receiverSupervisorID)),
             Effect.tapError((e) => Effect.logWarning(`[supervisor.registry] stuck inbox insert failed: ${e}`)),
             Effect.ignore,
           )
