@@ -70,6 +70,16 @@ export type VacuumResult = {
   afterFreePages: number
   walBeforeBytes: number
   walAfterBytes: number
+  checkpoint?: CheckpointOutcome
+}
+
+// Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 have no vacuum result type.
+export type CheckpointOutcome = {
+  busy: number
+  log: number
+  checkpointed: number
+  truncated: boolean
+  error?: string
 }
 
 export type CycleResult = {
@@ -407,10 +417,52 @@ function checkpoint(db: Database) {
     .pipe(Effect.orElseSucceed(() => ({ busy: 0, log: 0 })))
 }
 
+// Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 checkpoint PASSIVE only at open.
 function checkpointTruncate(db: Database) {
   return db
     .get<{ busy: number; log: number; checkpointed: number }>(sql`PRAGMA wal_checkpoint(TRUNCATE)`)
-    .pipe(Effect.orElseSucceed(() => ({ busy: 0, log: 0, checkpointed: 0 })))
+    .pipe(
+      Effect.map(
+        (row): CheckpointOutcome => ({
+          busy: row?.busy ?? 0,
+          log: row?.log ?? 0,
+          checkpointed: row?.checkpointed ?? 0,
+          truncated: row !== undefined && row.busy === 0 && row.log === 0,
+        }),
+      ),
+      Effect.catch((error) =>
+        Effect.succeed({
+          busy: 0,
+          log: 0,
+          checkpointed: 0,
+          truncated: false,
+          error: String(error),
+        } satisfies CheckpointOutcome),
+      ),
+    )
+}
+
+const WAL_TRUNCATE_BUDGET_MS = 30_000
+const WAL_TRUNCATE_BACKOFF_MS = [250, 500, 1000, 2000, 4000, 8000]
+
+// Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 never checkpoint the wal after a vacuum.
+function checkpointTruncateWithRetry(
+  db: Database,
+  budgetMs: number,
+  attempt = 0,
+  startedAt = Date.now(),
+): Effect.Effect<CheckpointOutcome> {
+  return checkpointTruncate(db).pipe(
+    Effect.flatMap((outcome): Effect.Effect<CheckpointOutcome> => {
+      if (outcome.truncated || outcome.error) return Effect.succeed(outcome)
+      const elapsed = Date.now() - startedAt
+      if (elapsed >= budgetMs) return Effect.succeed(outcome)
+      const delay = WAL_TRUNCATE_BACKOFF_MS[Math.min(attempt, WAL_TRUNCATE_BACKOFF_MS.length - 1)]!
+      return Effect.sleep(Duration.millis(Math.min(delay, budgetMs - elapsed))).pipe(
+        Effect.flatMap(() => checkpointTruncateWithRetry(db, budgetMs, attempt + 1, startedAt)),
+      )
+    }),
+  )
 }
 
 function seqMismatchesTouched(db: Database) {
@@ -457,7 +509,7 @@ export function idle(db: Database, idleMs: number, now = Date.now()) {
 
 export function vacuum(
   db: Database,
-  input: { filename: string; force?: boolean; now?: number },
+  input: { filename: string; force?: boolean; now?: number; truncateBudgetMs?: number },
 ): Effect.Effect<VacuumResult> {
   return Effect.gen(function* () {
     const now = input.now ?? Date.now()
@@ -489,17 +541,17 @@ export function vacuum(
     const started = Date.now()
     yield* db.run(sql.raw(`VACUUM`)).pipe(Effect.orDie)
     const durationMs = Date.now() - started
-    yield* checkpointTruncate(db)
     const afterFree = yield* db.get<{ freelist_count: number }>(sql`PRAGMA freelist_count`).pipe(
       Effect.orElseSucceed(() => ({ freelist_count: 0 })),
     )
-    const after = bytes(input.filename)
     yield* db
       .update(DbUpkeepTable)
       .set({ vacuum_at: now, vacuum_duration_ms: durationMs })
       .where(eq(DbUpkeepTable.id, 1))
       .run()
       .pipe(Effect.ignore)
+    const outcome = yield* checkpointTruncateWithRetry(db, input.truncateBudgetMs ?? WAL_TRUNCATE_BUDGET_MS)
+    const after = bytes(input.filename)
     return {
       ran: true,
       durationMs,
@@ -509,6 +561,7 @@ export function vacuum(
       afterFreePages: afterFree?.freelist_count ?? 0,
       walBeforeBytes: before.wal,
       walAfterBytes: after.wal,
+      checkpoint: outcome,
     }
   })
 }
