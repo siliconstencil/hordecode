@@ -32,7 +32,7 @@ import { SessionRevert } from "../../src/session/revert"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRunState } from "../../src/session/run-state"
 import { SessionStatus } from "../../src/session/status"
-import { SessionID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SystemPrompt } from "../../src/session/system"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { Snapshot } from "../../src/snapshot"
@@ -283,6 +283,51 @@ const degenerateParts = Effect.fn("degenerate-retry.parts")(function* (sessionID
 })
 
 const REPEAT = "hmm: ".repeat(600)
+
+const modelRef = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
+
+const seedUserMessage = Effect.fn("degenerate-retry.seedUserMessage")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const user = yield* sessions.updateMessage({
+    id: MessageID.ascending(),
+    role: "user",
+    sessionID,
+    agent: "build",
+    model: modelRef,
+    time: { created: Date.now() },
+  })
+  yield* sessions.updatePart({ id: PartID.ascending(), messageID: user.id, sessionID, type: "text", text: "hello" })
+  return user
+})
+
+const seedThinkOnlyTurn = Effect.fn("degenerate-retry.seedThinkOnlyTurn")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const user = yield* seedUserMessage(sessionID)
+  const assistant = yield* sessions.updateMessage({
+    id: MessageID.ascending(),
+    role: "assistant",
+    parentID: user.id,
+    sessionID,
+    mode: "build",
+    agent: "build",
+    cost: 0,
+    path: { cwd: process.cwd(), root: process.cwd() },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    modelID: modelRef.modelID,
+    providerID: modelRef.providerID,
+    time: { created: Date.now(), completed: Date.now() },
+    finish: "stop",
+  })
+  yield* sessions.updatePart({
+    id: PartID.ascending(),
+    messageID: assistant.id,
+    sessionID,
+    type: "reasoning",
+    text: "I will not answer.",
+    time: { start: Date.now() },
+  })
+  return { user, assistant }
+})
 
 it.instance("field shape: a fragment stop is retried once and its payload is not replayed", () =>
   Effect.gen(function* () {
@@ -582,6 +627,47 @@ it.instance("a reasoning-only stop is retried once with a usable-answer reminder
     expect(yield* llm.calls).toBe(2)
     expect(yield* reminders(chat.id)).toHaveLength(1)
     expect(((yield* reminders(chat.id))[0] as { text?: string }).text ?? "").toContain("no usable answer")
+  }),
+)
+
+// C4b: a wake must not retry a turn that already finished before this loop call.
+it.instance("a think-only turn that finished before loop() is not retried", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "pre-existing think-only", permission: allowAll })
+    const { assistant } = yield* seedThinkOnlyTurn(chat.id)
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(result.info.id).toBe(assistant.id)
+    expect(yield* llm.calls).toBe(0)
+    expect(yield* reminders(chat.id)).toHaveLength(0)
+    expect(yield* degenerateParts(chat.id)).toHaveLength(0)
+  }),
+)
+
+// C4b: the retry still fires for a step this same loop call produced.
+it.instance("loop() retries a fresh think-only step exactly once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "fresh think-only in loop", permission: allowAll })
+    yield* seedUserMessage(chat.id)
+
+    yield* llm.reason("I should answer but produced no text.")
+    yield* llm.text("Done.")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* reminders(chat.id)).toHaveLength(1)
+    expect(((yield* reminders(chat.id))[0] as { text?: string }).text ?? "").toContain("no usable answer")
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Done."))).toBe(true)
+    expect(result.info.role).toBe("assistant")
   }),
 )
 

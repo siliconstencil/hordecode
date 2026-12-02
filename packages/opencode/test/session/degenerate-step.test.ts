@@ -25,8 +25,9 @@ describe("reasoningTailRepeats", () => {
 describe("degenerateStep", () => {
   test("fragment text, no tool call, stop", () =>
     expect(degenerateStep({ ...base, parts: [text("</oldString>"), reason("some reasoning")] })?.kind).toBe("fragment"))
-  test("empty text with a normal reasoning stop is not degenerate", () =>
-    expect(degenerateStep({ ...base, parts: [reason("I must stop immediately. No summary.")] })).toBeUndefined())
+  // C4 (8d315bdb37): an empty step with reasoning is classified think-only, not a normal stop.
+  test("empty text with a normal reasoning stop is classified think-only", () =>
+    expect(degenerateStep({ ...base, parts: [reason("I must stop immediately. No summary.")] })?.kind).toBe("think-only"))
   test("empty text whose only payload is a markup tag is degenerate", () =>
     expect(degenerateStep({ ...base, parts: [reason("</table>")] })?.kind).toBe("fragment"))
   test("repeated reasoning tail with a short ending", () =>
