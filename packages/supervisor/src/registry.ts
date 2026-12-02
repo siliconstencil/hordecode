@@ -42,6 +42,9 @@ function fromRow(row: SupervisorRow): Supervisor {
   return {
     sessionID: row.session_id,
     supervisorID: row.supervisor_id,
+    // OC1: carry the owner key through the service boundary so the spawn-path
+    // watchdog announces only rows this registry instance registered.
+    instanceID: row.instance_id ?? undefined,
     mode: row.mode,
     parentSupervisorID: row.parent_supervisor_id ?? undefined,
     status: row.status,
@@ -66,6 +69,11 @@ function fromRow(row: SupervisorRow): Supervisor {
 }
 
 export interface Interface {
+  // OC1: identity of this registry instance (the value written to
+  // supervisor_registry.instance_id on register/admit). Lets the spawn-path
+  // stall watchdog scope its notification to the row's owner process. Optional
+  // only so Layer.mock fixtures need not supply it; the real layer always does.
+  readonly instanceID?: string
   readonly register: (input: {
     sessionID: SessionID
     supervisorID: string
@@ -1002,6 +1010,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
     )
 
     return Service.of({
+      instanceID,
       register,
       updateStatus,
       updateTurn,
