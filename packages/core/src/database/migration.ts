@@ -2,6 +2,7 @@ export * as DatabaseMigration from "./migration"
 
 import { sql } from "drizzle-orm"
 import { Effect, Semaphore } from "effect"
+import { Flock } from "@opencode-ai/shared/util/flock"
 import type { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import type { SqlClient } from "effect/unstable/sql/SqlClient"
 import { migrations } from "./migration.gen"
@@ -11,6 +12,26 @@ type Database = EffectDrizzleSqlite.EffectSQLiteDatabase
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 const lock = Semaphore.makeUnsafe(1)
 
+// MRACE: cross-process serialization for schema bootstrap and migration. Two
+// processes starting on one fresh DB raced: one failed at journal_mode, others
+// at non-idempotent migration DDL (measured 2026-12-01). The body keeps the
+// autocommit design below; the file lock only ensures one process runs it at a
+// time and the next one re-reads completed work. :memory: has no file and needs
+// no cross-process lock.
+function serialized<A, E, R>(db: Database, body: Effect.Effect<A, E, R>) {
+  return Effect.gen(function* () {
+    const rows = yield* db.all<{ name: string; file: string | null }>(sql`PRAGMA database_list`)
+    const file = rows.find((row) => row.name === "main")?.file ?? ""
+    if (!file || file === ":memory:") return yield* body
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Flock.effect(`hordecode-db-migrate:${file}`)
+        return yield* body
+      }),
+    )
+  })
+}
+
 export type Migration = {
   id: string
   before?: (db: Database) => Effect.Effect<void, unknown, SqlClient>
@@ -19,11 +40,13 @@ export type Migration = {
 
 export function apply(db: Database) {
   return lock.withPermit(
-    Effect.gen(function* () {
+    serialized(
+      db,
+      Effect.gen(function* () {
       const tables = yield* db.all<{ name: string }>(
         sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
       )
-      if (tables.some((table) => table.name === "session")) return yield* applyOnly(db, migrations)
+      if (tables.some((table) => table.name === "session")) return yield* applyOnlyUnlocked(db, migrations)
       // storage/db.ts bootstraps the supervisor tables with their
       // canonical definitions before this layer runs. A fresh database legitimately
       // contains them and they are left in place: schema.up() below owns the rest of
@@ -49,7 +72,10 @@ export function apply(db: Database) {
         "anchor_trace",
       ])
       const foreign = tables.filter((table) => !allowedBootstrap.has(table.name))
-      if (foreign.length > 0) return yield* Effect.die("Database is not empty and has no session table")
+      if (foreign.length > 0)
+        return yield* Effect.die(
+          `Database is not empty and has no session table: ${foreign.map((table) => table.name).join(", ")}`,
+        )
       // Fresh-database bootstrap runs in autocommit (each statement its own
       // transaction) instead of one long-lived write transaction. A write
       // transaction abandoned mid-flight -- the effect transaction wrapper's
@@ -68,7 +94,7 @@ export function apply(db: Database) {
       )
       yield* Effect.forEach(migrations, (migration) =>
         db.run(
-          sql`INSERT INTO ${sql.identifier("migration")} (id, time_completed) VALUES (${migration.id}, ${Date.now()})`,
+          sql`INSERT OR IGNORE INTO ${sql.identifier("migration")} (id, time_completed) VALUES (${migration.id}, ${Date.now()})`,
         ),
       )
       // history_fts_idx (FTS5) is created by the storage bootstrap before apply()
@@ -99,13 +125,18 @@ export function apply(db: Database) {
           END;
         `)
       }
-    }),
+      }),
+    ),
   )
 }
 
 const SUPPORTED_RUNTIME_SCHEMA_VERSION = 3
 
 export function applyOnly(db: Database, input: Migration[]) {
+  return serialized(db, applyOnlyUnlocked(db, input))
+}
+
+function applyOnlyUnlocked(db: Database, input: Migration[]) {
   return Effect.gen(function* () {
     // downgrade_guard / upgrade-required: old binary must refuse DB migrated beyond supported version
     const uv = yield* Effect.orElseSucceed(db.get<{ user_version: number }>(sql`PRAGMA user_version`), () => ({ user_version: 0 }) as { user_version: number })
