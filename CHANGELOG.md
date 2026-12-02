@@ -31,14 +31,16 @@ All notable changes to this project will be documented in this file.
   retried, so a turn kept waiting on a limit that would not clear. A terminal quota response now
   stops the turn at once with the provider's message, while a plain rate limit still retries.
 
-- A forced confirmation dialog for a destructive shell command could open with no command and no
-  paths, leaving the person to approve a delete without seeing what it removes. The dialog now
-  reads the request's own details and shows the command and every path it deletes.
+- A forced confirmation dialog could open without saying what it would remove: a destructive
+  shell command could show no command, and a memory removal showed only the tool name. The
+  dialog now reads the request's own details: for a shell delete it shows the full command and
+  each delete step inside it; for a memory removal it shows the file, path, id, scope, type, size
+  and mode.
 
 - Several Hordecode processes running in the same directory could each post a stalled-subagent
   notice for the same subagent, so one stall produced duplicate notices. A stall notice is now
-  sent only by the process that owns the subagent, and a receiver that is stuck waiting is woken
-  when the row it waits for is registered.
+  sent only by the process that owns the subagent. A stuck-subagent notice now wakes the waiting
+  session the same way other subagent notices do, unless the person stopped that session.
 
 ### Added
 
