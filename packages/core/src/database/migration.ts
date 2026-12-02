@@ -12,6 +12,13 @@ type Database = EffectDrizzleSqlite.EffectSQLiteDatabase
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 const lock = Semaphore.makeUnsafe(1)
 
+// MRACE: the longest migration step is the supervisor hard-cutover backup
+// (VACUUM INTO). Measured 62 s on the 4.4 GB live DB (2026-12-01) = ~14 s/GB, so
+// a 25 GB database would take ~350 s. A live owner is never treated as stale
+// (pid liveness), so staleMs is only a backstop for unknown owners; timeoutMs
+// lets a contender wait for a live holder past that size.
+const MIGRATION_LOCK = { staleMs: 10 * 60_000, timeoutMs: 20 * 60_000 }
+
 // MRACE: cross-process serialization for schema bootstrap and migration. Two
 // processes starting on one fresh DB raced: one failed at journal_mode, others
 // at non-idempotent migration DDL (measured 2026-12-01). The body keeps the
@@ -25,7 +32,7 @@ function serialized<A, E, R>(db: Database, body: Effect.Effect<A, E, R>) {
     if (!file || file === ":memory:") return yield* body
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        yield* Flock.effect(`hordecode-db-migrate:${file}`)
+        yield* Flock.effect(`hordecode-db-migrate:${file}`, MIGRATION_LOCK)
         return yield* body
       }),
     )
