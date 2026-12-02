@@ -23,6 +23,10 @@ export const Supervisor = z
   .object({
     sessionID: z.string(),
     supervisorID: z.string(),
+    // OC1: the registry instance that registered this row owns its stall
+    // notification. Optional on legacy rows (written before the owner key
+    // existed); those stay covered by the registry's DB-deduped scan.
+    instanceID: z.string().optional(),
     mode: SpawnMode,
     parentSupervisorID: z.string().optional(),
     status: SupervisorStatus,

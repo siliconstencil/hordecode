@@ -1320,8 +1320,16 @@ export const layer = Layer.effect(
       const now = Date.now()
       const active = yield* supervisorReg.listActive().pipe(Effect.orElseSucceed(() => [] as Supervisor[]))
       const seen = new Set<string>()
+      // OC1: announce only the rows this registry instance registered. The
+      // scanned rows are shared DB state, so without this filter every live
+      // process emits its own notice for the same episode (reports/0.1.7/
+      // oc1.md section 2.1). Legacy rows with an empty instance_id are left to
+      // the registry's DB-deduped scan (OD-2). A missing local id (test doubles)
+      // keeps the old unscoped behaviour.
+      const localInstanceID = supervisorReg.instanceID
       for (const supervisor of active) {
         const key = `${supervisor.sessionID}:${supervisor.supervisorID}`
+        if (localInstanceID && supervisor.instanceID !== localInstanceID) continue
         seen.add(key)
         const live = deriveLiveness(supervisor, now)
         if (live === "stalled") {
