@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Database as Sqlite } from "bun:sqlite"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { sql } from "drizzle-orm"
@@ -500,6 +501,48 @@ describe("DatabaseUpkeep.vacuum", () => {
     expect(result.ran.afterFreePages).toBeLessThanOrEqual(result.ran.beforeFreePages)
     expect(result.ran.walBeforeBytes).toBeGreaterThanOrEqual(0)
     expect(result.ran.walAfterBytes).toBeLessThanOrEqual(result.ran.walBeforeBytes)
+  })
+
+  test("reports a wal that stays untruncated while another connection reads", async () => {
+    await using dir = await tmpdir()
+    const filename = path.join(dir.path, "g.db")
+    const result = await withDb(filename, (db) =>
+      Effect.gen(function* () {
+        yield* db.run(sql`CREATE TABLE blob (id INTEGER PRIMARY KEY, body TEXT)`)
+        yield* db.run(sql`INSERT INTO blob (body) VALUES (${"x".repeat(100_000)})`)
+        yield* db.run(sql`DELETE FROM blob`)
+        const reader = new Sqlite(filename)
+        reader.run("PRAGMA busy_timeout = 0")
+        reader.run("BEGIN")
+        reader.query("SELECT count(*) FROM blob").get()
+        yield* db.run(sql`PRAGMA busy_timeout = 0`)
+        const ran = yield* DatabaseUpkeep.vacuum(db, { filename, truncateBudgetMs: 0 })
+        reader.run("COMMIT")
+        reader.close()
+        return ran
+      }),
+    )
+    expect(result.ran).toBe(true)
+    expect(result.checkpoint?.truncated).toBe(false)
+    expect(result.checkpoint?.busy).toBe(1)
+    expect(result.walAfterBytes).toBeGreaterThan(0)
+  })
+
+  test("truncates the wal when no other connection reads", async () => {
+    await using dir = await tmpdir()
+    const filename = path.join(dir.path, "h.db")
+    const result = await withDb(filename, (db) =>
+      Effect.gen(function* () {
+        yield* db.run(sql`CREATE TABLE blob (id INTEGER PRIMARY KEY, body TEXT)`)
+        yield* db.run(sql`INSERT INTO blob (body) VALUES (${"x".repeat(100_000)})`)
+        yield* db.run(sql`DELETE FROM blob`)
+        return yield* DatabaseUpkeep.vacuum(db, { filename })
+      }),
+    )
+    expect(result.ran).toBe(true)
+    expect(result.checkpoint?.truncated).toBe(true)
+    expect(result.checkpoint?.busy).toBe(0)
+    expect(result.walAfterBytes).toBe(0)
   })
 })
 
