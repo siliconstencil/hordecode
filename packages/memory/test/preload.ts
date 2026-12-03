@@ -22,7 +22,8 @@ import os from "os"
 import path from "path"
 import fs from "fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
-import { afterAll } from "bun:test"
+import { afterAll, afterEach } from "bun:test"
+import { Effect } from "effect"
 
 // Per-pid isolated tmp root. Bun test runs each test file in the
 // same worker process by default, so per-pid is per-suite -- which
@@ -61,6 +62,14 @@ process.env["XDG_STATE_HOME"] = path.join(homeDir, "state")
 // NOW it is safe to mkdir + write anything. All env is set.
 await fs.mkdir(homeDir, { recursive: true })
 await fs.mkdir(path.dirname(testDbPath), { recursive: true })
+
+// A cold reconcile schedules a detached backfill continuation that waits for the lazily loaded
+// model. Tests that end while it is still waiting would otherwise keep the worker alive and leak
+// the fiber into the next test, so stop it after every test.
+afterEach(async () => {
+  const { interruptBackfillContinuation } = await import("../src/reconcile")
+  await Effect.runPromise(interruptBackfillContinuation())
+})
 
 afterAll(async () => {
   // Windows can keep SQLite WAL handles alive until GC finalizers

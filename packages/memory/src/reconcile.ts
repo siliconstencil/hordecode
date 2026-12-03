@@ -1,10 +1,11 @@
 import * as fs from "fs/promises"
 import path from "path"
-import { Effect } from "effect"
+import { Cause, Duration, Effect, Fiber } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { MemoryFtsTable } from "./fts.sql"
 import { parsePath, parseCcPath, parseCcFrontmatterType, type MemoryLocator } from "./paths"
 import { Database } from "@opencode-ai/core/database/database"
+import { Log } from "@opencode-ai/core/util"
 import type { Interface as EmbeddingInterface } from "./embedding/service"
 import type { Interface as VectorStoreInterface } from "./embedding/vector-store"
 import { extractEntities } from "./entities"
@@ -78,60 +79,171 @@ export function alignVectors(pending: Pick<Pending, "absPath">[], vecs: Float32A
 
 // Rows indexed while no embedding provider was ready keep a NULL embedding; reconcile skips an
 // unchanged file, so they are embedded here instead. A re-index without a provider keeps the old
-// blob and sets embedding_stale instead of dropping it; those rows are drained first. Each pass is
-// bounded by time and by a hard row cap so a search or index pass never waits on the whole backlog.
+// blob and sets embedding_stale instead of dropping it. Stale and NULL batches alternate so neither
+// queue starves the other. The synchronous pass is bounded by time and by a hard row cap so a search
+// or index pass never waits on the whole backlog. When the provider is still loading, one detached
+// continuation per process waits for readiness and then drains both queues under its own caps.
 export const BACKFILL_BATCH = 16
 export const BACKFILL_MAX_PER_PASS = 64
 export const BACKFILL_TIME_BUDGET_MS = 1500
+export const CONTINUATION_WAIT_CAP_MS = 60_000
+export const CONTINUATION_MAX_ROWS = 4_096
+export const CONTINUATION_MAX_WALL_MS = 120_000
+const CONTINUATION_POLL_MS = 250
+
+type BackfillRow = { id: number; body: string }
+type QueueKind = "stale" | "null"
+type ReadyDeps = { embedding: EmbeddingInterface; vectorStore: VectorStoreInterface }
+
+const log = Log.create({ service: "memory.embedding" })
+
+const selectQueue = (db: DrizzleDb, kind: QueueKind, limit: number) => {
+  const where =
+    kind === "stale"
+      ? sql`${MemoryFtsTable.embedding_stale} = 1 AND ${MemoryFtsTable.body} <> ''`
+      : sql`${MemoryFtsTable.embedding} IS NULL AND ${MemoryFtsTable.body} <> ''`
+  return db
+    .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
+    .from(MemoryFtsTable)
+    .where(where)
+    .orderBy(MemoryFtsTable.id)
+    .limit(limit)
+    .all()
+    .pipe(Effect.orDie)
+}
+
+// Try the preferred queue first, then the other; report which one served so the caller can
+// alternate. An empty result means both queues are empty.
+type NextBatch = { rows: BackfillRow[]; next: QueueKind }
+
+const nextBatch = (db: DrizzleDb, first: QueueKind, limit: number): Effect.Effect<NextBatch, never, never> =>
+  Effect.gen(function* () {
+    const order: QueueKind[] = first === "stale" ? ["stale", "null"] : ["null", "stale"]
+    for (const kind of order) {
+      const rows = yield* selectQueue(db, kind, limit)
+      if (rows.length > 0) return { rows, next: kind === "stale" ? "null" : "stale" }
+    }
+    return { rows: [] as BackfillRow[], next: first }
+  })
+
+const embedRows = (db: DrizzleDb, deps: ReadyDeps, rows: BackfillRow[]) =>
+  Effect.gen(function* () {
+    const vecs = (yield* deps.embedding
+      .embedBatch(rows.map((r) => r.body.slice(0, 8000)))
+      .pipe(Effect.orElseSucceed(() => [] as Float32Array[]), Effect.orDie)) as Float32Array[]
+    let progressed = 0
+    for (let i = 0; i < rows.length; i++) {
+      const vec = vecs[i]
+      if (!vec || vec.length === 0) continue
+      const blob = Buffer.from(vec.buffer as ArrayBuffer, vec.byteOffset, vec.byteLength)
+      yield* db
+        .update(MemoryFtsTable)
+        .set({ embedding: blob as Buffer | null, embedding_stale: 0 })
+        .where(eq(MemoryFtsTable.id, rows[i]!.id))
+        .run()
+        .pipe(Effect.orDie)
+      deps.vectorStore.upsert(String(rows[i]!.id), vec)
+      progressed++
+    }
+    return progressed
+  })
+
+let continuationFiber: Fiber.Fiber<number, never> | null = null
+
+const drainContinuation = (db: DrizzleDb, deps: ReadyDeps) =>
+  Effect.gen(function* () {
+    // Poll state, never available(): available() kicks off the model load. The continuation only
+    // exists after the synchronous pass already called available(), so it observes that kickoff and
+    // never starts a load itself in a process that would not have loaded the model anyway.
+    const waitStarted = Date.now()
+    while (true) {
+      const state = yield* deps.embedding.state.pipe(Effect.orDie)
+      if (state === "ready") break
+      if (state === "unavailable" || state === "disabled") return 0
+      if (Date.now() - waitStarted >= CONTINUATION_WAIT_CAP_MS) return 0
+      yield* Effect.sleep(Duration.millis(CONTINUATION_POLL_MS))
+    }
+    const started = Date.now()
+    let embedded = 0
+    let prefer: QueueKind = "stale"
+    while (embedded < CONTINUATION_MAX_ROWS && Date.now() - started < CONTINUATION_MAX_WALL_MS) {
+      const limit = Math.min(BACKFILL_BATCH, CONTINUATION_MAX_ROWS - embedded)
+      const batch: NextBatch = yield* nextBatch(db, prefer, limit)
+      if (batch.rows.length === 0) break
+      prefer = batch.next
+      const progressed = yield* embedRows(db, deps, batch.rows)
+      if (progressed === 0) break
+      embedded += progressed
+      yield* Effect.yieldNow
+    }
+    return embedded
+  })
+
+const scheduleBackfillContinuation = (db: DrizzleDb, deps: ReadyDeps) => {
+  if (continuationFiber && continuationFiber.pollUnsafe() === undefined) return
+  continuationFiber = Effect.runFork(
+    drainContinuation(db, deps).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause)
+          ? Effect.interrupt
+          : Effect.sync(() => log.warn("backfill continuation failed", { error: Cause.pretty(cause) })).pipe(Effect.andThen(Effect.interrupt)),
+      ),
+    ),
+  )
+}
+
+export function backfillContinuationFiber(): Fiber.Fiber<number, never> | null {
+  if (!continuationFiber || continuationFiber.pollUnsafe() !== undefined) return null
+  return continuationFiber
+}
+
+export function interruptBackfillContinuation(): Effect.Effect<void, never, never> {
+  return Effect.suspend(() => {
+    const fiber = continuationFiber
+    if (!fiber) return Effect.void
+    return Fiber.interrupt(fiber).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (continuationFiber === fiber) continuationFiber = null
+        }),
+      ),
+    )
+  })
+}
+
+// A cold pass has nothing to hand off when both queues are already empty, so skip the continuation
+// entirely instead of parking a waiter for up to 60 s in a process with no backlog.
+const hasBacklog = (db: DrizzleDb) =>
+  Effect.gen(function* () {
+    const rows = yield* db
+      .all<{ e: number }>(sql`SELECT EXISTS(SELECT 1 FROM memory_fts WHERE (embedding_stale = 1 OR embedding IS NULL) AND body <> '') AS e`)
+      .pipe(Effect.orDie)
+    return Number(rows[0]?.e ?? 0) === 1
+  })
 
 export function backfillEmbeddings(db: DrizzleDb, deps: ReconcileDeps): Effect.Effect<number, never, never> {
   return Effect.gen(function* () {
     if (!deps.embedding || !deps.vectorStore) return 0
-    const available = yield* deps.embedding.available.pipe(Effect.orDie)
-    if (!available) return 0
+    const ready = { embedding: deps.embedding, vectorStore: deps.vectorStore }
+    if (!(yield* deps.embedding.available.pipe(Effect.orDie))) {
+      const state = yield* deps.embedding.state.pipe(Effect.orDie)
+      if ((state === "loading" || state === "idle") && (yield* hasBacklog(db))) {
+        scheduleBackfillContinuation(db, ready)
+      }
+      return 0
+    }
     const started = Date.now()
     let embedded = 0
+    let prefer: QueueKind = "stale"
     while (embedded < BACKFILL_MAX_PER_PASS) {
       if (embedded > 0 && Date.now() - started >= BACKFILL_TIME_BUDGET_MS) break
       const limit = Math.min(BACKFILL_BATCH, BACKFILL_MAX_PER_PASS - embedded)
-      let rows = yield* db
-        .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
-        .from(MemoryFtsTable)
-        .where(sql`${MemoryFtsTable.embedding_stale} = 1 AND ${MemoryFtsTable.body} <> ''`)
-        .orderBy(MemoryFtsTable.id)
-        .limit(limit)
-        .all()
-        .pipe(Effect.orDie)
-      if (rows.length === 0) {
-        rows = yield* db
-          .select({ id: MemoryFtsTable.id, body: MemoryFtsTable.body })
-          .from(MemoryFtsTable)
-          .where(sql`${MemoryFtsTable.embedding} IS NULL AND ${MemoryFtsTable.body} <> ''`)
-          .orderBy(MemoryFtsTable.id)
-          .limit(limit)
-          .all()
-          .pipe(Effect.orDie)
-      }
-      if (rows.length === 0) break
-      const vecs = (yield* deps.embedding
-        .embedBatch(rows.map((r) => r.body.slice(0, 8000)))
-        .pipe(Effect.orElseSucceed(() => [] as Float32Array[]), Effect.orDie)) as Float32Array[]
-      let progressed = 0
-      for (let i = 0; i < rows.length; i++) {
-        const vec = vecs[i]
-        if (!vec || vec.length === 0) continue
-        const blob = Buffer.from(vec.buffer as ArrayBuffer, vec.byteOffset, vec.byteLength)
-        yield* db
-          .update(MemoryFtsTable)
-          .set({ embedding: blob as Buffer | null, embedding_stale: 0 })
-          .where(eq(MemoryFtsTable.id, rows[i]!.id))
-          .run()
-          .pipe(Effect.orDie)
-        deps.vectorStore.upsert(String(rows[i]!.id), vec)
-        embedded++
-        progressed++
-      }
+      const batch: NextBatch = yield* nextBatch(db, prefer, limit)
+      if (batch.rows.length === 0) break
+      prefer = batch.next
+      const progressed = yield* embedRows(db, ready, batch.rows)
       if (progressed === 0) break
+      embedded += progressed
     }
     return embedded
   })
