@@ -33,14 +33,16 @@ type Section = {
   indexLines: string[]
 }
 
-function parseSections(text: string): { preamble: string[]; sections: Section[] } {
+// Checkpoint templates use '### ' sections while MEMORY.md uses '## '; the level is explicit (MEM3 reader defect D).
+function parseSections(text: string, level: number): { preamble: string[]; sections: Section[] } {
+  const prefix = "#".repeat(level) + " "
   const preamble: string[] = []
   const sections: Section[] = []
   let current: Section | null = null
   let italicSeen = false
 
   for (const line of text.split("\n")) {
-    if (line.startsWith("## ")) {
+    if (line.startsWith(prefix)) {
       if (current) sections.push(current)
       current = { header: line, italic: "", body: [], indexLines: [] }
       italicSeen = false
@@ -62,16 +64,21 @@ function parseSections(text: string): { preamble: string[]; sections: Section[] 
   return { preamble, sections }
 }
 
+// The cap previously never truncated a '### ' checkpoint because sections were parsed only at '## ' (MEM3 reader defect D).
 export async function readBudgetedSectionAware(
   filePath: string,
   budgetTokens: number,
+  sectionLevel = 2,
 ): Promise<BudgetedReadResult | undefined> {
   const fullText = await Bun.file(filePath).text().catch(() => undefined as string | undefined)
   if (fullText === undefined) return undefined
   const totalTokens = Token.estimate(fullText)
   if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
 
-  const { preamble, sections } = parseSections(fullText)
+  // Legacy '## ' checkpoints must still truncate when a level-3 read finds no sections (MEM3 reader defect D).
+  let parsed = parseSections(fullText, sectionLevel)
+  if (parsed.sections.length === 0 && sectionLevel !== 2) parsed = parseSections(fullText, 2)
+  const { preamble, sections } = parsed
   const headerOnlyTokens = Token.estimate(
     [...preamble, ...sections.flatMap((s) => [s.header, s.italic, ...s.indexLines])].join("\n"),
   )

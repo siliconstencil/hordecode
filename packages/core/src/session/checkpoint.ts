@@ -1752,8 +1752,9 @@ export const layer = Layer.effect(
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
 
+      // Checkpoint template uses '### ' sections while MEMORY.md uses '## ' (MEM3 reader defect D).
       const checkpointResult = yield* Effect.promise(() =>
-        readBudgetedSectionAware(checkpointPath(sessionID), caps.checkpoint ?? 11_000),
+        readBudgetedSectionAware(checkpointPath(sessionID), caps.checkpoint ?? 11_000, 3),
       )
       const checkpointText = checkpointResult?.text ?? ""
 
