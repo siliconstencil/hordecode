@@ -325,7 +325,7 @@ describe("memory embedding backfill", () => {
     )
   })
 
-  test("backfill drains stale rows before NULL rows", async () => {
+  test("backfill interleaves stale and NULL rows instead of starving NULL", async () => {
     await withStack(({ db, emb, store }) =>
       Effect.gen(function* () {
         emb.state.ready = true
@@ -345,7 +345,7 @@ describe("memory embedding backfill", () => {
             })
             .run()
         }
-        for (let i = 0; i < 4; i++) {
+        for (let i = 0; i < BACKFILL_MAX_PER_PASS; i++) {
           yield* db
             .insert(MemoryFtsTable)
             .values({ path: `/virtual/null-${i}.md`, scope: "global", scope_id: "", type: "concept", body: `alpha null ${i}`, fingerprint: `fp-null-${i}`, last_indexed_at: i + 1 })
@@ -358,8 +358,8 @@ describe("memory embedding backfill", () => {
 
         const deps = { embedding: emb.impl as never, vectorStore: store }
         expect(yield* backfillEmbeddings(db, deps)).toBe(BACKFILL_MAX_PER_PASS)
-        expect(yield* staleCount()).toBe(0)
-        expect(yield* nullCount()).toBe(4)
+        expect(yield* staleCount()).toBe(BACKFILL_MAX_PER_PASS / 2)
+        expect(yield* nullCount()).toBe(BACKFILL_MAX_PER_PASS / 2)
       }),
     )
   })
