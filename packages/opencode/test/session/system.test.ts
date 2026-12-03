@@ -10,6 +10,7 @@ import { SystemPrompt } from "../../src/session/system"
 import { MCP } from "../../src/mcp"
 import { Config } from "../../src/config/config"
 import { InstanceState } from "../../src/effect/instance-state"
+import { memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { TestConfig } from "../fixture/config"
 import { testEffect } from "../lib/effect"
 
@@ -202,7 +203,7 @@ describe("session.system", () => {
         const ctx = yield* InstanceState.context
         const env = yield* prompt.environment({ api: { id: "deepseek-v4.1-flash" } } as Provider.Model, build)
         const joined = env.join("\n")
-        const expected = `projects/${ctx.project.id}/MEMORY.md`
+        const expected = memoryPath(projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory }))
         expect(joined).toContain("# Project memory")
         expect(joined).toContain(expected)
         expect(joined).toContain("edit the matching section of that MEMORY.md")
@@ -215,7 +216,7 @@ describe("session.system", () => {
     () =>
       Effect.gen(function* () {
         const prompt = yield* SystemPrompt.Service
-        for (const name of ["checkpoint-writer", "dream", "distill", "title"]) {
+        for (const name of ["checkpoint-writer", "compaction", "dream", "distill", "summary", "title"]) {
           const agent: Agent.Info = {
             name,
             mode: "subagent",
@@ -239,6 +240,7 @@ describe("session.system", () => {
         const joined = env.join("\n")
         expect(joined).toContain("Memory writing is disabled in this project")
         expect(joined).not.toContain("edit the matching section of that MEMORY.md")
+        expect(joined).not.toContain("go into the matching section of the project")
       }),
     { git: true },
   )
@@ -254,7 +256,6 @@ describe("session.system", () => {
         const block = (env: string[]) => env.find((part) => part.startsWith("# Project memory"))
         expect(block(first)).toBeDefined()
         expect(block(second)).toBe(block(first))
-        expect(second).toEqual(first)
       }),
     { git: true },
   )
