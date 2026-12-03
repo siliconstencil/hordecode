@@ -6,6 +6,7 @@ import * as fs from "fs/promises"
 import { createHash, randomUUID } from "crypto"
 import { Global } from "@opencode-ai/core/global"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseMigration } from "@opencode-ai/core/database/migration"
 import { Config } from "@opencode-ai/core/config/index"
 import { Log } from "@opencode-ai/core/util"
 import { MemoryFtsTable } from "./fts.sql"
@@ -187,7 +188,7 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Memory") {}
 
-const initFts = Effect.gen(function* () {
+const initFtsUnlocked = Effect.gen(function* () {
   const { db } = yield* Database.Service
   yield* db
     .run(
@@ -234,6 +235,15 @@ const initFts = Effect.gen(function* () {
     .pipe(Effect.orDie)
 
   yield* db.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
+})
+
+// FTS1: serialize the FTS bootstrap with DatabaseMigration.apply across
+// processes. A concurrent start used to fail the rebuild with SQLiteError
+// "vtable constructor failed: memory_fts_idx" (1/300 starts in MRACE) because
+// this DDL/rebuild ran outside the migration Flock.
+const initFts = Effect.gen(function* () {
+  const { db } = yield* Database.Service
+  yield* DatabaseMigration.withFileLock(db, initFtsUnlocked).pipe(Effect.orDie)
 })
 
 const ensureEpisodicTable = Effect.gen(function* () {
