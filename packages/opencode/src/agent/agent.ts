@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Config } from "@/config/config"
+import { RuntimeFlags } from "@/effect/runtime-flags"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Provider } from "@/provider/provider"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -133,6 +134,7 @@ const layer = Layer.effect(
     const skill = yield* Skill.Service
     const provider = yield* Provider.Service
     const locations = yield* LocationServiceMap.Service
+    const flags = yield* RuntimeFlags.Service
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Agent.state")(function* (ctx) {
@@ -186,6 +188,49 @@ const layer = Layer.effect(
 
         const user = Permission.fromConfig(cfg.permission ?? {})
 
+        // DST1: the read-only roots /distill needs to inventory the assets the
+        // product already loads. Derived from the loaders themselves
+        // (Skill.dirs + Config.directories), not a hand-maintained list. MiMo
+        // v0.1.16 packages/cli/src/agent/agent.ts:462-479 re-allows the skill
+        // dirs for every agent; here only distill inventories. Writes stay behind
+        // assertAgentWriteSandbox (packages/core/src/tool/memory-path-guard.ts).
+        const configAssetSubdirs = [
+          "agent",
+          "agents",
+          "command",
+          "commands",
+          "skill",
+          "skills",
+          "plugin",
+          "plugins",
+          "mode",
+          "modes",
+        ]
+        const externalSkillRoots = [
+          ...(!flags.disableExternalSkills && !flags.disableClaudeCodeSkills
+            ? [path.join(Global.Path.home, ".claude", "skills")]
+            : []),
+          ...(!flags.disableExternalSkills ? [path.join(Global.Path.home, ".agents", "skills")] : []),
+        ]
+        const skillPathRoots = (cfg.skills?.paths ?? []).map((item) => {
+          const expanded = item.startsWith("~/") ? path.join(Global.Path.home, item.slice(2)) : item
+          return path.isAbsolute(expanded) ? expanded : path.join(ctx.directory, expanded)
+        })
+        const assetReadDirs = [
+          ...new Set([
+            ...skillDirs,
+            ...externalSkillRoots,
+            ...skillPathRoots,
+            ...(yield* config.directories()).flatMap((dir) => configAssetSubdirs.map((sub) => path.join(dir, sub))),
+            ...(Flag.HORDECODE_DISABLE_CLAUDE_CODE_COMMANDS
+              ? []
+              : [
+                  path.join(Global.Path.home, ".claude", "command"),
+                  path.join(Global.Path.home, ".claude", "commands"),
+                ]),
+          ]),
+        ]
+
         // G2X: one ruleset for both system agents, built from the shared tool
         // list. The release gate imports the same constant. MiMo 0.1.11
         // packages/opencode/src/agent/agent.ts:374-416 has the same block inline.
@@ -198,6 +243,16 @@ const layer = Layer.effect(
             pattern: path.join(Global.Path.data, "memory", "*"),
             action: "allow",
           },
+        ]
+
+        // DST1: distill reads the load directories; dream keeps the narrower
+        // memory-only ruleset because its prompt sends packaging to /distill.
+        const distillRules: PermissionV1.Ruleset = [
+          ...dreamDistillRules,
+          ...assetReadDirs.flatMap((dir) => [
+            { permission: "external_directory", pattern: dir, action: "allow" as const },
+            { permission: "external_directory", pattern: path.join(dir, "*"), action: "allow" as const },
+          ]),
         ]
 
         const agents: Record<string, Info> = {
@@ -414,7 +469,7 @@ const layer = Layer.effect(
             native: true,
             hidden: true,
             prompt: PROMPT_DISTILL,
-            permission: Permission.merge(defaults, dreamDistillRules, user),
+            permission: Permission.merge(defaults, distillRules, user),
           },
           "checkpoint-writer": {
             name: "checkpoint-writer",
@@ -658,7 +713,7 @@ const locationServiceMapNode = LayerNode.make({
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Config.node, Auth.node, Plugin.node, Skill.node, Provider.node, locationServiceMapNode],
+  deps: [Config.node, Auth.node, Plugin.node, Skill.node, Provider.node, RuntimeFlags.node, locationServiceMapNode],
 })
 
 export * as Agent from "./agent"

@@ -1,4 +1,5 @@
 import { afterEach, expect } from "bun:test"
+import { rm } from "fs/promises"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Cause, Effect, Exit } from "effect"
@@ -42,8 +43,18 @@ const expectDefaultAgentError = Effect.fn("AgentTest.expectDefaultAgentError")(f
   if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain(message)
 })
 
+// DST1: fixtures written under the isolated test home; cleared after every test
+// so they never leak into the other skill-discovery suites.
+const dst1GlobalFixtures = [
+  path.join(Global.Path.home, ".agents", "skills", "dst1-inventory-fixture"),
+  path.join(Global.Path.home, ".claude", "skills", "dst1-inventory-fixture"),
+  path.join(Global.Path.config, "skills", "dst1-inventory-fixture"),
+  path.join(Global.Path.home, ".claude", "commands", "dst1-inventory-fixture.md"),
+]
+
 afterEach(async () => {
   await disposeAllInstances()
+  await Promise.all(dst1GlobalFixtures.map((target) => rm(target, { recursive: true, force: true })))
 })
 
 it.instance("returns default native agents when no config", () =>
@@ -231,6 +242,53 @@ it.instance("dream and distill use the code-owned tool set", () =>
       )
       expect(Permission.evaluate("external_directory", "/some/other/path", agent!.permission).action).toBe("deny")
     }
+  }),
+)
+
+it.instance("distill inventories the global asset load dirs with grep/glob and dream does not", () =>
+  Effect.gen(function* () {
+    const home = Global.Path.home
+    const agentSkill = path.join(home, ".agents", "skills", "dst1-inventory-fixture", "SKILL.md")
+    const claudeSkill = path.join(home, ".claude", "skills", "dst1-inventory-fixture", "SKILL.md")
+    const configSkill = path.join(Global.Path.config, "skills", "dst1-inventory-fixture", "SKILL.md")
+    const claudeCommand = path.join(home, ".claude", "commands", "dst1-inventory-fixture.md")
+    yield* Effect.promise(() =>
+      Promise.all([
+        Bun.write(agentSkill, "---\nname: dst1-fixture\ndescription: DST1 fixture.\n---\n\n# Fixture\nbody\n"),
+        Bun.write(claudeSkill, "---\nname: dst1-fixture\ndescription: DST1 fixture.\n---\n\n# Fixture\nbody\n"),
+        Bun.write(configSkill, "---\nname: dst1-fixture\ndescription: DST1 fixture.\n---\n\n# Fixture\nbody\n"),
+        Bun.write(claudeCommand, "---\ndescription: DST1 fixture command.\n---\nbody\n"),
+      ]),
+    )
+
+    const distill = yield* load((svc) => svc.get("distill"))
+    expect(distill).toBeDefined()
+    const targets = [
+      agentSkill,
+      path.dirname(agentSkill),
+      claudeSkill,
+      path.dirname(claudeSkill),
+      configSkill,
+      path.dirname(configSkill),
+      claudeCommand,
+    ]
+    for (const target of targets) {
+      expect(Permission.evaluate("external_directory", target, distill!.permission).action).toBe("allow")
+    }
+    // Frontmatter-only inventory is executable with the file tools.
+    expect(evalPerm(distill, "grep")).toBe("allow")
+    expect(evalPerm(distill, "glob")).toBe("allow")
+    expect(evalPerm(distill, "read")).toBe("allow")
+    expect(distill!.prompt).toMatch(/frontmatter/i)
+    expect(distill!.prompt).toMatch(/never read a whole/i)
+    // Unrelated external dirs and bash stay closed.
+    expect(Permission.evaluate("external_directory", "/some/other/path", distill!.permission).action).toBe("deny")
+    expect(evalPerm(distill, "bash")).toBe("deny")
+
+    const dream = yield* load((svc) => svc.get("dream"))
+    expect(Permission.evaluate("external_directory", agentSkill, dream!.permission).action).toBe("deny")
+    expect(Permission.evaluate("external_directory", claudeCommand, dream!.permission).action).toBe("deny")
+    expect(evalPerm(dream, "bash")).toBe("deny")
   }),
 )
 

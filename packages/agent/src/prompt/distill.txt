@@ -51,13 +51,17 @@ Session artifacts: the checkpoint, notes and task progress paths in the Scope bl
 Before proposing anything, know what already exists so you reuse or extend
 rather than duplicate.
 
-- Skills: Glob `{skill,skills}/**/SKILL.md` under the project `.hordecode/` dir,
-  any config directories, and the home external dirs (`.claude`, `.agents`,
-  `.codex`, `.opencode`). Read each one's name + description.
-- Custom commands: Glob `{command,commands}/**/*.md` under config directories.
-- Custom agents: Glob `{agent,agents}/**/*.md` and `{mode,modes}/*.md` under
+- Skills: Glob `{skill,skills}/**/SKILL.md` under the config directories
+  (project and home `.hordecode/` and `.opencode/`, and the Hordecode global
+  config dir `~/.config/hordecode/`) and the external skill dirs
+  `~/.claude/skills/` and `~/.agents/skills/`. For each skill read the
+  frontmatter only: grep `^name:` and `^description:` with a small line cap per
+  file. Never read a whole `SKILL.md` body during inventory.
+- Custom commands: Glob `{command,commands}/**/*.md` under the config
+  directories and `~/.claude/command(s)/`.
+- Custom agents: Glob `{agent,agents}/**/*.md` and `{mode,modes}/*.md` under the
   config directories.
-- Plugins: Glob `.hordecode/plugin*/**` for existing automation hooks.
+- Plugins: Glob `{plugin,plugins}/*.{ts,js}` under the config directories.
 
 Record what each asset already covers. A candidate that an existing asset
 already handles is an "extend existing" or "skip", not a new asset.
