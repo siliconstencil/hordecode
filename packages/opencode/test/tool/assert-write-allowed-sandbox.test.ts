@@ -150,6 +150,20 @@ describe("assertWriteAllowed tool-layer sandbox", () => {
   )
 
   it.instance(
+    "dream and distill CANNOT write to a global asset load dir (read-only inventory)",
+    () =>
+      Effect.gen(function* () {
+        const target = path.join(Global.Path.home, ".agents", "skills", "dst1-fixture", "SKILL.md")
+        for (const agent of ["dream", "distill"] as const) {
+          yield* expectThrow(
+            runGate(makeCtx(agent, true), target),
+            new RegExp(`Agent '${agent}' may only write under the memory tree`),
+          )
+        }
+      }),
+  )
+
+  it.instance(
     "non-git memory help names the directory key, not projects/global",
     () =>
       Effect.gen(function* () {
