@@ -39,6 +39,15 @@ function serialized<A, E, R>(db: Database, body: Effect.Effect<A, E, R>) {
   })
 }
 
+// FTS1: the memory FTS bootstrap runs after DatabaseMigration.apply, so without
+// this guard a process could rebuild the FTS index while another process's
+// migration/bootstrap changes the same schema. Sharing the migration key makes
+// the two cross-process sections mutually exclusive; the sqlite DDL themselves
+// stay idempotent.
+export function withFileLock<A, E, R>(db: Database, body: Effect.Effect<A, E, R>) {
+  return serialized(db, body)
+}
+
 export type Migration = {
   id: string
   before?: (db: Database) => Effect.Effect<void, unknown, SqlClient>
