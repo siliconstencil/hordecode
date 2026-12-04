@@ -2,25 +2,27 @@
 // adaptations: five-section checkpoint (task content inside ### Execution context,
 // not 11 sections/§4/§5), the "## Global memory" rebuild header, the Hordecode
 // `memory` tool named next to Grep/Read, an always-on checkpoint (no disable flag),
-// and a read-only variant for memory.disable_write.
+// and a truthful two-file read-only variant for memory.disable_write (Hordecode
+// skips the checkpoint writer and rebuild falls back to compaction).
 import path from "path"
 
-const WRITING_DISABLED = `## Writing is disabled
-
-Memory writing is disabled in this project (\`memory.disable_write\`): do not edit MEMORY.md or notes.md, and do not call memory_add. Existing memory is readable; search with the \`memory\` tool or Grep/Read.`
-
 export function buildMemoryInstructions(input: { memoryRoot: string; writable: boolean }): string {
-  const memoryFile = path.join(input.memoryRoot, "projects", "<project_id>", "MEMORY.md")
+  const projectMemoryFile = path.join(input.memoryRoot, "projects", "<project_id>", "MEMORY.md")
   const sessionMemoryDir = path.join(input.memoryRoot, "sessions", "<session_id>")
   const globalMemoryFile = path.join(input.memoryRoot, "global", "MEMORY.md")
   const notesFile = path.join(sessionMemoryDir, "notes.md")
 
-  const files = [
-    `- Project memory at \`${memoryFile}\` — persistent across all sessions in this project. Contains: project context, rules, architecture decisions, durable cross-task knowledge.`,
-    `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` — current session's structured state, written ONLY by the checkpoint-writer subagent. Five sections covering execution context, live resources, session metadata, discovered, and dead ends. Task content lives inside ### Execution context.`,
-    `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` — writer-derived splitover from session-level progress.md (not LLM-written). When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`,
-    `- Global memory at \`${globalMemoryFile}\` — user-level preferences and cross-project feedback that persist across all projects. Auto-injected into rebuild context under the "## Global memory" header when present.`,
-  ]
+  const projectMemoryLine = `- Project memory at \`${projectMemoryFile}\` — persistent across all sessions in this project. Contains: project context, rules, architecture decisions, durable cross-task knowledge.`
+  const globalMemoryLine = `- Global memory at \`${globalMemoryFile}\` — user-level preferences and cross-project feedback that persist across all projects.`
+
+  const files = input.writable
+    ? [
+        projectMemoryLine,
+        `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` — current session's structured state, maintained by the checkpoint-writer subagent; do not edit it. Five sections covering execution context, live resources, session metadata, discovered, and dead ends. Task content lives inside ### Execution context.`,
+        `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` — writer-derived splitover from session-level progress.md (not LLM-written). When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`,
+        `${globalMemoryLine} Auto-injected into rebuild context under the "## Global memory" header when present.`,
+      ]
+    : [projectMemoryLine, globalMemoryLine]
 
   const writableSections = [
     `## When to edit MEMORY.md directly
@@ -47,7 +49,12 @@ Format each entry as:
 This is your ONLY legal scratchpad — don't create \`learning.md\`, \`scratch.md\`, or any other ad-hoc memory file.`,
   ]
 
-  const readOnlySections = [WRITING_DISABLED]
+  const readOnlySections = [
+    `## Writing is disabled
+
+Memory writing is disabled in this project (\`memory.disable_write\`): do not edit MEMORY.md or notes.md, do not call memory_add, and do not create memory files. Existing memory is readable; search with the \`memory\` tool or Grep/Read.`,
+    `Global memory is not auto-loaded while writing is off; read \`${globalMemoryFile}\` directly when you need it.`,
+  ]
 
   const whatNotToDo = input.writable
     ? [
@@ -57,24 +64,30 @@ This is your ONLY legal scratchpad — don't create \`learning.md\`, \`scratch.m
         "- Don't ask the user about something memory may already record — search first via the Grep and Read tools.",
       ].join("\n")
     : [
-        "- Don't edit checkpoint.md — that's the writer's domain.",
+        "- Don't edit or create memory files.",
         "- Don't ask the user about something memory may already record — search first via the `memory` tool, Grep and Read.",
       ].join("\n")
 
   const sections = [
     `# Memory system
 
-You have a persistent file-based memory system. Four file types:
+You have a persistent file-based memory system. ${input.writable ? "Four" : "Two"} file types:
 
 ${files.join("\n")}
 
 \`<project_id>\` and \`<session_id>\` in these paths stand for the current project and session. Their real paths are given in a system reminder in the conversation history; use those real paths in tool calls.`,
-    "The checkpoint writer is the sole curator of the structured files. You don't maintain them mid-task — the writer extracts everything from the conversation at checkpoint events.",
-    ...(input.writable ? writableSections : readOnlySections),
+    ...(input.writable
+      ? [
+          "The checkpoint writer maintains the structured files. You don't maintain them mid-task — the writer extracts everything from the conversation at checkpoint events.",
+          ...writableSections,
+        ]
+      : readOnlySections),
     `## What NOT to do
 
 ${whatNotToDo}`,
-    `## Active recall protocol
+    ...(input.writable
+      ? [
+          `## Active recall protocol
 
 After a checkpoint rebuild, the following dumps may be already in your context (look for the "Summary of previous conversation from checkpoint files:" header followed by these dumps):
 
@@ -94,6 +107,8 @@ If a dump is budget-truncated, retrieve only the missing section when you need i
 Memory entries name functions, files, flags, paths — those are CLAIMS about a point in time when they were written. Verify before acting on a specific name.
 
 Don't ask the user about something memory may already record.`,
+        ]
+      : []),
   ]
 
   return sections.join("\n\n")

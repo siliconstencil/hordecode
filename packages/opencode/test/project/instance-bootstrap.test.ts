@@ -7,7 +7,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Location } from "@opencode-ai/core/location"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Memory } from "@opencode-ai/memory"
-import { Cause, Effect, Exit, Fiber } from "effect"
+import { Cause, Effect, Exit, Fiber, Logger } from "effect"
 import { bootstrap as cliBootstrap } from "../../src/cli/bootstrap"
 import { InstanceBootstrap, reconcileMemoryOnBoot } from "../../src/project/bootstrap"
 import { InstanceStore } from "../../src/project/instance-store"
@@ -138,6 +138,13 @@ test("memory reconcile failure on boot is logged, not fatal", async () => {
   const memory = {
     reconcile: () => Effect.fail(new Error("boom")),
   } as unknown as Pick<Memory.Interface, "reconcile">
-  const exit = await Effect.runPromiseExit(reconcileMemoryOnBoot(memory))
+  const captured: unknown[] = []
+  const logger = Logger.layer([
+    Logger.make<unknown, void>((options) => {
+      captured.push(options.message)
+    }),
+  ])
+  const exit = await Effect.runPromiseExit(reconcileMemoryOnBoot(memory).pipe(Effect.provide(logger)))
   expect(Exit.isSuccess(exit)).toBe(true)
+  expect(captured.some((entry) => Array.isArray(entry) && entry[0] === "memory reconcile failed")).toBe(true)
 })
