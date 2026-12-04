@@ -2344,7 +2344,12 @@ const layer = Layer.effect(
           // config key, which wins over the default 100.
           // The effective limit was resolved at the top of this iteration, before the cap check.
           const isLastStep = step >= maxSteps
-          msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
+          msgs = yield* SessionReminders.apply({
+            messages: msgs,
+            agent,
+            session,
+            memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, lastUser.agentID),
+          }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
