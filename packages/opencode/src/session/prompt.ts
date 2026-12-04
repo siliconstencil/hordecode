@@ -2214,7 +2214,8 @@ const layer = Layer.effect(
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4332-4354 + session/prompt/uncommitted-hint.ts
             if (
               !uncommittedHintInjected &&
-              source === "user" &&
+              source !== "spawn" &&
+              source !== "hook" &&
               !session.parentID &&
               (agentID ?? "main") === "main" &&
               lastUser &&
@@ -2248,7 +2249,7 @@ const layer = Layer.effect(
                 hasDirectory: Boolean(ctx.directory),
                 isGitRepo: probe.isRepo,
                 dirty: isWorkingTreeDirty(probe.status),
-                turnSource: source,
+                turnSource: source ?? "user",
               })
               if (decision.action === "inject") {
                 uncommittedHintInjected = true
