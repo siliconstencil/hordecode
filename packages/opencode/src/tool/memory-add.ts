@@ -24,7 +24,7 @@ export const MemoryAddTool = Tool.define(
     const sessions = yield* Session.Service
     return {
       description:
-        "Agent direct write to memory (ADD-only, gated by memory.disable_write). Persists an individual user fact immediately; project rules and architecture decisions belong in the project MEMORY.md. Not gated behind checkpoint close. Scope defaults to the current project; use global only for cross-project preferences and sessions only for facts tied to this session. Generates fingerprint via sha256(body) if omitted. Second insert with same fingerprint creates a second row (never overwrites). Syncs to FTS5 and optionally embeds async.",
+        "Agent direct write to memory (ADD-only, gated by memory.disable_write). Persists a fact/decision immediately, mid-phase — not gated behind checkpoint close. Scope defaults to the current project; use global only for cross-project preferences and sessions only for facts tied to this session. Generates fingerprint via sha256(body) if omitted. Second insert with same fingerprint creates a second row (never overwrites). Syncs to FTS5 and optionally embeds async.",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

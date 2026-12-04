@@ -413,8 +413,7 @@ const layer = Layer.effect(
         // env, instructions (spread directly, already string[]), mcp, skills.
         const [skills, env, instructions, mcpInstructions] = yield* Effect.all([
           sys.skills(ag),
-          // FORK_DELTA: MEM5 passes the agent so hidden agents skip project memory; MiMo v0.1.16 llm.ts:87-177, MEM4/MEM4b
-          sys.environment(model, ag),
+          sys.environment(model),
           instruction.system().pipe(Effect.orDie),
           sys.mcp(ag, captureSession.permission),
         ]).pipe(
@@ -2770,8 +2769,7 @@ const layer = Layer.effect(
             }
             const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
               sys.skills(agent),
-              // FORK_DELTA: MEM5 passes the agent so hidden agents skip project memory; MiMo v0.1.16 llm.ts:87-177, MEM4/MEM4b
-              sys.environment(model, agent),
+              sys.environment(model),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
               // F4: retry history drops the degenerate step's reasoning and payload text.
