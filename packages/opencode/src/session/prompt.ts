@@ -85,8 +85,10 @@ import { outputLengthAction } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
 import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
 import { buildHintText, decideUncommittedHint, isWorkingTreeDirty } from "./uncommitted-hint"
+import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
 import { OutputLengthError } from "./message-error"
 import {
+  loopStreakReminder,
   OUTPUT_LENGTH_REMINDER,
   STRUCTURED_OUTPUT_REPAIR_REMINDER,
 } from "@opencode-ai/core/session/prompt/reminder-texts"
@@ -2646,6 +2648,31 @@ const layer = Layer.effect(
                 metadata: { loopGuard: { tools: loopGuard.tools } },
               })
               .pipe(Effect.ignore)
+          }
+
+          // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:5333-5356 + session/prompt/loop-streak.ts
+          const streak = detectStreak(
+            msgs.flatMap((message) =>
+              message.info.role === "assistant"
+                ? [{ id: message.info.id, key: streakKey(message.parts) }]
+                : [],
+            ),
+          )
+          if (streak) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            if (
+              target &&
+              !target.parts.some((part) => part.type === "text" && part.text?.includes("steps have been identical"))
+            ) {
+              target.parts.push({
+                id: PartID.ascending(),
+                messageID: target.info.id,
+                sessionID: target.info.sessionID,
+                type: "text",
+                text: loopStreakReminder(LOOP_STREAK_TRIGGER_COUNT),
+                synthetic: true,
+              })
+            }
           }
 
           const finalizeInterruptedAssistant = Effect.gen(function* () {
