@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -6,9 +6,10 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Location } from "@opencode-ai/core/location"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { Memory } from "@opencode-ai/memory"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import { bootstrap as cliBootstrap } from "../../src/cli/bootstrap"
-import { InstanceBootstrap } from "../../src/project/bootstrap"
+import { InstanceBootstrap, reconcileMemoryOnBoot } from "../../src/project/bootstrap"
 import { InstanceStore } from "../../src/project/instance-store"
 import { TrustGate } from "../../src/project/trust-gate"
 import { disposeAllInstances, tmpdirScoped } from "../fixture/fixture"
@@ -119,3 +120,24 @@ it.live("InstanceStore.reload runs InstanceBootstrap", () =>
     expect(existsSync(tmp.marker)).toBe(true)
   }),
 )
+
+test("memory reconcile on boot runs the reconcile once", async () => {
+  let calls = 0
+  const memory = {
+    reconcile: () =>
+      Effect.sync(() => {
+        calls++
+        return { indexed: 0, pruned: 0 }
+      }),
+  }
+  await Effect.runPromise(reconcileMemoryOnBoot(memory))
+  expect(calls).toBe(1)
+})
+
+test("memory reconcile failure on boot is logged, not fatal", async () => {
+  const memory = {
+    reconcile: () => Effect.fail(new Error("boom")),
+  } as unknown as Pick<Memory.Interface, "reconcile">
+  const exit = await Effect.runPromiseExit(reconcileMemoryOnBoot(memory))
+  expect(Exit.isSuccess(exit)).toBe(true)
+})
