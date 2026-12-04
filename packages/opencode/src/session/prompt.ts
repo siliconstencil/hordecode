@@ -82,8 +82,12 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { outputLengthAction } from "./output-length"
+import { structuredOutputAction } from "./structured-output-repair"
 import { OutputLengthError } from "./message-error"
-import { OUTPUT_LENGTH_REMINDER } from "@opencode-ai/core/session/prompt/reminder-texts"
+import {
+  OUTPUT_LENGTH_REMINDER,
+  STRUCTURED_OUTPUT_REPAIR_REMINDER,
+} from "@opencode-ai/core/session/prompt/reminder-texts"
 import { SessionTools } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -1699,6 +1703,7 @@ const layer = Layer.effect(
         const startedAt = Date.now()
         let structured: unknown
         let outputLengthContinuations = 0
+        let structuredRetries = 0
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2930,9 +2935,41 @@ const layer = Layer.effect(
                 return "break" as const
               }
               if (format.type === "json_schema") {
+                const action = structuredOutputAction({
+                  formatType: format.type,
+                  structured: handle.message.structured,
+                  error: handle.message.error,
+                  summary: handle.message.summary,
+                  retries: structuredRetries,
+                  retryCount:
+                    lastUser.format?.type === "json_schema" ? (lastUser.format.retryCount ?? 2) : 2,
+                })
+                if (action === "continue") {
+                  structuredRetries++
+                  const msg = yield* sessions.updateMessage({
+                    id: MessageID.ascending(),
+                    role: "user",
+                    sessionID,
+                    agentID: lastUser.agentID,
+                    agent: lastUser.agent,
+                    model: lastUser.model,
+                    tools: lastUser.tools,
+                    format: lastUser.format,
+                    time: { created: Date.now() },
+                  })
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: msg.id,
+                    sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: STRUCTURED_OUTPUT_REPAIR_REMINDER,
+                  })
+                  return "continue" as const
+                }
                 handle.message.error = new SessionV1.StructuredOutputError({
                   message: "Model did not produce structured output",
-                  retries: 0,
+                  retries: structuredRetries,
                 }).toObject()
                 yield* sessions.updateMessage(handle.message)
                 yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
