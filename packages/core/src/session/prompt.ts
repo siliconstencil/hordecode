@@ -39,6 +39,12 @@ import z from "zod"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
 import { resolveStepLimit } from "./step-budget"
+import {
+  documentSkillReminder,
+  loopStreakReminder,
+  OUTPUT_LENGTH_REMINDER,
+  STRUCTURED_OUTPUT_REPAIR_REMINDER,
+} from "./prompt/reminder-texts"
 import { advertisedTools } from "./tool-schema"
 import { classifyAssistantStep } from "./classify"
 import { Log } from "../util"
@@ -641,7 +647,7 @@ export const layer = Layer.effect(
             messageID: userMessage.info.id,
             sessionID: userMessage.info.sessionID,
             type: "text",
-            text: `<system-reminder>\nThe user's message attaches office document file(s). The following built-in skill(s) may be relevant for producing, reading, or transforming these files. You are recommended to consult the SKILL.md when it fits the task -- prefer using these skills over ad-hoc approaches when applicable:\n${entries}\n</system-reminder>`,
+            text: documentSkillReminder(entries),
             synthetic: true,
           })
           userMessage.parts.push(part)
@@ -1831,13 +1837,7 @@ const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?
           sessionID: msg.sessionID,
           type: "text",
           synthetic: true,
-          text: [
-            "<system-reminder>",
-            "The previous assistant response hit the model output token limit before completing.",
-            "Continue the same task from the exact point where it stopped.",
-            "Do not restart, recap, or repeat prior reasoning. Keep reasoning concise, prefer concrete tool calls or final output, and only stop when the user's task is complete or genuinely blocked.",
-            "</system-reminder>",
-          ].join("\n"),
+          text: OUTPUT_LENGTH_REMINDER,
         } satisfies MessageV2.TextPart)
         return true
       })
@@ -2074,14 +2074,7 @@ const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?
           sessionID: msg.sessionID,
           type: "text",
           synthetic: true,
-          text: [
-            "<system-reminder>",
-            "Your previous response did not produce valid structured output via the StructuredOutput tool",
-            "(it was plain text, empty, or only reasoning).",
-            "You MUST call the StructuredOutput tool now, passing JSON that matches the requested schema.",
-            "Do not reply with plain text and do not respond with only reasoning/thinking.",
-            "</system-reminder>",
-          ].join("\n"),
+          text: STRUCTURED_OUTPUT_REPAIR_REMINDER,
         } satisfies MessageV2.TextPart)
         return true
       })
@@ -2380,15 +2373,7 @@ const runLoop: (sessionID: SessionID, agentID?: string, task_id?: string, steps?
                 sessionID,
                 type: "text",
                 synthetic: true,
-                text: [
-                  "<system-reminder>",
-                  `Your last ${REPEATED_STEP_THRESHOLD} steps have been identical — you appear to be`,
-                  "repeating the same action without making progress. Stop and reconsider:",
-                  "the current approach is not working. Try a different strategy, use a",
-                  "different tool, or if you are blocked, explain the blocker to the user",
-                  "instead of repeating the same step again.",
-                  "</system-reminder>",
-                ].join("\n"),
+                text: loopStreakReminder(REPEATED_STEP_THRESHOLD),
               })
             }
           }
