@@ -385,7 +385,7 @@ const normalized = Effect.fn("dsml-retry.normalized")(function* (sessionID: Sess
       parts: m.parts.filter((p) => !isNoticePart(p as never)),
     })),
     (key, value) => (VOLATILE.has(key) ? undefined : value),
-  )
+  ).replace(/ses_[A-Za-z0-9_-]+/g, "<session>")
 })
 
 const noticeTexts = Effect.fn("dsml-retry.noticeTexts")(function* (sessionID: SessionID) {
@@ -618,7 +618,9 @@ it.instance("with salvage off the only change from 0.1.5 is the visible notice (
         history: yield* normalized(chat.id),
         // The system prompt carries the real session memory path, so the two scenario
         // sessions differ by exactly that id; normalize it before comparing.
-        followUp: JSON.stringify((inputs[before] as { messages?: unknown }).messages).replaceAll(chat.id, "<session>"),
+        followUp: JSON.stringify((inputs[before] as { messages?: unknown }).messages)
+          .replaceAll(chat.id, "<session>")
+          .replace(/ses_[A-Za-z0-9_-]+/g, "<session>"),
         errors: yield* assistantErrors(chat.id),
         events: seen.length,
         notices: (yield* MessageV2.filterCompactedEffect(chat.id))
