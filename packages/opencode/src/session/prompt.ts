@@ -40,7 +40,9 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath, metaDir, migrateProjectMemory, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { Global } from "@opencode-ai/core/global"
+import { buildMemoryInstructions } from "./memory-instructions"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
@@ -2800,6 +2802,20 @@ const layer = Layer.effect(
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(skills ? [skills] : []),
             ]
+            // FORK_DELTA: MEMPORT port of MiMo v0.1.16 session/llm.ts:324,357-371. Gate and
+            // migration match the Hordecode equivalents (SupervisorRegistry.servesCheckpoint,
+            // checkpoint-paths.migrateProjectMemory).
+            if (yield* supervisorRegistry.servesCheckpoint(sessionID, lastUser.agentID)) {
+              const memoryKey = projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
+              yield* Effect.promise(() => migrateProjectMemory(memoryKey)).pipe(Effect.ignore)
+              const cfg = yield* config.get()
+              system.push(
+                buildMemoryInstructions({
+                  memoryRoot: Global.Path.memory,
+                  writable: isMemoryWriteEnabled(cfg),
+                }),
+              )
+            }
             // opencode/src/session/prompt.ts:1911 (opencode MessageV2.format) vs MaxMode.runMaxStep signature
             const format: { type: string } = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)

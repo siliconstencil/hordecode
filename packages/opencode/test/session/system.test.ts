@@ -207,13 +207,20 @@ describe("session.system", () => {
     }
   })
 
+  test("the memory block is not duplicated in the tools block", () => {
+    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
+    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("checkpoint/rebuild")
+  })
+
+  test("the tools block keeps the memory_add surface line", () => {
+    expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
+  })
+
   test("the Hordecode tools block is present, short, and names every product tool", () => {
     expect(SystemPrompt.HORDECODE_TOOLS.split("\n").length).toBeLessThanOrEqual(25)
     for (const name of [
-      "memory",
       "memory_add",
       "history",
-      "checkpoint",
       "supervisor",
       "task",
       "todo",
@@ -223,6 +230,7 @@ describe("session.system", () => {
       "session send",
     ])
       expect(SystemPrompt.HORDECODE_TOOLS).toContain(name)
+    expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
   })
 
   it.effect("environment output carries the Hordecode tools block", () =>
