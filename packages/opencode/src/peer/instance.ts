@@ -3,7 +3,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { and, eq, lt, ne } from "drizzle-orm"
-import { Context, Effect, Layer, Scope } from "effect"
+import { Context, Effect, Layer } from "effect"
 import * as PeerIdentity from "./identity"
 import { PeerInstanceTable } from "./sql"
 
@@ -21,12 +21,25 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/PeerInstance") {}
 
-const layer = Layer.effect(
+// STALL1: the row is keyed by the process id, so init must run one heartbeat
+// loop per process, not one per project bootstrap.
+let started = false
+let loops = 0
+
+export function resetStartedForTest() {
+  started = false
+  loops = 0
+}
+
+export function heartbeatLoopsForTest() {
+  return loops
+}
+
+export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     const config = yield* Config.Service
-    const scope = yield* Scope.Scope
 
     const protocol = () =>
       Effect.map(config.get(), (info) =>
@@ -86,11 +99,14 @@ const layer = Layer.effect(
     })
 
     const init = Effect.fn("PeerInstance.init")(function* () {
+      if (started) return
+      started = true
       yield* heartbeat()
+      loops += 1
       yield* Effect.sleep(HEARTBEAT_MS).pipe(
         Effect.andThen(heartbeat()),
         Effect.forever,
-        Effect.forkIn(scope),
+        Effect.forkDetach,
       )
     })
 
