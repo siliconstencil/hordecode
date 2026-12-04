@@ -42,7 +42,7 @@ import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
 import { memoryPath, metaDir, migrateProjectMemory, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { Global } from "@opencode-ai/core/global"
-import { buildMemoryInstructions } from "./memory-instructions"
+import { memoryInstructions } from "./memory-instructions"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
 import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
@@ -1833,6 +1833,11 @@ const layer = Layer.effect(
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
 
+          // A synthetic user message may omit agentID; use the loop's own agentID so the
+          // memory/checkpoint gate cannot fail open for a subagent. (Same rule as the DSML
+          // salvage path; effectiveAgentID does not exist at this runLoop scope otherwise.)
+          const effectiveAgentID = agentID ?? lastUser.agentID
+
           // The effective step limit of THIS iteration, resolved once and before the cap
           // check below, so the two can never disagree: the last allowed step always
           // gets the forced text-only answer and the cap only fires after it. The agent
@@ -2348,7 +2353,7 @@ const layer = Layer.effect(
             messages: msgs,
             agent,
             session,
-            memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, lastUser.agentID),
+            memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
           }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
@@ -2810,16 +2815,15 @@ const layer = Layer.effect(
             // FORK_DELTA: MEMPORT port of MiMo v0.1.16 session/llm.ts:324,357-371. Gate and
             // migration match the Hordecode equivalents (SupervisorRegistry.servesCheckpoint,
             // checkpoint-paths.migrateProjectMemory).
-            if (yield* supervisorRegistry.servesCheckpoint(sessionID, lastUser.agentID)) {
+            const block = memoryInstructions({
+              servesCheckpoint: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
+              memoryRoot: Global.Path.memory,
+              writable: isMemoryWriteEnabled(yield* config.get()),
+            })
+            if (block) {
               const memoryKey = projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
               yield* Effect.promise(() => migrateProjectMemory(memoryKey)).pipe(Effect.ignore)
-              const cfg = yield* config.get()
-              system.push(
-                buildMemoryInstructions({
-                  memoryRoot: Global.Path.memory,
-                  writable: isMemoryWriteEnabled(cfg),
-                }),
-              )
+              system.push(block)
             }
             // opencode/src/session/prompt.ts:1911 (opencode MessageV2.format) vs MaxMode.runMaxStep signature
             const format: { type: string } = lastUser.format ?? { type: "text" as const }

@@ -2,8 +2,8 @@
 // adaptations: five-section checkpoint (task content inside ### Execution context,
 // not 11 sections/§4/§5), the "## Global memory" rebuild header, the Hordecode
 // `memory` tool named next to Grep/Read, an always-on checkpoint (no disable flag),
-// and a truthful two-file read-only variant for memory.disable_write (Hordecode
-// skips the checkpoint writer and rebuild falls back to compaction).
+// and a truthful read-only variant for memory.disable_write (Hordecode skips
+// the checkpoint writer and rebuild falls back to compaction).
 import path from "path"
 
 export function buildMemoryInstructions(input: { memoryRoot: string; writable: boolean }): string {
@@ -15,14 +15,18 @@ export function buildMemoryInstructions(input: { memoryRoot: string; writable: b
   const projectMemoryLine = `- Project memory at \`${projectMemoryFile}\` — persistent across all sessions in this project. Contains: project context, rules, architecture decisions, durable cross-task knowledge.`
   const globalMemoryLine = `- Global memory at \`${globalMemoryFile}\` — user-level preferences and cross-project feedback that persist across all projects.`
 
-  const files = input.writable
-    ? [
-        projectMemoryLine,
-        `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` — current session's structured state, maintained by the checkpoint-writer subagent; do not edit it. Five sections covering execution context, live resources, session metadata, discovered, and dead ends. Task content lives inside ### Execution context.`,
-        `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` — writer-derived splitover from session-level progress.md (not LLM-written). When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`,
-        `${globalMemoryLine} Auto-injected into rebuild context under the "## Global memory" header when present.`,
-      ]
-    : [projectMemoryLine, globalMemoryLine]
+  const files = [
+    projectMemoryLine,
+    input.writable
+      ? `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` — current session's structured state, maintained by the checkpoint-writer subagent; do not edit it. Five sections covering execution context, live resources, session metadata, discovered, and dead ends. Task content lives inside ### Execution context.`
+      : `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` — maintained by the checkpoint-writer subagent when writing is enabled; do not edit.`,
+    input.writable
+      ? `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` — writer-derived splitover from session-level progress.md (not LLM-written). When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`
+      : `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` — writer-derived; do not edit.`,
+    input.writable
+      ? `${globalMemoryLine} Auto-injected into rebuild context under the "## Global memory" header when present.`
+      : `${globalMemoryLine} This global memory is not auto-loaded while writing is off; read it directly.`,
+  ]
 
   const writableSections = [
     `## When to edit MEMORY.md directly
@@ -53,7 +57,6 @@ This is your ONLY legal scratchpad — don't create \`learning.md\`, \`scratch.m
     `## Writing is disabled
 
 Memory writing is disabled in this project (\`memory.disable_write\`): do not edit MEMORY.md or notes.md, do not call memory_add, and do not create memory files. Existing memory is readable; search with the \`memory\` tool or Grep/Read.`,
-    `Global memory is not auto-loaded while writing is off; read \`${globalMemoryFile}\` directly when you need it.`,
   ]
 
   const whatNotToDo = input.writable
@@ -71,7 +74,7 @@ Memory writing is disabled in this project (\`memory.disable_write\`): do not ed
   const sections = [
     `# Memory system
 
-You have a persistent file-based memory system. ${input.writable ? "Four" : "Two"} file types:
+You have a persistent file-based memory system. Four file types:
 
 ${files.join("\n")}
 

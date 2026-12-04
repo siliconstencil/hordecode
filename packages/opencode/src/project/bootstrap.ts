@@ -20,6 +20,8 @@ import { UpkeepScheduler } from "@/database/upkeep"
 import { Database } from "@opencode-ai/core/database/database"
 import { PeerPoller } from "@/peer/poller"
 import { Memory } from "@opencode-ai/memory"
+import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
+import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -58,7 +60,7 @@ const memoryLayerBranded = Memory.layer as unknown as Layer.Layer<
 const MemoryNode = makeGlobalNode({
   service: Memory.Service,
   layer: memoryLayerBranded,
-  deps: [Database.node, Config.node],
+  deps: [Database.node, Config.node, EmbeddingNode, VectorStoreNode],
 })
 
 // FORK_DELTA: MEMPORT port of MiMo v0.1.16 project/bootstrap.ts:49-57.

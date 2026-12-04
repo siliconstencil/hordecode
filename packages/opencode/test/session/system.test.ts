@@ -216,9 +216,17 @@ describe("session.system", () => {
     expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
   })
 
+  test("the tools block carries the short memory tool pointer", () => {
+    expect(SystemPrompt.HORDECODE_TOOLS).toContain(
+      "- `memory`: search existing memory records; the tool description covers query shape and scopes.",
+    )
+    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
+  })
+
   test("the Hordecode tools block is present, short, and names every product tool", () => {
     expect(SystemPrompt.HORDECODE_TOOLS.split("\n").length).toBeLessThanOrEqual(25)
     for (const name of [
+      "memory",
       "memory_add",
       "history",
       "supervisor",
