@@ -540,6 +540,14 @@ const InfoSchema = Schema.Struct({
       continue_loop_on_deny: Schema.optional(Schema.Boolean).annotate({
         description: "Continue the agent loop when a tool call is denied",
       }),
+      uncommitted_hint: Schema.optional(
+        Schema.Struct({
+          enabled: Schema.optional(Schema.Boolean),
+        }),
+      ).annotate({
+        description:
+          "Inject a commit reminder at the end of a dirty explicit user turn. Off by default; only user-source main turns inject.",
+      }),
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
       }),

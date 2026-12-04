@@ -84,6 +84,7 @@ import { SessionReminders } from "./reminders"
 import { outputLengthAction } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
 import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
+import { buildHintText, decideUncommittedHint, isWorkingTreeDirty } from "./uncommitted-hint"
 import { OutputLengthError } from "./message-error"
 import {
   OUTPUT_LENGTH_REMINDER,
@@ -1691,6 +1692,7 @@ const layer = Layer.effect(
       steps?: number,
       token_cap?: number,
       wall_time_ms?: number,
+      source?: "user" | "spawn" | "hook",
     ) => Effect.Effect<SessionV1.WithParts> =
       Effect.fn("SessionPrompt.run")(function* (
         sessionID: SessionID,
@@ -1699,6 +1701,7 @@ const layer = Layer.effect(
         steps?: number,
         token_cap?: number,
         wall_time_ms?: number,
+        source?: "user" | "spawn" | "hook",
       ) {
         const ctx = yield* InstanceState.context
         const startedAt = Date.now()
@@ -1707,6 +1710,7 @@ const layer = Layer.effect(
         let structuredRetries = 0
         const subagentWaitStartedAt = Date.now()
         let subagentWaitInjected = false
+        let uncommittedHintInjected = false
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2154,6 +2158,69 @@ const layer = Layer.effect(
                 Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
               )
               if (shouldReenter) continue
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4332-4354 + session/prompt/uncommitted-hint.ts
+            if (
+              !uncommittedHintInjected &&
+              source === "user" &&
+              !session.parentID &&
+              (agentID ?? "main") === "main" &&
+              lastUser &&
+              lastUser.format?.type !== "json_schema"
+            ) {
+              const cfg = yield* config.get()
+              const enabled = cfg.experimental?.uncommitted_hint?.enabled === true
+              const probe = enabled
+                ? yield* Effect.promise(async () => {
+                    const repo = Bun.spawnSync(["git", "rev-parse", "--is-inside-work-tree"], {
+                      cwd: ctx.directory,
+                      stdout: "pipe",
+                      stderr: "ignore",
+                    })
+                    if (repo.exitCode !== 0) return { isRepo: false, status: "" }
+                    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
+                      cwd: ctx.directory,
+                      stdout: "pipe",
+                      stderr: "ignore",
+                    })
+                    return {
+                      isRepo: true,
+                      status: status.exitCode === 0 ? new TextDecoder().decode(status.stdout) : "",
+                    }
+                  })
+                : { isRepo: false, status: "" }
+              const decision = decideUncommittedHint({
+                enabled,
+                outcome: lastAssistant.error ? "error" : "completed",
+                agentID: agentID ?? "main",
+                hasDirectory: Boolean(ctx.directory),
+                isGitRepo: probe.isRepo,
+                dirty: isWorkingTreeDirty(probe.status),
+                turnSource: source,
+              })
+              if (decision.action === "inject") {
+                uncommittedHintInjected = true
+                const msg = yield* sessions.updateMessage({
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  agentID: lastUser.agentID,
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                  tools: lastUser.tools,
+                  format: lastUser.format,
+                  time: { created: Date.now() },
+                })
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: msg.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: buildHintText(probe.status),
+                })
+                continue
+              }
             }
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
             if ((agentID ?? "main") === "main" && !session.parentID) {
@@ -3144,7 +3211,7 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms)
+      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms, input.source)
       return yield* state.ensureRunning(
         input.sessionID,
         input.agentID ?? "main",
@@ -3517,6 +3584,7 @@ export class LoopInput extends Schema.Class<LoopInput>("SessionPrompt.LoopInput"
   steps: Schema.optional(Schema.Number),
   token_cap: Schema.optional(Schema.Number),
   wall_time_ms: Schema.optional(Schema.Number),
+  source: Schema.optional(Schema.Literals(["user", "spawn", "hook"])),
 }) {}
 
 export const ShellInput = Schema.Struct({
