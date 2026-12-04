@@ -83,6 +83,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { outputLengthAction } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
+import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
 import { OutputLengthError } from "./message-error"
 import {
   OUTPUT_LENGTH_REMINDER,
@@ -1704,6 +1705,8 @@ const layer = Layer.effect(
         let structured: unknown
         let outputLengthContinuations = 0
         let structuredRetries = 0
+        const subagentWaitStartedAt = Date.now()
+        let subagentWaitInjected = false
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2151,6 +2154,43 @@ const layer = Layer.effect(
                 Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
               )
               if (shouldReenter) continue
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
+            if ((agentID ?? "main") === "main" && !session.parentID) {
+              const active = (yield* supervisorRegistry.listBySession(sessionID)).filter(
+                (sup) => sup.status === "pending" || sup.status === "running",
+              )
+              const activeIds = active.map((sup) => sup.supervisorID)
+              const waitAction = subagentWaitAction({
+                mainAgent: true,
+                activeIds,
+                startedAt: subagentWaitStartedAt,
+                now: Date.now(),
+                alreadyInjected: subagentWaitInjected,
+              })
+              if (waitAction === "inject" && lastUser) {
+                subagentWaitInjected = true
+                const msg = yield* sessions.updateMessage({
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  agentID: lastUser.agentID,
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                  tools: lastUser.tools,
+                  format: lastUser.format,
+                  time: { created: Date.now() },
+                })
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: msg.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: subagentWaitReminder(activeIds),
+                })
+                continue
+              }
             }
             // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1128 ("exiting loop" before `break`)
             if (lastUser && (yield* contract.stop(lastUser))) continue
