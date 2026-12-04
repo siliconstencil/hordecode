@@ -81,6 +81,9 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
+import { outputLengthAction } from "./output-length"
+import { OutputLengthError } from "./message-error"
+import { OUTPUT_LENGTH_REMINDER } from "@opencode-ai/core/session/prompt/reminder-texts"
 import { SessionTools } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -1695,6 +1698,7 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         const startedAt = Date.now()
         let structured: unknown
+        let outputLengthContinuations = 0
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2078,6 +2082,45 @@ const layer = Layer.effect(
                 } satisfies SessionV1.TextPart)
                 yield* Effect.logWarning("dsml:notice", { "session.id": sessionID, salvage: Flag.HORDECODE_DSML_SALVAGE })
               }
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4418-4465 (autoContinueOutputLength)
+            const outputLength = outputLengthAction({
+              finish: lastAssistant.finish,
+              error: lastAssistant.error,
+              summary: lastAssistant.summary,
+              hasClientTool:
+                lastAssistantMsg?.parts.some(
+                  (part) => part.type === "tool" && !part.metadata?.providerExecuted,
+                ) ?? false,
+              continuations: outputLengthContinuations,
+              limit: Flag.HORDECODE_OUTPUT_LENGTH_CONTINUATION_LIMIT,
+            })
+            if (outputLength === "fail") {
+              lastAssistant.error = new OutputLengthError({}).toObject()
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+            } else if (outputLength === "continue" && lastUser) {
+              outputLengthContinuations++
+              const msg = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agentID: lastUser.agentID,
+                agent: lastUser.agent,
+                model: lastUser.model,
+                tools: lastUser.tools,
+                format: lastUser.format,
+                time: { created: Date.now() },
+              })
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: OUTPUT_LENGTH_REMINDER,
+              })
+              continue
             }
             if (lastUser && (yield* taskGate(lastUser))) continue
             // Goal stop-condition gate (only for main agent, not subagents).
