@@ -86,6 +86,11 @@ import { structuredOutputAction } from "./structured-output-repair"
 import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
 import { buildHintText, decideUncommittedHint, isWorkingTreeDirty } from "./uncommitted-hint"
 import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
+import { textLoopReminder } from "./text-loop"
+import {
+  normalizeForLoopDetection,
+  TEXT_LOOP_BUFFER_SIZE,
+} from "@opencode-ai/core/session/prompt/text-loop-recovery"
 import { OutputLengthError } from "./message-error"
 import {
   loopStreakReminder,
@@ -1713,6 +1718,7 @@ const layer = Layer.effect(
         const subagentWaitStartedAt = Date.now()
         let subagentWaitInjected = false
         let uncommittedHintInjected = false
+        let textLoopRecoveryAttempts = 0
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2133,6 +2139,50 @@ const layer = Layer.effect(
                 type: "text",
                 synthetic: true,
                 text: OUTPUT_LENGTH_REMINDER,
+              })
+              continue
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:6290-6352 (cross-step text loop)
+            const textLoopBuffer = msgs
+              .filter((message) => message.info.role === "assistant" && message.info.finish)
+              .slice(-TEXT_LOOP_BUFFER_SIZE)
+              .map((message) =>
+                normalizeForLoopDetection(
+                  message.parts
+                    .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+                    .join(" "),
+                ),
+              )
+              .filter((text) => text.length > 0)
+            const textLoop = textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
+            if (textLoop.stop) {
+              lastAssistant.error = new NamedError.Unknown({
+                message: "Text loop detected after recovery attempts",
+              }).toObject()
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+              break
+            }
+            if (textLoop.text && lastUser) {
+              textLoopRecoveryAttempts++
+              const msg = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agentID: lastUser.agentID,
+                agent: lastUser.agent,
+                model: lastUser.model,
+                tools: lastUser.tools,
+                format: lastUser.format,
+                time: { created: Date.now() },
+              })
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: textLoop.text,
               })
               continue
             }
