@@ -1,10 +1,12 @@
 import { Schema } from "effect"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/bash.txt:1 into the
-// existing per-shell template. MiMo's bash.gpt.txt has no live selector here.
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/bash.txt:1 and
+// bash.gpt.txt into per-shell templates; the registry selects the GPT one.
 import DESCRIPTION from "./shell.txt"
+import DESCRIPTION_GPT from "./bash.gpt.txt"
 import { PositiveInt } from "@opencode-ai/core/schema"
 import { Global } from "@opencode-ai/core/global"
 import { ShellID } from "./id"
+import { usesGPTToolset } from "../gpt"
 
 const PS = new Set(["powershell", "pwsh"])
 const CMD = new Set(["cmd"])
@@ -280,10 +282,17 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, defaul
   }
 }
 
-export function render(name: string, platform: NodeJS.Platform, limits: Limits, defaultTimeoutMs: number) {
+export function render(
+  name: string,
+  platform: NodeJS.Platform,
+  limits: Limits,
+  defaultTimeoutMs: number,
+  modelID?: string,
+) {
   const selected = profile(name, platform, limits, defaultTimeoutMs)
+  const template = usesGPTToolset(modelID ?? "") ? DESCRIPTION_GPT : DESCRIPTION
   return {
-    description: renderPrompt(DESCRIPTION, {
+    description: renderPrompt(template, {
       intro: selected.intro,
       os: platform,
       shell: name,
@@ -295,6 +304,10 @@ export function render(name: string, platform: NodeJS.Platform, limits: Limits, 
       gitCommandRestriction: selected.gitCommandRestriction,
       createPrInstruction: selected.createPrInstruction,
       createPrExample: selected.createPrExample,
+      maxLines: String(limits.maxLines),
+      maxBytes: String(limits.maxBytes),
+      defaultTimeoutMs: String(defaultTimeoutMs),
+      chaining: chainGuidance(name),
     }),
     parameters: parameterSchema(),
   }

@@ -1,6 +1,6 @@
 import { HarnessEnv } from "@opencode-ai/core/session/harness-env"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Cause, Effect, Exit, Fiber, Layer } from "effect"
@@ -11,6 +11,7 @@ import path from "path"
 import { Config } from "@/config/config"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellTool } from "../../src/tool/shell"
+import { ShellPrompt } from "../../src/tool/shell/prompt"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import { Agent } from "../../src/agent/agent"
@@ -1747,4 +1748,22 @@ describe("tool.shell harness environment", () => {
       }
     }),
   )
+})
+
+describe("tool.shell GPT prompt selector", () => {
+  const limits = { maxLines: 2000, maxBytes: 50_000 }
+
+  test("a GPT model id renders the GPT shell template", () => {
+    const { description } = ShellPrompt.render("bash", "linux", limits, 120_000, "gpt-5-codex")
+    expect(description).toContain("IMPORTANT: In this GPT tool set")
+    expect(description).toContain("Use `apply_patch`")
+  })
+
+  test("non-GPT and gpt-oss model ids keep the default shell template", () => {
+    for (const modelID of ["claude-sonnet-4", "gpt-oss-120b", undefined]) {
+      const { description } = ShellPrompt.render("bash", "linux", limits, 120_000, modelID)
+      expect(description).toContain("IMPORTANT: This tool is for terminal operations like git, npm, docker, etc.")
+      expect(description).not.toContain("IMPORTANT: In this GPT tool set")
+    }
+  })
 })

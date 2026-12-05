@@ -5,6 +5,8 @@ import { PlanExitTool, PlanEnterTool } from "./plan"
 import { Session } from "@/session/session"
 import { QuestionTool } from "./question"
 import { ShellTool } from "./shell"
+import { ShellPrompt } from "./shell/prompt"
+import { usesGPTToolset } from "./gpt"
 import { Git } from "@/git"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
@@ -65,6 +67,7 @@ import { BackgroundJob } from "@/background/job"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Shell } from "@opencode-ai/core/shell"
 import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { McpCatalog } from "@/mcp/catalog"
@@ -148,6 +151,18 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const mcp = yield* MCP.Service
     const database = yield* Database.Service
+
+    // GPT models get the Codex-style shell prompt; non-GPT keeps the default
+    // template byte-identical. Mirrors MiMo v0.1.16 tool/registry.ts:446.
+    const gptShellDescription = Effect.fnUntraced(function* (modelID: string) {
+      const cfg = yield* config.get()
+      const shellSource = cfg.code_origins?.shellSource
+      const configured = Config.sourceMayRun(shellSource) ? cfg.shell : undefined
+      const shell = Shell.acceptable(configured)
+      const limits = yield* truncate.limits()
+      const defaultTimeoutMs = flags.bashDefaultTimeoutMs ?? 2 * 60 * 1000
+      return ShellPrompt.render(Shell.name(shell), process.platform, limits, defaultTimeoutMs, modelID).description
+    })
 
     const invalid = yield* InvalidTool
     const task = yield* TaskTool
@@ -431,12 +446,15 @@ const layer = Layer.effect(
         ? yield* describeCodeMode(input)
         : undefined
       const visible = filtered.filter((tool) => tool.id !== "execute" || codeModeDescription)
+      const shellDescription = usesGPTToolset(input.modelID)
+        ? yield* gptShellDescription(input.modelID)
+        : undefined
 
       return yield* Effect.forEach(
         visible,
         Effect.fnUntraced(function* (tool: Tool.Def) {
           const output = {
-            description: tool.description,
+            description: tool.id === ShellTool.id && shellDescription ? shellDescription : tool.description,
             parameters: tool.parameters,
             jsonSchema: tool.jsonSchema,
           }
