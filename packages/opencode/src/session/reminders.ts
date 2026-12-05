@@ -12,6 +12,10 @@ import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session
 import PROMPT_PLAN from "./prompt/plan.txt"
 import BUILD_SWITCH from "./prompt/build-switch.txt"
 import PLAN_MODE from "./prompt/plan-mode.txt"
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { builtinSkillRoot, matchDocumentSkills } from "@opencode-ai/skill/builtin/extract"
+import { documentSkillReminder } from "@opencode-ai/core/session/prompt/reminder-texts"
+import { multiSkillReminder, planStillActiveReminder, skillContentReminder } from "./reminder-texts"
 
 // FORK_DELTA: MEMPORT port of MiMo v0.1.16 session/prompt.ts:212-253. The real project
 // and session paths ride one user message per context window; the system-prompt block
@@ -61,6 +65,8 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   agent: Agent.Info
   session: Session.Info
   memoryPaths?: boolean
+  skills?: readonly { name: string; content: string }[]
+  plan?: string
 }) {
   const flags = yield* RuntimeFlags.Service
   const fsys = yield* FSUtil.Service
@@ -113,16 +119,130 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
     })
   }
 
+  // Document-skill auto-attach. MiMo has no dedupe marker (it re-adds each
+  // step); Hordecode adds one so updatePart does not stack per loop step.
+  // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:1533-1544
+  if (!Flag.HORDECODE_DISABLE_BUILTIN_SKILLS && !Flag.HORDECODE_DISABLE_OFFICIAL_SKILLS) {
+    const already = userMessage.parts.some(
+      (part) => part.type === "text" && part.synthetic && part.text.includes("office document file(s)"),
+    )
+    if (!already) {
+      const fileCandidates = userMessage.parts.flatMap((part) => {
+        if (part.type !== "file") return []
+        const filenameFromSource =
+          part.source?.type === "file" && part.source.path ? path.basename(part.source.path) : undefined
+        return [{ mime: part.mime, filename: part.filename ?? filenameFromSource }]
+      })
+      const matched = matchDocumentSkills(fileCandidates)
+      if (matched.length > 0) {
+        const root = builtinSkillRoot()
+        const entries = matched.map((skill) => `- ${skill}: ${path.join(root, skill, "SKILL.md")}`).join("\n")
+        const part = yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: documentSkillReminder(entries),
+          synthetic: true,
+        })
+        userMessage.parts.push(part)
+      }
+    }
+  }
+
+  // Free-text skill mentions auto-load the skill body (max 3) and, for two or
+  // more mentions, inject the orchestration plan. FORK_DELTA: MiMo v0.1.16
+  // session/prompt.ts:1576-1628
+  const availableSkills = input.skills ?? []
+  if (availableSkills.length > 0) {
+    const loaded = new Set(
+      userMessage.parts.flatMap((part) => {
+        if (part.type !== "text" || !part.synthetic || part.ignored) return []
+        return part.text.match(/^<system-reminder>\n<skill_content name="([^"]+)">/)?.[1] ?? []
+      }),
+    )
+    const bodyText = userMessage.parts
+      .flatMap((part) => (part.type === "text" && !part.synthetic && !part.ignored ? [part.text] : []))
+      .join("\n")
+    const stripped = bodyText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ")
+    const mentioned: string[] = []
+    const seen = new Set<string>()
+    const mentionRe = /(?:^|\s)\/([A-Za-z][A-Za-z0-9_:-]*)(?=[^A-Za-z0-9_:-]|$)/g
+    for (const match of stripped.matchAll(mentionRe)) {
+      const name = match[1]
+      if (!name || seen.has(name)) continue
+      if (!availableSkills.some((skill) => skill.name === name)) continue
+      seen.add(name)
+      mentioned.push(name)
+    }
+    if (mentioned.length > 0) {
+      const MAX_AUTOLOAD = 3
+      const toLoad = mentioned.slice(0, MAX_AUTOLOAD)
+      const overflow = mentioned.slice(MAX_AUTOLOAD)
+      for (const name of toLoad) {
+        if (loaded.has(name)) continue
+        const info = availableSkills.find((skill) => skill.name === name)
+        if (!info) continue
+        const part = yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: skillContentReminder(name, info.content),
+          synthetic: true,
+        })
+        userMessage.parts.push(part)
+      }
+      const alreadyPlanned = userMessage.parts.some(
+        (part) =>
+          part.type === "text" &&
+          part.synthetic &&
+          !part.ignored &&
+          part.text.includes("The user has explicitly referenced multiple skills in this message:"),
+      )
+      if (mentioned.length >= 2 && !alreadyPlanned) {
+        const loadedHint =
+          toLoad.length > 0 ? `SKILL.md for [${toLoad.join(", ")}] has been auto-loaded above.` : ""
+        const overflowHint =
+          overflow.length > 0
+            ? `SKILL.md for [${overflow.join(", ")}] was not auto-loaded; load each through the current skill tool surface before using it.`
+            : ""
+        const part = yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: multiSkillReminder(mentioned, loadedHint, overflowHint),
+          synthetic: true,
+        })
+        userMessage.parts.push(part)
+      }
+    }
+  }
+
   if (!flags.experimentalPlanMode) {
     if (input.agent.name === "plan") {
-      userMessage.parts.push({
-        id: PartID.ascending(),
-        messageID: userMessage.info.id,
-        sessionID: userMessage.info.sessionID,
-        type: "text",
-        text: PROMPT_PLAN,
-        synthetic: true,
-      })
+      if (assistantMessage?.info.agent === "plan" && input.messages.at(-1) === userMessage) {
+        const plan = input.plan ?? Session.plan(input.session, yield* InstanceState.context)
+        const part = yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: planStillActiveReminder(plan),
+          synthetic: true,
+        })
+        userMessage.parts.push(part)
+      } else {
+        userMessage.parts.push({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: PROMPT_PLAN,
+          synthetic: true,
+        })
+      }
     }
     const wasPlan = input.messages.some((msg) => msg.info.role === "assistant" && msg.info.agent === "plan")
     if (wasPlan && input.agent.name === "build") {
@@ -156,7 +276,21 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
     return input.messages
   }
 
-  if (input.agent.name !== "plan" || assistantMessage?.info.agent === "plan") return input.messages
+  if (input.agent.name !== "plan" || assistantMessage?.info.agent === "plan") {
+    if (input.agent.name === "plan" && assistantMessage?.info.agent === "plan" && input.messages.at(-1) === userMessage) {
+      const plan = input.plan ?? Session.plan(input.session, yield* InstanceState.context)
+      const part = yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: userMessage.info.id,
+        sessionID: userMessage.info.sessionID,
+        type: "text",
+        text: planStillActiveReminder(plan),
+        synthetic: true,
+      })
+      userMessage.parts.push(part)
+    }
+    return input.messages
+  }
 
   const ctx = yield* InstanceState.context
   const plan = Session.plan(input.session, ctx)

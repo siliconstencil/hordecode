@@ -8,6 +8,7 @@ import { MessageV2 } from "./message-v2"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
 import { Agent } from "../agent/agent"
+import { Skill } from "@/skill"
 import { Provider } from "@/provider/provider"
 
 import { type Tool as AITool, tool, jsonSchema } from "ai"
@@ -82,6 +83,27 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
+import { outputLengthAction } from "./output-length"
+import { structuredOutputAction } from "./structured-output-repair"
+import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
+import {
+  buildHintText,
+  decideUncommittedHint,
+  isWorkingTreeDirty,
+  UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+} from "./uncommitted-hint"
+import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
+import { textLoopReminder } from "./text-loop"
+import {
+  normalizeForLoopDetection,
+  TEXT_LOOP_BUFFER_SIZE,
+} from "@opencode-ai/core/session/prompt/text-loop-recovery"
+import { OutputLengthError } from "./message-error"
+import {
+  loopStreakReminder,
+  OUTPUT_LENGTH_REMINDER,
+  STRUCTURED_OUTPUT_REPAIR_REMINDER,
+} from "@opencode-ai/core/session/prompt/reminder-texts"
 import { SessionTools } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
@@ -376,6 +398,7 @@ const layer = Layer.effect(
     const revert = yield* SessionRevert.Service
     const summary = yield* SessionSummary.Service
     const sys = yield* SystemPrompt.Service
+    const skill = yield* Skill.Service
     const llm = yield* LLM.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
@@ -1683,6 +1706,7 @@ const layer = Layer.effect(
       steps?: number,
       token_cap?: number,
       wall_time_ms?: number,
+      source?: "user" | "spawn" | "hook",
     ) => Effect.Effect<SessionV1.WithParts> =
       Effect.fn("SessionPrompt.run")(function* (
         sessionID: SessionID,
@@ -1691,10 +1715,17 @@ const layer = Layer.effect(
         steps?: number,
         token_cap?: number,
         wall_time_ms?: number,
+        source?: "user" | "spawn" | "hook",
       ) {
         const ctx = yield* InstanceState.context
         const startedAt = Date.now()
         let structured: unknown
+        let outputLengthContinuations = 0
+        let structuredRetries = 0
+        const subagentWaitStartedAt = Date.now()
+        let subagentWaitInjected = false
+        let uncommittedHintInjected = false
+        let textLoopRecoveryAttempts = 0
         let step = 0
         let textToolCallRetries = 0
         // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
@@ -2084,6 +2115,94 @@ const layer = Layer.effect(
                 yield* Effect.logWarning("dsml:notice", { "session.id": sessionID, salvage: Flag.HORDECODE_DSML_SALVAGE })
               }
             }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4418-4465 (autoContinueOutputLength)
+            const outputLength = outputLengthAction({
+              finish: lastAssistant.finish,
+              error: lastAssistant.error,
+              summary: lastAssistant.summary,
+              hasClientTool:
+                lastAssistantMsg?.parts.some(
+                  (part) => part.type === "tool" && !part.metadata?.providerExecuted,
+                ) ?? false,
+              continuations: outputLengthContinuations,
+              limit: Flag.HORDECODE_OUTPUT_LENGTH_CONTINUATION_LIMIT,
+            })
+            if (outputLength === "fail") {
+              lastAssistant.error = new OutputLengthError({}).toObject()
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+            } else if (outputLength === "continue" && lastUser) {
+              outputLengthContinuations++
+              const msg = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agentID: lastUser.agentID,
+                agent: lastUser.agent,
+                model: lastUser.model,
+                tools: lastUser.tools,
+                format: lastUser.format,
+                time: { created: Date.now() },
+              })
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: OUTPUT_LENGTH_REMINDER,
+              })
+              continue
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:6290-6352 (cross-step text loop)
+            const turnStart = msgs.findLastIndex((message) => message.info.role === "user")
+            const turnMessages = turnStart >= 0 ? msgs.slice(turnStart + 1) : msgs
+            const textLoopBuffer = turnMessages
+              .filter((message) => message.info.role === "assistant" && message.info.finish)
+              .slice(-TEXT_LOOP_BUFFER_SIZE)
+              .map((message) =>
+                normalizeForLoopDetection(
+                  message.parts
+                    .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+                    .join(" "),
+                ),
+              )
+              .filter((text) => text.length > 0)
+            const textLoop =
+              degenerate || dsmlToolCallStop
+                ? ({ stop: false, text: undefined } as const)
+                : textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
+            if (textLoop.stop) {
+              lastAssistant.error = new NamedError.Unknown({
+                message: "Text loop detected after recovery attempts",
+              }).toObject()
+              yield* sessions.updateMessage(lastAssistant)
+              yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+              break
+            }
+            if (textLoop.text && lastUser) {
+              textLoopRecoveryAttempts++
+              const msg = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agentID: lastUser.agentID,
+                agent: lastUser.agent,
+                model: lastUser.model,
+                tools: lastUser.tools,
+                format: lastUser.format,
+                time: { created: Date.now() },
+              })
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: textLoop.text,
+              })
+              continue
+            }
             if (lastUser && (yield* taskGate(lastUser))) continue
             // Goal stop-condition gate (only for main agent, not subagents).
             // Goal.runGate treats agentID "main" (its default) as the top-level
@@ -2108,6 +2227,117 @@ const layer = Layer.effect(
                 Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
               )
               if (shouldReenter) continue
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4332-4354 + session/prompt/uncommitted-hint.ts
+            if (
+              !uncommittedHintInjected &&
+              source !== "spawn" &&
+              source !== "hook" &&
+              !session.parentID &&
+              (agentID ?? "main") === "main" &&
+              lastUser &&
+              lastUser.format?.type !== "json_schema"
+            ) {
+              const cfg = yield* config.get()
+              const enabled = cfg.experimental?.uncommitted_hint?.enabled === true
+              const probe = enabled
+                ? yield* Effect.promise(() =>
+                    Promise.race([
+                      (async () => {
+                        const repo = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], {
+                          cwd: ctx.directory,
+                          stdout: "pipe",
+                          stderr: "ignore",
+                        })
+                        if ((await repo.exited) !== 0) return { isRepo: false, status: "" }
+                        const status = Bun.spawn(["git", "status", "--porcelain"], {
+                          cwd: ctx.directory,
+                          stdout: "pipe",
+                          stderr: "ignore",
+                        })
+                        const text = await new Response(status.stdout).text()
+                        return { isRepo: true, status: (await status.exited) === 0 ? text : "" }
+                      })(),
+                      new Promise<{ isRepo: boolean; status: string }>((resolve) =>
+                        setTimeout(
+                          () => resolve({ isRepo: false, status: "" }),
+                          UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+                        ),
+                      ),
+                    ]),
+                  )
+                : { isRepo: false, status: "" }
+              const decision = decideUncommittedHint({
+                enabled,
+                outcome: lastAssistant.error ? "error" : "completed",
+                agentID: agentID ?? "main",
+                hasDirectory: Boolean(ctx.directory),
+                isGitRepo: probe.isRepo,
+                dirty: isWorkingTreeDirty(probe.status),
+                turnSource: source ?? "user",
+              })
+              if (decision.action === "inject") {
+                uncommittedHintInjected = true
+                const msg = yield* sessions.updateMessage({
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  agentID: lastUser.agentID,
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                  tools: lastUser.tools,
+                  format: lastUser.format,
+                  time: { created: Date.now() },
+                })
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: msg.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: buildHintText(probe.status),
+                })
+                continue
+              }
+            }
+            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
+            if ((agentID ?? "main") === "main" && !session.parentID) {
+              const active = (yield* supervisorRegistry.listBySession(sessionID)).filter(
+                (sup) =>
+                  (sup.mode === "subagent" || sup.background) &&
+                  (sup.status === "pending" || sup.status === "running"),
+              )
+              const activeIds = active.map((sup) => sup.supervisorID)
+              const waitAction = subagentWaitAction({
+                mainAgent: true,
+                activeIds,
+                startedAt: subagentWaitStartedAt,
+                now: Date.now(),
+                alreadyInjected: subagentWaitInjected,
+              })
+              if (waitAction === "inject" && lastUser) {
+                subagentWaitInjected = true
+                const msg = yield* sessions.updateMessage({
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  agentID: lastUser.agentID,
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                  tools: lastUser.tools,
+                  format: lastUser.format,
+                  time: { created: Date.now() },
+                })
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: msg.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: subagentWaitReminder(activeIds),
+                })
+                continue
+              }
             }
             // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1128 ("exiting loop" before `break`)
             if (lastUser && (yield* contract.stop(lastUser))) continue
@@ -2354,6 +2584,8 @@ const layer = Layer.effect(
             agent,
             session,
             memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
+            skills: yield* skill.available(agent),
+            plan: Session.plan(session, ctx),
           }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
@@ -2495,6 +2727,32 @@ const layer = Layer.effect(
                 metadata: { loopGuard: { tools: loopGuard.tools } },
               })
               .pipe(Effect.ignore)
+          }
+
+          // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:5333-5356 + session/prompt/loop-streak.ts
+          const streakStart = msgs.findLastIndex((message) => message.info.role === "user")
+          const streak = detectStreak(
+            (streakStart >= 0 ? msgs.slice(streakStart + 1) : msgs).flatMap((message) =>
+              message.info.role === "assistant"
+                ? [{ id: message.info.id, key: streakKey(message.parts) }]
+                : [],
+            ),
+          )
+          if (streak) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            if (
+              target &&
+              !target.parts.some((part) => part.type === "text" && part.text?.includes("steps have been identical"))
+            ) {
+              target.parts.push({
+                id: PartID.ascending(),
+                messageID: target.info.id,
+                sessionID: target.info.sessionID,
+                type: "text",
+                text: loopStreakReminder(LOOP_STREAK_TRIGGER_COUNT),
+                synthetic: true,
+              })
+            }
           }
 
           const finalizeInterruptedAssistant = Effect.gen(function* () {
@@ -2904,9 +3162,41 @@ const layer = Layer.effect(
                 return "break" as const
               }
               if (format.type === "json_schema") {
+                const action = structuredOutputAction({
+                  formatType: format.type,
+                  structured: handle.message.structured,
+                  error: handle.message.error,
+                  summary: handle.message.summary,
+                  retries: structuredRetries,
+                  retryCount:
+                    lastUser.format?.type === "json_schema" ? (lastUser.format.retryCount ?? 2) : 2,
+                })
+                if (action === "continue") {
+                  structuredRetries++
+                  const msg = yield* sessions.updateMessage({
+                    id: MessageID.ascending(),
+                    role: "user",
+                    sessionID,
+                    agentID: lastUser.agentID,
+                    agent: lastUser.agent,
+                    model: lastUser.model,
+                    tools: lastUser.tools,
+                    format: lastUser.format,
+                    time: { created: Date.now() },
+                  })
+                  yield* sessions.updatePart({
+                    id: PartID.ascending(),
+                    messageID: msg.id,
+                    sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: STRUCTURED_OUTPUT_REPAIR_REMINDER,
+                  })
+                  return "continue" as const
+                }
                 handle.message.error = new SessionV1.StructuredOutputError({
                   message: "Model did not produce structured output",
-                  retries: 0,
+                  retries: structuredRetries,
                 }).toObject()
                 yield* sessions.updateMessage(handle.message)
                 yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
@@ -3041,7 +3331,7 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms)
+      const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms, input.source)
       return yield* state.ensureRunning(
         input.sessionID,
         input.agentID ?? "main",
@@ -3414,6 +3704,7 @@ export class LoopInput extends Schema.Class<LoopInput>("SessionPrompt.LoopInput"
   steps: Schema.optional(Schema.Number),
   token_cap: Schema.optional(Schema.Number),
   wall_time_ms: Schema.optional(Schema.Number),
+  source: Schema.optional(Schema.Literals(["user", "spawn", "hook"])),
 }) {}
 
 export const ShellInput = Schema.Struct({
@@ -3589,6 +3880,7 @@ export const node = LayerNode.make({
     SessionRevert.node,
     SessionSummary.node,
     SystemPrompt.node,
+    Skill.node,
     LLM.node,
     EventV2Bridge.node,
     RuntimeFlags.node,
