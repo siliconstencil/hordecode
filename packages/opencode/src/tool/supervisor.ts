@@ -438,14 +438,14 @@ export const SupervisorTool = Tool.define(
                 ? `\n... and ${ordered.length - shown.length} more (raise --limit)`
                 : ""
             const optOutNote = ordered.some(needsOptOut)
-              ? `\nModels marked "needs opt-out" run on another provider than this session; set "supervisor.allow_cross_provider_models": true to pass them to supervisor --model.`
+              ? `\nModels marked "needs opt-out" run on another provider than this session; set "supervisor.allow_cross_provider_models": true to pass them as the supervisor "model" field (run or spawn).`
               : ""
             const output =
               shown.length === 0
                 ? op.vision
                   ? "No vision-capable models are configured. Configure a vision model or use an OCR tool."
                   : "No models are configured."
-                : `${header} (${shown.length} of ${ordered.length}):\n${lines.join("\n")}${more}\nPass any of these to supervisor --model.${optOutNote}`
+                : `${header} (${shown.length} of ${ordered.length}):\n${lines.join("\n")}${more}\nPass any of these as the "model" field of supervisor run or spawn.${optOutNote}`
             return {
               title: header,
               metadata: {} as Metadata,
