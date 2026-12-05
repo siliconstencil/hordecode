@@ -11,6 +11,7 @@ import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
 import { ReadTool } from "./read"
 import { ViewImageTool } from "./view-image"
+import { ReadAudioTool, ReadImageTool, ReadVideoTool } from "./read-media"
 import { TaskTool } from "./task"
 import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
@@ -153,6 +154,9 @@ const layer = Layer.effect(
     const task = yield* TaskTool
     const read = yield* ReadTool
     const viewimage = yield* ViewImageTool
+    const readimage = yield* ReadImageTool
+    const readaudio = yield* ReadAudioTool
+    const readvideo = yield* ReadVideoTool
     const question = yield* QuestionTool
     const todo = yield* TodoWriteTool
     const lsptool = yield* LspTool
@@ -303,6 +307,9 @@ const layer = Layer.effect(
           shell: Tool.init(shell),
           read: Tool.init(read),
           viewimage: Tool.init(viewimage),
+          readimage: Tool.init(readimage),
+          readaudio: Tool.init(readaudio),
+          readvideo: Tool.init(readvideo),
           glob: Tool.init(globtool),
           grep: Tool.init(greptool),
           edit: Tool.init(edit),
@@ -348,6 +355,9 @@ const layer = Layer.effect(
             tool.shell,
             tool.read,
             tool.viewimage,
+            tool.readimage,
+            tool.readaudio,
+            tool.readvideo,
             tool.glob,
             tool.grep,
             tool.edit,
