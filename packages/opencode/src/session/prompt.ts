@@ -26,6 +26,7 @@ import { Instruction } from "./instruction"
 import { Plugin } from "../plugin"
 import { MAX_STEPS_PROMPT } from "@opencode-ai/core/session/runner/max-steps"
 import { resolveStepLimit, STEP_LIMIT_CEILING } from "@opencode-ai/core/session/step-budget"
+import { resolveInvalidOutputPolicy } from "@opencode-ai/agent/config"
 import { applyHarnessInjection } from "@opencode-ai/core/session/harness-injection"
 import * as MaxMode from "./max-mode"
 import { ToolRegistry } from "@/tool/registry"
@@ -1963,6 +1964,10 @@ const layer = Layer.effect(
               error: lastAssistant.error,
               parts: lastAssistantMsg?.parts ?? [],
             })
+            const invalidOutputPolicy = resolveInvalidOutputPolicy({
+              agentName: lastUser.agent,
+              agentID: lastUser.agentID,
+            })
             if (degenerate && !dsmlToolCallStop && degenerateRetries === 0 && lastAssistantMsg && producedThisLoop) {
               degenerateRetries++
               dropReplay.set(lastAssistantMsg.info.id, degenerate.kind)
@@ -2017,7 +2022,13 @@ const layer = Layer.effect(
                     ? "Re-issue it through the real tool channel; do not paste markup as text."
                     : degenerate.kind === "repetition"
                       ? "Continue the task from where it stopped; do not repeat the same reasoning."
-                      : "Provide a final answer to the user now, or call a valid tool to make progress on the task. Do not respond with only reasoning/thinking.",
+                      : invalidOutputPolicy === "checkpoint"
+                        ? [
+                            "Your checkpoint writer turn ended without a completion signal.",
+                            "Do not answer or continue the parent session's task. Work only on the authorized checkpoint and memory paths already provided to you.",
+                            "If any authorized edits remain, finish them now. If they are complete, call no more tools and reply exactly CHECKPOINT_COMPLETE.",
+                          ].join("\n")
+                        : "Provide a final answer to the user now, or call a valid tool to make progress on the task. Do not respond with only reasoning/thinking.",
                   "</system-reminder>",
                 ].join("\n"),
               } satisfies SessionV1.TextPart)
