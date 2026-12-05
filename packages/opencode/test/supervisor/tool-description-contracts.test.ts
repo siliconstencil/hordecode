@@ -9,6 +9,7 @@ const memoryDir = path.join(import.meta.dir, "../../../memory/src")
 const sessionTool = await Bun.file(path.join(toolDir, "session.ts")).text()
 const sessionDoc = await Bun.file(path.join(toolDir, "session.txt")).text()
 const supervisorDoc = await Bun.file(path.join(toolDir, "supervisor.txt")).text()
+const writeDoc = await Bun.file(path.join(toolDir, "write.txt")).text()
 const memoryService = await Bun.file(path.join(memoryDir, "service.ts")).text()
 
 describe("tool description contracts", () => {
@@ -29,6 +30,12 @@ describe("tool description contracts", () => {
     const docPromisesMode = listDocLine.includes("mode")
     const outputCarriesMode = listOutputLine.includes("mode")
     expect(docPromisesMode && !outputCarriesMode).toBe(false)
+  })
+
+  test("write doc does not claim a read-first enforcement the tool lacks", () => {
+    expect(writeDoc.includes("does not enforce a prior read")).toBe(true)
+    expect(writeDoc.includes("MUST use the Read tool first")).toBe(false)
+    expect(writeDoc.includes("This tool will fail if you did not read the file first")).toBe(false)
   })
 
   test("supervisor operation list names every valid action, including models", () => {
