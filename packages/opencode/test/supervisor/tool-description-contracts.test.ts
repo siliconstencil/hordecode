@@ -18,6 +18,8 @@ const memoryService = await Bun.file(path.join(memoryDir, "service.ts")).text()
 const emDash = String.fromCharCode(0x2014)
 const enDash = String.fromCharCode(0x2013)
 const rightArrow = String.fromCharCode(0x2192)
+const ellipsis = String.fromCharCode(0x2026)
+const sectionSign = String.fromCharCode(0xa7)
 
 describe("tool description contracts", () => {
   test("memory tool does not claim adaptive IDF, which this build does not run", async () => {
@@ -45,12 +47,15 @@ describe("tool description contracts", () => {
     expect(writeDoc.includes("This tool will fail if you did not read the file first")).toBe(false)
   })
 
-  test("new teaching text keeps em dashes and arrows ASCII", () => {
+  test("new teaching text keeps em dashes, arrows, ellipses and section signs ASCII", () => {
     for (const source of [memoryInstructions, workflowDoc, supervisorDoc]) {
       expect(source.includes(emDash)).toBe(false)
       expect(source.includes(enDash)).toBe(false)
       expect(source.includes(rightArrow)).toBe(false)
     }
+    // Ellipses and section signs slipped through the dash/arrow sweep once; hold supervisor.txt to them too.
+    expect(supervisorDoc.includes(ellipsis)).toBe(false)
+    expect(supervisorDoc.includes(sectionSign)).toBe(false)
   })
 
   test("supervisor operation list names every valid action, including models", () => {
