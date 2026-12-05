@@ -422,6 +422,11 @@ const requestText = (body: Record<string, unknown>) => {
 }
 const notices = (msgs: { parts: SessionV1.Part[] }[]) =>
   msgs.flatMap((m) => m.parts).filter((p): p is SessionV1.TextPart => p.type === "text" && p.synthetic === true && p.ignored === true)
+const rebuildRecords = (msgs: { parts: SessionV1.Part[] }[]) =>
+  msgs.flatMap((m) => m.parts).filter(
+    (p): p is SessionV1.TextPart & { metadata: { rebuild: { outcome: string } } } =>
+      p.type === "text" && (p as any).metadata?.rebuild !== undefined,
+  )
 
 describe("/rebuild", () => {
   it.instance(
@@ -462,6 +467,9 @@ describe("/rebuild", () => {
         expect((yield* llm.inputs).length).toBe(requests)
         expect(after.length).toBe(before.length)
         expect(after.some((m) => m.info.role === "assistant")).toBe(false)
+        const records = rebuildRecords(after)
+        expect(records).toHaveLength(1)
+        expect((records[0] as any).metadata.rebuild.outcome).toBe("rebuilt")
       }),
     30_000,
   )
@@ -493,6 +501,9 @@ describe("/rebuild", () => {
 
         expect(notices(after).some((p) => p.text.includes("still running"))).toBe(true)
         expect((yield* llm.inputs).length).toBe(requests)
+        const records = rebuildRecords(after)
+        expect(records).toHaveLength(1)
+        expect((records[0] as any).metadata.rebuild.outcome).toBe("writer-running")
       }),
     30_000,
   )
@@ -525,6 +536,9 @@ describe("/rebuild", () => {
         const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
 
         expect(notices(after).some((p) => p.text.includes("could not be inserted"))).toBe(true)
+        const records = rebuildRecords(after)
+        expect(records).toHaveLength(1)
+        expect((records[0] as any).metadata.rebuild.outcome).toBe("insert-failed")
         expect(after.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
         expect((yield* llm.inputs).length).toBe(0)
       }),
@@ -559,6 +573,9 @@ describe("/rebuild", () => {
         const after = yield* sessions.messages({ sessionID: chat.id, agentID: "main" })
 
         expect(notices(after).some((p) => p.text.includes("Memory writing is off"))).toBe(true)
+        const records = rebuildRecords(after)
+        expect(records).toHaveLength(1)
+        expect((records[0] as any).metadata.rebuild.outcome).toBe("memory-write-off")
         expect((yield* llm.inputs).length).toBe(requests)
       }),
     30_000,
