@@ -6,7 +6,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Deferred, Effect, Exit, Layer } from "effect"
 import { Session as SessionNs } from "@/session/session"
 import { MessageV2 } from "../../src/session/message-v2"
-import { MessageID, PartID, type SessionID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideInstance, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -525,6 +525,35 @@ describe("harness mapping inheritance", () => {
       HarnessEnv.set(info.id, { HORDECODE_HARNESS_DOCS: "/abs/docs", HORDECODE_HARNESS_EVIDENCE: "/abs/ev" })
       yield* session.remove(info.id)
       expect(HarnessEnv.get(info.id)).toBeUndefined()
+    }),
+  )
+})
+
+describe("session create with a caller-supplied id", () => {
+  it.instance("round-trips the supplied id", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const id = SessionID.make("ses_supplied_id_round_trip")
+      const created = yield* Effect.acquireRelease(session.create({ id, title: "supplied" }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+
+      expect(created.id).toBe(id)
+      const saved = yield* session.get(id)
+      expect(saved.id).toBe(id)
+    }),
+  )
+
+  it.instance("rejects a duplicate supplied id with SessionIDConflict", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const id = SessionID.make("ses_duplicate_id_collision")
+      yield* Effect.acquireRelease(session.create({ id }), (info) => session.remove(info.id).pipe(Effect.ignore))
+
+      const conflict = yield* session.create({ id }).pipe(Effect.flip)
+
+      expect(conflict._tag).toBe("SessionIDConflict")
+      expect(conflict.sessionID).toBe(id)
     }),
   )
 })
