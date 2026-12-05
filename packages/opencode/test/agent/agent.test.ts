@@ -88,6 +88,25 @@ it.instance(
   { config: { experimental: { maxMode: {} } } },
 )
 
+it.instance("general agent loads the ported MiMo prompt", () =>
+  Effect.gen(function* () {
+    const general = yield* load((svc) => svc.get("general"))
+    expect(general?.prompt).toContain("full-capability general-purpose subagent for Hordecode")
+    expect(general?.prompt).toContain("Use the `skill_search` tool when present")
+    expect(general?.prompt).toContain(".hordecode/skill(s)/**")
+    expect(general?.prompt).not.toContain("MiMoCode")
+  }),
+)
+
+it.instance("explore agent loads the ported MiMo prompt", () =>
+  Effect.gen(function* () {
+    const explore = yield* load((svc) => svc.get("explore"))
+    expect(explore?.prompt).toContain("file search specialist working for a parent agent")
+    expect(explore?.prompt).toContain("Separate confirmed evidence from inference.")
+    expect(explore?.prompt).toContain("Prefer 1-3 tool calls per step.")
+  }),
+)
+
 it.instance("build agent has correct default properties", () =>
   Effect.gen(function* () {
     const build = yield* load((svc) => svc.get("build"))

@@ -17,6 +17,8 @@ import { ProviderTransform } from "@/provider/transform"
 
 import PROMPT_GENERATE from "./generate.txt"
 import { DREAM_DISTILL_TOOLS } from "./dream-distill-tools"
+// FORK_DELTA: general.txt and explore.txt are ported from MiMo 0.1.16
+// packages/cli/src/agent/prompt/general.txt and packages/cli/src/agent/prompt/explore.txt.
 import PROMPT_GENERAL from "./prompt/general.txt"
 import PROMPT_GENERATE_GPT from "./prompt/generate-gpt.txt"
 import PROMPT_COMPACTION from "./prompt/compaction.txt"
