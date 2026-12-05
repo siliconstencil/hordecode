@@ -55,6 +55,30 @@ import { SessionV1 } from "../v1/session"
 
 const log = Log.create({ service: "session.checkpoint" })
 
+// REV1 I4: project-memory migration is a filesystem upgrade, not turn work.
+// A rejected migration promise is a skipped migration: it must never defect the
+// turn loop, the rebuild, or a paid writer run. The late-bound ref is the test
+// seam for the reject path; production leaves the real migrator installed.
+export const projectMemoryMigratorRef: { current: (projectKey: string) => Promise<void> } = {
+  current: migrateProjectMemory,
+}
+
+let projectMemoryMigrationFailureLogged = false
+
+export const migrateProjectMemoryBestEffort = (projectKey: string) =>
+  Effect.tryPromise({
+    try: () => projectMemoryMigratorRef.current(projectKey),
+    catch: (cause) => cause,
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.sync(() => {
+        if (projectMemoryMigrationFailureLogged) return
+        projectMemoryMigrationFailureLogged = true
+        log.warn("project memory migration failed; skipping", { projectKey, cause })
+      }),
+    ),
+  )
+
 // The checkpoint writer's own timeout: the writer's Deferred.await gives up
 // after this many milliseconds. No caller may wait for a writer for less than
 // this -- a shorter wait cannot observe a settlement the writer itself would
@@ -229,7 +253,8 @@ export function isIdleCheckpointEligible(input: {
 /**
  * Convenience helper used by the idle trigger: count user turns and tool
  * calls from a MessageV2 slice. User turns count role:"user" messages that
- * are not synthetic checkpoint/compaction markers. Tool calls count `tool`
+ * carry non-synthetic text or a real non-text part; synthetic-only reminders
+ * and checkpoint/compaction markers do not count. Tool calls count `tool`
  * parts across all messages.
  */
 export function countIdleSignals(
@@ -242,14 +267,14 @@ export function countIdleSignals(
       m.info.role === "user" &&
       !m.parts.some((p) => p.type === "checkpoint" || p.type === "compaction")
     ) {
-      // Only count user messages that carry real text/tool-free prose, not
-      // synthetic rebuild markers. Mirrors userMsgText filtering.
-      // The p.type === "text" guard narrows the part to TextPart.
-      const hasRealContent = m.parts.some((p) => p.type === "text" && !p.synthetic && (p as MessageV2.TextPart).text?.trim())
-      // Fallback: count the message even if text part empty but it's a real
-      // user turn (e.g. image/file turn) -- strictly more permissive, safe.
-      if (hasRealContent || m.parts.length === 0 || m.parts.some((p) => p.type !== "checkpoint" && p.type !== "compaction"))
-        userTurns++
+      // Only count a non-synthetic text part (real user prose) or a real
+      // non-text part (image/file turn). A synthetic-only reminder must not
+      // make an otherwise empty session look meaningful.
+      const hasRealText = m.parts.some((p) => p.type === "text" && !p.synthetic && (p as MessageV2.TextPart).text?.trim())
+      const hasRealNonText = m.parts.some(
+        (p) => p.type !== "text" && p.type !== "checkpoint" && p.type !== "compaction" && !p.synthetic,
+      )
+      if (hasRealText || hasRealNonText) userTurns++
     }
     for (const p of m.parts) if (p.type === "tool") toolCalls++
   }
@@ -320,6 +345,36 @@ function hasTextBlocks(m: { parts: Array<{ type: string }> }): boolean {
 }
 
 /**
+ * Fork-only guard: a user message carrying only text parts that the runtime
+ * marked synthetic or ignored (reminders, notices) is not a real user turn.
+ * A real non-text part (file/image) keeps the message real.
+ */
+function isSyntheticOnlyUser(m: {
+  info: { role: string }
+  parts: Array<{ type: string; [k: string]: unknown }>
+}): boolean {
+  if (m.info.role !== "user") return false
+  const textParts = m.parts.filter((p) => p.type === "text")
+  if (textParts.length === 0) return false
+  if (!textParts.every((p) => p.synthetic === true || p.ignored === true)) return false
+  return !m.parts.some((p) => p.type !== "text" && p.synthetic !== true)
+}
+
+/**
+ * Move a boundary that would start on a synthetic-only user message back to
+ * the nearest real user message. If there is none, keep the candidate.
+ */
+function realUserBoundaryIndex(
+  msgs: ReadonlyArray<{ info: { role: string }; parts: Array<{ type: string; [k: string]: unknown }> }>,
+  candidate: number,
+): number {
+  for (let i = candidate; i >= 0; i--) {
+    if (msgs[i].info.role === "user" && !isSyntheticOnlyUser(msgs[i])) return i
+  }
+  return candidate
+}
+
+/**
  * Token-budgeted, role-aware boundary choice for the preserved tail.
  *
  * Returns the ID of the FIRST message to preserve (boundary message ID;
@@ -347,6 +402,9 @@ function hasTextBlocks(m: { parts: Array<{ type: string }> }): boolean {
  * tryStartCheckpointWriter) handles tool_use/tool_result pairing and
  * thinking-block atomicity -- this function does NOT need to.
  *
+ * A synthetic-only user message (reminder/notice) is never a valid boundary:
+ * the boundary walks back to the nearest real user message instead.
+ *
  * Edge cases:
  * - msgs.length === 0: return "" (matches old behavior).
  * - No finished assistant: return msgs[0].info.id (degenerate; caller should
@@ -360,7 +418,9 @@ export function computeBoundary(
   const lastAsstIdx = msgs.findLastIndex(
     (m) => m.info.role === "assistant" && m.info.finish !== undefined,
   )
-  if (lastAsstIdx <= 0) return msgs[lastAsstIdx >= 0 ? lastAsstIdx : 0].info.id
+  // Fork-only: never start the preserved tail on a reminder-only user turn.
+  const settle = (index: number) => (isSyntheticOnlyUser(msgs[index]) ? realUserBoundaryIndex(msgs, index) : index)
+  if (lastAsstIdx <= 0) return msgs[settle(lastAsstIdx >= 0 ? lastAsstIdx : 0)].info.id
 
   // Token estimate per message (computed once).
   const tokens = msgs.map((m) => estimateMessageTokens(m))
@@ -377,7 +437,7 @@ export function computeBoundary(
   // Natural tail already >= cap: leave it alone (soft ceiling; do NOT pull
   // boundary forward -- see jsdoc rationale).
   if (tailSum >= TAIL_MAX_TOKENS) {
-    return msgs[startIdx].info.id
+    return msgs[settle(startIdx)].info.id
   }
 
   // Tail too small -- pull boundary earlier (include more history)
@@ -391,7 +451,7 @@ export function computeBoundary(
     tailSum += tokens[startIdx]
     if (hasTextBlocks(msgs[startIdx])) textBlockCount += 1
   }
-  return msgs[startIdx].info.id
+  return msgs[settle(startIdx)].info.id
 }
 
 function renderSectionBudgets(budgets: Record<string, number>): string {
@@ -947,7 +1007,7 @@ export const layer = Layer.effect(
       yield* Effect.promise(() => fs.mkdir(projectMemDir, { recursive: true }))
 
       // Migrate legacy lowercase memory.md -> MEMORY.md before templating/reading.
-      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
+      yield* migrateProjectMemoryBestEffort(memoryKey)
 
       // Bootstrap checkpoint.md, memory.md, and notes.md from templates if missing.
       // Self-contained helpers also mkdir parent so they're safe in isolation.
@@ -1758,7 +1818,7 @@ export const layer = Layer.effect(
       )
       const checkpointText = checkpointResult?.text ?? ""
 
-      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
+      yield* migrateProjectMemoryBestEffort(memoryKey)
       const memoryResult = yield* Effect.promise(() =>
         readBudgetedSectionAware(memoryPath(memoryKey), caps.memory ?? 10_000),
       )

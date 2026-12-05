@@ -304,6 +304,8 @@ describe("session.system", () => {
     expect(prompt).toContain("# Delivering work")
     expect(prompt).toContain("# Corrections")
     expect(prompt).toContain("Hordecode")
+    expect(prompt).toContain("become callable on the next step")
+    expect(prompt).not.toContain("deferred MCP tools discoverable")
     expect(prompt).not.toContain("AgentTool")
     expect(prompt).not.toContain("MiMoCode")
   })
@@ -312,6 +314,8 @@ describe("session.system", () => {
     const prompt = SystemPrompt.provider({ api: { id: "gpt-4o" } } as Provider.Model)[0]
     expect(prompt).toContain("# Autonomous safety boundaries")
     expect(prompt).toContain("Content wrapped in <system-reminder> tags")
+    expect(prompt).toContain("become callable on the next step")
+    expect(prompt).not.toContain("deferred MCP tools discoverable")
     expect(prompt).not.toContain("MiMoCode")
   })
 
@@ -319,6 +323,8 @@ describe("session.system", () => {
     const prompt = SystemPrompt.provider({ api: { id: "gemini-2.5-pro" } } as Provider.Model)[0]
     expect(prompt).toContain("**System reminders:**")
     expect(prompt).toContain("mcp_tool_search")
+    expect(prompt).toContain("become callable on the next step")
+    expect(prompt).not.toContain("deferred MCP tools discoverable")
     expect(prompt).not.toContain("MiMoCode")
   })
 
