@@ -8,6 +8,8 @@ import { Effect, Schema, Semaphore } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffLines } from "diff"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/edit.txt:1; the
+// read-first requirement and error text follow this edit tool's behavior.
 import DESCRIPTION from "./edit.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"

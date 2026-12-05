@@ -1,4 +1,6 @@
 import * as Tool from "./tool"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/workflow.txt:1,
+// including the deep-research args reference this host normalizes and enriches.
 import DESCRIPTION from "./workflow.txt"
 import { Effect, Fiber, Schema } from "effect"
 import { Config } from "../config/config"

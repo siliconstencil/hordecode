@@ -4,6 +4,8 @@ import * as path from "path"
 import * as Tool from "./tool"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { LSP } from "@/lsp/lsp"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/read.txt:1; the
+// media allowlist is narrowed to the formats this read tool actually attaches.
 import DESCRIPTION from "./read.txt"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"

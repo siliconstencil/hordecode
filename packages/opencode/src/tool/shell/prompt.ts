@@ -1,4 +1,6 @@
 import { Schema } from "effect"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/bash.txt:1 into the
+// existing per-shell template. MiMo's bash.gpt.txt has no live selector here.
 import DESCRIPTION from "./shell.txt"
 import { PositiveInt } from "@opencode-ai/core/schema"
 import { Global } from "@opencode-ai/core/global"
@@ -80,7 +82,7 @@ function chainGuidance(name: string) {
   if (CMD.has(name)) {
     return "If the commands depend on each other and must run sequentially, use a single bash tool call with `&&` to chain them together (e.g., `mkdir out && dir out`). For instance, if one operation must complete before another starts, run these operations sequentially instead."
   }
-  return "If the commands depend on each other and must run sequentially, use a single Bash call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like mkdir before cp, Write before Bash for git operations, or git add before git commit), run these operations sequentially instead."
+  return "If the commands depend on each other and must run sequentially, use a single Bash call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like mkdir before cp, Write before Bash for git operations, or git add before git commit), run these operations sequentially instead. Keep chains short: if a serial chain gets long or hard to read, split it into separate steps instead of nesting more '&&' segments."
 }
 
 function bashCommandSection(chain: string, limits: Limits, defaultTimeoutMs: number) {
@@ -231,9 +233,9 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, defaul
   const chain = chainGuidance(name)
   if (CMD.has(name)) {
     return {
-      intro: `Executes a given ${shellDisplayName(name)} command with optional timeout, ensuring proper handling and security measures.`,
+      intro: `Executes a given ${shellDisplayName(name)} command with an optional timeout measured in milliseconds, ensuring proper handling and security measures.`,
       workdirSection:
-        "All commands run in the current working directory by default. Use the `workdir` parameter if you need to run a command in a different directory. AVOID changing directories inside the command - use `workdir` instead.",
+        "All commands run in the session working directory by default. Use the `workdir` parameter if you need to run a command in a different directory; prefer an absolute path when you provide one. AVOID changing directories inside the command - use `workdir` instead.",
       commandSection: cmdCommandSection(chain, limits, defaultTimeoutMs),
       gitCommands: "git commands",
       gitCommandRestriction: "git commands",
@@ -243,9 +245,9 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, defaul
   }
   if (isPowerShell) {
     return {
-      intro: `Executes a given ${shellDisplayName(name)} command with optional timeout, ensuring proper handling and security measures.`,
+      intro: `Executes a given ${shellDisplayName(name)} command with an optional timeout measured in milliseconds, ensuring proper handling and security measures.`,
       workdirSection:
-        "All commands run in the current working directory by default. Use the `workdir` parameter if you need to run a command in a different directory. AVOID changing directories inside the command - use `workdir` instead.",
+        "All commands run in the session working directory by default. Use the `workdir` parameter if you need to run a command in a different directory; prefer an absolute path when you provide one. AVOID changing directories inside the command - use `workdir` instead.",
       commandSection: powershellCommandSection(
         name,
         chain,
@@ -264,9 +266,9 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, defaul
   }
   return {
     intro:
-      "Executes a given bash command in a persistent shell session with optional timeout, ensuring proper handling and security measures.",
+      "Executes a given bash command in a persistent shell session with an optional timeout measured in milliseconds, ensuring proper handling and security measures.",
     workdirSection:
-      "All commands run in the current working directory by default. Use the `workdir` parameter if you need to run a command in a different directory. AVOID using `cd <directory> && <command>` patterns - use `workdir` instead.",
+      "All commands run in the session working directory by default. Use the `workdir` parameter if you need to run a command in a different directory; prefer an absolute path when you provide one. AVOID using `cd <directory> && <command>` patterns - use `workdir` instead.",
     commandSection: bashCommandSection(chain, limits, defaultTimeoutMs),
     gitCommands: "bash commands",
     gitCommandRestriction: "git bash commands",

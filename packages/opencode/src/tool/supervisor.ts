@@ -1,5 +1,7 @@
 import { Effect, Exit, Schema, Deferred } from "effect"
 import * as Tool from "./tool"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/actor.txt:1, limited
+// to status/wait semantics this customized supervisor implements.
 import DESCRIPTION from "./supervisor.txt"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { SupervisorWaiter } from "@opencode-ai/supervisor/waiter"
