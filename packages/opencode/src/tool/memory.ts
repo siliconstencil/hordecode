@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
+// FORK_DELTA: MEMPORT note, port of MiMo v0.1.16 packages/cli/src/tool/memory.checkpoint.txt.
 import DESCRIPTION from "./memory.txt"
 import { Memory } from "@opencode-ai/memory"
 import { Session } from "@/session/session"

@@ -8,20 +8,89 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
+import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import PROMPT_PLAN from "./prompt/plan.txt"
 import BUILD_SWITCH from "./prompt/build-switch.txt"
 import PLAN_MODE from "./prompt/plan-mode.txt"
+
+// FORK_DELTA: MEMPORT port of MiMo v0.1.16 session/prompt.ts:212-253. The real project
+// and session paths ride one user message per context window; the system-prompt block
+// keeps the placeholders so it stays byte-stable across projects and sessions.
+export const SESSION_MEMORY_DIR_MARKER = "Current session memory directory:"
+
+/** True when `parts` already carries a non-ignored synthetic text reminder containing `marker`. */
+export function hasSyntheticReminder(parts: readonly SessionV1.Part[], marker: string): boolean {
+  return parts.some((p) => p.type === "text" && p.synthetic === true && !p.ignored && p.text.includes(marker))
+}
+
+export function buildMemoryPathsReminderText(input: { projectMemoryFile: string; sessionDir: string }): string {
+  return [
+    "<system-reminder>",
+    "Memory paths for this conversation — the real values of `<project_id>` and `<session_id>` in the Memory system instructions:",
+    `- Project memory: ${input.projectMemoryFile}`,
+    `- ${SESSION_MEMORY_DIR_MARKER} ${input.sessionDir}/`,
+    "</system-reminder>",
+  ].join("\n")
+}
+
+// `messages` starts at the latest checkpoint/compaction boundary, so the first own
+// user message is the session's first message or the boundary. A user message
+// followed by any model reply (compaction summaries excluded) was already sent
+// without the reminder; rewriting sent history would invalidate the cached prefix,
+// so copied fork history and sessions predating the reminder get it on the newest
+// own user message instead.
+export function memoryPathsReminderTarget(input: {
+  messages: readonly SessionV1.WithParts[]
+  sessionID: string
+  dir: string
+}): SessionV1.WithParts | undefined {
+  const users = input.messages.filter((m) => m.info.role === "user" && m.info.sessionID === input.sessionID)
+  if (users.some((m) => hasSyntheticReminder(m.parts, `${SESSION_MEMORY_DIR_MARKER} ${input.dir}/`))) return undefined
+  const unsent = (target: SessionV1.WithParts | undefined) =>
+    target &&
+    !input.messages
+      .slice(input.messages.indexOf(target) + 1)
+      .some((m) => m.info.role === "assistant" && !m.info.summary)
+      ? target
+      : undefined
+  return unsent(users.at(0)) ?? unsent(users.at(-1))
+}
 
 export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   messages: SessionV1.WithParts[]
   agent: Agent.Info
   session: Session.Info
+  memoryPaths?: boolean
 }) {
   const flags = yield* RuntimeFlags.Service
   const fsys = yield* FSUtil.Service
   const sessions = yield* Session.Service
   const userMessage = input.messages.findLast((msg) => msg.info.role === "user")
   if (!userMessage) return input.messages
+
+  if (input.memoryPaths) {
+    const ctx = yield* InstanceState.context
+    const sessionDir = metaDir(input.session.id)
+    const target = memoryPathsReminderTarget({
+      messages: input.messages,
+      sessionID: input.session.id,
+      dir: sessionDir,
+    })
+    if (target) {
+      const part = yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: target.info.id,
+        sessionID: target.info.sessionID,
+        type: "text",
+        synthetic: true,
+        text: buildMemoryPathsReminderText({
+          projectMemoryFile: memoryPath(projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })),
+          sessionDir,
+        }),
+      })
+      target.parts.push(part)
+    }
+  }
 
   // General mode-transition reminder. When the active agent differs from
   // the previous assistant turn's agent, inject a synthetic system-reminder

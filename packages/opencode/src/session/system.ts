@@ -72,19 +72,18 @@ export const TOOL_PREFERENCE =
 // text is byte-identical to the pre-MEM5 block. The project-memory block was reverted
 // after MEM5c/MEM6 measured no benefit over the AGENTS.md channel (reports/0.1.7/mem5.md).
 export function hordecodeTools(writable: boolean): string {
+  // FORK_DELTA: MEMPORT the memory instruction block (session/memory-instructions.ts) is the
+  // memory-policy source; this tools block carries only the tool pointer for agents without it.
   return [
     "# Hordecode tools and when to use them",
     "",
     "You are running inside Hordecode. These product tools are part of your surface; use them instead of re-deriving their data with shell or files.",
     "",
-    "- `memory`: search before answering any question about prior work, decisions, or project conventions. A hit is authoritative: if it returned a record, do not claim you have none. When scope is omitted it searches the current project and global memory.",
+    "- `memory`: search existing memory records; the tool description covers query shape and scopes.",
     writable
       ? "- `memory_add`: persist a durable user fact or decision immediately. Scope defaults to the current project; use `global` only for cross-project preferences, `sessions` only for facts tied to this session."
       : "- `memory_add`: memory writing is disabled in this project, so do not call it. Search existing memory with `memory` instead.",
     "- `history`: raw prior sessions, when memory lacks the exact wording, command, path, or error text.",
-    writable
-      ? "- checkpoint/rebuild: the checkpoint carries recent work across compaction; `/rebuild` restores it. Keep durable facts in `memory_add`, because a checkpoint summarizes and does not keep every detail."
-      : "- checkpoint/rebuild: the checkpoint carries recent work across compaction; `/rebuild` restores it. A checkpoint summarizes and does not keep every detail.",
     "- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Not for trivial single-file lookups or answers already in context.",
     "- `task`: the shared work board that subagents can read. `todo`: your own plan for this session. Use `task` for multi-step delegated work, `todo` for your own steps.",
     "- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it.",

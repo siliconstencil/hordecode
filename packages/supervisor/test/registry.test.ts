@@ -215,18 +215,21 @@ describe("SupervisorRegistryService.servesCheckpoint", () => {
     expect(result).toBe(true)
   })
 
-  test("returns false for a system-spawned supervisor (e.g. checkpoint-writer)", async () => {
-    await run(
-      svc.register({
-        ...registerInput,
-        sessionID: sid,
-        supervisorID: "sv_writer_1",
-        agent: "checkpoint-writer",
-        mode: "peer" as const,
-      }),
-    )
-    const result = await run(svc.servesCheckpoint(sid, "sv_writer_1"))
-    expect(result).toBe(false)
+  test("returns false for system-spawned supervisors (checkpoint-writer, dream, distill)", async () => {
+    for (const [index, agent] of ["checkpoint-writer", "dream", "distill"].entries()) {
+      const supervisorID = `sv_system_${index}`
+      await run(
+        svc.register({
+          ...registerInput,
+          sessionID: sid,
+          supervisorID,
+          agent,
+          mode: "peer" as const,
+        }),
+      )
+      const result = await run(svc.servesCheckpoint(sid, supervisorID))
+      expect(result).toBe(false)
+    }
   })
 
   test("returns false for a subagent-mode supervisor", async () => {

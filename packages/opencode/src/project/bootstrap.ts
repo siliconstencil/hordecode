@@ -19,6 +19,9 @@ import { PeerMessage } from "@/peer/message"
 import { UpkeepScheduler } from "@/database/upkeep"
 import { Database } from "@opencode-ai/core/database/database"
 import { PeerPoller } from "@/peer/poller"
+import { Memory } from "@opencode-ai/memory"
+import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
+import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -47,6 +50,27 @@ const WriterNode = makeGlobalNode({
   deps: [Config.node, BusNode],
 })
 
+// Bridge core Config.Service into the opencode-package brand, like the writer node.
+const memoryLayerBranded = Memory.layer as unknown as Layer.Layer<
+  Memory.Service,
+  never,
+  Database.Service | Config.Service
+>
+
+const MemoryNode = makeGlobalNode({
+  service: Memory.Service,
+  layer: memoryLayerBranded,
+  deps: [Database.node, Config.node, EmbeddingNode, VectorStoreNode],
+})
+
+// FORK_DELTA: MEMPORT port of MiMo v0.1.16 project/bootstrap.ts:49-57.
+// Warm the memory FTS index off the boot path; a missing dir or partial sync must not fail boot.
+export function reconcileMemoryOnBoot(memory: Pick<Memory.Interface, "reconcile">) {
+  return memory
+    .reconcile()
+    .pipe(Effect.catchCause((cause) => Effect.logWarning("memory reconcile failed", { cause })))
+}
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -65,6 +89,7 @@ const layer = Layer.effect(
     const peerMessage = yield* PeerMessage.Service
     const database = yield* Database.Service
     const peerPoller = yield* PeerPoller.Service
+    const memory = yield* Memory.Service
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -99,6 +124,9 @@ const layer = Layer.effect(
       yield* Effect.logInfo("history backfill scheduled", { directory: ctx.directory })
       // Backfill.init already forkDetaches internally (history/backfill.ts:154) -- caller just schedules.
       yield* backfill.init().pipe(Effect.catchCause((cause) => Effect.logWarning("history backfill init failed", { cause })))
+      // FORK_DELTA: MEMPORT port of MiMo v0.1.16 project/bootstrap.ts:49-57.
+      // Warm the memory FTS index off the boot path; a missing dir or partial sync must not fail boot.
+      yield* reconcileMemoryOnBoot(memory).pipe(Effect.forkDetach)
       // Fire-and-forget metrics subscriber: 4 TryBestDetected publish sites
       // publish sites observable instead of VOID bus. Log-only.
       yield* wireMetricsSubscriber()
@@ -135,6 +163,7 @@ export const node = makeGlobalNode({
     PeerMessage.node,
     Database.node,
     PeerPoller.node,
+    MemoryNode,
   ],
 })
 

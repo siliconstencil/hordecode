@@ -82,7 +82,11 @@ describe("a finished background child wakes its parent (R6-1 item 3)", () => {
         const { chat, sessions, llm } = yield* background
         const msgs = yield* sessions.messages({ sessionID: chat.id })
         // exactly one real user prompt was ever sent; every later parent turn was started by the notification
-        const realUserTurns = msgs.filter((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "text" && "synthetic" in p && p.synthetic === true))
+        const realUserTurns = msgs.filter(
+          (m) =>
+            m.info.role === "user" &&
+            m.parts.some((p) => p.type === "text" && !("synthetic" in p && p.synthetic === true)),
+        )
         expect(realUserTurns).toHaveLength(1)
         const parentCalls = (yield* llm.inputs).filter((b) => has({ body: b }, "PARENT-GO"))
         expect(parentCalls.length).toBe(3)

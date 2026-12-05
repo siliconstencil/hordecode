@@ -39,6 +39,12 @@ describe("memory documentation", () => {
     expect(text).not.toContain("memory_recall")
   })
 
+  test("the shipped description notes that session checkpoints are indexed", () => {
+    const text = readFileSync(path.join(dir, "memory.txt"), "utf8")
+    expect(text).toContain("Session checkpoints")
+    expect(text).toContain("checkpoint-writer subagent are also indexed")
+  })
+
   test("exactly eight memory tools are shipped", () => {
     const names = readdirSync(dir)
       .filter((name) => name.startsWith("memory") && name.endsWith(".ts") && !name.endsWith(".test.ts"))
