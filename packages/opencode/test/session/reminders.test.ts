@@ -189,6 +189,10 @@ describe("SessionReminders teaching reminders", () => {
       const found = texts(result).find((text) => text.includes("Plan mode is still active"))
       expect(found).toBeDefined()
       expect(found).toContain("/x/plan.md")
+      expect(found).toContain("question")
+      expect(found).toContain("plan_exit")
+      expect(found).not.toContain("Question tool")
+      expect(found).not.toContain("PlanExit")
     }),
   )
 

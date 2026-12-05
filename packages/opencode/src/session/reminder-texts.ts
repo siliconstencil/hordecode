@@ -28,7 +28,7 @@ export function multiSkillReminder(mentioned: string[], loadedHint: string, over
 
 export function planStillActiveReminder(plan: string): string {
   // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:1662
-  return `<system-reminder>Plan mode is still active (read-only; only writable file: ${plan}). Do NOT implement. End your turn with Question tool or PlanExit.</system-reminder>`
+  return `<system-reminder>Plan mode is still active (read-only; only writable file: ${plan}). Do NOT implement. End your turn with the question tool or plan_exit.</system-reminder>`
 }
 
 export * as ReminderTexts from "./reminder-texts"
