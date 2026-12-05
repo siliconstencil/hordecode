@@ -4,13 +4,20 @@ import { describe, expect, test } from "bun:test"
 import path from "node:path"
 
 const toolDir = path.join(import.meta.dir, "../../src/tool")
+const sessionDir = path.join(import.meta.dir, "../../src/session")
 const memoryDir = path.join(import.meta.dir, "../../../memory/src")
 
 const sessionTool = await Bun.file(path.join(toolDir, "session.ts")).text()
 const sessionDoc = await Bun.file(path.join(toolDir, "session.txt")).text()
 const supervisorDoc = await Bun.file(path.join(toolDir, "supervisor.txt")).text()
 const writeDoc = await Bun.file(path.join(toolDir, "write.txt")).text()
+const workflowDoc = await Bun.file(path.join(toolDir, "workflow.txt")).text()
+const memoryInstructions = await Bun.file(path.join(sessionDir, "memory-instructions.ts")).text()
 const memoryService = await Bun.file(path.join(memoryDir, "service.ts")).text()
+
+const emDash = String.fromCharCode(0x2014)
+const enDash = String.fromCharCode(0x2013)
+const rightArrow = String.fromCharCode(0x2192)
 
 describe("tool description contracts", () => {
   test("memory tool does not claim adaptive IDF, which this build does not run", async () => {
@@ -36,6 +43,14 @@ describe("tool description contracts", () => {
     expect(writeDoc.includes("does not enforce a prior read")).toBe(true)
     expect(writeDoc.includes("MUST use the Read tool first")).toBe(false)
     expect(writeDoc.includes("This tool will fail if you did not read the file first")).toBe(false)
+  })
+
+  test("new teaching text keeps em dashes and arrows ASCII", () => {
+    for (const source of [memoryInstructions, workflowDoc, supervisorDoc]) {
+      expect(source.includes(emDash)).toBe(false)
+      expect(source.includes(enDash)).toBe(false)
+      expect(source.includes(rightArrow)).toBe(false)
+    }
   })
 
   test("supervisor operation list names every valid action, including models", () => {
