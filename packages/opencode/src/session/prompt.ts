@@ -90,7 +90,7 @@ import {
   buildHintText,
   decideUncommittedHint,
   isWorkingTreeDirty,
-  UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+  probeUncommittedGitStatus,
 } from "./uncommitted-hint"
 import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
 import { textLoopReminder } from "./text-loop"
@@ -2241,31 +2241,7 @@ const layer = Layer.effect(
               const cfg = yield* config.get()
               const enabled = cfg.experimental?.uncommitted_hint?.enabled === true
               const probe = enabled
-                ? yield* Effect.promise(() =>
-                    Promise.race([
-                      (async () => {
-                        const repo = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], {
-                          cwd: ctx.directory,
-                          stdout: "pipe",
-                          stderr: "ignore",
-                        })
-                        if ((await repo.exited) !== 0) return { isRepo: false, status: "" }
-                        const status = Bun.spawn(["git", "status", "--porcelain"], {
-                          cwd: ctx.directory,
-                          stdout: "pipe",
-                          stderr: "ignore",
-                        })
-                        const text = await new Response(status.stdout).text()
-                        return { isRepo: true, status: (await status.exited) === 0 ? text : "" }
-                      })(),
-                      new Promise<{ isRepo: boolean; status: string }>((resolve) =>
-                        setTimeout(
-                          () => resolve({ isRepo: false, status: "" }),
-                          UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
-                        ),
-                      ),
-                    ]),
-                  )
+                ? yield* Effect.promise(() => probeUncommittedGitStatus({ cwd: ctx.directory }))
                 : { isRepo: false, status: "" }
               const decision = decideUncommittedHint({
                 enabled,
