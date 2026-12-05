@@ -1519,6 +1519,10 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
+      // Fork delta: MiMo 0.1.18 PR #2840 refreshes skill discovery per trigger;
+      // 0.1.16 only reloads on demand (skill/index.ts:351-354). Rescan once per
+      // turn so a SKILL.md written mid-session is visible on the next request.
+      yield* skill.refresh()
       // Ported from MiMo prompt.ts:4776-4777 and :4842 (task_id passed to the loop).
       return yield* loop({
         sessionID: input.sessionID,

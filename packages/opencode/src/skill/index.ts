@@ -120,6 +120,9 @@ export interface Interface {
   readonly available: (agent?: Agent.Info) => Effect.Effect<Info[]>
   readonly modelInvocable: (agent?: Agent.Info) => Effect.Effect<Info[]>
   readonly reload: () => Effect.Effect<void>
+  // Fork delta: MiMo 0.1.16 only reloads on demand (skill/index.ts:351-354);
+  // 0.1.18 PR #2840 refreshes per trigger. This is the per-user-turn rescan.
+  readonly refresh: () => Effect.Effect<void>
 }
 
 const add = Effect.fnUntraced(function* (
@@ -417,12 +420,16 @@ const layer = Layer.effect(
       return (yield* available(agent)).filter((skill) => !skill.disable_model_invocation)
     })
 
-    const reload = Effect.fn("Skill.reload")(function* () {
+    const refresh = Effect.fn("Skill.refresh")(function* () {
       yield* InstanceState.invalidate(discovered)
       yield* InstanceState.invalidate(state)
     })
 
-    return Service.of({ get, require, all, dirs, available, modelInvocable, reload })
+    const reload = Effect.fn("Skill.reload")(function* () {
+      yield* refresh()
+    })
+
+    return Service.of({ get, require, all, dirs, available, modelInvocable, reload, refresh })
   }),
 )
 
@@ -494,6 +501,7 @@ export namespace Test {
         available: () => Effect.die("Skill.Test.withCommands: available not implemented"),
         modelInvocable: () => Effect.die("Skill.Test.withCommands: modelInvocable not implemented"),
         reload: () => Effect.die("Skill.Test.withCommands: reload not implemented"),
+        refresh: () => Effect.die("Skill.Test.withCommands: refresh not implemented"),
       }),
     )
   }
