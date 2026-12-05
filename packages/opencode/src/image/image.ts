@@ -83,19 +83,28 @@ const layer = Layer.effect(
         return yield* new InvalidDataUrlError({ url: input.url })
 
       const base64 = input.url.slice(input.url.indexOf(";base64,") + ";base64,".length)
+      const raw = Buffer.from(base64, "base64")
       const bytes = Buffer.byteLength(base64, "utf8")
+      const isBmp =
+        (input.mime?.split(";", 1)[0]?.toLowerCase() ?? "") === "image/bmp" ||
+        (raw[0] === 0x42 && raw[1] === 0x4d)
 
       const photon = yield* loadPhoton
 
       const decoded = yield* Effect.try({
-        try: () => photon.PhotonImage.new_from_byteslice(Buffer.from(base64, "base64")),
+        try: () => photon.PhotonImage.new_from_byteslice(raw),
         catch: () => new DecodeError(),
       }).pipe(Effect.tapError((error) => Effect.logWarning("failed to decode image", { error })))
 
       try {
         const originalWidth = decoded.get_width()
         const originalHeight = decoded.get_height()
-        if (originalWidth <= info.maxWidth && originalHeight <= info.maxHeight && bytes <= info.maxBase64Bytes)
+        if (
+          !isBmp &&
+          originalWidth <= info.maxWidth &&
+          originalHeight <= info.maxHeight &&
+          bytes <= info.maxBase64Bytes
+        )
           return input
         if (!info.autoResize)
           return yield* new SizeError({
