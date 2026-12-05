@@ -113,6 +113,16 @@ function notebookJson() {
   }
 }
 
+describe("tool.notebook_edit description", () => {
+  it.instance("loads the ported read-gate and apply-time validation guidance", () =>
+    Effect.gen(function* () {
+      const tool = yield* init()
+      expect(tool.description).toContain("so cell ids and sources match current disk contents")
+      expect(tool.description).toContain("loads and validates the notebook from disk at apply time")
+    }),
+  )
+})
+
 describe("tool.notebook_edit", () => {
   it.instance("publishes file.edited and file.watcher.updated events on successful edit", () =>
     Effect.gen(function* () {
