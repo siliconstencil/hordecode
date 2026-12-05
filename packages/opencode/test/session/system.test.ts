@@ -102,6 +102,62 @@ const it = testEffect(
   ]),
 )
 
+const visionIt = testEffect(
+  LayerNode.compile(SystemPrompt.node, [
+    [
+      MCP.node,
+      Layer.mock(MCP.Service, {
+        instructions: () => Effect.succeed([]),
+      }),
+    ],
+    [
+      Skill.node,
+      Layer.succeed(
+        Skill.Service,
+        Skill.Service.of({
+          get: (name) => Effect.succeed(skills.find((skill) => skill.name === name)),
+          require: (name) => {
+            const info = skills.find((skill) => skill.name === name)
+            if (info) return Effect.succeed(info)
+            return Effect.fail(new Skill.NotFoundError({ name, available: skills.map((skill) => skill.name) }))
+          },
+          all: () => Effect.succeed(skills),
+          dirs: () => Effect.succeed([]),
+          available: () => Effect.succeed(skills),
+          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
+          reload: () => Effect.void,
+        }),
+      ),
+    ],
+    [Config.node, TestConfig.layer({ get: () => Effect.succeed({}) })],
+    [
+      Provider.node,
+      Layer.mock(Provider.Service, {
+        getVisionModel: () => Effect.succeed(undefined),
+        list: () =>
+          Effect.succeed({
+            openai: {
+              id: "openai",
+              name: "OpenAI",
+              source: "env",
+              env: [],
+              options: {},
+              models: {
+                "gpt-5-vision": {
+                  id: "gpt-5-vision",
+                  providerID: "openai",
+                  name: "GPT-5 Vision",
+                  capabilities: { input: { image: true } },
+                  cost: { input: 1 },
+                },
+              },
+            },
+          } as unknown as Record<string, Provider.Info>),
+      }),
+    ],
+  ]),
+)
+
 const cappedIt = testEffect(
   LayerNode.compile(SystemPrompt.node, [
     [
@@ -340,6 +396,26 @@ describe("session.system", () => {
       expect(output).toContain("<vision-capability>")
       expect(output).toContain("dispatch a vision-capable subagent via the supervisor tool")
       expect(output).toContain("No vision-capable model is currently configured")
+    }),
+  )
+
+  visionIt.effect("the vision block uses the supervisor tool operation shape, not a CLI", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const env = yield* prompt.environment({
+        api: { id: "deepseek-v4.1-flash" },
+        capabilities: { input: { image: false } },
+      } as Provider.Model)
+      const output = env.join("\n")
+      expect(output).toContain("<vision-capability>")
+      expect(output).not.toContain("--model")
+      expect(output).not.toContain("supervisor models --vision")
+      expect(output).not.toContain("supervisor run <type>")
+      expect(output).toContain(
+        `Vision-capable models you can pass in the supervisor tool's "model" field: openai/gpt-5-vision.`,
+      )
+      expect(output).toContain(`{"operation":{"action":"models","vision":true}}`)
+      expect(output).toContain(`"model":"openai/gpt-5-vision"`)
     }),
   )
 

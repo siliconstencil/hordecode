@@ -171,7 +171,11 @@ const layer = Layer.effect(
               `You CANNOT see or interpret image content - this model has no vision support.`,
               `Never attempt to analyze an image's visual content yourself. If a task needs image understanding, dispatch a vision-capable subagent via the supervisor tool, passing the image file path so the subagent can Read it.`,
               visionModels.length
-                ? `Vision-capable models you can pass to --model: ${visionModels.join(", ")}. Run \`supervisor models --vision\` to see all of them. Example: supervisor run <type> "<desc>" "analyze the image at <path>" --model ${preferredRef}.`
+                ? [
+                    `Vision-capable models you can pass in the supervisor tool's "model" field: ${visionModels.join(", ")}.`,
+                    `Call the supervisor tool with {"operation":{"action":"models","vision":true}} to list all of them.`,
+                    `Example: {"operation":{"action":"run","subagent_type":"general","description":"Analyze an image","prompt":"analyze the image at <path>","model":"${preferredRef}"}}.`,
+                  ].join("\n")
                 : `No vision-capable model is currently configured. Ask the user to configure a vision model, or use an OCR tool to extract text.`,
               `If instead you need a file's raw binary structure (not its visual content), use a shell tool such as \`hexdump -C <path>\`, NOT the read tool.`,
             ].join("\n"),
