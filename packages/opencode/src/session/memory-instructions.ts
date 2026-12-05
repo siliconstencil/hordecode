@@ -1,6 +1,6 @@
 // FORK_DELTA: MEMPORT port of MiMo v0.1.16 packages/cli/src/session/llm.ts:87-177;
 // adaptations: five-section checkpoint (task content inside ### Execution context,
-// not 11 sections/§4/§5), the "## Global memory" rebuild header, the Hordecode
+// not 11 sections/section 4/section 5), the "## Global memory" rebuild header, the Hordecode
 // `memory` tool named next to Grep/Read, an always-on checkpoint (no disable flag),
 // and a truthful read-only variant for memory.disable_write (Hordecode skips
 // the checkpoint writer and rebuild falls back to compaction).
@@ -47,7 +47,7 @@ You have a single legal scratchpad at \`${notesFile}\`. Append entries to it whe
 - A note for future-self - context that would matter weeks later but doesn't fit any current task
 
 Format each entry as:
-  ## [turn N · YYYY-MM-DDTHH:MM:SSZ]
+  ## [turn N - YYYY-MM-DDTHH:MM:SSZ]
   Free-form body. The writer reorganizes structured content at checkpoint time.
 
 This is your ONLY legal scratchpad - don't create \`learning.md\`, \`scratch.md\`, or any other ad-hoc memory file.`,

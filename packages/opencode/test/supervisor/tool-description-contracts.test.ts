@@ -20,6 +20,7 @@ const enDash = String.fromCharCode(0x2013)
 const rightArrow = String.fromCharCode(0x2192)
 const ellipsis = String.fromCharCode(0x2026)
 const sectionSign = String.fromCharCode(0xa7)
+const middleDot = String.fromCharCode(0xb7)
 
 describe("tool description contracts", () => {
   test("memory tool does not claim adaptive IDF, which this build does not run", async () => {
@@ -47,7 +48,7 @@ describe("tool description contracts", () => {
     expect(writeDoc.includes("This tool will fail if you did not read the file first")).toBe(false)
   })
 
-  test("new teaching text keeps em dashes, arrows, ellipses and section signs ASCII", () => {
+  test("new teaching text keeps em dashes, arrows, ellipses, section signs and middle dots ASCII", () => {
     for (const source of [memoryInstructions, workflowDoc, supervisorDoc]) {
       expect(source.includes(emDash)).toBe(false)
       expect(source.includes(enDash)).toBe(false)
@@ -56,6 +57,9 @@ describe("tool description contracts", () => {
     // Ellipses and section signs slipped through the dash/arrow sweep once; hold supervisor.txt to them too.
     expect(supervisorDoc.includes(ellipsis)).toBe(false)
     expect(supervisorDoc.includes(sectionSign)).toBe(false)
+    // The memory instructions carried a section sign and a middle dot; hold that file to both.
+    expect(memoryInstructions.includes(sectionSign)).toBe(false)
+    expect(memoryInstructions.includes(middleDot)).toBe(false)
   })
 
   test("supervisor operation list names every valid action, including models", () => {
