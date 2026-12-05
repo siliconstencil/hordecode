@@ -29,6 +29,8 @@ import { decideAskRouting } from "@/agent/config"
 import {
   createMcpToolSearchCatalog,
   MCP_TOOL_SEARCH_ID,
+  parseMcpToolSearchMode,
+  shouldDeferMcpTools,
   type McpToolSearchCatalog,
   type McpToolSearchEntry,
 } from "@/tool/mcp-tool-search"
@@ -455,6 +457,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // the next resolve instead (see mcp-tool-search.ts:50-52).
   const mcpSearchEntries: McpToolSearchEntry[] = []
   const deferredMcpTools: { key: string; item: AITool }[] = []
+  const mcpWhitelist = input.toolWhitelist ? new Set(input.toolWhitelist) : undefined
   for (const [key, entry] of Object.entries(yield* mcp.tools())) {
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
     const execute = item.execute
@@ -463,11 +466,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
     item.inputSchema = jsonSchema(transformed)
-    mcpSearchEntries.push({
-      name: key,
-      description: item.description ?? "",
-      parameters: transformed as unknown as McpToolSearchEntry["parameters"],
-    })
+    if (!mcpWhitelist || mcpWhitelist.has(key)) {
+      mcpSearchEntries.push({
+        name: key,
+        description: item.description ?? "",
+        parameters: transformed as unknown as McpToolSearchEntry["parameters"],
+      })
+    }
     item.execute = (args, opts) =>
       run.promise(
         Effect.gen(function* () {
@@ -565,13 +570,33 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   mcpCatalog.current = createMcpToolSearchCatalog(
     mcpSearchEntries.toSorted((a, b) => a.name.localeCompare(b.name)),
   )
+  // FORK_DELTA: mode/env handling ported from MiMo v0.1.16 session/prompt.ts:1798-1820
+  // and tool/mcp-tool-search.ts:279-324. Read at resolve time so tests and env
+  // changes between turns take effect.
+  const mode = parseMcpToolSearchMode(
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] ?? process.env["OPENCODE_MCP_TOOL_SEARCH"],
+  )
+  const deferMcpTools = shouldDeferMcpTools(
+    mode,
+    mcpCatalog.current.entries,
+    input.model.limit?.context ?? 0,
+    hasMcpToolSearchPart(input.messages),
+  )
   const loadedMcpTools = matchedMcpToolNames(input.messages)
   for (const { key, item } of deferredMcpTools) {
-    if (loadedMcpTools.has(key)) tools[key] = item
+    if (!deferMcpTools || loadedMcpTools.has(key)) tools[key] = item
   }
 
   return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 })
+
+// FORK_DELTA: MiMo v0.1.16 session/prompt.ts:2305-2317 treats any search/use
+// part as evidence that deferral already happened; the decision is sticky.
+function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
+  return messages.some((message) =>
+    message.parts.some((part) => part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID),
+  )
+}
 
 // FORK_DELTA: MiMo v0.1.16 tool/mcp-tool-search.ts:626 stores matched names in
 // the completed part metadata; this reads them back for the next resolve.

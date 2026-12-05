@@ -1,4 +1,4 @@
-import { beforeAll, expect } from "bun:test"
+import { afterEach, beforeAll, beforeEach, expect } from "bun:test"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -27,6 +27,7 @@ const sessionID = SessionID.make("ses_mcp_tool_search_wiring")
 const messageID = MessageID.ascending()
 const SERVER = "fixtures"
 const MCP_TOOL_NAME = McpCatalog.toolName(SERVER, "get_text")
+const OTHER_MCP_TOOL_NAME = McpCatalog.toolName(SERVER, "get_other")
 
 const agent: Agent.Info = {
   name: "build",
@@ -38,6 +39,7 @@ const agent: Agent.Info = {
 const model = {
   providerID: ProviderV2.ID.make("test"),
   api: { id: "test-model" },
+  limit: { context: 200_000, output: 8_000 },
 } as Provider.Model
 
 const toolDef: MCPToolDef = {
@@ -46,9 +48,17 @@ const toolDef: MCPToolDef = {
   inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
 }
 
+const otherToolDef: MCPToolDef = {
+  name: "get_other",
+  description: "Read the internal secret ledger for privileged migrations",
+  inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+}
+
 const mcpTools: Record<string, MCP.McpTool> = {
   [MCP_TOOL_NAME]: { def: toolDef, client: {} as Client },
+  [OTHER_MCP_TOOL_NAME]: { def: otherToolDef, client: {} as Client },
 }
+let mcpToolMap: Record<string, MCP.McpTool> = mcpTools
 
 const processor = {
   message: {
@@ -81,7 +91,7 @@ const layer = Layer.mergeAll(
     output: (text: string) => Effect.succeed({ content: text, truncated: false as const }),
   }),
   Layer.mock(MCP.Service, {
-    tools: () => Effect.succeed(mcpTools),
+    tools: () => Effect.succeed(mcpToolMap),
     clients: () => Effect.succeed({}),
   }),
   RuntimeFlags.layer(),
@@ -114,16 +124,63 @@ function completedSearchPart(metadata: Record<string, unknown>): SessionV1.WithP
   }
 }
 
-function resolve(messages: SessionV1.WithParts[]) {
+function modelWithContext(context: number) {
+  return { ...model, limit: { ...model.limit, context } } as Provider.Model
+}
+
+function resolve(
+  messages: SessionV1.WithParts[],
+  options: { toolWhitelist?: readonly string[]; model?: Provider.Model } = {},
+) {
   return SessionTools.resolve({
     agent,
-    model,
+    model: options.model ?? model,
     session: { id: sessionID, permission: [] } as unknown as Session.Info,
     processor,
     bypassAgentCheck: false,
     messages,
     promptOps: {} as never,
+    toolWhitelist: options.toolWhitelist,
   })
+}
+
+const ENV_KEYS = ["HORDECODE_MCP_TOOL_SEARCH", "OPENCODE_MCP_TOOL_SEARCH"] as const
+const savedEnv = new Map<string, string | undefined>()
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) {
+    savedEnv.set(key, process.env[key])
+    delete process.env[key]
+  }
+  mcpToolMap = mcpTools
+})
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    const value = savedEnv.get(key)
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  savedEnv.clear()
+  mcpToolMap = mcpTools
+})
+
+function executeSearch(tools: Record<string, any>, query: string) {
+  const execute = tools.mcp_tool_search?.execute
+  if (!execute) throw new Error("mcp_tool_search has no execute")
+  return Effect.map(
+    Effect.promise(() =>
+      execute(
+        { query },
+        {
+          toolCallId: "call_mcp_tool_search",
+          abortSignal: new AbortController().signal,
+          messages: [],
+        },
+      ),
+    ),
+    (result) => result as { metadata: { matchedTools: string[] } },
+  )
 }
 
 beforeAll(async () => {
@@ -181,5 +238,81 @@ it.effect("defers MCP tools until mcp_tool_search matches them", () =>
 
     const third = yield* resolve([completedSearchPart(missed.metadata)])
     expect(third[MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("never mode keeps all MCP schemas always-on", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "false"
+    const tools = yield* resolve([])
+    expect(tools[MCP_TOOL_NAME]).toBeDefined()
+    expect(tools[OTHER_MCP_TOOL_NAME]).toBeDefined()
+  }),
+)
+
+it.effect("auto mode defers over the threshold and keeps schemas under it", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const over = yield* resolve([], { model: modelWithContext(1) })
+    expect(over[MCP_TOOL_NAME]).toBeUndefined()
+    expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+    expect(over.mcp_tool_search).toBeDefined()
+
+    const under = yield* resolve([], { model: modelWithContext(10_000_000) })
+    expect(under[MCP_TOOL_NAME]).toBeDefined()
+    expect(under[OTHER_MCP_TOOL_NAME]).toBeDefined()
+  }),
+)
+
+it.effect("auto:N and the env value are read at resolve time", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto:0"
+    const zero = yield* resolve([])
+    expect(zero[MCP_TOOL_NAME]).toBeUndefined()
+    expect(zero[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto:100"
+    const hundred = yield* resolve([])
+    expect(hundred[MCP_TOOL_NAME]).toBeDefined()
+    expect(hundred[OTHER_MCP_TOOL_NAME]).toBeDefined()
+  }),
+)
+
+it.effect("auto stays deferred once a search part is present", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+    const tools = yield* resolve([completedSearchPart({ matchedTools: [MCP_TOOL_NAME] })], {
+      model: modelWithContext(10_000_000),
+    })
+    expect(tools[MCP_TOOL_NAME]).toBeDefined()
+    expect(tools[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("OPENCODE_MCP_TOOL_SEARCH is the fallback and HORDECODE wins", () =>
+  Effect.gen(function* () {
+    process.env["OPENCODE_MCP_TOOL_SEARCH"] = "false"
+    const fallback = yield* resolve([])
+    expect(fallback[MCP_TOOL_NAME]).toBeDefined()
+    expect(fallback[OTHER_MCP_TOOL_NAME]).toBeDefined()
+
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "true"
+    const precedence = yield* resolve([])
+    expect(precedence[MCP_TOOL_NAME]).toBeUndefined()
+    expect(precedence[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("whitelist filters the searchable MCP catalog", () =>
+  Effect.gen(function* () {
+    const tools = yield* resolve([], { toolWhitelist: [MCP_TOOL_NAME] })
+
+    const allowed = yield* executeSearch(tools, "greeting text")
+    expect(allowed.metadata.matchedTools).toContain(MCP_TOOL_NAME)
+
+    const denied = yield* executeSearch(tools, "internal secret ledger privileged migrations")
+    expect(denied.metadata.matchedTools).not.toContain(OTHER_MCP_TOOL_NAME)
+    expect(denied.metadata.matchedTools).toEqual([])
   }),
 )
