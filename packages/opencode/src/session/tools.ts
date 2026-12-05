@@ -26,7 +26,12 @@ import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { decideAskRouting } from "@/agent/config"
-import { MCP_TOOL_SEARCH_ID } from "@/tool/mcp-tool-search"
+import {
+  createMcpToolSearchCatalog,
+  MCP_TOOL_SEARCH_ID,
+  type McpToolSearchCatalog,
+  type McpToolSearchEntry,
+} from "@/tool/mcp-tool-search"
 import { ReadLedger } from "@/tool/read-ledger"
 
 const MCP_RESOURCE_TOOLS = {
@@ -63,6 +68,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   toolWhitelist?: readonly string[]
 }) {
   const tools: Record<string, AITool> = {}
+  // FORK_DELTA: request-local MCP search catalog holder. Ported from MiMo v0.1.16
+  // session/prompt.ts:1791-1796. The context() closure below reads it at execute
+  // time; the holder is filled at the end of this pass.
+  const mcpCatalog: { current: McpToolSearchCatalog } = { current: createMcpToolSearchCatalog([]) }
   const run = yield* EffectBridge.make()
   const plugin = yield* Plugin.Service
   const permission = yield* Permission.Service
@@ -83,7 +92,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       abort: options.abortSignal!,
       messageID: input.processor.message.id,
       callID: options.toolCallId,
-      extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, promptOps: input.promptOps },
+      extra: {
+        model: input.model,
+        bypassAgentCheck: input.bypassAgentCheck,
+        promptOps: input.promptOps,
+        // FORK_DELTA: MiMo session/prompt.ts:1874 passes the search catalog here.
+        mcpToolSearch: mcpCatalog.current,
+      },
       agent: input.agent.name,
       // Ported from MiMo prompt.ts:1298 (taskId: input.task_id).
       taskId: input.taskId,
@@ -433,6 +448,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   if (flags.experimentalCodeMode)
     return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 
+  // FORK_DELTA: defer every MCP tool by default and expose only the names a
+  // completed mcp_tool_search loaded in this session's history. Ported from
+  // MiMo v0.1.16 session/prompt.ts:2297-2356 (defer/search exposure); MiMo
+  // dispatches through mcp_tool_use, Hordecode loads the matched schemas into
+  // the next resolve instead (see mcp-tool-search.ts:50-52).
+  const mcpSearchEntries: McpToolSearchEntry[] = []
+  const deferredMcpTools: { key: string; item: AITool }[] = []
   for (const [key, entry] of Object.entries(yield* mcp.tools())) {
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
     const execute = item.execute
@@ -441,6 +463,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
     item.inputSchema = jsonSchema(transformed)
+    mcpSearchEntries.push({
+      name: key,
+      description: item.description ?? "",
+      parameters: transformed as unknown as McpToolSearchEntry["parameters"],
+    })
     item.execute = (args, opts) =>
       run.promise(
         Effect.gen(function* () {
@@ -532,11 +559,37 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           return output
         }),
       )
-    tools[key] = item
+    deferredMcpTools.push({ key, item })
+  }
+
+  mcpCatalog.current = createMcpToolSearchCatalog(
+    mcpSearchEntries.toSorted((a, b) => a.name.localeCompare(b.name)),
+  )
+  const loadedMcpTools = matchedMcpToolNames(input.messages)
+  for (const { key, item } of deferredMcpTools) {
+    if (loadedMcpTools.has(key)) tools[key] = item
   }
 
   return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 })
+
+// FORK_DELTA: MiMo v0.1.16 tool/mcp-tool-search.ts:626 stores matched names in
+// the completed part metadata; this reads them back for the next resolve.
+function matchedMcpToolNames(messages: SessionV1.WithParts[]) {
+  const names = new Set<string>()
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type !== "tool" || part.tool !== MCP_TOOL_SEARCH_ID) continue
+      if (part.state.status !== "completed") continue
+      const matched = part.state.metadata.matchedTools
+      if (!Array.isArray(matched)) continue
+      for (const name of matched) {
+        if (typeof name === "string") names.add(name)
+      }
+    }
+  }
+  return names
+}
 
 // Per-supervisor tool allowlist. Ported from MiMo prompt.ts:1234-1281 (whitelist and
 // rejectionFor) with the execute-time rejection of :1354 and :1493. A tool outside the
