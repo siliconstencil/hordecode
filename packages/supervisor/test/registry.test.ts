@@ -259,40 +259,6 @@ describe("SupervisorRegistryService.servesCheckpoint", () => {
     const result = await run(svc.servesCheckpoint(sid, "sv_peer_1"))
     expect(result).toBe(true)
   })
-
-  test("returns false for a system-spawned agent name even without a registry row", async () => {
-    for (const agent of ["dream", "distill", "checkpoint-writer", "title", "summary", "compaction"]) {
-      const result = await run(svc.servesCheckpoint(sid, undefined, agent))
-      expect(result).toBe(false)
-    }
-  })
-
-  test("returns false for a child session whose turn carries no agentID", async () => {
-    const childID = "ses_test_servescheckpoint_child" as SessionID
-    Database.use((db: any) => {
-      db.insert(SessionTable)
-        .values({
-          id: childID,
-          project_id: PROJECT_ID,
-          parent_id: sid,
-          slug: "child",
-          directory: "/tmp",
-          title: "child",
-          version: "1",
-          time_created: Date.now(),
-          time_updated: Date.now(),
-        })
-        .onConflictDoNothing()
-        .run()
-    })
-    const result = await run(svc.servesCheckpoint(childID, undefined))
-    expect(result).toBe(false)
-  })
-
-  test("returns true for a root session whose turn carries no agentID", async () => {
-    const result = await run(svc.servesCheckpoint(sid, undefined))
-    expect(result).toBe(true)
-  })
 })
 
 describe("SupervisorTurn.runTurn", () => {

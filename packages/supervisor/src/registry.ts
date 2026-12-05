@@ -25,15 +25,6 @@ const SCAN_INTERVAL_MS = 60 * 1000 // every 60s
 // Chosen 5min to match STUCK_THRESHOLD (stuck=live but idle, orphan=dead process). 10min would be more conservative
 // but risks leaving truly dead orphans pending longer; 5min is the tighter, safer default for two-process tests.
 const ORPHAN_LIVENESS_THRESHOLD_MS = 5 * 60 * 1000 // 5 minutes
-// Agent types whose sessions never own checkpoint memory instructions. The
-// spawn-time set covers runtime-spawned agents; title/summary/compaction are
-// the hidden builtins that also run without a checkpoint identity.
-const CHECKPOINT_BYPASS_AGENT_TYPES = new Set([
-  ...SYSTEM_SPAWNED_AGENT_TYPES,
-  "title",
-  "summary",
-  "compaction",
-])
 
 // last_error for a run the restart cut off. The prefix is the stable marker; the rest names the
 // existing supervisor tool action that resumes it, with the ids the tool needs (opencode
@@ -129,11 +120,7 @@ export interface Interface {
   readonly renderForAgent: (sessionID: SessionID) => Effect.Effect<string>
   readonly agentTypeFor: (sessionID: SessionID, supervisorID: string) => Effect.Effect<string>
   readonly isSystemSpawned: (sessionID: SessionID, supervisorID: string) => Effect.Effect<boolean>
-  readonly servesCheckpoint: (
-    sessionID: SessionID,
-    supervisorID: string | undefined,
-    agentName?: string,
-  ) => Effect.Effect<boolean>
+  readonly servesCheckpoint: (sessionID: SessionID, supervisorID: string | undefined) => Effect.Effect<boolean>
   readonly allocateSupervisorID: (sessionID: SessionID, agentType: string) => Effect.Effect<string, Error>
   readonly findSupervisor: (
     callerSessionID: SessionID,
@@ -582,35 +569,15 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
     // gate and the checkpoint self-trigger gate (SessionPrune.fireCheckpoints).
     // Two orthogonal exclusions kept explicit (agent TYPE vs MODE) so a future
     // system agent spawned as mode:"peer" can't silently slip back in.
-    // Determines whether a given supervisor handles checkpoint gating. The agent
-    // name is optional so registry-internal callers need not resolve it, but any
-    // caller that knows it must pass it: an unregistered system agent must fail
-    // closed, never fall through the row-missing branch.
+    // Determines whether a given supervisor handles checkpoint gating.
     const servesCheckpoint = Effect.fn("SupervisorRegistryService.servesCheckpoint")(function* (
       sessionID: SessionID,
       supervisorID: string | undefined,
-      agentName?: string,
     ) {
-      if (agentName && CHECKPOINT_BYPASS_AGENT_TYPES.has(agentName)) return false
-      // No supervisorID -> main runLoop of whatever session this is. A root
-      // session is served; a child session whose turn carries no agentID is a
-      // spawned/child run and must not receive checkpoint memory instructions.
-      // The session row is the only stable identity in that shape.
-      if (!supervisorID) {
-        const row = yield* Effect.sync(() =>
-          Database.use((db) =>
-            db
-              .select({ parentID: SessionTable.parent_id, agent: SessionTable.agent })
-              .from(SessionTable)
-              .where(eq(SessionTable.id, sessionID))
-              .get(),
-          ),
-        )
-        if (row?.agent && CHECKPOINT_BYPASS_AGENT_TYPES.has(row.agent)) return false
-        return !row?.parentID
-      }
-      // "main" has no registry row; short-circuit before the read.
-      if (supervisorID === "main") return true
+      // No supervisorID (or literal "main") -> main runLoop. Fail open: main and
+      // peer must never silently lose checkpoints / memory instructions. "main"
+      // has no registry row, so short-circuit before the read.
+      if (!supervisorID || supervisorID === "main") return true
       // Single read, two orthogonal exclusions derived from it: agent TYPE
       // (system-spawned) and agent MODE (subagent). Unregistered/race -> fail open.
       const supervisor = yield* get(sessionID, supervisorID)
