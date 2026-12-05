@@ -2583,7 +2583,11 @@ const layer = Layer.effect(
             messages: msgs,
             agent,
             session,
-            memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
+            memoryPaths: yield* supervisorRegistry.servesCheckpoint(
+              sessionID,
+              effectiveAgentID,
+              agent?.name ?? lastUser.agent,
+            ),
             skills: yield* skill.available(agent),
             plan: Session.plan(session, ctx),
           }).pipe(
@@ -3074,7 +3078,11 @@ const layer = Layer.effect(
             // migration match the Hordecode equivalents (SupervisorRegistry.servesCheckpoint,
             // checkpoint-paths.migrateProjectMemory).
             const block = memoryInstructions({
-              servesCheckpoint: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
+              servesCheckpoint: yield* supervisorRegistry.servesCheckpoint(
+                sessionID,
+                effectiveAgentID,
+                agent?.name ?? lastUser.agent,
+              ),
               memoryRoot: Global.Path.memory,
               writable: isMemoryWriteEnabled(yield* config.get()),
             })
