@@ -1,5 +1,6 @@
 import { HarnessEnv } from "@opencode-ai/core/session/harness-env"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { $ } from "bun"
 import { describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -1552,6 +1553,85 @@ describe("tool.shell credential + git authorship floor", () => {
             expect(out).not.toContain("OPENCODE_AUTH_CONTENT=secret-provider-key")
           }),
         ),
+      )
+    }),
+  )
+})
+
+const currentBranch = async (dir: string) =>
+  (await $`git rev-parse --abbrev-ref HEAD`.cwd(dir).quiet().text()).trim()
+
+const commitFile = async (dir: string, file: string, body: string, message: string) => {
+  await fs.writeFile(path.join(dir, file), body)
+  await $`git add ${file}`.cwd(dir).quiet()
+  await $`git commit -m ${message}`.cwd(dir).quiet()
+}
+
+// A real divergence: `other` and the checked-out branch each rewrite file.txt.
+const prepareConflict = async (dir: string) => {
+  const branch = await currentBranch(dir)
+  await commitFile(dir, "file.txt", "base\n", "base")
+  await $`git checkout -b other`.cwd(dir).quiet()
+  await commitFile(dir, "file.txt", "other\n", "other")
+  await $`git checkout ${branch}`.cwd(dir).quiet()
+  await commitFile(dir, "file.txt", "main\n", "main")
+}
+
+// A clean divergence: `other` only adds a file the base never touched.
+const prepareClean = async (dir: string) => {
+  const branch = await currentBranch(dir)
+  await commitFile(dir, "base.txt", "base\n", "base")
+  await $`git checkout -b other`.cwd(dir).quiet()
+  await commitFile(dir, "other.txt", "other\n", "other")
+  await $`git checkout ${branch}`.cwd(dir).quiet()
+}
+
+describe("tool.shell merge conflict ownership notice", () => {
+  it.live("appends the ownership notice on a real conflicted merge without changing exit", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ git: true })
+      yield* Effect.promise(() => prepareConflict(tmp))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const result = yield* run({ command: "git merge other" })
+          // Git's own exit survives; the notice only appends to output.
+          expect(result.metadata.exit).toBe(1)
+          expect(result.output).toContain("CONFLICT")
+          expect(result.output).toContain("THE CONFLICT MAY NOT BE YOURS TO RESOLVE")
+          expect(result.output).toContain("git merge --abort")
+          expect(result.output).toContain("`other`")
+        }),
+      )
+    }),
+  )
+
+  it.live("appends nothing on a clean merge", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ git: true })
+      yield* Effect.promise(() => prepareClean(tmp))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const result = yield* run({ command: "git merge --no-edit other" })
+          expect(result.metadata.exit).toBe(0)
+          expect(result.output).not.toContain("THE CONFLICT MAY NOT BE YOURS TO RESOLVE")
+        }),
+      )
+    }),
+  )
+
+  it.live("appends nothing when the output merely prints CONFLICT", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ git: true })
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const result = yield* run({ command: "echo CONFLICT" })
+          expect(result.metadata.exit).toBe(0)
+          expect(result.output).toContain("CONFLICT")
+          expect(result.output).not.toContain("THE CONFLICT MAY NOT BE YOURS TO RESOLVE")
+        }),
       )
     }),
   )
