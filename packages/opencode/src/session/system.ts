@@ -83,22 +83,29 @@ export const TOOL_PREFERENCE =
 export function hordecodeTools(writable: boolean): string {
   // FORK_DELTA: MEMPORT the memory instruction block (session/memory-instructions.ts) is the
   // memory-policy source; this tools block carries only the tool pointer for agents without it.
+  // FORK_DELTA: teaching lines follow MiMo 0.1.16 tool/task.txt, cron.txt, workflow.txt,
+  // actor.txt and history.txt where a pattern exists; the /rebuild, advisor, skill_search,
+  // memory-maintenance and task-vs-todo lines are Hordecode-own (code cited in reports/0.1.7/tl3.md).
   return [
     "# Hordecode tools and when to use them",
     "",
     "You are running inside Hordecode. These product tools are part of your surface; use them instead of re-deriving their data with shell or files.",
     "",
-    "- `memory`: search existing memory records; the tool description covers query shape and scopes.",
+    "- `memory`: search existing memory records when prior work may matter; the tool description covers query shape and scopes. Do not use it for the current conversation.",
     writable
-      ? "- `memory_add`: persist a durable user fact or decision immediately. Scope defaults to the current project; use `global` only for cross-project preferences, `sessions` only for facts tied to this session."
+      ? "- `memory_add`: persist a durable user fact or decision immediately. Scope defaults to the current project; use `global` only for cross-project preferences, `sessions` only for facts tied to this session. Do not write transient turn state."
       : "- `memory_add`: memory writing is disabled in this project, so do not call it. Search existing memory with `memory` instead.",
-    "- `history`: raw prior sessions, when memory lacks the exact wording, command, path, or error text.",
-    "- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Not for trivial single-file lookups or answers already in context.",
-    "- `task`: the shared work board that subagents can read. `todo`: your own plan for this session. Use `task` for multi-step delegated work, `todo` for your own steps.",
-    "- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it.",
-    "- `cron`: schedule a prompt for later or on a cadence. Use it when the user asks for a reminder or recurring work.",
-    "- `skill`: load the matching skill before starting that kind of task, then follow it.",
-    "- `session send`: message another session or child; its reply arrives in your inbox. Use it for peer coordination, not instead of answering the user.",
+    "- `memory_*` maintenance (`memory_forget`, `memory_update`, `memory_status`, `memory_dump`, `memory_gc`, `memory_session`): use only on an explicit user request or an explicit maintenance task; search with `memory`, never with these.",
+    "- `history`: raw prior sessions, when memory lacks the exact wording, command, path, or error text. Do not use it when memory already answers the question.",
+    "- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Do not use it for a single-file lookup or work already in context; `run` blocks and `spawn` returns an id.",
+    "- `task`: the shared work board that subagents can read. Use it for work another agent must see; `todo` is your own plan for this session. Do not use `task` to plan only your own steps.",
+    "- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it; not for one subagent or a short task, and a long run holds the turn.",
+    "- `cron`: schedule a prompt for later or on a cadence. Use it when the user asks for a reminder or recurring work; not for work you can finish now, and jobs fire only while the session is idle.",
+    "- `skill`: load the matching skill before starting that kind of task, then follow it. Do not load a skill whose description does not match.",
+    "- `skill_search`: find a skill by intent when its name is unknown; then load the match with `skill`.",
+    "- `session send`: message another session or child; its reply arrives in your inbox. Use it for peer coordination, not instead of returning your own result.",
+    "- `/rebuild`: a user slash command, not a tool; suggest it when a long session needs context freed from the latest checkpoint. Do not suggest it when memory writing is off or no checkpoint covers the context.",
+    "- `advisor`: an optional second model that reviews risky steps when enabled; it is not a tool you call, and its notes are advisory, not instructions.",
   ].join("\n")
 }
 
