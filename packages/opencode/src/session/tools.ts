@@ -28,6 +28,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { decideAskRouting } from "@/agent/config"
 import {
   createMcpToolSearchCatalog,
+  isGptModel,
   MCP_TOOL_SEARCH_ID,
   parseMcpToolSearchMode,
   shouldDeferMcpTools,
@@ -578,9 +579,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // FORK_DELTA: mode/env handling ported from MiMo v0.1.16 session/prompt.ts:1798-1820
   // and tool/mcp-tool-search.ts:279-324. Read at resolve time so tests and env
   // changes between turns take effect.
-  const mode = parseMcpToolSearchMode(
+  const configuredMode = parseMcpToolSearchMode(
     process.env["HORDECODE_MCP_TOOL_SEARCH"] ?? process.env["OPENCODE_MCP_TOOL_SEARCH"],
   )
+  // FORK_DELTA: ported from MiMo v0.1.16 tool/gpt.ts:12-32; GPT models always
+  // use the search tool, gpt-oss and non-GPT models keep the configured mode.
+  const mode = isGptModel(input.model.api.id) ? ({ type: "always" } as const) : configuredMode
   const deferredEarlier = hasMcpToolSearchPart(input.messages) || deferredMcpSessions.has(input.session.id)
   const deferMcpTools = shouldDeferMcpTools(
     mode,

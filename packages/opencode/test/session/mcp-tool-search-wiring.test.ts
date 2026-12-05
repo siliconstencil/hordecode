@@ -128,6 +128,10 @@ function modelWithContext(context: number) {
   return { ...model, limit: { ...model.limit, context } } as Provider.Model
 }
 
+function modelWithID(id: string, context: number) {
+  return { ...model, api: { ...model.api, id }, limit: { ...model.limit, context } } as Provider.Model
+}
+
 function resolve(
   messages: SessionV1.WithParts[],
   options: { toolWhitelist?: readonly string[]; model?: Provider.Model } = {},
@@ -275,6 +279,46 @@ it.effect("auto mode defers over the threshold and keeps schemas under it", () =
     const under = yield* resolve([], { model: modelWithContext(10_000_000) })
     expect(under[MCP_TOOL_NAME]).toBeDefined()
     expect(under[OTHER_MCP_TOOL_NAME]).toBeDefined()
+  }),
+)
+
+it.effect("a GPT model forces always mode regardless of the configured auto value", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const under = yield* resolve([], { model: modelWithID("gpt-5-codex", 10_000_000) })
+    expect(under.mcp_tool_search).toBeDefined()
+    expect(under[MCP_TOOL_NAME]).toBeUndefined()
+    expect(under[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+
+    resetMcpToolSearchDeferral()
+    const over = yield* resolve([], { model: modelWithID("gpt-5-codex", 1) })
+    expect(over.mcp_tool_search).toBeDefined()
+    expect(over[MCP_TOOL_NAME]).toBeUndefined()
+    expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "false"
+    resetMcpToolSearchDeferral()
+    const disabled = yield* resolve([], { model: modelWithID("gpt-5-codex", 10_000_000) })
+    expect(disabled.mcp_tool_search).toBeDefined()
+    expect(disabled[MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("gpt-oss models stay on the configured auto path", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const under = yield* resolve([], { model: modelWithID("gpt-oss-120b", 10_000_000) })
+    expect(under.mcp_tool_search).toBeUndefined()
+    expect(under[MCP_TOOL_NAME]).toBeDefined()
+    expect(under[OTHER_MCP_TOOL_NAME]).toBeDefined()
+
+    resetMcpToolSearchDeferral()
+    const over = yield* resolve([], { model: modelWithID("gpt-oss-120b", 1) })
+    expect(over.mcp_tool_search).toBeDefined()
+    expect(over[MCP_TOOL_NAME]).toBeUndefined()
+    expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
   }),
 )
 
