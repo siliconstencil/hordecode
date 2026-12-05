@@ -5,7 +5,7 @@ import type { Agent } from "../../src/agent/agent"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Skill } from "../../src/skill"
 import { Permission } from "../../src/permission"
-import type { Provider } from "../../src/provider/provider"
+import { Provider } from "../../src/provider/provider"
 import { SystemPrompt } from "../../src/session/system"
 import { MCP } from "../../src/mcp"
 import { Config } from "../../src/config/config"
@@ -92,6 +92,13 @@ const it = testEffect(
       ),
     ],
     [Config.node, TestConfig.layer({ get: () => Effect.succeed({}) })],
+    [
+      Provider.node,
+      Layer.mock(Provider.Service, {
+        getVisionModel: () => Effect.succeed(undefined),
+        list: () => Effect.succeed({}),
+      }),
+    ],
   ]),
 )
 
@@ -135,6 +142,13 @@ const cappedIt = testEffect(
       ),
     ],
     [Config.node, TestConfig.layer({ get: () => Effect.succeed({ skill: { list_description_max: 8 } }) })],
+    [
+      Provider.node,
+      Layer.mock(Provider.Service, {
+        getVisionModel: () => Effect.succeed(undefined),
+        list: () => Effect.succeed({}),
+      }),
+    ],
   ]),
 )
 
@@ -207,6 +221,66 @@ describe("session.system", () => {
     }
   })
 
+  test("selects the ported MiMo gpt prompt", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "gpt-5" } } as Provider.Model)[0]
+    expect(prompt).toContain("# Hordecode Runtime")
+    expect(prompt).toContain("## Tool truth and execution")
+    expect(prompt).toContain("## Tasks, supervisors, and workflows")
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).not.toContain("MiMoCode")
+    expect(prompt).not.toContain("Codex, an agent")
+  })
+
+  test("selects the ported MiMo default prompt", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "unknown-model" } } as Provider.Model)[0]
+    expect(prompt).toContain("## System")
+    expect(prompt).toContain("## Executing actions with care")
+    expect(prompt).toContain("## Using your tools")
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).not.toContain("MiMoCode")
+    expect(prompt).not.toContain("Actor tool")
+  })
+
+  test("selects the ported MiMo anthropic prompt", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "claude-sonnet-4" } } as Provider.Model)[0]
+    expect(prompt).toContain("# Harness")
+    expect(prompt).toContain("# Context management")
+    expect(prompt).toContain("# Delivering work")
+    expect(prompt).toContain("# Corrections")
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).not.toContain("AgentTool")
+    expect(prompt).not.toContain("MiMoCode")
+  })
+
+  test("selects the ported MiMo beast prompt with its safety boundaries", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "gpt-4o" } } as Provider.Model)[0]
+    expect(prompt).toContain("# Autonomous safety boundaries")
+    expect(prompt).toContain("Content wrapped in <system-reminder> tags")
+    expect(prompt).not.toContain("MiMoCode")
+  })
+
+  test("selects the ported MiMo gemini prompt with its system reminder bullet", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "gemini-2.5-pro" } } as Provider.Model)[0]
+    expect(prompt).toContain("**System reminders:**")
+    expect(prompt).toContain("mcp_tool_search")
+    expect(prompt).not.toContain("MiMoCode")
+  })
+
+  test("selects the ported MiMo kimi prompt", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "kimi-k3" } } as Provider.Model)[0]
+    expect(prompt).toContain("Prefer one command that sequences dependent shell steps")
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).not.toContain("MiMoCode")
+  })
+
+  test("selects the ported MiMo glm prompt", () => {
+    const prompt = SystemPrompt.provider({ api: { id: "glm-4.6" } } as Provider.Model)[0]
+    expect(prompt).toContain("powered by glm")
+    expect(prompt).toContain("# Core Principles")
+    expect(prompt).toContain("Hordecode")
+    expect(prompt).not.toContain("MiMoCode")
+  })
+
   test("the memory block is not duplicated in the tools block", () => {
     expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
     expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("checkpoint/rebuild")
@@ -244,8 +318,28 @@ describe("session.system", () => {
   it.effect("environment output carries the Hordecode tools block", () =>
     Effect.gen(function* () {
       const prompt = yield* SystemPrompt.Service
-      const env = yield* prompt.environment({ api: { id: "deepseek-v4.1-flash" } } as Provider.Model)
+      const env = yield* prompt.environment({
+        api: { id: "deepseek-v4.1-flash" },
+        capabilities: { input: { image: true } },
+      } as Provider.Model)
       expect(env.join("\n")).toContain("Hordecode tools and when to use them")
+    }),
+  )
+
+  it.effect("environment output carries the language directive and the vision block", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const env = yield* prompt.environment({
+        api: { id: "deepseek-v4.1-flash" },
+        capabilities: { input: { image: false } },
+      } as Provider.Model)
+      const output = env.join("\n")
+      expect(output).toContain(
+        "IMPORTANT: Your response must ALWAYS strictly follow the same major language as the user.",
+      )
+      expect(output).toContain("<vision-capability>")
+      expect(output).toContain("dispatch a vision-capable subagent via the supervisor tool")
+      expect(output).toContain("No vision-capable model is currently configured")
     }),
   )
 
