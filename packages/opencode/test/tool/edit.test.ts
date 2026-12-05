@@ -1,6 +1,7 @@
 import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
+import { applyPatch } from "diff"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
@@ -186,6 +187,19 @@ describe("tool.edit", () => {
 
         expect(result.output).toContain("Edit applied successfully")
         expect(yield* load(filepath)).toBe("new content here")
+      }),
+    )
+
+    it.instance("publishes a diff that applies to the before content", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "apply.ts")
+        const before = "  const a = 1\n  const b = 2\n"
+        yield* put(filepath, before)
+
+        const result = yield* run({ filePath: filepath, oldString: "1", newString: "3" })
+
+        expect(applyPatch(before, result.metadata.diff)).toBe("  const a = 3\n  const b = 2\n")
       }),
     )
 

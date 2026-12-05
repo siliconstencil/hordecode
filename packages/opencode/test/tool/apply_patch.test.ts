@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import path from "path"
 import * as fs from "fs/promises"
+import { applyPatch } from "diff"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -203,6 +204,22 @@ describe("tool.apply_patch freeform", () => {
         expect(moveFile.patch).toContain("+new content")
       }),
     { git: true },
+  )
+
+  it.instance("publishes a diff that applies to the before content", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { ctx } = makeCtx()
+      const target = path.join(test.directory, "apply.txt")
+      const before = "  line1\n  line2\n"
+      yield* writeText(target, before)
+
+      const patchText = "*** Begin Patch\n*** Update File: apply.txt\n@@\n-  line2\n+  changed\n*** End Patch"
+
+      const result = yield* execute({ patchText }, ctx)
+
+      expect(applyPatch(before, result.metadata.diff)).toBe("  line1\n  changed\n")
+    }),
   )
 
   it.instance("applies multiple hunks to one file", () =>

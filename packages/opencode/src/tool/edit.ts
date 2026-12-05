@@ -110,10 +110,10 @@ export const EditTool = Tool.define(
                 const desiredBom = next.bom
                 contentOld = ""
                 contentNew = next.text
-                diff = trimDiff(createTwoFilesPatch(filePath, filePath, contentOld, contentNew))
+                diff = createTwoFilesPatch(filePath, filePath, contentOld, contentNew)
                 yield* askEditUnlessMemory(ctx, filePath, {
                   patterns: [path.relative(instance.worktree, filePath)],
-                  diff,
+                  diff: trimDiff(diff),
                 })
                 yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
                 if (yield* format.file(filePath)) {
@@ -141,17 +141,15 @@ export const EditTool = Tool.define(
               const desiredBom = source.bom || next.bom
               contentNew = next.text
 
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
+              diff = createTwoFilesPatch(
+                filePath,
+                filePath,
+                normalizeLineEndings(contentOld),
+                normalizeLineEndings(contentNew),
               )
               yield* askEditUnlessMemory(ctx, filePath, {
                 patterns: [path.relative(instance.worktree, filePath)],
-                diff,
+                diff: trimDiff(diff),
               })
 
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
@@ -163,13 +161,11 @@ export const EditTool = Tool.define(
                 file: filePath,
                 event: "change",
               })
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
+              diff = createTwoFilesPatch(
+                filePath,
+                filePath,
+                normalizeLineEndings(contentOld),
+                normalizeLineEndings(contentNew),
               )
             }).pipe(Effect.orDie),
           )
