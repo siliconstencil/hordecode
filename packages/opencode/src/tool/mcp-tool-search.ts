@@ -9,6 +9,11 @@ export const MCP_TOOL_SEARCH_DEFAULT_LIMIT = 8
 export const MCP_TOOL_SEARCH_MAX_LIMIT = 20
 export const MCP_TOOL_SEARCH_MAX_LOADED = 32
 export const MCP_TOOL_CATALOG_MAX_TOKENS = 20_000
+export const MCP_TOOL_SEARCH_DEFAULT_PERCENT = 10
+
+// FORK_DELTA: ported from MiMo v0.1.16 tool/mcp-tool-search.ts:279-324
+// (mode parsing and the defer threshold decision).
+const MCP_TOOL_SEARCH_FALLBACK_CONTEXT = 200_000
 
 const BM25_K1 = 1.2
 const BM25_LENGTH_NORMALIZATION = 0.75
@@ -27,6 +32,55 @@ export type McpToolSearchCatalog = {
 export type McpToolSearchMetadata = {
   catalogKey: string
   matchedTools: string[]
+}
+
+export type McpToolSearchMode = { type: "always" } | { type: "never" } | { type: "auto"; percent: number }
+
+/**
+ * Parses `HORDECODE_MCP_TOOL_SEARCH`: `true`/`1` (always, the default), `auto`
+ * (defer once MCP schemas exceed 10% of the context window), `auto:N` (N%),
+ * `false`/`0` (never).
+ */
+export function parseMcpToolSearchMode(value: string | undefined): McpToolSearchMode {
+  const normalized = value?.trim().toLowerCase()
+  if (normalized === "false" || normalized === "0") return { type: "never" }
+  if (normalized === "auto") return { type: "auto", percent: MCP_TOOL_SEARCH_DEFAULT_PERCENT }
+  const percent = normalized?.startsWith("auto:") ? Number(normalized.slice("auto:".length)) : undefined
+  if (percent !== undefined && Number.isFinite(percent) && percent >= 0 && percent <= 100) {
+    return { type: "auto", percent }
+  }
+  if (normalized?.startsWith("auto:")) return { type: "auto", percent: MCP_TOOL_SEARCH_DEFAULT_PERCENT }
+  return { type: "always" }
+}
+
+export function mcpToolDefinitionTokens(entries: McpToolSearchEntry[]) {
+  return entries.reduce(
+    (sum, entry) =>
+      sum +
+      Token.estimate(
+        JSON.stringify({ name: entry.name, description: entry.description, parameters: entry.parameters }),
+      ),
+    0,
+  )
+}
+
+/**
+ * An empty catalog counts as deferred. `deferredEarlier` makes the decision
+ * sticky for a conversation: once deferred, it stays deferred when `auto`
+ * drops back under its threshold, so the tool list (prompt-cache prefix) does
+ * not flip.
+ */
+export function shouldDeferMcpTools(
+  mode: McpToolSearchMode,
+  entries: McpToolSearchEntry[],
+  context: number,
+  deferredEarlier = false,
+) {
+  if (mode.type === "never") return false
+  if (deferredEarlier || entries.length === 0) return true
+  if (mode.type === "always") return true
+  const window = context > 0 ? context : MCP_TOOL_SEARCH_FALLBACK_CONTEXT
+  return mcpToolDefinitionTokens(entries) > window * (mode.percent / 100)
 }
 
 type SearchResult = {
