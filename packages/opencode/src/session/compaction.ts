@@ -58,8 +58,11 @@ const truncate = (value: string) =>
 
 const serialize = (message: SessionV1.WithParts) => {
   if (message.info.role === "user") {
+    // FORK_DELTA: synthetic reminder text is written by the fork's runtime, not
+    // the user. Skip it so a reminder-only user turn never enters the summary
+    // prompt as [User]; a message with only synthetic/ignored parts returns "".
     const text = message.parts
-      .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
+      .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored && !part.synthetic)
       .map((part) => part.text)
       .filter(Boolean)
       .join("\n")

@@ -113,6 +113,33 @@ function createUserMessage(sessionID: SessionID, text: string) {
   })
 }
 
+function createDeliveredUserMessage(
+  sessionID: SessionID,
+  text: string,
+  flags: { synthetic?: boolean; ignored?: boolean },
+) {
+  return Effect.gen(function* () {
+    const ssn = yield* SessionNs.Service
+    const msg = yield* ssn.updateMessage({
+      id: MessageID.ascending(),
+      role: "user",
+      sessionID,
+      agent: "build",
+      model: ref,
+      time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: msg.id,
+      sessionID,
+      type: "text",
+      text,
+      ...flags,
+    })
+    return msg
+  })
+}
+
 function createAssistantMessage(sessionID: SessionID, parentID: MessageID, root: string) {
   return SessionNs.Service.use((ssn) =>
     ssn.updateMessage({
@@ -1862,6 +1889,43 @@ describe("session.compaction.process", () => {
         expect(captured).toContain("summary of the conversation before the <conversation> above")
         expect(captured).toContain("## Important Details")
         expect(captured).toContain("## Work State")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "skips user messages whose text parts are all synthetic or ignored",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(
+        reply("summary", (input) => {
+          captured = JSON.stringify(input.messages)
+        }),
+      )
+
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        yield* createUserMessage(session.id, "original request")
+        yield* createDeliveredUserMessage(session.id, "SYNTHETIC-ONLY-MARKER", { synthetic: true })
+        yield* createDeliveredUserMessage(session.id, "IGNORED-ONLY-MARKER", { ignored: true })
+        yield* createCompactionMarker(session.id)
+
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        const parent = msgs.at(-1)?.info.id
+        expect(parent).toBeTruthy()
+        yield* SessionCompaction.use.process({
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
+
+        expect(captured).toContain("original request")
+        expect(captured).not.toContain("SYNTHETIC-ONLY-MARKER")
+        expect(captured).not.toContain("IGNORED-ONLY-MARKER")
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },

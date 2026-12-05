@@ -345,6 +345,36 @@ function hasTextBlocks(m: { parts: Array<{ type: string }> }): boolean {
 }
 
 /**
+ * Fork-only guard: a user message carrying only text parts that the runtime
+ * marked synthetic or ignored (reminders, notices) is not a real user turn.
+ * A real non-text part (file/image) keeps the message real.
+ */
+function isSyntheticOnlyUser(m: {
+  info: { role: string }
+  parts: Array<{ type: string; [k: string]: unknown }>
+}): boolean {
+  if (m.info.role !== "user") return false
+  const textParts = m.parts.filter((p) => p.type === "text")
+  if (textParts.length === 0) return false
+  if (!textParts.every((p) => p.synthetic === true || p.ignored === true)) return false
+  return !m.parts.some((p) => p.type !== "text" && p.synthetic !== true)
+}
+
+/**
+ * Move a boundary that would start on a synthetic-only user message back to
+ * the nearest real user message. If there is none, keep the candidate.
+ */
+function realUserBoundaryIndex(
+  msgs: ReadonlyArray<{ info: { role: string }; parts: Array<{ type: string; [k: string]: unknown }> }>,
+  candidate: number,
+): number {
+  for (let i = candidate; i >= 0; i--) {
+    if (msgs[i].info.role === "user" && !isSyntheticOnlyUser(msgs[i])) return i
+  }
+  return candidate
+}
+
+/**
  * Token-budgeted, role-aware boundary choice for the preserved tail.
  *
  * Returns the ID of the FIRST message to preserve (boundary message ID;
@@ -372,6 +402,9 @@ function hasTextBlocks(m: { parts: Array<{ type: string }> }): boolean {
  * tryStartCheckpointWriter) handles tool_use/tool_result pairing and
  * thinking-block atomicity -- this function does NOT need to.
  *
+ * A synthetic-only user message (reminder/notice) is never a valid boundary:
+ * the boundary walks back to the nearest real user message instead.
+ *
  * Edge cases:
  * - msgs.length === 0: return "" (matches old behavior).
  * - No finished assistant: return msgs[0].info.id (degenerate; caller should
@@ -385,7 +418,9 @@ export function computeBoundary(
   const lastAsstIdx = msgs.findLastIndex(
     (m) => m.info.role === "assistant" && m.info.finish !== undefined,
   )
-  if (lastAsstIdx <= 0) return msgs[lastAsstIdx >= 0 ? lastAsstIdx : 0].info.id
+  // Fork-only: never start the preserved tail on a reminder-only user turn.
+  const settle = (index: number) => (isSyntheticOnlyUser(msgs[index]) ? realUserBoundaryIndex(msgs, index) : index)
+  if (lastAsstIdx <= 0) return msgs[settle(lastAsstIdx >= 0 ? lastAsstIdx : 0)].info.id
 
   // Token estimate per message (computed once).
   const tokens = msgs.map((m) => estimateMessageTokens(m))
@@ -402,7 +437,7 @@ export function computeBoundary(
   // Natural tail already >= cap: leave it alone (soft ceiling; do NOT pull
   // boundary forward -- see jsdoc rationale).
   if (tailSum >= TAIL_MAX_TOKENS) {
-    return msgs[startIdx].info.id
+    return msgs[settle(startIdx)].info.id
   }
 
   // Tail too small -- pull boundary earlier (include more history)
@@ -416,7 +451,7 @@ export function computeBoundary(
     tailSum += tokens[startIdx]
     if (hasTextBlocks(msgs[startIdx])) textBlockCount += 1
   }
-  return msgs[startIdx].info.id
+  return msgs[settle(startIdx)].info.id
 }
 
 function renderSectionBudgets(budgets: Record<string, number>): string {
