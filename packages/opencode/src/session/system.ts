@@ -8,6 +8,7 @@ import PROMPT_DEFAULT from "./prompt/default.txt"
 import PROMPT_BEAST from "./prompt/beast.txt"
 import PROMPT_DEEPSEEK from "./prompt/deepseek.txt"
 import PROMPT_GEMINI from "./prompt/gemini.txt"
+import PROMPT_GLM from "./prompt/glm.txt"
 import PROMPT_MINIMAX from "./prompt/minimax.txt"
 import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_ASTRA from "./prompt/gpt-astra.txt"
@@ -16,7 +17,13 @@ import PROMPT_META from "./prompt/meta.txt"
 
 import PROMPT_CODEX from "./prompt/codex.txt"
 import PROMPT_TRINITY from "./prompt/trinity.txt"
-import type { Provider } from "@/provider/provider"
+// FORK_DELTA: provider prompts ported from MiMo 0.1.16
+// packages/cli/src/session/prompt/{gpt,default,anthropic,deepseek,minimax,beast,gemini,kimi,glm}.txt.
+// The language directive and vision block below follow
+// packages/cli/src/session/system.ts:135-171, with supervisor naming and the Hordecode
+// provider surface. gpt/default/anthropic are MiMo text with the exec toolset, actor naming,
+// skill roots and mcp_tool_use corrected to the live Hordecode tools.
+import { Provider, sortVisionModels } from "@/provider/provider"
 import { Agent } from "@/agent/agent"
 import { Permission } from "@/permission"
 import { Skill } from "@/skill"
@@ -58,6 +65,8 @@ export function provider(model: Provider.Model) {
   // memory/history).
   if (model.api.id.toLowerCase().includes("deepseek")) return [PROMPT_DEEPSEEK]
   if (model.api.id.toLowerCase().includes("minimax")) return [PROMPT_MINIMAX]
+  // FORK_DELTA: MiMo 0.1.16 session/system.ts:46 selects glm with the same one-line branch.
+  if (model.api.id.toLowerCase().includes("glm")) return [PROMPT_GLM]
   return [PROMPT_DEFAULT]
 }
 
@@ -110,6 +119,7 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const mcp = yield* MCP.Service
     const locations = yield* LocationServiceMap.Service
+    const providers = yield* Provider.Service
 
     return Service.of({
       environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model) {
@@ -118,7 +128,7 @@ const layer = Layer.effect(
         const references = yield* Effect.gen(function* () {
           return (yield* (yield* Reference.Service).list()).filter((reference) => reference.description !== undefined)
         }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(ctx.directory) }))))
-        return [
+        const base = [
           [
             `You are powered by the model named ${model.api.id}. The exact model ID is ${model.providerID}/${model.api.id}`,
             `Here is some useful information about the environment you are running in:`,
@@ -130,9 +140,49 @@ const layer = Layer.effect(
             `  Today's date: ${new Date().toDateString()}`,
             `</env>`,
           ].join("\n"),
+          // FORK_DELTA: MiMo 0.1.16 session/system.ts:135.
+          `IMPORTANT: Your response must ALWAYS strictly follow the same major language as the user.`,
           // Same guidance as the generic prompt (upstream session/prompt/anthropic.txt:85), stated for every model.
           TOOL_PREFERENCE,
           hordecodeTools(isMemoryWriteEnabled(cfg)),
+        ]
+        // FORK_DELTA: MiMo 0.1.16 session/system.ts:137-171. Hordecode has no mask for
+        // GPT/Claude/Gemini model ids; rely on the provider capability flag.
+        if (!model.capabilities.input.image) {
+          const preferred = yield* providers.getVisionModel().pipe(Effect.orElseSucceed(() => undefined))
+          const visionModels = yield* providers
+            .list()
+            .pipe(
+              Effect.map((available) =>
+                sortVisionModels(
+                  Object.values(available)
+                    .flatMap((info) => Object.values(info.models))
+                    .filter((item) => item.capabilities.input.image === true),
+                )
+                  .map((item) => `${item.providerID}/${item.id}`)
+                  .slice(0, 3),
+              ),
+            )
+            .pipe(Effect.orElseSucceed(() => [] as string[]))
+          const preferredRef = preferred ? `${preferred.providerID}/${preferred.id}` : visionModels[0]
+          base.push(
+            [
+              `<vision-capability>`,
+              `You CANNOT see or interpret image content - this model has no vision support.`,
+              `Never attempt to analyze an image's visual content yourself. If a task needs image understanding, dispatch a vision-capable subagent via the supervisor tool, passing the image file path so the subagent can Read it.`,
+              visionModels.length
+                ? [
+                    `Vision-capable models you can pass in the supervisor tool's "model" field: ${visionModels.join(", ")}.`,
+                    `Call the supervisor tool with {"operation":{"action":"models","vision":true}} to list all of them.`,
+                    `Example: {"operation":{"action":"run","subagent_type":"general","description":"Analyze an image","prompt":"analyze the image at <path>","model":"${preferredRef}"}}.`,
+                  ].join("\n")
+                : `No vision-capable model is currently configured. Ask the user to configure a vision model, or use an OCR tool to extract text.`,
+              `If instead you need a file's raw binary structure (not its visual content), use a shell tool such as \`hexdump -C <path>\`, NOT the read tool.`,
+            ].join("\n"),
+          )
+        }
+        return [
+          ...base,
           references.length === 0
             ? undefined
             : [
@@ -200,7 +250,7 @@ const locationServiceMapNode = LayerNode.make({
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Skill.node, Config.node, MCP.node, locationServiceMapNode],
+  deps: [Skill.node, Config.node, MCP.node, locationServiceMapNode, Provider.node],
 })
 
 export * as SystemPrompt from "./system"

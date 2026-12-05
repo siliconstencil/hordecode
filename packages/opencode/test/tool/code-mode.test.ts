@@ -139,7 +139,9 @@ describe("code mode execute", () => {
   test("the static base description carries no catalog; the registry appends it", async () => {
     const tool = await build({ github_list_issues: mcpTool("list_issues", () => "") })
     expect(tool.id).toBe(CODE_MODE_TOOL)
-    expect(tool.description).toBe("Run a confined orchestration script with access to connected MCP tools.")
+    expect(tool.description).toBe(
+      "Execute JavaScript to orchestrate the MCP tools available to this execution. Write a script body that returns a small JSON-serializable aggregate. The global `tools` object exposes each available MCP tool; each call returns a promise. Use this to batch independent calls with `Promise.all`, transform results programmatically, or keep large intermediate outputs out of the conversation. The runtime is a confined JavaScript subset and surrounding agent tools are not exposed.",
+    )
     expect(tool.description).not.toContain("Available tools")
     expect(tool.description).not.toContain("list_issues")
   })

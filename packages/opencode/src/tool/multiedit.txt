@@ -17,15 +17,19 @@ To make multiple file edits, provide:
 IMPORTANT:
 - All edits are applied in sequence, in the order they are provided
 - Each edit operates on the result of the previous edit
-- All edits must be valid for the operation to succeed -- if any edit fails, the tool fails
+- All edits must be valid for the operation to succeed -- if any edit fails, none will be applied
 - This tool is ideal when you need several changes to different parts of the same file
 
 CRITICAL:
 - All edits follow the same requirements as a single Edit tool call
+- The edits are atomic: either all succeed or none are applied
 - The operation will fail if oldString doesn't match file contents exactly (including whitespace)
 - The operation will fail if oldString and newString are identical
 - Plan edits to avoid conflicts between sequential operations
 
 When making edits:
 - Always use absolute file paths (starting with /)
+- Ensure all edits result in idiomatic, correct code
+- Do not leave the code in a broken state
+- Only use emojis if the user explicitly requests it. Avoid adding emojis to files unless asked.
 - Use replaceAll for renaming strings across the file

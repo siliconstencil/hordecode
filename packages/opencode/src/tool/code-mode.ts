@@ -11,7 +11,13 @@ import { Plugin } from "@/plugin"
 
 export const CODE_MODE_TOOL = "execute"
 
-const DESCRIPTION = "Run a confined orchestration script with access to connected MCP tools."
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/tool-script.txt:1,
+// narrowed to the MCP-only tool tree this execute tool exposes.
+const DESCRIPTION = [
+  "Execute JavaScript to orchestrate the MCP tools available to this execution.",
+  "Write a script body that returns a small JSON-serializable aggregate. The global `tools` object exposes each available MCP tool; each call returns a promise.",
+  "Use this to batch independent calls with `Promise.all`, transform results programmatically, or keep large intermediate outputs out of the conversation. The runtime is a confined JavaScript subset and surrounding agent tools are not exposed.",
+].join(" ")
 
 export const Parameters = Schema.Struct({
   code: Schema.String.annotate({

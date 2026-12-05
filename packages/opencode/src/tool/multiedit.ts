@@ -3,6 +3,8 @@ import { Effect, Schema, Semaphore } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffLines } from "diff"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/multiedit.txt:1;
+// create-new-file guidance is omitted because this tool rejects empty oldString.
 import DESCRIPTION from "./multiedit.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"

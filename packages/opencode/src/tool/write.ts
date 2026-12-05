@@ -4,6 +4,8 @@ import { Effect } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch } from "diff"
+// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/write.txt:1; the
+// large-file caution is limited to the model output limit this tool cannot raise.
 import DESCRIPTION from "./write.txt"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { FileSystem } from "@opencode-ai/core/filesystem"

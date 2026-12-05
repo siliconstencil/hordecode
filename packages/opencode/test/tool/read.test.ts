@@ -163,6 +163,17 @@ const asks = () => {
   }
 }
 
+describe("tool.read description", () => {
+  it.live("loads the ported media attachment guidance", () =>
+    Effect.gen(function* () {
+      const tool = yield* init()
+      expect(tool.description).toContain("Image files are returned as file attachments when the model supports image input")
+      expect(tool.description).toContain("only jpeg/png/webp/gif images are attached")
+      expect(tool.description).toContain("PDF files are returned as file attachments")
+    }),
+  )
+})
+
 describe("tool.read external_directory permission", () => {
   it.live("allows reading absolute path inside project directory", () =>
     Effect.gen(function* () {

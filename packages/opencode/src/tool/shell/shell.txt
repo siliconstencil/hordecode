@@ -8,7 +8,13 @@ Use `${tmp}` for temporary work outside the workspace. This directory has alread
 
 IMPORTANT: This tool is for terminal operations like git, npm, docker, etc. DO NOT use it for file operations (reading, writing, editing, searching, finding files) - use the specialized tools for this instead.
 
+Write a clear, concise description of what the command does in 5-10 words so the user can review it.
+
 ${commandSection}
+
+# Interactive input
+
+Set `interactive: true` when the command requires direct user interaction, such as password input (sudo, ssh, gpg), confirmation prompts (y/N), authentication (git push with credentials, npm login), or any command that reads from stdin and cannot proceed without user input. The terminal is handed to the user and the command does not time out while waiting for input. Do NOT set interactive for commands that can run unattended.
 
 # Git and GitHub
 - Only commit, amend, push, or create PRs when explicitly requested.

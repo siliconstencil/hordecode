@@ -21,9 +21,12 @@ Examples:
           optional: supervisor_id, command, context, task_id
 - status: poll supervisor state without blocking. required: supervisor_id.
           Returns: { status: "pending"|"running"|"idle"|"unknown", supervisor_id, turnCount, ... }
+          An `idle` status only means no turn is currently executing; it does not mean the task completed.
 - wait:   block until supervisor completes (success/failure/cancelled) or timeout (default 10 min).
           required: supervisor_id. optional: timeout_ms.
           Returns: { status, supervisor_id, result?, error? }
+          A timeout returns { status: "timeout" } and does not cancel the subagent; inspect status
+          and results before deciding to send, wait, or cancel.
 - cancel: stop a running supervisor (graceful). required: supervisor_id. Idempotent.
 - send:   deliver message to another supervisor's inbox.
           required: to_supervisor_id, content.

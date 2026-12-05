@@ -225,6 +225,18 @@ describe("tool.shell", () => {
     ),
   )
 
+  it.live("renders the ported MiMo bash description with every placeholder resolved", () =>
+    Effect.gen(function* () {
+      const bash = yield* initBash()
+      expect(bash.description).toContain("optional timeout measured in milliseconds")
+      expect(bash.description).toContain("session working directory")
+      expect(bash.description).toContain("# Interactive input")
+      expect(bash.description).toContain("Set `interactive: true`")
+      expect(bash.description).toContain("Keep chains short")
+      expect(bash.description).not.toContain("${")
+    }),
+  )
+
   it.live("falls back from terminal-only configured shell", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ config: { shell: "fish" } })
