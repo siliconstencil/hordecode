@@ -463,6 +463,7 @@ export default {
           \`scope_id\` text DEFAULT '' NOT NULL,
           \`type\` text NOT NULL,
           \`body\` text NOT NULL,
+          \`body_idx\` text DEFAULT '' NOT NULL,
           \`fingerprint\` text NOT NULL,
           \`last_indexed_at\` integer NOT NULL,
           \`embedding\` blob,

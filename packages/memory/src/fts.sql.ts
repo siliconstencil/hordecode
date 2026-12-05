@@ -9,6 +9,8 @@ export const MemoryFtsTable = sqliteTable(
     scope_id: text().notNull().default(""),
     type: text().notNull(),
     body: text().notNull(),
+    // Search representation: Han isolated for unicode61 phrases (CJK recall).
+    body_idx: text().notNull().default(""),
     fingerprint: text().notNull(),
     last_indexed_at: integer().notNull(),
     embedding: blob({ mode: "buffer" }),

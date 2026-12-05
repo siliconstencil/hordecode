@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "923c677c-0d88-4a46-a297-79f27fddc24b",
+  "id": "03bd172c-a764-4982-982e-3813353f3bfb",
   "prevIds": [
-    "30b97253-bb0c-4bbd-a974-fc4bf76783c2"
+    "923c677c-0d88-4a46-a297-79f27fddc24b"
   ],
   "ddl": [
     {
@@ -3093,6 +3093,16 @@
       "default": null,
       "generated": null,
       "name": "body",
+      "entityType": "columns",
+      "table": "memory_fts"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "''",
+      "generated": null,
+      "name": "body_idx",
       "entityType": "columns",
       "table": "memory_fts"
     },

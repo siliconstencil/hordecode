@@ -6,6 +6,7 @@ import { MemoryFtsTable } from "./fts.sql"
 import { parsePath, parseCcPath, parseCcFrontmatterType, type MemoryLocator } from "./paths"
 import { Database } from "@opencode-ai/core/database/database"
 import { Log } from "@opencode-ai/core/util"
+import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
 import type { Interface as EmbeddingInterface } from "./embedding/service"
 import type { Interface as VectorStoreInterface } from "./embedding/vector-store"
 import { extractEntities } from "./entities"
@@ -390,6 +391,7 @@ export function reconcileMemory(
           scope_id: p.loc.scope_id,
           type: p.finalType,
           body: p.body,
+          body_idx: buildSearchIndexText(p.body),
           fingerprint: p.fingerprint,
           last_indexed_at: Date.now(),
           embedding: blob as Buffer | null,
@@ -410,6 +412,7 @@ export function reconcileMemory(
             scope: p.loc.scope,
             scope_id: p.loc.scope_id,
             body: p.body,
+            body_idx: buildSearchIndexText(p.body),
             fingerprint: p.fingerprint,
             last_indexed_at: Date.now(),
             ...(vec

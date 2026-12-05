@@ -32,14 +32,14 @@ const DROP_FTS_TRIGGERS = [
 
 const CREATE_FTS_TRIGGERS = [
   `CREATE TRIGGER history_fts_ai AFTER INSERT ON history_fts BEGIN
-    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, NEW.body_idx);
+    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, CASE WHEN NEW.body_idx = '' THEN NEW.body ELSE NEW.body_idx END);
   END`,
   `CREATE TRIGGER history_fts_ad AFTER DELETE ON history_fts BEGIN
-    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, OLD.body_idx);
+    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, CASE WHEN OLD.body_idx = '' THEN OLD.body ELSE OLD.body_idx END);
   END`,
   `CREATE TRIGGER history_fts_au AFTER UPDATE ON history_fts BEGIN
-    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, OLD.body_idx);
-    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, NEW.body_idx);
+    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, CASE WHEN OLD.body_idx = '' THEN OLD.body ELSE OLD.body_idx END);
+    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, CASE WHEN NEW.body_idx = '' THEN NEW.body ELSE NEW.body_idx END);
   END`,
 ]
 
