@@ -156,7 +156,7 @@ export interface Interface {
     removedDuplicates: number
     removedOrphans: number
     totalRemoved: number
-  }>
+  }, unknown>
   readonly add: (input: {
     scope: string
     scope_id?: string
@@ -678,6 +678,11 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
     })
 
     const gc = Effect.fn("Memory.gc")(function* () {
+      const cfg = yield* config.get()
+      // REV1 I7: gc deletes index rows, so it follows the read-only switch.
+      if (!isMemoryWriteEnabled(cfg as MemoryWriteConfig)) {
+        return yield* Effect.fail(new Error("memory writing disabled via memory.disable_write"))
+      }
       const { vecOpt } = yield* embedDeps()
       // Rows removed here must leave the vector cache too, or search keeps scoring ids that no longer exist.
       const dropVectors = (ids: number[]) => {
@@ -970,6 +975,12 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       agent: string
       sessionID: string
     }) {
+      const cfg = yield* config.get()
+      // REV1 I7: archive/hard forget deletes the index row and moves or
+      // unlinks the file. Only a dry-run preview is read-only.
+      if (!input.dryRun && !isMemoryWriteEnabled(cfg as MemoryWriteConfig)) {
+        return yield* Effect.fail(new Error("memory writing disabled via memory.disable_write"))
+      }
       const { vecOpt } = yield* embedDeps()
       return yield* forgetMemory({
         ...input,

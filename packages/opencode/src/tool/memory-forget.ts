@@ -5,6 +5,8 @@ import { Session } from "@/session/session"
 import { currentProjectKey, dreamMemoryScope } from "./memory-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 import type { DreamMemoryScope } from "@opencode-ai/core/session/dream-scope"
+import { Config } from "@/config/config"
+import { isMemoryWriteEnabled } from "@/memory/write-gate"
 
 export const Parameters = Schema.Struct({
   id: Schema.Number.annotate({ description: "Memory row id to remove (single id only, no query or bulk delete)" }),
@@ -36,12 +38,15 @@ export const MemoryForgetTool = Tool.define(
   Effect.gen(function* () {
     const memory = yield* Memory.Service
     const sessions = yield* Session.Service
+    const config = yield* Config.Service
     return {
       description:
         "Remove one memory record by id. Default mode=archive moves the markdown file under memory/.archive/ with a JSON sidecar and deletes the index row; mode=hard permanently removes both. Single id only, no query or bulk delete. This is index removal, not a privacy wipe: checkpoints, MEMORY.md, dream output and the archived copy are not cascaded. Current project and current session rows are allowed; global or foreign rows need confirm_foreign=true. Episodic rows are refused in v1. Plan mode and dream/distill runs are refused. A human confirmation is required (forced ask).",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
+          if (!input.dry_run && !isMemoryWriteEnabled(yield* config.get()))
+            throw new Error("memory writing disabled via memory.disable_write")
           assertForgetAgent(ctx.agent, yield* dreamMemoryScope(ctx.agent))
           const ids = new Set<string>([ctx.sessionID])
           let cursor = ctx.sessionID
