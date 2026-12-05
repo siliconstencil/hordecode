@@ -22,6 +22,10 @@ import { multiSkillReminder, planStillActiveReminder, skillContentReminder } fro
 // keeps the placeholders so it stays byte-stable across projects and sessions.
 export const SESSION_MEMORY_DIR_MARKER = "Current session memory directory:"
 
+// FORK_DELTA: MiMo v0.1.16 has no per-window environment reminder; Hordecode logs the
+// live environment once per context window. The system-prompt env block stays in place.
+export const SESSION_ENVIRONMENT_MARKER = "Session environment:"
+
 /** True when `parts` already carries a non-ignored synthetic text reminder containing `marker`. */
 export function hasSyntheticReminder(parts: readonly SessionV1.Part[], marker: string): boolean {
   return parts.some((p) => p.type === "text" && p.synthetic === true && !p.ignored && p.text.includes(marker))
@@ -50,6 +54,42 @@ export function memoryPathsReminderTarget(input: {
 }): SessionV1.WithParts | undefined {
   const users = input.messages.filter((m) => m.info.role === "user" && m.info.sessionID === input.sessionID)
   if (users.some((m) => hasSyntheticReminder(m.parts, `${SESSION_MEMORY_DIR_MARKER} ${input.dir}/`))) return undefined
+  const unsent = (target: SessionV1.WithParts | undefined) =>
+    target &&
+    !input.messages
+      .slice(input.messages.indexOf(target) + 1)
+      .some((m) => m.info.role === "assistant" && !m.info.summary)
+      ? target
+      : undefined
+  return unsent(users.at(0)) ?? unsent(users.at(-1))
+}
+
+export function buildEnvironmentReminderText(input: {
+  directory: string
+  worktree: string
+  vcs: string | undefined
+  platform: string
+  date: string
+}): string {
+  return [
+    "<system-reminder>",
+    SESSION_ENVIRONMENT_MARKER,
+    `- Working directory: ${input.directory}`,
+    `- Workspace root folder: ${input.worktree}`,
+    `- Is directory a git repo: ${input.vcs === "git" ? "yes" : "no"}`,
+    `- Platform: ${input.platform}`,
+    `- Today's date: ${input.date}`,
+    "</system-reminder>",
+  ].join("\n")
+}
+
+export function environmentReminderTarget(input: {
+  messages: readonly SessionV1.WithParts[]
+  sessionID: string
+  marker: string
+}): SessionV1.WithParts | undefined {
+  const users = input.messages.filter((m) => m.info.role === "user" && m.info.sessionID === input.sessionID)
+  if (users.some((m) => hasSyntheticReminder(m.parts, input.marker))) return undefined
   const unsent = (target: SessionV1.WithParts | undefined) =>
     target &&
     !input.messages
@@ -95,6 +135,28 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
         }),
       })
       target.parts.push(part)
+    }
+    const envTarget = environmentReminderTarget({
+      messages: input.messages,
+      sessionID: input.session.id,
+      marker: SESSION_ENVIRONMENT_MARKER,
+    })
+    if (envTarget) {
+      const part = yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: envTarget.info.id,
+        sessionID: envTarget.info.sessionID,
+        type: "text",
+        synthetic: true,
+        text: buildEnvironmentReminderText({
+          directory: ctx.directory,
+          worktree: ctx.worktree,
+          vcs: ctx.project.vcs,
+          platform: process.platform,
+          date: new Date().toDateString(),
+        }),
+      })
+      envTarget.parts.push(part)
     }
   }
 
