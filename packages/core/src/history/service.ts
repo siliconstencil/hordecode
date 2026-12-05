@@ -2,7 +2,7 @@ import { Context, Effect, Layer } from "effect"
 import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { Database } from "../storage"
 import { MessageTable, PartTable } from "../session/session.sql"
-import type { MessageID } from "../session/schema"
+import type { MessageID, PartID } from "../session/schema"
 import { Config } from "../config/index"
 import { Bus } from "@opencode-ai/bus"
 import { InstanceRef } from "../effect/instance-ref"
@@ -38,7 +38,33 @@ export type MessageContext = {
   parts: MessagePart[]
 }
 
+export type PartAttachment = {
+  id: string
+  mime: string
+  url: string
+  filename?: string
+}
+
+export type PartDetail = {
+  part_id: string
+  type: string
+  role: "user" | "assistant"
+  tool_name: string | null
+  text: string
+  offset: number
+  next_offset: number
+  total_length: number
+  has_more: boolean
+  attachments: PartAttachment[]
+}
+
 export interface Interface {
+  readonly get: (input: {
+    part_id: string
+    offset?: number
+    length?: number
+  }) => Effect.Effect<PartDetail | undefined>
+
   readonly search: (input: {
     query: string
     scope?: "project" | "global"
@@ -73,6 +99,72 @@ type Row = {
   time_created: number
 }
 
+type PartData = {
+  type: string
+  text?: string
+  tool?: string
+  mime?: string
+  url?: string
+  filename?: string
+  source?: unknown
+  state?: {
+    input?: unknown
+    output?: unknown
+    error?: string
+    attachments?: { mime: string; url: string; filename?: string }[]
+  }
+}
+
+const DEFAULT_GET_LENGTH = 4000
+const MAX_GET_LENGTH = 8000
+
+function partText(data: PartData) {
+  if (data.type === "text" || data.type === "reasoning") return data.text ?? ""
+  if (data.type === "tool")
+    return `tool: ${data.tool ?? ""}\ninput: ${JSON.stringify(data.state?.input ?? {})}\noutput: ${JSON.stringify(data.state?.output ?? "")}\nerror: ${data.state?.error ?? ""}`
+  if (data.type === "file")
+    return JSON.stringify({
+      type: data.type,
+      filename: data.filename,
+      mime: data.mime,
+      url: data.url && !/^data:/i.test(data.url) ? data.url : undefined,
+      source: data.source,
+    })
+  return JSON.stringify(data)
+}
+
+function partAttachments(data: PartData) {
+  const out: PartAttachment[] = []
+  if (data.type === "file" && data.url)
+    out.push({ id: "file:0", mime: data.mime ?? "application/octet-stream", url: data.url, filename: data.filename })
+  data.state?.attachments?.forEach((a, i) =>
+    out.push({ id: `tool:${i}`, mime: a.mime, url: a.url, filename: a.filename }),
+  )
+  return out
+}
+
+function sliceText(text: string, offsetInput?: number, lengthInput?: number) {
+  const length = Math.min(Math.max(Math.trunc(lengthInput ?? DEFAULT_GET_LENGTH), 1), MAX_GET_LENGTH)
+  const requested = Math.min(Math.max(Math.trunc(offsetInput ?? 0), 0), text.length)
+  const splitsPair = (i: number) =>
+    i > 0 &&
+    i < text.length &&
+    text.charCodeAt(i) >= 0xdc00 &&
+    text.charCodeAt(i) <= 0xdfff &&
+    text.charCodeAt(i - 1) >= 0xd800 &&
+    text.charCodeAt(i - 1) <= 0xdbff
+  const offset = splitsPair(requested) ? requested - 1 : requested
+  let end = Math.min(text.length, offset + length)
+  if (splitsPair(end)) end = end === offset + 1 ? end + 1 : end - 1
+  return {
+    text: text.slice(offset, end),
+    offset,
+    next_offset: end,
+    total_length: text.length,
+    has_more: end < text.length,
+  }
+}
+
 export const defaultLayer = Layer.suspend(() =>
   Layer.mergeAll(layer, writerLayer, backfillLayer).pipe(
     Layer.provide(Config.defaultLayer),
@@ -83,6 +175,35 @@ export const defaultLayer = Layer.suspend(() =>
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const get = Effect.fn("History.get")(function* (input: Parameters<Interface["get"]>[0]) {
+      const row = Database.use((db) =>
+        db
+          .select({ message_id: PartTable.message_id, data: PartTable.data })
+          .from(PartTable)
+          .where(eq(PartTable.id, input.part_id as PartID))
+          .get(),
+      )
+      if (!row) return undefined
+      const message = Database.use((db) =>
+        db
+          .select({ data: MessageTable.data })
+          .from(MessageTable)
+          .where(eq(MessageTable.id, row.message_id))
+          .get(),
+      )
+      const data = row.data as PartData
+      const role: "user" | "assistant" =
+        (message?.data as { role?: "user" | "assistant" })?.role === "user" ? "user" : "assistant"
+      return {
+        part_id: input.part_id,
+        type: data.type,
+        role,
+        tool_name: data.type === "tool" ? (data.tool ?? null) : null,
+        ...sliceText(partText(data), input.offset, input.length),
+        attachments: partAttachments(data),
+      }
+    })
+
     const search = Effect.fn("History.search")(function* (input: Parameters<Interface["search"]>[0]) {
       const ftsQuery = buildFtsQuery(input.query)
       if (!ftsQuery) return []
@@ -256,6 +377,6 @@ export const layer = Layer.effect(
       return { session_id: anchor.session_id, messages: out }
     })
 
-    return Service.of({ search, around })
+    return Service.of({ search, around, get })
   }),
 )
