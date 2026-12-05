@@ -6,7 +6,7 @@ import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Client, type ClientOptions } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+import { ObservingStdioTransport } from "./stdio-observe"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import {
   ListRootsRequestSchema,
@@ -217,7 +217,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const browser = yield* McpBrowser.Service
 
-    type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
+    type Transport = ObservingStdioTransport | StreamableHTTPClientTransport | SSEClientTransport
 
     /**
      * Connect a client via the given transport with resource safety:
@@ -360,7 +360,8 @@ const layer = Layer.effect(
           status: { status: "failed", error: `command ${cmd} is outside every trusted root` } as Status,
         }
       }
-      const transport = new StdioClientTransport({
+      // MiMo cli/src/mcp/stdio-transport.ts:116-124 keeps a bounded stderr tail for failed-server diagnostics.
+      const transport = new ObservingStdioTransport({
         stderr: "pipe",
         command: cmd,
         args,
@@ -380,7 +381,11 @@ const layer = Layer.effect(
         })),
         Effect.catch((error): Effect.Effect<{ client: MCPClient | undefined; status: Status }> => {
           const msg = error instanceof Error ? error.message : String(error)
-          return Effect.succeed({ client: undefined, status: { status: "failed", error: msg } })
+          const detail = transport.failureDetail()
+          return Effect.succeed({
+            client: undefined,
+            status: { status: "failed", error: detail ? `${msg} (${detail})` : msg },
+          })
         }),
       )
     })
@@ -565,7 +570,7 @@ const layer = Layer.effect(
               clients,
               (client) =>
                 Effect.gen(function* () {
-                  const pid = client.transport instanceof StdioClientTransport ? client.transport.pid : null
+                  const pid = client.transport instanceof ObservingStdioTransport ? client.transport.pid : null
                   if (typeof pid === "number") {
                     const pids = yield* descendants(pid)
                     for (const dpid of pids) {

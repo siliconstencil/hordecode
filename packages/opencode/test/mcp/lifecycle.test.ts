@@ -1,6 +1,6 @@
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
 import {
@@ -18,6 +18,7 @@ import { Cause, Effect, Exit } from "effect"
 import type { MCP as MCPNS } from "../../src/mcp/index"
 import { MCP } from "../../src/mcp/index"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
+import { ObservingStdioTransport, STDERR_TAIL_LIMIT } from "../../src/mcp/stdio-observe"
 import { TestInstance } from "../fixture/fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
 
@@ -528,6 +529,27 @@ it.instance("local stdio timeout terminates the real server process", () =>
   }),
 )
 
+// MiMo packages/cli/test/mcp/stdio-exit-observe.test.ts:13-30 covers the exit snapshot; this drives it through the service.
+it.instance("local stdio failure reports exit code and bounded stderr tail", () =>
+  Effect.gen(function* () {
+    const mcp = yield* MCP.Service
+    const started = Date.now()
+    const result = yield* mcp.add("stderr-exit", {
+      type: "local",
+      command: [process.execPath, stdioFixture, "--stderr-exit"],
+      timeout: 10_000,
+    })
+
+    const entry = "status" in result.status ? result.status : result.status["stderr-exit"]
+    expect(entry?.status).toBe("failed")
+    expect(Date.now() - started).toBeLessThan(5_000)
+    if (entry?.status === "failed") {
+      expect(entry.error).toContain("exit code 23")
+      expect(entry.error).toContain("LAST-STDERR-LINE")
+    }
+  }),
+)
+
 it.instance("remote timeout aborts both real HTTP transport attempts", () =>
   Effect.gen(function* () {
     const server = yield* hangingLifecycleServer()
@@ -558,3 +580,25 @@ it.live("McpOAuthCallback.cancelPending rejects the pending callback", () =>
     () => Effect.promise(() => McpOAuthCallback.stop()).pipe(Effect.ignore),
   ),
 )
+
+test("ObservingStdioTransport retains the exit code and a bounded stderr tail", async () => {
+  const transport = new ObservingStdioTransport({
+    stderr: "pipe",
+    command: process.execPath,
+    args: [stdioFixture, "--stderr-exit"],
+  })
+  await transport.start()
+  const deadline = Date.now() + 5_000
+  while (true) {
+    const snapshot = transport.exitSnapshot()
+    if (snapshot && (snapshot.exitCode != null || snapshot.signalCode != null)) {
+      expect(snapshot.exitCode).toBe(23)
+      break
+    }
+    if (Date.now() > deadline) throw new Error("transport did not observe the child exit")
+    await Bun.sleep(10)
+  }
+  expect(transport.stderrSnapshot()).toContain("LAST-STDERR-LINE")
+  expect(Buffer.byteLength(transport.stderrSnapshot())).toBeLessThanOrEqual(STDERR_TAIL_LIMIT)
+  await transport.close()
+})
