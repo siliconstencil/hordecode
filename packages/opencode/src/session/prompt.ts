@@ -84,7 +84,12 @@ import { SessionReminders } from "./reminders"
 import { outputLengthAction } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
 import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
-import { buildHintText, decideUncommittedHint, isWorkingTreeDirty } from "./uncommitted-hint"
+import {
+  buildHintText,
+  decideUncommittedHint,
+  isWorkingTreeDirty,
+  UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+} from "./uncommitted-hint"
 import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
 import { textLoopReminder } from "./text-loop"
 import {
@@ -2229,23 +2234,31 @@ const layer = Layer.effect(
               const cfg = yield* config.get()
               const enabled = cfg.experimental?.uncommitted_hint?.enabled === true
               const probe = enabled
-                ? yield* Effect.promise(async () => {
-                    const repo = Bun.spawnSync(["git", "rev-parse", "--is-inside-work-tree"], {
-                      cwd: ctx.directory,
-                      stdout: "pipe",
-                      stderr: "ignore",
-                    })
-                    if (repo.exitCode !== 0) return { isRepo: false, status: "" }
-                    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
-                      cwd: ctx.directory,
-                      stdout: "pipe",
-                      stderr: "ignore",
-                    })
-                    return {
-                      isRepo: true,
-                      status: status.exitCode === 0 ? new TextDecoder().decode(status.stdout) : "",
-                    }
-                  })
+                ? yield* Effect.promise(() =>
+                    Promise.race([
+                      (async () => {
+                        const repo = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], {
+                          cwd: ctx.directory,
+                          stdout: "pipe",
+                          stderr: "ignore",
+                        })
+                        if ((await repo.exited) !== 0) return { isRepo: false, status: "" }
+                        const status = Bun.spawn(["git", "status", "--porcelain"], {
+                          cwd: ctx.directory,
+                          stdout: "pipe",
+                          stderr: "ignore",
+                        })
+                        const text = await new Response(status.stdout).text()
+                        return { isRepo: true, status: (await status.exited) === 0 ? text : "" }
+                      })(),
+                      new Promise<{ isRepo: boolean; status: string }>((resolve) =>
+                        setTimeout(
+                          () => resolve({ isRepo: false, status: "" }),
+                          UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+                        ),
+                      ),
+                    ]),
+                  )
                 : { isRepo: false, status: "" }
               const decision = decideUncommittedHint({
                 enabled,
@@ -2283,7 +2296,9 @@ const layer = Layer.effect(
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
             if ((agentID ?? "main") === "main" && !session.parentID) {
               const active = (yield* supervisorRegistry.listBySession(sessionID)).filter(
-                (sup) => sup.status === "pending" || sup.status === "running",
+                (sup) =>
+                  (sup.mode === "subagent" || sup.background) &&
+                  (sup.status === "pending" || sup.status === "running"),
               )
               const activeIds = active.map((sup) => sup.supervisorID)
               const waitAction = subagentWaitAction({
