@@ -12,7 +12,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
-import { SessionTools } from "@/session/tools"
+import { SessionTools, resetMcpToolSearchDeferral } from "@/session/tools"
 import { McpToolSearchTool } from "@/tool/mcp-tool-search"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
@@ -152,6 +152,7 @@ beforeEach(() => {
     savedEnv.set(key, process.env[key])
     delete process.env[key]
   }
+  resetMcpToolSearchDeferral()
   mcpToolMap = mcpTools
 })
 
@@ -247,6 +248,17 @@ it.effect("never mode keeps all MCP schemas always-on", () =>
     const tools = yield* resolve([])
     expect(tools[MCP_TOOL_NAME]).toBeDefined()
     expect(tools[OTHER_MCP_TOOL_NAME]).toBeDefined()
+    expect(tools.mcp_tool_search).toBeUndefined()
+  }),
+)
+
+it.effect("auto under the threshold keeps MCP schemas and hides the search tool", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+    const tools = yield* resolve([], { model: modelWithContext(10_000_000) })
+    expect(tools[MCP_TOOL_NAME]).toBeDefined()
+    expect(tools[OTHER_MCP_TOOL_NAME]).toBeDefined()
+    expect(tools.mcp_tool_search).toBeUndefined()
   }),
 )
 
@@ -259,9 +271,26 @@ it.effect("auto mode defers over the threshold and keeps schemas under it", () =
     expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
     expect(over.mcp_tool_search).toBeDefined()
 
+    resetMcpToolSearchDeferral()
     const under = yield* resolve([], { model: modelWithContext(10_000_000) })
     expect(under[MCP_TOOL_NAME]).toBeDefined()
     expect(under[OTHER_MCP_TOOL_NAME]).toBeDefined()
+  }),
+)
+
+it.effect("auto stays deferred after a size-only deferral on the same session", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const first = yield* resolve([], { model: modelWithContext(1) })
+    expect(first[MCP_TOOL_NAME]).toBeUndefined()
+    expect(first[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+    expect(first.mcp_tool_search).toBeDefined()
+
+    const second = yield* resolve([], { model: modelWithContext(10_000_000) })
+    expect(second[MCP_TOOL_NAME]).toBeUndefined()
+    expect(second[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+    expect(second.mcp_tool_search).toBeDefined()
   }),
 )
 
@@ -273,6 +302,7 @@ it.effect("auto:N and the env value are read at resolve time", () =>
     expect(zero[OTHER_MCP_TOOL_NAME]).toBeUndefined()
 
     process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto:100"
+    resetMcpToolSearchDeferral()
     const hundred = yield* resolve([])
     expect(hundred[MCP_TOOL_NAME]).toBeDefined()
     expect(hundred[OTHER_MCP_TOOL_NAME]).toBeDefined()

@@ -50,6 +50,11 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
   "image/webp",
 ])
 
+// Process-local sticky deferral: a session that deferred MCP tools once (by size
+// or an empty catalog, without a search part) keeps them deferred across later
+// resolves so the tool list does not flip. Not shared across processes.
+const deferredMcpSessions = new Set<string>()
+
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
@@ -576,12 +581,18 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const mode = parseMcpToolSearchMode(
     process.env["HORDECODE_MCP_TOOL_SEARCH"] ?? process.env["OPENCODE_MCP_TOOL_SEARCH"],
   )
+  const deferredEarlier = hasMcpToolSearchPart(input.messages) || deferredMcpSessions.has(input.session.id)
   const deferMcpTools = shouldDeferMcpTools(
     mode,
     mcpCatalog.current.entries,
     input.model.limit?.context ?? 0,
-    hasMcpToolSearchPart(input.messages),
+    deferredEarlier,
   )
+  if (deferMcpTools) deferredMcpSessions.add(input.session.id)
+  // Search exposure follows the defer decision: MiMo gates the search tool on
+  // searchExposed = deferMcpTools, so an exposed tool that would flip the list
+  // must not survive a non-deferred resolve.
+  if (!deferMcpTools) delete tools[MCP_TOOL_SEARCH_ID]
   const loadedMcpTools = matchedMcpToolNames(input.messages)
   for (const { key, item } of deferredMcpTools) {
     if (!deferMcpTools || loadedMcpTools.has(key)) tools[key] = item
@@ -596,6 +607,10 @@ function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
   return messages.some((message) =>
     message.parts.some((part) => part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID),
   )
+}
+
+export function resetMcpToolSearchDeferral() {
+  deferredMcpSessions.clear()
 }
 
 // FORK_DELTA: MiMo v0.1.16 tool/mcp-tool-search.ts:626 stores matched names in
