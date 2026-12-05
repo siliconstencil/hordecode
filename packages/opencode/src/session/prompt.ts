@@ -2143,7 +2143,9 @@ const layer = Layer.effect(
               continue
             }
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:6290-6352 (cross-step text loop)
-            const textLoopBuffer = msgs
+            const turnStart = msgs.findLastIndex((message) => message.info.role === "user")
+            const turnMessages = turnStart >= 0 ? msgs.slice(turnStart + 1) : msgs
+            const textLoopBuffer = turnMessages
               .filter((message) => message.info.role === "assistant" && message.info.finish)
               .slice(-TEXT_LOOP_BUFFER_SIZE)
               .map((message) =>
@@ -2154,7 +2156,8 @@ const layer = Layer.effect(
                 ),
               )
               .filter((text) => text.length > 0)
-            const textLoop = textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
+            const textLoop =
+              degenerate || dsmlToolCallStop ? ({ stop: false } as const) : textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
             if (textLoop.stop) {
               lastAssistant.error = new NamedError.Unknown({
                 message: "Text loop detected after recovery attempts",
@@ -2702,8 +2705,9 @@ const layer = Layer.effect(
           }
 
           // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:5333-5356 + session/prompt/loop-streak.ts
+          const streakStart = msgs.findLastIndex((message) => message.info.role === "user")
           const streak = detectStreak(
-            msgs.flatMap((message) =>
+            (streakStart >= 0 ? msgs.slice(streakStart + 1) : msgs).flatMap((message) =>
               message.info.role === "assistant"
                 ? [{ id: message.info.id, key: streakKey(message.parts) }]
                 : [],
