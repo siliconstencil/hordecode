@@ -229,7 +229,8 @@ export function isIdleCheckpointEligible(input: {
 /**
  * Convenience helper used by the idle trigger: count user turns and tool
  * calls from a MessageV2 slice. User turns count role:"user" messages that
- * are not synthetic checkpoint/compaction markers. Tool calls count `tool`
+ * carry non-synthetic text or a real non-text part; synthetic-only reminders
+ * and checkpoint/compaction markers do not count. Tool calls count `tool`
  * parts across all messages.
  */
 export function countIdleSignals(
@@ -242,14 +243,14 @@ export function countIdleSignals(
       m.info.role === "user" &&
       !m.parts.some((p) => p.type === "checkpoint" || p.type === "compaction")
     ) {
-      // Only count user messages that carry real text/tool-free prose, not
-      // synthetic rebuild markers. Mirrors userMsgText filtering.
-      // The p.type === "text" guard narrows the part to TextPart.
-      const hasRealContent = m.parts.some((p) => p.type === "text" && !p.synthetic && (p as MessageV2.TextPart).text?.trim())
-      // Fallback: count the message even if text part empty but it's a real
-      // user turn (e.g. image/file turn) -- strictly more permissive, safe.
-      if (hasRealContent || m.parts.length === 0 || m.parts.some((p) => p.type !== "checkpoint" && p.type !== "compaction"))
-        userTurns++
+      // Only count a non-synthetic text part (real user prose) or a real
+      // non-text part (image/file turn). A synthetic-only reminder must not
+      // make an otherwise empty session look meaningful.
+      const hasRealText = m.parts.some((p) => p.type === "text" && !p.synthetic && (p as MessageV2.TextPart).text?.trim())
+      const hasRealNonText = m.parts.some(
+        (p) => p.type !== "text" && p.type !== "checkpoint" && p.type !== "compaction" && !p.synthetic,
+      )
+      if (hasRealText || hasRealNonText) userTurns++
     }
     for (const p of m.parts) if (p.type === "tool") toolCalls++
   }
