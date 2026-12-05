@@ -233,6 +233,26 @@ function providerCfg(url: string) {
   }
 }
 
+function lowContextCfg(url: string, context: number) {
+  const base = providerCfg(url)
+  return {
+    ...base,
+    instructions: ["./cmploop-big.md"],
+    provider: {
+      ...base.provider,
+      test: {
+        ...base.provider.test,
+        models: {
+          "test-model": {
+            ...base.provider.test.models["test-model"],
+            limit: { context, output: 1000 },
+          },
+        },
+      },
+    },
+  }
+}
+
 const writeText = Effect.fn("test.writeText")(function* (file: string, text: string) {
   const fs = yield* FSUtil.Service
   yield* fs.writeWithDirs(file, text)
@@ -385,5 +405,40 @@ it.instance("follow-up turn omitting agent inherits session current agent", () =
     yield* llm.text("ok")
     yield* prompt.loop({ sessionID: chat.id })
     expect((yield* sessions.get(chat.id)).agent).toEqual("general")
+  }),
+)
+
+it.instance("system prompt alone over the context stops before the LLM", () =>
+  Effect.gen(function* () {
+    const { directory: dir } = yield* TestInstance
+    const llm = yield* TestLLMServer
+    yield* writeText(path.join(dir, "cmploop-big.md"), "x".repeat(80_000))
+    yield* writeConfig(dir, lowContextCfg(llm.url, 8_000))
+
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "low context",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+
+    yield* llm.text("ok")
+    yield* llm.error(413, { error: { message: "request entity too large" } })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* prompt.loop({ sessionID: chat.id })
+
+    const requests = (yield* llm.inputs).filter((body) => !isTitleRequest(body))
+    expect(requests).toHaveLength(0)
+    const assistant = (yield* sessions.messages({ sessionID: chat.id }))
+      .filter((msg) => msg.info.role === "assistant")
+      .at(-1)
+    const error = assistant?.info.role === "assistant" ? assistant.info.error : undefined
+    expect(error?.name).toBe("ContextOverflowError")
+    expect(JSON.stringify(error)).toContain("System prompt alone exceeds")
   }),
 )
