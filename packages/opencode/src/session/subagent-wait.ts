@@ -1,8 +1,9 @@
 export const SUBAGENT_WAIT_TIMEOUT_MS = 600_000
 
-// FORK_DELTA: MiMo v0.1.16 actor/waiter.ts:51-52
+// FORK_DELTA: MiMo v0.1.16 actor/waiter.ts:51-52; supervisor tool names and
+// status fields from packages/opencode/src/tool/supervisor.ts.
 export const WAIT_TIMEOUT_HINT =
-  "This wait timed out; this does not mean the actor stopped. Do not blindly repeat waits. Use actor status to check executionState, turnCount, and lastTurnTime, but activity alone is not proof of progress. Inspect available tool results and concrete outputs; if evidence is insufficient, use actor send to request concrete progress, partial results, and a focused wrap-up. If necessary, use actor cancel, then actor status to confirm execution has exited. Do not infer failure from elapsed time alone."
+  "This wait timed out; this does not mean the supervisor stopped. Do not blindly repeat waits. Use supervisor status to check status, turnCount, and lastTurnTime, but activity alone is not proof of progress. Inspect available tool results and concrete outputs; if evidence is insufficient, use supervisor send to request concrete progress, partial results, and a focused wrap-up. If necessary, use supervisor cancel, then supervisor status to confirm execution has exited. Do not infer failure from elapsed time alone."
 
 export type SubagentWaitAction = "inject" | "none"
 
@@ -23,7 +24,7 @@ export function subagentWaitReminder(activeIds: readonly string[]): string {
   // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4906-4912
   return [
     "<system-reminder>",
-    `Automatic subagent wait timed out. Still-active actor IDs: ${activeIds.join(", ")}.`,
+    `Automatic subagent wait timed out. Still-active supervisor IDs: ${activeIds.join(", ")}.`,
     WAIT_TIMEOUT_HINT,
     "</system-reminder>",
   ].join("\n")
