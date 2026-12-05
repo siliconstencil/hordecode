@@ -1,4 +1,6 @@
 import type { MessageV2 } from "../session/message-v2"
+import { MAX_BYTES, MAX_LINES } from "../tool-output-store"
+import { buildSearchIndexText } from "../util/search-text"
 
 export type Kind =
   | "user_text"
@@ -15,13 +17,41 @@ export const DEFAULT_KINDS: ReadonlyArray<Kind> = [
   "tool_error",
 ]
 
-export type Extracted = { kind: Kind; body: string; tool_name: string | null }
+export type Extracted = { kind: Kind; body: string; body_idx: string; tool_name: string | null }
+
+const TRUNCATION = "\n... [truncated]"
+
+// Same byte/line budget as tool call results (PARITY tool-output-store.ts:13-14).
+// The marker stays inside the byte budget so the stored preview never exceeds it.
+function previewText(text: string): string {
+  const lines = text.split("\n")
+  if (lines.length <= MAX_LINES && Buffer.byteLength(text) <= MAX_BYTES) return text
+  const head = lines
+    .slice(0, MAX_LINES - 1)
+    .join("\n")
+    .split("\n")
+    .slice(0, MAX_LINES - 1)
+    .join("\n")
+  const room = MAX_BYTES - Buffer.byteLength(TRUNCATION)
+  return Buffer.from(head).subarray(0, Math.max(0, room)).toString("utf8") + TRUNCATION
+}
 
 export function extract(
   part: MessageV2.Part,
   messageRole: "user" | "assistant",
   enabledKinds: ReadonlySet<Kind>,
 ): Extracted | null {
+  const raw = extractRaw(part, messageRole, enabledKinds)
+  if (!raw) return null
+  const body = previewText(raw.body)
+  return { ...raw, body, body_idx: buildSearchIndexText(body) }
+}
+
+function extractRaw(
+  part: MessageV2.Part,
+  messageRole: "user" | "assistant",
+  enabledKinds: ReadonlySet<Kind>,
+): Omit<Extracted, "body_idx"> | null {
   switch (part.type) {
     case "text": {
       const kind: Kind = messageRole === "user" ? "user_text" : "assistant_text"

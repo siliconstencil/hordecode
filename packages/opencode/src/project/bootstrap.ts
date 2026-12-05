@@ -13,6 +13,8 @@ import { Service } from "./bootstrap-service"
 import { Bus } from "@opencode-ai/bus"
 import { Service as BackfillService, layer as backfillLayer } from "@opencode-ai/core/history/backfill"
 import { Service as WriterService, layer as writerLayer } from "@opencode-ai/core/history/writer"
+import { startIndexMigration } from "@opencode-ai/core/history/index-migration"
+import { Database as StorageDatabase } from "@opencode-ai/core/storage"
 import { wireMetricsSubscriber } from "@/metrics/subscriber"
 import { PeerInstance } from "@/peer/instance"
 import { PeerMessage } from "@/peer/message"
@@ -124,6 +126,11 @@ const layer = Layer.effect(
       yield* Effect.logInfo("history backfill scheduled", { directory: ctx.directory })
       // Backfill.init already forkDetaches internally (history/backfill.ts:154) -- caller just schedules.
       yield* backfill.init().pipe(Effect.catchCause((cause) => Effect.logWarning("history backfill init failed", { cause })))
+      // FORK_DELTA: MG2-C1 port of MiMo v0.1.16 history/migration.ts:17-69.
+      // Resumable CJK body_idx rebuild at <=5% duty cycle, off the boot path.
+      yield* Effect.sync(() => startIndexMigration(StorageDatabase.Client())).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("history index migration init failed", { cause })),
+      )
       // FORK_DELTA: MEMPORT port of MiMo v0.1.16 project/bootstrap.ts:49-57.
       // Warm the memory FTS index off the boot path; a missing dir or partial sync must not fail boot.
       yield* reconcileMemoryOnBoot(memory).pipe(Effect.forkDetach)

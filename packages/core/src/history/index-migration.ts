@@ -1,0 +1,248 @@
+// Ported from MiMo v0.1.16 history/migration-batch.ts:52-127 and
+// history/migration.ts:17-69. Rebuilds history_fts.body_idx with Han isolation
+// in bounded, resumable batches, then recreates the FTS index in one finalize
+// step. The index is external-content, so the column change needs DROP/CREATE
+// plus ('rebuild'), never ALTER.
+import { and, asc, eq, gt, lte, sql } from "drizzle-orm"
+import { Database } from "../storage"
+import type { MessageV2 } from "../session/message-v2"
+import type { PartID } from "../session/schema"
+import { MessageTable, PartTable } from "../session/session.sql"
+import { HistoryFtsTable, HistoryIndexMigrationTable as State } from "./fts.sql"
+import { extract, DEFAULT_KINDS } from "./extract"
+import { basePartId } from "./chunk"
+import { deleteHistoryRows, upsertHistoryBody } from "./chunk-write"
+import { Log } from "../util"
+
+const log = Log.create({ service: "history.index-migration" })
+
+export const MIGRATION_VERSION = 1
+const BATCH = 32
+const BUDGET_MS = 8
+const QUICK_ATTEMPTS = 5
+const SLOW_RETRY_MS = 120_000
+
+type Db = ReturnType<typeof Database.Client>
+
+const DROP_FTS_TRIGGERS = [
+  "DROP TRIGGER IF EXISTS history_fts_ai",
+  "DROP TRIGGER IF EXISTS history_fts_ad",
+  "DROP TRIGGER IF EXISTS history_fts_au",
+]
+
+const CREATE_FTS_TRIGGERS = [
+  `CREATE TRIGGER history_fts_ai AFTER INSERT ON history_fts BEGIN
+    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, NEW.body_idx);
+  END`,
+  `CREATE TRIGGER history_fts_ad AFTER DELETE ON history_fts BEGIN
+    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, OLD.body_idx);
+  END`,
+  `CREATE TRIGGER history_fts_au AFTER UPDATE ON history_fts BEGIN
+    INSERT INTO history_fts_idx(history_fts_idx, rowid, body_idx) VALUES('delete', OLD.rowid, OLD.body_idx);
+    INSERT INTO history_fts_idx(rowid, body_idx) VALUES (NEW.rowid, NEW.body_idx);
+  END`,
+]
+
+function rawExec(tx: { run: (query: ReturnType<typeof sql.raw>) => unknown }, statements: readonly string[]) {
+  for (const text of statements) tx.run(sql.raw(text))
+}
+
+/** One bounded, atomic batch. Other processes reread the cursor under the lock. */
+export function migrateIndexBatch(db: Db) {
+  const started = performance.now()
+  return db.transaction(
+    (tx) => {
+      let state = tx.select().from(State).where(eq(State.version, MIGRATION_VERSION)).get()
+      if (!state) {
+        const ftsEnd = tx.get<{ n: number }>(sql`SELECT COALESCE(MAX(rowid), 0) AS n FROM history_fts`)!.n
+        tx.insert(State)
+          .values({ version: MIGRATION_VERSION, phase: "clean", cursor: 0, fts_end: ftsEnd, part_end: 0 })
+          .run()
+        state = tx.select().from(State).where(eq(State.version, MIGRATION_VERSION)).get()!
+      }
+      if (state.phase === "done") return false
+
+      if (state.phase === "finalize") {
+        rawExec(tx, DROP_FTS_TRIGGERS)
+        rawExec(tx, ["DROP TABLE IF EXISTS history_fts_idx"])
+        rawExec(tx, [
+          `CREATE VIRTUAL TABLE history_fts_idx USING fts5(
+            body_idx,
+            content='history_fts',
+            content_rowid='rowid',
+            tokenize='unicode61 remove_diacritics 1'
+          )`,
+        ])
+        rawExec(tx, [`INSERT INTO history_fts_idx(history_fts_idx) VALUES('rebuild')`])
+        rawExec(tx, CREATE_FTS_TRIGGERS)
+        tx.update(State).set({ phase: "done" }).where(eq(State.version, MIGRATION_VERSION)).run()
+        return false
+      }
+
+      // clean/repair do not maintain the FTS triggers: deleting from an empty
+      // external-content index before the rebuild is undefined behavior.
+      rawExec(tx, DROP_FTS_TRIGGERS)
+      const rowid = sql<number>`history_fts.rowid`
+
+      if (state.phase === "clean") {
+        const rows = tx
+          .select({ rowid, id: HistoryFtsTable.part_id })
+          .from(HistoryFtsTable)
+          .where(and(gt(rowid, state.cursor), lte(rowid, state.fts_end)))
+          .orderBy(asc(rowid))
+          .limit(BATCH)
+          .all()
+        let cursor = state.cursor
+        for (const row of rows) {
+          if (cursor !== state.cursor && performance.now() - started >= BUDGET_MS) break
+          cursor = row.rowid
+          const base = basePartId(row.id)
+          if (base !== row.id) {
+            deleteHistoryRows(tx, base)
+            continue
+          }
+          const part = tx.select({ id: PartTable.id }).from(PartTable).where(eq(PartTable.id, base as PartID)).get()
+          if (!part) deleteHistoryRows(tx, base)
+        }
+        if (!rows.length) {
+          tx.update(State)
+            .set({ phase: "repair", cursor: 0 })
+            .where(eq(State.version, MIGRATION_VERSION))
+            .run()
+          return true
+        }
+        tx.update(State).set({ cursor }).where(eq(State.version, MIGRATION_VERSION)).run()
+        if (cursor >= state.fts_end) {
+          tx.update(State)
+            .set({ phase: "repair", cursor: 0 })
+            .where(eq(State.version, MIGRATION_VERSION))
+            .run()
+        }
+        return true
+      }
+
+      // repair: re-extract every indexed row so body_idx is Han-isolated.
+      const rows = tx
+        .select({
+          rowid,
+          id: HistoryFtsTable.part_id,
+          session_id: HistoryFtsTable.session_id,
+          message_id: HistoryFtsTable.message_id,
+          project_id: HistoryFtsTable.project_id,
+          kind: HistoryFtsTable.kind,
+          time_created: HistoryFtsTable.time_created,
+        })
+        .from(HistoryFtsTable)
+        .where(and(gt(rowid, state.cursor), lte(rowid, state.fts_end)))
+        .orderBy(asc(rowid))
+        .limit(BATCH)
+        .all()
+      let cursor = state.cursor
+      for (const row of rows) {
+        if (cursor !== state.cursor && performance.now() - started >= BUDGET_MS) break
+        cursor = row.rowid
+        const partRow = tx.select().from(PartTable).where(eq(PartTable.id, row.id as PartID)).get()
+        if (!partRow) {
+          deleteHistoryRows(tx, row.id)
+          continue
+        }
+        const msg = tx
+          .select({ data: MessageTable.data })
+          .from(MessageTable)
+          .where(eq(MessageTable.id, partRow.message_id))
+          .get()
+        const role: "user" | "assistant" =
+          (msg?.data as { role?: string } | undefined)?.role === "user" ? "user" : "assistant"
+        const part = {
+          id: partRow.id,
+          sessionID: partRow.session_id,
+          messageID: partRow.message_id,
+          ...(partRow.data as object),
+        } as MessageV2.Part
+        const extracted = extract(part, role, new Set([...DEFAULT_KINDS, "tool_output", "reasoning"]))
+        if (!extracted) {
+          deleteHistoryRows(tx, row.id)
+          continue
+        }
+        upsertHistoryBody(tx, {
+          part_id: row.id,
+          session_id: row.session_id,
+          message_id: row.message_id,
+          project_id: row.project_id,
+          kind: extracted.kind,
+          tool_name: extracted.tool_name,
+          body: extracted.body,
+          body_idx: extracted.body_idx,
+          time_created: row.time_created ?? 0,
+        })
+      }
+      if (!rows.length) {
+        tx.update(State)
+          .set({ phase: "finalize", cursor: 0 })
+          .where(eq(State.version, MIGRATION_VERSION))
+          .run()
+        return true
+      }
+      tx.update(State).set({ cursor }).where(eq(State.version, MIGRATION_VERSION)).run()
+      if (cursor >= state.fts_end) {
+        tx.update(State)
+          .set({ phase: "finalize", cursor: 0 })
+          .where(eq(State.version, MIGRATION_VERSION))
+          .run()
+      }
+      return true
+    },
+    { behavior: "immediate" },
+  )
+}
+
+const jobs = new WeakMap<Db, AbortController>()
+
+/** Duty-cycle scheduler: <=5% of wall time, resumable across processes. */
+export function startIndexMigration(db: Db) {
+  if (jobs.has(db)) return
+  try {
+    const state = db.select().from(State).where(eq(State.version, MIGRATION_VERSION)).get()
+    if (state?.phase === "done") return
+  } catch (error) {
+    log.warn("index migration unavailable", { error: String(error) })
+    return
+  }
+  const abort = new AbortController()
+  jobs.set(db, abort)
+  const clear = () => {
+    if (jobs.get(db) === abort) jobs.delete(db)
+  }
+  const run = (attempt = 0) => {
+    if (abort.signal.aborted) {
+      clear()
+      return
+    }
+    const started = performance.now()
+    try {
+      if (migrateIndexBatch(db)) {
+        const elapsed = performance.now() - started
+        setTimeout(() => run(0), Math.max(100, Math.ceil(elapsed * 19))).unref()
+        return
+      }
+      clear()
+    } catch (error) {
+      log.warn("index migration paused", { error: String(error), attempt })
+      if (abort.signal.aborted) {
+        clear()
+        return
+      }
+      if (attempt < QUICK_ATTEMPTS) {
+        setTimeout(() => run(attempt + 1), Math.min(30_000, 1000 * 2 ** attempt)).unref()
+        return
+      }
+      setTimeout(() => run(QUICK_ATTEMPTS), SLOW_RETRY_MS).unref()
+    }
+  }
+  setTimeout(() => run(0), 1000).unref()
+}
+
+export function stopIndexMigration(db: Db) {
+  jobs.get(db)?.abort()
+  jobs.delete(db)
+}

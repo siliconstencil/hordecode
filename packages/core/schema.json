@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "30b97253-bb0c-4bbd-a974-fc4bf76783c2",
+  "id": "923c677c-0d88-4a46-a297-79f27fddc24b",
   "prevIds": [
-    "d7838989-aed3-4531-91d9-ab195317ca46"
+    "30b97253-bb0c-4bbd-a974-fc4bf76783c2"
   ],
   "ddl": [
     {
@@ -32,6 +32,10 @@
     },
     {
       "name": "history_fts",
+      "entityType": "tables"
+    },
+    {
+      "name": "history_index_migration",
       "entityType": "tables"
     },
     {
@@ -603,6 +607,16 @@
       "table": "history_fts"
     },
     {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "''",
+      "generated": null,
+      "name": "body_idx",
+      "entityType": "columns",
+      "table": "history_fts"
+    },
+    {
       "type": "integer",
       "notNull": true,
       "autoincrement": false,
@@ -611,6 +625,56 @@
       "name": "time_created",
       "entityType": "columns",
       "table": "history_fts"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "version",
+      "entityType": "columns",
+      "table": "history_index_migration"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "phase",
+      "entityType": "columns",
+      "table": "history_index_migration"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "cursor",
+      "entityType": "columns",
+      "table": "history_index_migration"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "fts_end",
+      "entityType": "columns",
+      "table": "history_index_migration"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "part_end",
+      "entityType": "columns",
+      "table": "history_index_migration"
     },
     {
       "type": "text",
@@ -3486,6 +3550,15 @@
       "nameExplicit": false,
       "name": "history_fts_pk",
       "table": "history_fts",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "version"
+      ],
+      "nameExplicit": false,
+      "name": "history_index_migration_pk",
+      "table": "history_index_migration",
       "entityType": "pks"
     },
     {

@@ -7,6 +7,7 @@ import { Config } from "../config/index"
 import { Bus } from "@opencode-ai/bus"
 import { InstanceRef } from "../effect/instance-ref"
 import { buildFtsQuery } from "./fts-query"
+import { basePartId } from "./chunk"
 import type { Kind } from "./extract"
 import { layer as writerLayer, Service as WriterService } from "./writer"
 import { layer as backfillLayer, Service as BackfillService } from "./backfill"
@@ -123,6 +124,10 @@ export const layer = Layer.effect(
       }
 
       const whereClause = conditions.length > 0 ? `AND ${conditions.join(" AND ")}` : ""
+      // Legacy chunk rows (`part#N`) may remain until the rebuild completes.
+      // Over-fetch so one part cannot fill LIMIT before dedupe (MiMo 0.1.16
+      // history/service.ts:114-121).
+      const fetchLimit = Math.min(limit * 24, HARD_CAP * 24)
       const sqlText = `
         SELECT history_fts.part_id, history_fts.session_id, history_fts.message_id,
                history_fts.project_id, history_fts.kind, history_fts.tool_name,
@@ -130,24 +135,33 @@ export const layer = Layer.effect(
                snippet(history_fts_idx, 0, '<<', '>>', '...', 32) AS snippet,
                bm25(history_fts_idx) AS score
         FROM history_fts_idx
-        JOIN history_fts ON history_fts.rowid = history_fts_idx.rowid
+        CROSS JOIN history_fts ON history_fts.rowid = history_fts_idx.rowid
         WHERE history_fts_idx MATCH ?
         ${whereClause}
         ORDER BY score
         LIMIT ?
       `
-      const rows = Database.Client().$client.query(sqlText).all(ftsQuery, ...params, limit) as Row[]
-      return rows.map((r) => ({
-        part_id: r.part_id,
-        session_id: r.session_id,
-        message_id: r.message_id,
-        project_id: r.project_id,
-        kind: r.kind as Kind,
-        tool_name: r.tool_name,
-        snippet: r.snippet,
-        score: -r.score,
-        time_created: r.time_created,
-      }))
+      const rows = Database.Client().$client.query(sqlText).all(ftsQuery, ...params, fetchLimit) as Row[]
+      const seen = new Set<string>()
+      const hits: SearchHit[] = []
+      for (const r of rows) {
+        const partId = basePartId(r.part_id)
+        if (seen.has(partId)) continue
+        seen.add(partId)
+        hits.push({
+          part_id: partId,
+          session_id: r.session_id,
+          message_id: r.message_id,
+          project_id: r.project_id,
+          kind: r.kind as Kind,
+          tool_name: r.tool_name,
+          snippet: r.snippet,
+          score: -r.score,
+          time_created: r.time_created,
+        })
+        if (hits.length >= limit) break
+      }
+      return hits
     })
 
     const around = Effect.fn("History.around")(function* (input: Parameters<Interface["around"]>[0]) {

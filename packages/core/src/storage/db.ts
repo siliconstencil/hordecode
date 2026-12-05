@@ -160,7 +160,7 @@ export function bootstrapDatabase(db: SQLiteBunDatabase) {
   // after schema.up() creates history_fts, because SQLite requires the referenced
   // table to exist at CREATE TRIGGER time and the bootstrap runs before schema.up().
   db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS \`history_fts_idx\` USING fts5(
-    body,
+    body_idx,
     content='history_fts',
     content_rowid='rowid',
     tokenize='unicode61 remove_diacritics 1'
