@@ -41,7 +41,7 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath, metaDir, migrateProjectMemory, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { Global } from "@opencode-ai/core/global"
 import { memoryInstructions } from "./memory-instructions"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
@@ -90,7 +90,7 @@ import {
   buildHintText,
   decideUncommittedHint,
   isWorkingTreeDirty,
-  UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
+  probeUncommittedGitStatus,
 } from "./uncommitted-hint"
 import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
 import { textLoopReminder } from "./text-loop"
@@ -108,7 +108,7 @@ import { SessionTools } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Goal } from "@opencode-ai/core/session/goal"
-import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
+import { SessionCheckpoint, migrateProjectMemoryBestEffort } from "@opencode-ai/core/session/checkpoint"
 import { SessionPrune } from "@opencode-ai/core/session/prune"
 import { contextTokens as overflowContextTokens, usable as overflowUsable } from "@opencode-ai/core/session/overflow"
 import { RebuildFreshness } from "./rebuild-freshness"
@@ -2241,31 +2241,7 @@ const layer = Layer.effect(
               const cfg = yield* config.get()
               const enabled = cfg.experimental?.uncommitted_hint?.enabled === true
               const probe = enabled
-                ? yield* Effect.promise(() =>
-                    Promise.race([
-                      (async () => {
-                        const repo = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], {
-                          cwd: ctx.directory,
-                          stdout: "pipe",
-                          stderr: "ignore",
-                        })
-                        if ((await repo.exited) !== 0) return { isRepo: false, status: "" }
-                        const status = Bun.spawn(["git", "status", "--porcelain"], {
-                          cwd: ctx.directory,
-                          stdout: "pipe",
-                          stderr: "ignore",
-                        })
-                        const text = await new Response(status.stdout).text()
-                        return { isRepo: true, status: (await status.exited) === 0 ? text : "" }
-                      })(),
-                      new Promise<{ isRepo: boolean; status: string }>((resolve) =>
-                        setTimeout(
-                          () => resolve({ isRepo: false, status: "" }),
-                          UNCOMMITTED_HINT_GIT_TIMEOUT_MS,
-                        ),
-                      ),
-                    ]),
-                  )
+                ? yield* Effect.promise(() => probeUncommittedGitStatus({ cwd: ctx.directory }))
                 : { isRepo: false, status: "" }
               const decision = decideUncommittedHint({
                 enabled,
@@ -3080,7 +3056,7 @@ const layer = Layer.effect(
             })
             if (block) {
               const memoryKey = projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
-              yield* Effect.promise(() => migrateProjectMemory(memoryKey)).pipe(Effect.ignore)
+              yield* migrateProjectMemoryBestEffort(memoryKey)
               system.push(block)
             }
             // opencode/src/session/prompt.ts:1911 (opencode MessageV2.format) vs MaxMode.runMaxStep signature

@@ -78,6 +78,21 @@ describe("computeBoundary", () => {
     expect(computeBoundary(msgs)).toBe("u2")
   })
 
+  test("a synthetic-only user message is never the preserved tail start", () => {
+    // u2 is the nearest real user; u3 is a reminder-only user message. The
+    // natural tail (u3 + a3) is over the soft ceiling, so without the walk
+    // boundary would start on u3 and drop the last real request from the tail.
+    const msgs = [
+      m("u1", "user", textParts(1000)),
+      m("a1", "assistant", textParts(1000), "stop"),
+      m("u2", "user", textParts(1000)),
+      m("a2", "assistant", textParts(1000), "stop"),
+      m("u3", "user", [{ type: "text", text: "<system-reminder>synthetic</system-reminder>", synthetic: true }]),
+      m("a3", "assistant", toolParts(55000), "stop"),
+    ]
+    expect(computeBoundary(msgs)).toBe("u2")
+  })
+
   test("tiny tail below both floors expands backward to the earliest message", () => {
     // All tiny parts -> tail tokens << MIN and text-block count < 5, so the
     // walk runs back to startIdx 0.

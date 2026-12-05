@@ -74,4 +74,29 @@ describe("idle checkpoint predicate", () => {
     expect(toolCalls).toBe(0)
     expect(isIdleCheckpointEligible({ userTurns, toolCalls })).toBe(true)
   })
+
+  test("synthetic-only reminder does not count as a user turn", () => {
+    const synthetic = [
+      {
+        info: { role: "user" },
+        parts: [{ type: "text", text: "<system-reminder>memory paths</system-reminder>", synthetic: true } as any],
+      },
+    ]
+    const { userTurns, toolCalls } = countIdleSignals(synthetic as any)
+    expect(userTurns).toBe(0)
+    expect(toolCalls).toBe(0)
+  })
+
+  test("synthetic reminder beside a real text turn counts only the real turn", () => {
+    const mixed = [
+      { info: { role: "user" }, parts: [{ type: "text", text: "real question" } as any] },
+      {
+        info: { role: "user" },
+        parts: [{ type: "text", text: "<system-reminder>recall</system-reminder>", synthetic: true } as any],
+      },
+    ]
+    const { userTurns, toolCalls } = countIdleSignals(mixed as any)
+    expect(userTurns).toBe(1)
+    expect(toolCalls).toBe(0)
+  })
 })
