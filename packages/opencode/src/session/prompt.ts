@@ -105,7 +105,7 @@ import {
   OUTPUT_LENGTH_REMINDER,
   STRUCTURED_OUTPUT_REPAIR_REMINDER,
 } from "@opencode-ai/core/session/prompt/reminder-texts"
-import { SessionTools } from "./tools"
+import { SessionTools, hasMcpDeferralMarker, wasMcpDeferred } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Goal } from "@opencode-ai/core/session/goal"
@@ -2812,6 +2812,22 @@ const layer = Layer.effect(
               Effect.provideService(Truncate.Service, truncate),
               Effect.provideService(RuntimeFlags.Service, flags),
             )
+
+            // FORK_DELTA: persist the sticky MCP deferral once per deferral so a
+            // fresh process rebuilds it from the transcript, not the local Set.
+            // MiMo v0.1.16 session/prompt.ts:1481-1502, :2305-2313.
+            if (wasMcpDeferred(tools) && lastUserMsg && !hasMcpDeferralMarker(msgs)) {
+              const part = yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: lastUserMsg.info.id,
+                sessionID: lastUserMsg.info.sessionID,
+                type: "text" as const,
+                synthetic: true,
+                text: "MCP tools are deferred for this session; use mcp_tool_search to load a tool schema before calling one.",
+                metadata: { mcpDeferredTools: true },
+              })
+              lastUserMsg.parts.push(part)
+            }
 
             if (lastUser.format?.type === "json_schema") {
               tools["StructuredOutput"] = createStructuredOutputTool({
