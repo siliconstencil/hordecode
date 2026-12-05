@@ -2157,7 +2157,9 @@ const layer = Layer.effect(
               )
               .filter((text) => text.length > 0)
             const textLoop =
-              degenerate || dsmlToolCallStop ? ({ stop: false } as const) : textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
+              degenerate || dsmlToolCallStop
+                ? ({ stop: false, text: undefined } as const)
+                : textLoopReminder(textLoopBuffer, textLoopRecoveryAttempts)
             if (textLoop.stop) {
               lastAssistant.error = new NamedError.Unknown({
                 message: "Text loop detected after recovery attempts",

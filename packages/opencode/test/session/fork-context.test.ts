@@ -407,7 +407,7 @@ it.instance("full-context subagent turn uses the fork context snapshot", () =>
             .map((p: any) => p.text ?? "")
             .join("")
         }
-        return content ?? ""
+        return typeof content === "string" ? content : ""
       })
       .filter((text) => !text.includes("<system-reminder>"))
     expect(conversation.length).toBe(4)
