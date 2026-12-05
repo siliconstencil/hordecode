@@ -55,6 +55,30 @@ import { SessionV1 } from "../v1/session"
 
 const log = Log.create({ service: "session.checkpoint" })
 
+// REV1 I4: project-memory migration is a filesystem upgrade, not turn work.
+// A rejected migration promise is a skipped migration: it must never defect the
+// turn loop, the rebuild, or a paid writer run. The late-bound ref is the test
+// seam for the reject path; production leaves the real migrator installed.
+export const projectMemoryMigratorRef: { current: (projectKey: string) => Promise<void> } = {
+  current: migrateProjectMemory,
+}
+
+let projectMemoryMigrationFailureLogged = false
+
+export const migrateProjectMemoryBestEffort = (projectKey: string) =>
+  Effect.tryPromise({
+    try: () => projectMemoryMigratorRef.current(projectKey),
+    catch: (cause) => cause,
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.sync(() => {
+        if (projectMemoryMigrationFailureLogged) return
+        projectMemoryMigrationFailureLogged = true
+        log.warn("project memory migration failed; skipping", { projectKey, cause })
+      }),
+    ),
+  )
+
 // The checkpoint writer's own timeout: the writer's Deferred.await gives up
 // after this many milliseconds. No caller may wait for a writer for less than
 // this -- a shorter wait cannot observe a settlement the writer itself would
@@ -948,7 +972,7 @@ export const layer = Layer.effect(
       yield* Effect.promise(() => fs.mkdir(projectMemDir, { recursive: true }))
 
       // Migrate legacy lowercase memory.md -> MEMORY.md before templating/reading.
-      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
+      yield* migrateProjectMemoryBestEffort(memoryKey)
 
       // Bootstrap checkpoint.md, memory.md, and notes.md from templates if missing.
       // Self-contained helpers also mkdir parent so they're safe in isolation.
@@ -1759,7 +1783,7 @@ export const layer = Layer.effect(
       )
       const checkpointText = checkpointResult?.text ?? ""
 
-      yield* Effect.promise(() => migrateProjectMemory(memoryKey))
+      yield* migrateProjectMemoryBestEffort(memoryKey)
       const memoryResult = yield* Effect.promise(() =>
         readBudgetedSectionAware(memoryPath(memoryKey), caps.memory ?? 10_000),
       )
