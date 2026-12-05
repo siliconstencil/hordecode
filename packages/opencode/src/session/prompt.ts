@@ -2685,6 +2685,7 @@ const layer = Layer.effect(
                 time: { start: now, end: now },
                 metadata: {
                   advisor: {
+                    invoked: true,
                     notes: advice.notes,
                     reasons: advice.reasons,
                     failed: advice.failed,

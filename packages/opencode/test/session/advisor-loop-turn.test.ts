@@ -310,6 +310,7 @@ it.instance("advisor review fires from the real loop after tool_failures reaches
     const notes = yield* advisorNotes(chat.id)
     expect(notes).toHaveLength(1)
     expect((notes[0] as any).metadata.advisor.reasons).toEqual(["tool_failures 3 >= 3"])
+    expect((notes[0] as any).metadata.advisor.invoked).toBe(true)
     // The reminder reaches the model as part of the final step's request body (not persisted to the
     // session store): find the last non-advisor request and check it carries the admitted note.
     const inputs = yield* llm.inputs
