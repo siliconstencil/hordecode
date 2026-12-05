@@ -354,7 +354,7 @@ describe("session.system", () => {
 
   test("the tools block carries the short memory tool pointer", () => {
     expect(SystemPrompt.HORDECODE_TOOLS).toContain(
-      "- `memory`: search existing memory records; the tool description covers query shape and scopes.",
+      "- `memory`: search existing memory records when prior work may matter; the tool description covers query shape and scopes.",
     )
     expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
   })
@@ -364,6 +364,7 @@ describe("session.system", () => {
     for (const name of [
       "memory",
       "memory_add",
+      "memory_forget",
       "history",
       "supervisor",
       "task",
@@ -371,9 +372,15 @@ describe("session.system", () => {
       "workflow",
       "cron",
       "skill",
+      "skill_search",
       "session send",
+      "/rebuild",
+      "advisor",
     ])
       expect(SystemPrompt.HORDECODE_TOOLS).toContain(name)
+    expect(SystemPrompt.HORDECODE_TOOLS).toContain("not a tool you call")
+    expect(SystemPrompt.HORDECODE_TOOLS).toContain("Do not use `task` to plan only your own steps")
+    expect(SystemPrompt.HORDECODE_TOOLS.length).toBeLessThanOrEqual(2887)
     expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
   })
 
@@ -512,5 +519,7 @@ describe("session.system hordecode tools memory mode", () => {
     expect(text).toContain("memory writing is disabled in this project, so do not call it")
     expect(text).not.toContain("persist a durable")
     expect(text).not.toContain("Keep durable facts in `memory_add`")
+    expect(text).toContain("`/rebuild`")
+    expect(text).toContain("`advisor`")
   })
 })

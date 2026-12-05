@@ -2661,6 +2661,7 @@ const layer = Layer.effect(
                 time: { start: now, end: now },
                 metadata: {
                   advisor: {
+                    invoked: true,
                     notes: advice.notes,
                     reasons: advice.reasons,
                     failed: advice.failed,
@@ -3401,24 +3402,6 @@ const layer = Layer.effect(
             : false
         const outcome = manualRebuildOutcome(attempt, writerRunning)
         const notice = manualRebuildNotice(outcome)
-        if (notice) {
-          const anchor = lastUser ?? msgs[msgs.length - 1]
-          if (anchor) {
-            const now = Date.now()
-            yield* sessions
-              .updatePart({
-                id: PartID.ascending(),
-                messageID: anchor.info.id,
-                sessionID: input.sessionID,
-                type: "text",
-                text: notice,
-                synthetic: true,
-                ignored: true,
-                time: { start: now, end: now },
-              })
-              .pipe(Effect.catch(() => Effect.void))
-          }
-        }
         yield* status.set(input.sessionID, { type: "idle" }).pipe(Effect.catch(() => Effect.void))
         const after =
           outcome === "rebuilt"
@@ -3429,6 +3412,20 @@ const layer = Layer.effect(
         const boundary = after.findLast((m) => m.parts.some((p) => p.type === "checkpoint"))
         const result = boundary ?? lastUser ?? after[after.length - 1]
         if (result) {
+          const now = Date.now()
+          yield* sessions
+            .updatePart({
+              id: PartID.ascending(),
+              messageID: result.info.id,
+              sessionID: input.sessionID,
+              type: "text",
+              text: notice ?? "Context rebuilt from the latest checkpoint.",
+              synthetic: true,
+              ignored: true,
+              time: { start: now, end: now },
+              metadata: { rebuild: { outcome, at: now } },
+            })
+            .pipe(Effect.catch(() => Effect.void))
           yield* events.publish(Command.Event.Executed, {
             name: input.command,
             sessionID: input.sessionID,
