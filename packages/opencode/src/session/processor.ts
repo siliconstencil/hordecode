@@ -16,8 +16,9 @@ import { Session } from "./session"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { databaseErrorInfo } from "@opencode-ai/core/database/error"
-import { isOverflow } from "./overflow"
+import { contextWindow, isOverflow } from "./overflow"
 import { PartID } from "./schema"
+import { Token } from "@/util/token"
 import type { SessionID } from "./schema"
 import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
@@ -1094,13 +1095,34 @@ const layer = Layer.effect(
           "session.id": input.sessionID,
           messageID: input.assistantMessage.id,
         })
+        // FORK_DELTA: no upstream counterpart. opencode v1.19.6 core/session/runner/llm.ts:361-371
+        // refuses a second overflow after compaction; this fork can finish the intervening step and
+        // reset that counter. A request whose system prompt alone exceeds the hard model window
+        // cannot be saved by compaction, so stop it before the provider call.
+        const cfg = yield* config.get()
+        const contextLimit = contextWindow({ cfg, model: ctx.model }).hard
+        const systemTokens = Token.estimate(streamInput.system.join("\n"))
+        if (contextLimit > 0 && systemTokens > contextLimit) {
+          const error = new SessionV1.ContextOverflowError({
+            message:
+              `System prompt alone exceeds the model context window: ` +
+              `${systemTokens} estimated tokens > ${contextLimit} context tokens. ` +
+              `Reduce the system prompt/tool set or use a model with a larger context window.`,
+          }).toObject()
+          ctx.assistantMessage.error = error
+          ctx.assistantMessage.finish = "error"
+          yield* session.updateMessage(ctx.assistantMessage)
+          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          yield* status.set(ctx.sessionID, { type: "idle" })
+          return "stop"
+        }
         ctx.needsCompaction = false
         // F4b: the window is per step, so the retry starts with a clean buffer.
         repetition.reset()
         ctx.repetitionCut = false
         ctx.monitoring = true
         ctx.sawToolCall = false
-        ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
+        ctx.shouldBreak = cfg.experimental?.continue_loop_on_deny !== true
         // The tools of this turn: a DSML envelope is healed only into a tool this turn may call.
         ctx.tools = streamInput.tools as never
         const ctrl = new AbortController()
