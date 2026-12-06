@@ -528,11 +528,12 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
       return rows.map((row) => ({ supervisor: fromRow(row.supervisor), title: row.title }))
     })
 
-    // Active CHILD sessions of a parent session. Ported from MiMo v0.1.16
-    // session/prompt.ts:4809-4912 (waitForSubagents), which finds children of
-    // the calling session. Unlike a parent-keyed lookup, each subagent row is
-    // keyed by the CHILD session id, so the parent link is the Session row's
-    // parent_id -- this join is the child-session key difference.
+    // Active CHILD sessions of a parent session. renderForAgent mirrors MiMo
+    // 0.1.12 actor/registry.ts:368 and its checkpoint caller at
+    // session/checkpoint.ts:1646. MiMo actors share the parent session;
+    // Hordecode subagent rows are keyed by the CHILD session id, so the parent
+    // link is the Session row's parent_id -- this join is the child-session key
+    // difference.
     const listActiveChildren = Effect.fn("SupervisorRegistryService.listActiveChildren")(function* (
       parentSessionID: SessionID,
       parentSupervisorID?: string,
