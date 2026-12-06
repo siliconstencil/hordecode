@@ -1,8 +1,15 @@
 import { createHash } from "node:crypto"
 
 export const LOOP_STREAK_TRIGGER_COUNT = 3
+export const LOOP_STREAK_MAX_SPAN = 64
 
-type Part = { type: string; text?: string; tool?: string; state?: { input?: unknown } }
+type Part = {
+  type: string
+  text?: string
+  tool?: string
+  state?: { input?: unknown }
+  metadata?: Record<string, unknown>
+}
 
 export function normalizeReasoningForStreak(text: string): string {
   return text
@@ -52,19 +59,194 @@ export function streakKey(parts: readonly Part[]): string {
 
 export type StreakEntry = { id: string; key: string }
 
-// FORK_DELTA: MiMo v0.1.16 session/prompt/loop-streak.ts:69-95 (text-injection part only)
+export type StreakSpan = {
+  fromId: string
+  toId: string
+  anchorId: string | undefined
+  key: string
+  length: number
+  truncated: boolean
+}
+
+// FORK_DELTA: MiMo v0.1.18 session/prompt/loop-streak.ts:69-95
 export function detectStreak(
   entries: readonly StreakEntry[],
   triggerCount: number = LOOP_STREAK_TRIGGER_COUNT,
-): { key: string; length: number } | undefined {
+  maxSpan: number = LOOP_STREAK_MAX_SPAN,
+): StreakSpan | undefined {
   if (triggerCount < 2 || entries.length < triggerCount) return undefined
   const tail = entries.slice(-triggerCount)
   const key = tail[tail.length - 1]!.key
   if (!key) return undefined
   if (!tail.every((entry) => entry.key === key)) return undefined
+
   let start = entries.length - 1
   while (start > 0 && entries[start - 1]!.key === key) start--
-  return { key, length: entries.length - start }
+
+  const fullLength = entries.length - start
+  const truncated = fullLength > maxSpan
+  const fromIndex = truncated ? entries.length - maxSpan : start
+  const anchorIndex = fromIndex - 1
+  return {
+    fromId: entries[fromIndex]!.id,
+    toId: entries[entries.length - 1]!.id,
+    anchorId: anchorIndex >= 0 ? entries[anchorIndex]!.id : undefined,
+    key,
+    length: entries.length - fromIndex,
+    truncated,
+  }
+}
+
+export type StreakMessage = {
+  info: { id: string; role: "user" | "assistant" }
+  parts: readonly Part[]
+}
+
+export type StreakCrop = {
+  kept: StreakMessage[]
+  omitted: string[]
+  remainingSimilar: number
+  omittedMessages: number
+  omittedParts: number
+  omittedBlocks: number
+  keptBlocks: number
+  cacheRisk: boolean
+}
+
+export function estimateBlocks(messages: readonly StreakMessage[]): number {
+  return messages.reduce((sum, message) => {
+    const tools = message.parts.filter((part) => part.type === "tool").length
+    const others = message.parts.filter((part) => part.type === "reasoning" || part.type === "text").length
+    return sum + tools * 2 + others
+  }, 0)
+}
+
+// FORK_DELTA: MiMo v0.1.18 session/prompt/loop-streak.ts:123-162
+export function cropMessagesForStreak(
+  messages: readonly StreakMessage[],
+  span: StreakSpan,
+): StreakCrop {
+  // Only omit assistants that are actually in the streak (matching key) inside
+  // the id range. A text-only assistant with an empty key that happens to sit
+  // between two streak steps is not part of the loop and must stay.
+  const omittedIds = new Set(
+    messages
+      .filter(
+        (message) =>
+          message.info.role === "assistant" &&
+          message.info.id >= span.fromId &&
+          message.info.id <= span.toId &&
+          streakKey(message.parts) === span.key,
+      )
+      .map((message) => message.info.id),
+  )
+  const kept = messages.filter((message) => !omittedIds.has(message.info.id))
+  const omittedMessages = messages.filter((message) => omittedIds.has(message.info.id))
+  const omitted = omittedMessages.map((m) => m.info.id)
+  const remainingSimilar = messages.filter(
+    (message) =>
+      message.info.role === "assistant" &&
+      message.info.id < span.fromId &&
+      omittedIds.size > 0 &&
+      streakKey(message.parts) === span.key,
+  ).length
+  const omittedParts = omittedMessages.reduce((sum, message) => sum + message.parts.length, 0)
+  return {
+    kept,
+    omitted,
+    remainingSimilar,
+    omittedMessages: omittedMessages.length,
+    omittedParts,
+    omittedBlocks: estimateBlocks(omittedMessages),
+    keptBlocks: estimateBlocks(kept),
+    cacheRisk: estimateBlocks(omittedMessages) > 20,
+  }
+}
+
+export const LOOP_STREAK_CROP_KIND = "loop_streak_crop"
+
+export type PersistedStreakCrop = {
+  fromId: string
+  toId: string
+  key: string
+  truncated: boolean
+}
+
+export function cropMetadata(span: StreakSpan): {
+  origin: { kind: typeof LOOP_STREAK_CROP_KIND } & PersistedStreakCrop
+} {
+  return {
+    origin: {
+      kind: LOOP_STREAK_CROP_KIND,
+      fromId: span.fromId,
+      toId: span.toId,
+      key: span.key,
+      truncated: span.truncated,
+    },
+  }
+}
+
+function cropOrigin(part: Part): (PersistedStreakCrop & { kind: string }) | undefined {
+  if (part.type !== "text") return undefined
+  const origin = part.metadata?.origin as { kind?: string } | undefined
+  if (origin?.kind !== LOOP_STREAK_CROP_KIND) return undefined
+  return origin as PersistedStreakCrop & { kind: string }
+}
+
+/**
+ * All persisted spans, oldest first. A crop stays active for the life of the
+ * session (or until the feature is turned off) — including after the user
+ * sends a new message — so poison thinking cannot re-enter the request view.
+ */
+export function extractAllCrops(messages: readonly StreakMessage[]): PersistedStreakCrop[] {
+  const crops: PersistedStreakCrop[] = []
+  for (const message of messages) {
+    if (message.info.role !== "user") continue
+    for (const part of message.parts) {
+      const origin = cropOrigin(part)
+      if (!origin?.fromId || !origin?.toId || !origin?.key) continue
+      crops.push({
+        fromId: origin.fromId,
+        toId: origin.toId,
+        key: origin.key,
+        truncated: origin.truncated === true,
+      })
+    }
+  }
+  return crops
+}
+
+/** Re-apply persisted spans. Same filter every request → stable prefix. */
+export function applyPersistedCrops(
+  messages: readonly StreakMessage[],
+  crops: readonly PersistedStreakCrop[],
+): { kept: StreakMessage[]; omitted: string[] } {
+  if (crops.length === 0) return { kept: [...messages], omitted: [] }
+  const omitted = messages
+    .filter(
+      (message) =>
+        message.info.role === "assistant" &&
+        crops.some(
+          (crop) =>
+            message.info.id >= crop.fromId &&
+            message.info.id <= crop.toId &&
+            streakKey(message.parts) === crop.key,
+        ),
+    )
+    .map((message) => message.info.id)
+  if (omitted.length === 0) return { kept: [...messages], omitted }
+  const omittedSet = new Set(omitted)
+  return { kept: messages.filter((message) => !omittedSet.has(message.info.id)), omitted }
+}
+
+// Config-aware re-application shared by the request loop: the switch is the
+// only gate, and an off switch must leave the historical view untouched.
+export function applyAllPersistedCrops(
+  messages: readonly StreakMessage[],
+  enabled: boolean,
+): { kept: StreakMessage[]; omitted: string[] } {
+  if (!enabled) return { kept: [...messages], omitted: [] }
+  return applyPersistedCrops(messages, extractAllCrops(messages))
 }
 
 export * as LoopStreak from "./loop-streak"

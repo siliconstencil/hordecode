@@ -548,6 +548,23 @@ const InfoSchema = Schema.Struct({
         description:
           "Inject a commit reminder at the end of a dirty explicit user turn. Off by default; only user-source main turns inject.",
       }),
+      loop_streak_recovery: Schema.optional(
+        Schema.Struct({
+          enabled: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "Crop repeated thinking/tool streaks from the next request and persist the span. Off by default.",
+          }),
+          trigger_count: Schema.optional(PositiveInt).annotate({
+            description: "Consecutive identical streak keys required to trigger (default 3).",
+          }),
+          max_span: Schema.optional(PositiveInt).annotate({
+            description: "Max assistant messages cropped from the trailing streak (default 64).",
+          }),
+        }),
+      ).annotate({
+        description:
+          "Loop-streak request-layer recovery (experimental). Persists cropped spans so the same request view stays stable across turns.",
+      }),
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
       }),
