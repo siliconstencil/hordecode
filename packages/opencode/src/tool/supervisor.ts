@@ -67,7 +67,6 @@ const RunOperation = Schema.Struct({
   model: Schema.optional(Schema.NullOr(Schema.String)),
   supervisor_id: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.annotate({ description: ResumeIdDescription })))),
   timeout_ms: Schema.optional(Schema.NullOr(Schema.Number)),
-  command: Schema.optional(Schema.NullOr(Schema.String)),
   context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state"]))),
   task_id: Schema.optional(Schema.NullOr(Schema.String)),
   output_schema: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
@@ -85,7 +84,6 @@ const SpawnOperation = Schema.Struct({
   subagent_type: Schema.String,
   model: Schema.optional(Schema.NullOr(Schema.String)),
   supervisor_id: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.annotate({ description: ResumeIdDescription })))),
-  command: Schema.optional(Schema.NullOr(Schema.String)),
   context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state"]))),
   task_id: Schema.optional(Schema.NullOr(Schema.String)),
   output_schema: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
@@ -137,14 +135,14 @@ const Operation = Schema.Union([
   ModelsOperation,
 ] as const)
 
-const Parameters = Schema.Struct({
+export const Parameters = Schema.Struct({
   operation: Operation,
 })
 
 export function formatSupervisorValidationError(error: unknown) {
   return [
     String(error),
-    "Valid fields: operation, action, description, prompt, subagent_type, model, supervisor_id, timeout_ms, command, context, task_id, output_schema, vision, limit, to_session_id, to_supervisor_id, content, type.",
+    "Valid fields: operation, action, description, prompt, subagent_type, model, supervisor_id, timeout_ms, context, task_id, output_schema, vision, limit, to_session_id, to_supervisor_id, content, type.",
     "A run or spawn operation needs description, prompt and subagent_type; subagent_type must be one of the agent types listed in the tool description.",
     'Example: {"operation":{"action":"run","description":"Inspect the failing test","prompt":"Read test/x and report the failing assertion.","subagent_type":"general"}}',
   ].join("\n")
@@ -163,7 +161,6 @@ interface Op {
   supervisor_id?: string
   supervisorID?: string
   timeout_ms?: number
-  command?: string
   context?: "none" | "state"
   task_id?: string
   output_schema?: Record<string, unknown>
