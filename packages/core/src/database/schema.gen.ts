@@ -78,7 +78,17 @@ export default {
           \`kind\` text NOT NULL,
           \`tool_name\` text,
           \`body\` text NOT NULL,
+          \`body_idx\` text DEFAULT '' NOT NULL,
           \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`history_index_migration\` (
+          \`version\` integer PRIMARY KEY,
+          \`phase\` text NOT NULL,
+          \`cursor\` integer DEFAULT 0 NOT NULL,
+          \`fts_end\` integer DEFAULT 0 NOT NULL,
+          \`part_end\` integer DEFAULT 0 NOT NULL
         );
       `)
       yield* tx.run(`
@@ -453,6 +463,7 @@ export default {
           \`scope_id\` text DEFAULT '' NOT NULL,
           \`type\` text NOT NULL,
           \`body\` text NOT NULL,
+          \`body_idx\` text DEFAULT '' NOT NULL,
           \`fingerprint\` text NOT NULL,
           \`last_indexed_at\` integer NOT NULL,
           \`embedding\` blob,

@@ -3,8 +3,8 @@ import { and, asc, desc, eq, gt, sql } from "drizzle-orm"
 import { Database } from "../storage"
 import { Config } from "../config/index"
 import { PartTable, SessionTable } from "../session/session.sql"
-import { HistoryFtsTable } from "./fts.sql"
 import { extract, DEFAULT_KINDS, type Kind } from "./extract"
+import { upsertHistoryBody } from "./chunk-write"
 import { makeResolver, type Resolver } from "./resolve"
 import { Log } from "../util"
 import type { MessageV2 } from "../session/message-v2"
@@ -86,6 +86,7 @@ function writeBatch(
       part: (typeof parts)[number]
       kind: Kind
       body: string
+      body_idx: string
       tool_name: string | null
       time: number
     }
@@ -104,6 +105,7 @@ function writeBatch(
         part: p,
         kind: extracted.kind,
         body: extracted.body,
+        body_idx: extracted.body_idx,
         tool_name: extracted.tool_name,
         time: p.time_created,
       })
@@ -111,22 +113,17 @@ function writeBatch(
     if (writes.length === 0) return
     Database.transaction((tx) => {
       for (const w of writes) {
-        tx.insert(HistoryFtsTable)
-          .values({
-            part_id: w.part.id,
-            session_id: w.part.session_id,
-            message_id: w.part.message_id,
-            project_id: projectID,
-            kind: w.kind,
-            tool_name: w.tool_name,
-            body: w.body,
-            time_created: w.time,
-          })
-          .onConflictDoUpdate({
-            target: HistoryFtsTable.part_id,
-            set: { kind: w.kind, tool_name: w.tool_name, body: w.body, time_created: w.time },
-          })
-          .run()
+        upsertHistoryBody(tx, {
+          part_id: w.part.id,
+          session_id: w.part.session_id,
+          message_id: w.part.message_id,
+          project_id: projectID,
+          kind: w.kind,
+          tool_name: w.tool_name,
+          body: w.body,
+          body_idx: w.body_idx,
+          time_created: w.time,
+        })
       }
     })
   })

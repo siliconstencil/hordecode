@@ -233,17 +233,16 @@ export const HashlineEditTool = Tool.define(
                 throw error
               }
 
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
+              // MiMo v0.1.17 tool/hashline.ts keeps the published patch untrimmed; the permission ask trims a copy.
+              diff = createTwoFilesPatch(
+                filePath,
+                filePath,
+                normalizeLineEndings(contentOld),
+                normalizeLineEndings(contentNew),
               )
               yield* askEditUnlessMemory(ctx, filePath, {
                 patterns: [path.relative(instance.worktree, filePath)],
-                diff,
+                diff: trimDiff(diff),
               })
 
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, source.bom))
@@ -255,13 +254,12 @@ export const HashlineEditTool = Tool.define(
                 file: filePath,
                 event: "change",
               })
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
+              // MiMo v0.1.17 tool/hashline.ts keeps the published patch untrimmed; the permission ask trims a copy.
+              diff = createTwoFilesPatch(
+                filePath,
+                filePath,
+                normalizeLineEndings(contentOld),
+                normalizeLineEndings(contentNew),
               )
               tag = fileTag(contentNew)
             }).pipe(Effect.orDie),

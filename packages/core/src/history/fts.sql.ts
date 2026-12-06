@@ -10,6 +10,8 @@ export const HistoryFtsTable = sqliteTable(
     kind: text().notNull(),
     tool_name: text(),
     body: text().notNull(),
+    // Search representation: Han isolated for unicode61 phrases (MG2-C1).
+    body_idx: text().notNull().default(""),
     time_created: integer().notNull(),
   },
   (t) => [
@@ -18,3 +20,12 @@ export const HistoryFtsTable = sqliteTable(
     index("history_fts_message_idx").on(t.message_id),
   ],
 )
+
+// Resumable CJK index rebuild state. Cursor and body_idx writes commit together.
+export const HistoryIndexMigrationTable = sqliteTable("history_index_migration", {
+  version: integer().primaryKey(),
+  phase: text({ enum: ["clean", "repair", "finalize", "done"] }).notNull(),
+  cursor: integer().notNull().default(0),
+  fts_end: integer().notNull().default(0),
+  part_end: integer().notNull().default(0),
+})

@@ -126,18 +126,18 @@ export function apply(db: Database) {
       if (hasFtsIndex) {
         yield* db.run(`
           CREATE TRIGGER IF NOT EXISTS \`history_fts_ai\` AFTER INSERT ON \`history_fts\` BEGIN
-            INSERT INTO \`history_fts_idx\`(rowid, body) VALUES (NEW.rowid, NEW.body);
+            INSERT INTO \`history_fts_idx\`(rowid, body_idx) VALUES (NEW.rowid, CASE WHEN NEW.body_idx = '' THEN NEW.body ELSE NEW.body_idx END);
           END;
         `)
         yield* db.run(`
           CREATE TRIGGER IF NOT EXISTS \`history_fts_ad\` AFTER DELETE ON \`history_fts\` BEGIN
-            INSERT INTO \`history_fts_idx\`(\`history_fts_idx\`, rowid, body) VALUES('delete', OLD.rowid, OLD.body);
+            INSERT INTO \`history_fts_idx\`(\`history_fts_idx\`, rowid, body_idx) VALUES('delete', OLD.rowid, CASE WHEN OLD.body_idx = '' THEN OLD.body ELSE OLD.body_idx END);
           END;
         `)
         yield* db.run(`
           CREATE TRIGGER IF NOT EXISTS \`history_fts_au\` AFTER UPDATE ON \`history_fts\` BEGIN
-            INSERT INTO \`history_fts_idx\`(\`history_fts_idx\`, rowid, body) VALUES('delete', OLD.rowid, OLD.body);
-            INSERT INTO \`history_fts_idx\`(rowid, body) VALUES (NEW.rowid, NEW.body);
+            INSERT INTO \`history_fts_idx\`(\`history_fts_idx\`, rowid, body_idx) VALUES('delete', OLD.rowid, CASE WHEN OLD.body_idx = '' THEN OLD.body ELSE OLD.body_idx END);
+            INSERT INTO \`history_fts_idx\`(rowid, body_idx) VALUES (NEW.rowid, CASE WHEN NEW.body_idx = '' THEN NEW.body ELSE NEW.body_idx END);
           END;
         `)
       }

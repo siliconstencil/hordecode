@@ -1520,6 +1520,12 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
+      // Fork delta: MiMo v0.1.18 session/prompt.ts:2403-2412 refreshes skill
+      // discovery at the user-turn boundary (skill/index.ts:345); 0.1.16 only
+      // reloads on demand (skill/index.ts:351-354). prompt() entry is that
+      // boundary here, so rescan once per turn and see a SKILL.md written
+      // mid-session on the next request.
+      yield* skill.refresh()
       // Ported from MiMo prompt.ts:4776-4777 and :4842 (task_id passed to the loop).
       return yield* loop({
         sessionID: input.sessionID,

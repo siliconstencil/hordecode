@@ -1,11 +1,11 @@
 import { Context, Effect, Layer, Queue } from "effect"
-import { Database, eq } from "../storage"
+import { Database } from "../storage"
 import { Bus } from "@opencode-ai/bus"
 import { MessageV2 } from "../session/message-v2"
 import { Config } from "../config/index"
 import { InstanceState } from "../effect"
-import { HistoryFtsTable } from "./fts.sql"
 import { extract, DEFAULT_KINDS, type Kind } from "./extract"
+import { deleteHistoryRows, upsertHistoryBody } from "./chunk-write"
 import { makeResolver, type Resolver } from "./resolve"
 import { Log } from "../util"
 
@@ -71,9 +71,7 @@ export const layer: Layer.Layer<Service, never, Config.Service | Bus.Service> = 
 
 function handle(job: Job, resolver: Resolver, enabled: ReadonlySet<Kind>) {
   if (job.type === "delete") {
-    return Effect.sync(() =>
-      Database.use((db) => db.delete(HistoryFtsTable).where(eq(HistoryFtsTable.part_id, job.partID)).run()),
-    )
+    return Effect.sync(() => Database.use((db) => deleteHistoryRows(db, job.partID)))
   }
   return Effect.gen(function* () {
     const part = job.part
@@ -83,28 +81,17 @@ function handle(job: Job, resolver: Resolver, enabled: ReadonlySet<Kind>) {
     const projectID = yield* resolver.projectID(part.sessionID)
 
     Database.use((db) =>
-      db
-        .insert(HistoryFtsTable)
-        .values({
-          part_id: part.id,
-          session_id: part.sessionID,
-          message_id: part.messageID,
-          project_id: projectID,
-          kind: extracted.kind,
-          tool_name: extracted.tool_name,
-          body: extracted.body,
-          time_created: job.time,
-        })
-        .onConflictDoUpdate({
-          target: HistoryFtsTable.part_id,
-          set: {
-            kind: extracted.kind,
-            tool_name: extracted.tool_name,
-            body: extracted.body,
-            time_created: job.time,
-          },
-        })
-        .run(),
+      upsertHistoryBody(db, {
+        part_id: part.id,
+        session_id: part.sessionID,
+        message_id: part.messageID,
+        project_id: projectID,
+        kind: extracted.kind,
+        tool_name: extracted.tool_name,
+        body: extracted.body,
+        body_idx: extracted.body_idx,
+        time_created: job.time,
+      }),
     )
   })
 }

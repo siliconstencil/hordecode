@@ -25,6 +25,11 @@
 //
 // Returns null when no usable tokens are extracted. Callers should treat
 // that as "empty query, no results" without sending the query to SQL.
+// Ported from MiMo v0.1.16 history/fts-query.ts:11-18: the index stores Han
+// isolated, so the query token must be segmented the same way or mixed CJK
+// phrases never match.
+import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
+
 export function buildFtsQuery(raw: string): string | null {
   const tokens =
     raw
@@ -32,6 +37,6 @@ export function buildFtsQuery(raw: string): string | null {
       ?.map((t) => t.trim())
       .filter(Boolean) ?? []
   if (tokens.length === 0) return null
-  const quoted = tokens.map((t) => `"${t.replaceAll('"', "")}"`)
+  const quoted = tokens.map((t) => `"${buildSearchIndexText(t).replaceAll('"', '""')}"`)
   return quoted.join(" OR ")
 }

@@ -64,6 +64,7 @@ export const ApplyPatchTool = Tool.define(
         type: "add" | "update" | "delete" | "move"
         movePath?: string
         diff: string
+        patch: string
         additions: number
         deletions: number
         bom: boolean
@@ -82,7 +83,9 @@ export const ApplyPatchTool = Tool.define(
             const newContent =
               hunk.contents.length === 0 || hunk.contents.endsWith("\n") ? hunk.contents : `${hunk.contents}\n`
             const next = Bom.split(newContent)
-            const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, next.text))
+            // MiMo v0.1.17 tool/apply_patch.ts:76,119,158 publishes untrimmed patches; `diff` is the trimmed permission preview.
+            const patch = createTwoFilesPatch(filePath, filePath, oldContent, next.text)
+            const diff = trimDiff(patch)
 
             let additions = 0
             let deletions = 0
@@ -97,12 +100,13 @@ export const ApplyPatchTool = Tool.define(
               newContent: next.text,
               type: "add",
               diff,
+              patch,
               additions,
               deletions,
               bom: next.bom,
             })
 
-            totalDiff += diff + "\n"
+            totalDiff += patch + "\n"
             break
           }
 
@@ -133,7 +137,8 @@ export const ApplyPatchTool = Tool.define(
               return yield* Effect.fail(new Error(`apply_patch verification failed: ${error}`))
             }
 
-            const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, newContent))
+            const patch = createTwoFilesPatch(filePath, filePath, oldContent, newContent)
+            const diff = trimDiff(patch)
 
             let additions = 0
             let deletions = 0
@@ -154,12 +159,13 @@ export const ApplyPatchTool = Tool.define(
               type: hunk.move_path ? "move" : "update",
               movePath,
               diff,
+              patch,
               additions,
               deletions,
               bom,
             })
 
-            totalDiff += diff + "\n"
+            totalDiff += patch + "\n"
             break
           }
 
@@ -174,7 +180,8 @@ export const ApplyPatchTool = Tool.define(
               ),
             )
             const contentToDelete = source.text
-            const deleteDiff = trimDiff(createTwoFilesPatch(filePath, filePath, contentToDelete, ""))
+            const deletePatch = createTwoFilesPatch(filePath, filePath, contentToDelete, "")
+            const deleteDiff = trimDiff(deletePatch)
 
             const deletions = contentToDelete.split("\n").length
 
@@ -184,12 +191,13 @@ export const ApplyPatchTool = Tool.define(
               newContent: "",
               type: "delete",
               diff: deleteDiff,
+              patch: deletePatch,
               additions: 0,
               deletions,
               bom: source.bom,
             })
 
-            totalDiff += deleteDiff + "\n"
+            totalDiff += deletePatch + "\n"
             break
           }
         }
@@ -200,7 +208,7 @@ export const ApplyPatchTool = Tool.define(
         filePath: change.filePath,
         relativePath: path.relative(instance.worktree, change.movePath ?? change.filePath).replaceAll("\\", "/"),
         type: change.type,
-        patch: change.diff,
+        patch: change.patch,
         additions: change.additions,
         deletions: change.deletions,
         ...(change.movePath ? { movePath: change.movePath } : {}),

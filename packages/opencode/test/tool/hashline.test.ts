@@ -1,6 +1,7 @@
 import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
+import { applyPatch } from "diff"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Cause, Effect, Exit } from "effect"
@@ -194,6 +195,24 @@ describe("tool.hashline", () => {
         expect(result.output).toContain("Edit applied. New tag:")
         expect(newTag(result.output)).toBe(fileTag(onDisk))
         expect(newTag(result.output)).not.toBe(tag)
+      }),
+    )
+
+    it.instance("publishes a diff that applies to the before content", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "apply.txt")
+        const before = "  one\n  two\n  three\n"
+        yield* put(filepath, before)
+        const tag = headerTag(yield* read({ filePath: filepath }))
+
+        const result = yield* edit({
+          filePath: filepath,
+          tag,
+          ops: [{ op: "replace", start: 2, lines: ["  TWO"] }],
+        })
+
+        expect(applyPatch(before, result.metadata.diff)).toBe("  one\n  TWO\n  three\n")
       }),
     )
 

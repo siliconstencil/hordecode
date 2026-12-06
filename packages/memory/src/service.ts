@@ -9,6 +9,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseMigration } from "@opencode-ai/core/database/migration"
 import { Config } from "@opencode-ai/core/config/index"
 import { Log } from "@opencode-ai/core/util"
+import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
 import { MemoryFtsTable } from "./fts.sql"
 import { forgetMemory, type ForgetResult } from "./forget"
 import { reconcileMemory, recordGcTombstones } from "./reconcile"
@@ -190,11 +191,32 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Me
 
 const initFtsUnlocked = Effect.gen(function* () {
   const { db } = yield* Database.Service
+  // A DB opened from a schema snapshot predating the body_idx migration (the
+  // checkpoint harness mounts the app without running every migration) would
+  // otherwise take every insert down with "no such column: body_idx".
+  const columns = yield* db
+    .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts')`)
+    .pipe(Effect.orDie)
+  if (!columns.some((column) => column.name === "body_idx")) {
+    yield* db
+      .run(`ALTER TABLE \`memory_fts\` ADD \`body_idx\` text DEFAULT '' NOT NULL;`)
+      .pipe(Effect.orDie)
+  }
+  // An FTS index created before the CJK column cannot be altered in place:
+  // DROP/CREATE is the only path (the rebuild below repopulates it).
+  // pragma_table_info on an external-content FTS table reports the content
+  // table's columns, so read the CREATE statement instead.
+  const index = yield* db
+    .get<{ sql: string }>(sql`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts_idx'`)
+    .pipe(Effect.orDie)
+  if (index?.sql && !index.sql.includes("body_idx")) {
+    yield* db.run(`DROP TABLE \`memory_fts_idx\``).pipe(Effect.orDie)
+  }
   yield* db
     .run(
       `
     CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_idx USING fts5(
-      body,
+      body_idx,
       content='memory_fts',
       content_rowid='id',
       tokenize='unicode61 remove_diacritics 1'
@@ -209,7 +231,7 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_ai AFTER INSERT ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(rowid, body) VALUES (new.id, new.body);
+      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, CASE WHEN new.body_idx = '' THEN new.body ELSE new.body_idx END);
     END
   `,
     )
@@ -218,7 +240,7 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_ad AFTER DELETE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body) VALUES('delete', old.id, old.body);
+      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, CASE WHEN old.body_idx = '' THEN old.body ELSE old.body_idx END);
     END
   `,
     )
@@ -227,13 +249,33 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_au AFTER UPDATE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body) VALUES('delete', old.id, old.body);
-      INSERT INTO memory_fts_idx(rowid, body) VALUES (new.id, new.body);
+      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, CASE WHEN old.body_idx = '' THEN old.body ELSE old.body_idx END);
+      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, CASE WHEN new.body_idx = '' THEN new.body ELSE new.body_idx END);
     END
   `,
     )
     .pipe(Effect.orDie)
 
+  // Idempotent, resumable backfill of the search column for rows written before
+  // CJK segmentation existed; direct inserts with body_idx='' index raw body via
+  // the trigger fallback and are upgraded here on the next service init.
+  const pending = yield* db
+    .all<{ id: number; body: string }>(sql`SELECT id, body FROM memory_fts WHERE body_idx = ''`)
+    .pipe(Effect.orDie)
+  for (let i = 0; i < pending.length; i += 500) {
+    const chunk = pending.slice(i, i + 500)
+    yield* db
+      .transaction((tx) =>
+        Effect.gen(function* () {
+          for (const row of chunk) {
+            yield* tx.run(
+              sql`UPDATE memory_fts SET body_idx = ${buildSearchIndexText(row.body)} WHERE id = ${row.id}`,
+            )
+          }
+        }),
+      )
+      .pipe(Effect.orDie)
+  }
   yield* db.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
 })
 
@@ -863,6 +905,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           scope_id,
           type: input.type,
           body: input.body,
+          body_idx: buildSearchIndexText(input.body),
           fingerprint,
           last_indexed_at: now,
           embedding: embeddingBlob as Buffer | null,
@@ -938,15 +981,15 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       }
       if (input.body !== undefined && input.type !== undefined) {
         if (vector && embeddingBlob) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, type = ${input.type}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, type = ${input.type}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
       } else if (input.body !== undefined) {
         if (vector && embeddingBlob) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
       } else {
         yield* database.db.run(sql`UPDATE memory_fts SET type = ${input.type}, last_indexed_at = ${now} WHERE id = ${input.id}`).pipe(Effect.orDie)
@@ -1058,6 +1101,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           scope_id: input.thread_id ?? "",
           type: "episodic",
           body,
+          body_idx: buildSearchIndexText(body),
           fingerprint,
           last_indexed_at: now,
           embedding: null as never,
