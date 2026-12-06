@@ -1,6 +1,6 @@
-Child-session orchestration tool (shell form, supervisor mode only). Each
+Child-session orchestration tool (shell form; primary agents, hidden from subagents). Each
 child runs in its own session id with its own mode, model, task panel, and
-memory. Verbs: create | switch | list | dashboard | cancel | ask.
+memory. Verbs: create | switch | list | dashboard | cancel | ask | send | status | join | merge | setmode | approve | grant-approval.
 
 # Script structure
 #   - Multi-line: one command per non-blank line, set-e on first failure
@@ -27,11 +27,11 @@ memory. Verbs: create | switch | list | dashboard | cancel | ask.
     EOF
 
 # inspect:
-    session list                       # this supervisor's children: id, title, mode, status
+    session list                       # this session's children: id -- title (dashboard adds mode/status)
     session dashboard                  # fleet TABLE: liveness+age, turns, mode, worktree branch/ahead/dir per child
 
 # navigate the user's frontend panel:
-    session switch ses_...             # supervisor-only; a child cannot switch back
+    session switch ses_...             # primary-agent only; a child cannot switch its parent panel
 
 # stop a child:
     session cancel ses_...
@@ -48,8 +48,8 @@ memory. Verbs: create | switch | list | dashboard | cancel | ask.
     session create write the integration tests --mode build
     session create draft the API docs --mode harness
 
-# Relay (separate tool): talk to a running child via the supervisor tool —
-#   supervisor send --session <childSessionID> "<message>"   (the child replies back to you)
+# Relay: `session send <childSessionID> "<message>"` for a child; peer instances use `peer_send`.
+# The supervisor `send` action with `to_session_id` delivers to the same inbox.
 
 # Don't dump the child list in your reply — `session list` already renders it.
 # Just summarize which child you created or what changed.

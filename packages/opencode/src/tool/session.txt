@@ -1,4 +1,4 @@
-Child-session orchestration tool (Orchestrator mode only). Create and manage
+Child-session orchestration tool (primary agents; hidden from subagents). Create and manage
 full child sessions, each running in its OWN session id with its own mode,
 model, task panel, and memory. Use this to coordinate many independent tasks
 from a single Orchestrator session instead of doing everything inline.
@@ -18,14 +18,14 @@ JSON calls always wrap the action in an `operation` object — see examples belo
             `sessionID` + `task` required. Enqueues the task into the child's
             inbox and wakes it, even if the child is idle or has never run —
             the child picks it up as its next turn and reports back via
-            notification. This is the reliable append verb (use `session send`,
-            not the supervisor tool), and it is also how you RESUME a finished-and-idle
+            notification. This is the reliable append verb for child delegation (peer
+            instances use `peer_send`), and it is also how you RESUME a finished-and-idle
             child.
 - switch:   move the user's frontend panel to a session. `sessionID` required.
             Use after `list` to resolve which child the user meant in natural
-            language, then switch to it. (Orchestrator-only — a child cannot
-            switch back; the user returns manually via the session-parent keybind.)
-- list:     enumerate this Orchestrator's child sessions (one line each: id -- title).
+            language, then switch to it. A child cannot switch its parent panel;
+            the user returns manually via the session-parent keybind.
+- list:     enumerate this session's child sessions (one line each: id -- title).
 - status:   report a child session's derived liveness. `sessionID` required.
             Returns `progressing` / `stalled` / `terminal` (derived from supervisor
             status, last outcome, and turn telemetry), plus the raw status and

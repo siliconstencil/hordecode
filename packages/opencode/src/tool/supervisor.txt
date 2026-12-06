@@ -15,10 +15,10 @@ Examples:
 
 - run:    spawn a subagent and BLOCK until completion; result returned inline.
           required: subagent_type, description, prompt
-          optional: supervisor_id, timeout_ms, command, context, task_id
+          optional: supervisor_id, timeout_ms, context, task_id
 - spawn:  spawn a subagent and return supervisor_id IMMEDIATELY (background).
           required: subagent_type, description, prompt
-          optional: supervisor_id, command, context, task_id
+          optional: supervisor_id, context, task_id
 - status: poll supervisor state without blocking. required: supervisor_id.
           Returns: { status: "pending"|"running"|"idle"|"unknown", supervisor_id, turnCount, ... }
           An `idle` status only means no turn is currently executing; it does not mean the task completed.
@@ -29,11 +29,12 @@ Examples:
           and results before deciding to send, wait, or cancel.
 - cancel: stop a running supervisor (graceful). required: supervisor_id. Idempotent.
 - send:   deliver message to another supervisor's inbox.
-          required: to_supervisor_id, content.
+          required: content; `to_supervisor_id` optional (default "main").
           optional: to_session_id, type (default "text").
           Receiver sees wrapped in <inbox from="..." sent_at="...">...</inbox> at next iteration.
 - models: list configured models that can be passed as `model` to run/spawn.
           optional: vision (true limits the list to vision-capable models), limit (default 50).
+          Cross-provider entries need `supervisor.allow_cross_provider_models`.
 
 ## When to use supervisor
 
@@ -68,7 +69,7 @@ When you `run` or `spawn` a subagent that's doing work for a specific task,
 pass the task's TID via `task_id` (e.g. `task_id: "T4"`) - but only a TID the
 `task` tool actually returned this session. After the subagent finishes, the
 system checks that `tasks/<task_id>/progress.md` exists with the required
-structure - if not, the subagent gets one more chance to write it before
+structure - if not, the subagent gets up to 3 re-entries to write it before
 terminating. The next checkpoint writer then reads that file and integrates
 verbatim commands, outcome, and discoveries into the main checkpoint.
 
