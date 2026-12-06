@@ -61,7 +61,7 @@ describe("CAT1 own-tool catalog truth", () => {
     const txt = own("session.txt")
     const shell = own("session.shell.txt")
     expect(txt).not.toContain("Orchestrator mode only")
-    expect(txt).toContain("primary agents; hidden from subagents")
+    expect(txt).toContain("hidden from ordinary subagents; system-spawned agents keep it")
     expect(txt).not.toContain("child cannot switch back")
     expect(txt).toContain("peer_send")
     expect(shell).not.toContain("supervisor mode only")

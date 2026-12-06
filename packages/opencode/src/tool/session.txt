@@ -1,4 +1,4 @@
-Child-session orchestration tool (primary agents; hidden from subagents). Create and manage
+Child-session orchestration tool (primary agents; hidden from ordinary subagents; system-spawned agents keep it). Create and manage
 full child sessions, each running in its OWN session id with its own mode,
 model, task panel, and memory. Use this to coordinate many independent tasks
 from a single Orchestrator session instead of doing everything inline.

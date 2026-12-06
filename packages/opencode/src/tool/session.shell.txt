@@ -1,4 +1,4 @@
-Child-session orchestration tool (shell form; primary agents, hidden from subagents). Each
+Child-session orchestration tool (shell form; primary agents, hidden from ordinary subagents; system-spawned agents keep it). Each
 child runs in its own session id with its own mode, model, task panel, and
 memory. Verbs: create | switch | list | dashboard | cancel | ask | send | status | join | merge | setmode | approve | grant-approval.
 
