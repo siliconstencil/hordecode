@@ -232,6 +232,12 @@ export function startIndexMigration(db: Db) {
         clear()
         return
       }
+      // A closed handle (test teardown, process shutdown) cannot recover; a
+      // retry here only leaks timers and logs one warning per backoff.
+      if (String(error).includes("closed database")) {
+        clear()
+        return
+      }
       if (attempt < QUICK_ATTEMPTS) {
         setTimeout(() => run(attempt + 1), Math.min(30_000, 1000 * 2 ** attempt)).unref()
         return
