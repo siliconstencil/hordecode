@@ -86,7 +86,6 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { outputLengthAction } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
-import { subagentWaitAction, subagentWaitReminder } from "./subagent-wait"
 import {
   buildHintText,
   decideUncommittedHint,
@@ -1729,8 +1728,6 @@ const layer = Layer.effect(
         let structured: unknown
         let outputLengthContinuations = 0
         let structuredRetries = 0
-        const subagentWaitStartedAt = Date.now()
-        let subagentWaitInjected = false
         let uncommittedHintInjected = false
         let textLoopRecoveryAttempts = 0
         let step = 0
@@ -2289,45 +2286,6 @@ const layer = Layer.effect(
                   type: "text",
                   synthetic: true,
                   text: buildHintText(probe.status),
-                })
-                continue
-              }
-            }
-            // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
-            if ((agentID ?? "main") === "main" && !session.parentID) {
-              const active = (yield* supervisorRegistry.listBySession(sessionID)).filter(
-                (sup) =>
-                  (sup.mode === "subagent" || sup.background) &&
-                  (sup.status === "pending" || sup.status === "running"),
-              )
-              const activeIds = active.map((sup) => sup.supervisorID)
-              const waitAction = subagentWaitAction({
-                mainAgent: true,
-                activeIds,
-                startedAt: subagentWaitStartedAt,
-                now: Date.now(),
-                alreadyInjected: subagentWaitInjected,
-              })
-              if (waitAction === "inject" && lastUser) {
-                subagentWaitInjected = true
-                const msg = yield* sessions.updateMessage({
-                  id: MessageID.ascending(),
-                  role: "user",
-                  sessionID,
-                  agentID: lastUser.agentID,
-                  agent: lastUser.agent,
-                  model: lastUser.model,
-                  tools: lastUser.tools,
-                  format: lastUser.format,
-                  time: { created: Date.now() },
-                })
-                yield* sessions.updatePart({
-                  id: PartID.ascending(),
-                  messageID: msg.id,
-                  sessionID,
-                  type: "text",
-                  synthetic: true,
-                  text: subagentWaitReminder(activeIds),
                 })
                 continue
               }

@@ -329,18 +329,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
             else:
                 done()
-        elif mode == "subagent_wait":
-            system = "\n".join(str(m.get("content", "")) for m in body.get("messages", []) if m.get("role") == "system")
-            lt = last_tool(body)
-            if "full-capability general-purpose subagent" in system:
-                time.sleep(float(sc.get("child_sleep", 720)))
-                done("child slow done")
-            elif "Automatic subagent wait timed out" in raw:
-                done("reminder observed")
-            elif lt is None:
-                call("supervisor", {"action": "spawn", "description": "slow", "prompt": "stay busy", "subagent_type": "general"}, "call_sup_wait_%d" % COUNT)
-            else:
-                call("read", {"filePath": "a.txt"}, "call_waitread_%d" % COUNT)
         else:
             done()
 

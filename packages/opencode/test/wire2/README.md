@@ -25,7 +25,8 @@ One probe: `python3 run_probes.py mcp_modes`.
 
 ## Verdicts on 0.1.7-rc14 (2026-12-06)
 
-32 LIVE, 2 DEAD. The subagent wait reminder is a product defect (see
-`BRIEF-local-subwait-parent-child-lookup-20261206.md`). The installation probe used to pin
+33 LIVE, 1 DEAD: the automatic subagent wait reminder, a MiMo v0.1.16 orchestrator feature that
+does not fit the 0.1.12-based supervisor. The feature and its probe were removed afterwards, so the
+set now has 33 probes. The installation probe used to pin
 0.1.7-rc13 in its fixture; it now reads the installed version and no longer fails on a version
 bump.

@@ -780,62 +780,6 @@ def probe_harness_docs():
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/workflow.ts:146 resolveDocsDir not injected", fix="inject _harnessDocsDir into the harness workflow args", mimo_ref="MiMo v0.1.11 session/prompt.ts:936-944")
 
 
-def probe_subagent_wait():
-    row = "subagent wait reminder"
-    label, port = "wait61", 19661
-    home = compose_home(label, port, extra={"steps": 1000})
-    proj = project(label)
-    mock = Mock(label, port, "subagent_wait", child_sleep=720, delay=2)
-    srv = Serve(label, home, proj, port + 1)
-    sid = None
-    try:
-        sid = session_id_from_serve(srv, proj)
-        send_prompt(srv, sid, proj, "spawn a slow helper")
-        wait_until(lambda: count_table(home, "supervisor_registry") > 1, timeout=30)
-        # The reminder cannot fire before SUBAGENT_WAIT_TIMEOUT_MS (600s); a
-        # 720s run already produced 0 reminders. Give the loop a bounded window
-        # and combine it with the registry-key source proof below.
-        wait_until(lambda: "Automatic subagent wait timed out" in mock.raw(), timeout=90, interval=5)
-        time.sleep(1)
-    finally:
-        srv.stop()
-        mock.stop()
-    raw = mock.raw()
-    fired = "Automatic subagent wait timed out" in raw
-    con = db_ro(home)
-    reg = list(con.execute("SELECT session_id, supervisor_id, mode, parent_supervisor_id, status FROM supervisor_registry"))
-    con.close()
-    parent_rows = [r for r in reg if r[0] == sid]
-    child_rows = [r for r in reg if r[0] != sid and r[2] == "subagent" and r[3] == "main"]
-    ev = evidence("row61_subagent_wait", {
-        "reminder": fired, "requests": len(mock.bodies()),
-        "main_session": sid,
-        "parent_listBySession_rows": parent_rows,
-        "child_rows_keyed_by_child_session": child_rows,
-        "fullrun_evidence": os.path.join(EVIDENCE, "row61_subagent_wait_fullrun.json"),
-        "source": {
-            "loop_lookup": "packages/opencode/src/session/prompt.ts:2297-2300 listBySession(sessionID)",
-            "registry_key": "packages/supervisor/src/registry.ts:445-452 WHERE session_id = sessionID",
-        },
-        "dump": os.path.join(LOGS, label, "dump.jsonl"),
-    })
-    if fired:
-        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912", note="after the wait timeout a live main turn got the still-active-subagent reminder")
-    if child_rows and not any(r[2] == "subagent" or r[2] == "peer" for r in parent_rows):
-        return rec(row, "DEAD", ev,
-                   root_cause="packages/opencode/src/session/prompt.ts:2297-2300 scans supervisorRegistry.listBySession(sessionID), but a child subagent row is keyed by its own child session id (packages/supervisor/src/registry.ts:445-452); the parent loop never sees an active child, so the reminder cannot fire (a 720 s / 334-request run produced 0 reminders)",
-                   fix="look up active children with listByParent(sessionID, 'main') or join session.parent_id instead of listBySession(sessionID)",
-                   mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912")
-    return rec(row, "DEAD", ev,
-               root_cause="packages/opencode/src/session/prompt.ts:2304 subagentWaitAction not injecting",
-               fix="inject the subagent wait reminder after the timeout",
-               mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912")
-
-
-# ---------------------------------------------------------------------------
-# CLI / server / UI
-# ---------------------------------------------------------------------------
-
 def probe_mcp_modes():
     row = "MCP tool-search modes never/auto/auto:N"
     out = {}
@@ -1285,7 +1229,6 @@ PROBES = {
     "skill_refresh": probe_skill_refresh,
     "skill_reachability": probe_skill_reachability,
     "harness_docs": probe_harness_docs,
-    "subagent_wait": probe_subagent_wait,
     "mcp_modes": probe_mcp_modes,
     "mcp_failure": probe_mcp_failure,
     "btw": probe_btw,
