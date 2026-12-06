@@ -4,6 +4,8 @@ import { testRender, useRenderer } from "@opentui/solid"
 import { expect, test } from "bun:test"
 import { onCleanup } from "solid-js"
 import { mkdir } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import type { PermissionRequest } from "@opencode-ai/sdk/v2"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 import { TestTuiContexts } from "../fixture/tui-environment"
@@ -22,7 +24,7 @@ import { ThemeProvider } from "../../src/context/theme"
 import { LanguageProvider } from "../../src/context/language"
 import { ToastProvider } from "../../src/ui/toast"
 
-const directory = "/home/hank/Desktop/developer/build-worktrees/tmp/p13-test"
+const directory = path.join(os.tmpdir(), "p13-test")
 
 function request(permission: string, metadata: Record<string, unknown>): PermissionRequest {
   return {
@@ -107,7 +109,7 @@ test("memory_forget dialog shows id, path, scope, type, bytes and mode", async (
     scope: "projects",
     scope_id: "dir-x",
     type: "fact",
-    path: "/home/hank/.local/share/hordecode/memory/projects/dir-x/note.md",
+    path: `${os.homedir()}/.local/share/hordecode/memory/projects/dir-x/note.md`,
     bytes: 1234,
   })
   try {
@@ -136,7 +138,7 @@ test("memory_forget path stays readable at 80 columns", async () => {
       scope: "projects",
       scope_id: "dir-x",
       type: "fact",
-      path: "/home/hank/.local/share/hordecode/memory/projects/dir-x/p13-live-note.md",
+      path: `${os.homedir()}/.local/share/hordecode/memory/projects/dir-x/p13-live-note.md`,
       bytes: 1234,
     },
     80,
@@ -160,7 +162,7 @@ test("project UUID path and reason fit an 80x24 dialog", async () => {
       scope: "projects",
       scope_id: "01234567-89ab-cdef-0123-456789abcdef",
       type: "decision",
-      path: "/home/hank/.local/share/hordecode/memory/projects/01234567-89ab-cdef-0123-456789abcdef/p13-uuid-note.md",
+      path: `${os.homedir()}/.local/share/hordecode/memory/projects/01234567-89ab-cdef-0123-456789abcdef/p13-uuid-note.md`,
       bytes: 64,
       reason: "keep this row for audit until 2026-12-31 " + "detail ".repeat(30),
     },
@@ -180,8 +182,8 @@ test("project UUID path and reason fit an 80x24 dialog", async () => {
 
 test("bash_delete dialog shows the command and deletion paths from ask metadata", async () => {
   const app = await mountPermission("bash_delete", {
-    command: "rm -rf /home/hank/Desktop/developer/build-worktrees/tmp/p13-delete",
-    deletes: ["rm -rf /home/hank/Desktop/developer/build-worktrees/tmp/p13-delete"],
+    command: `rm -rf ${path.join(os.tmpdir(), "p13-delete")}`,
+    deletes: [`rm -rf ${path.join(os.tmpdir(), "p13-delete")}`],
   })
   try {
     const frame = app.captureCharFrame()

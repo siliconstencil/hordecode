@@ -4,6 +4,7 @@ import { Database as BunSqlite } from "bun:sqlite"
 import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import * as fs from "fs/promises"
+import os from "os"
 import path from "path"
 import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
@@ -60,7 +61,7 @@ describe("memory CJK recall", () => {
   })
 
   test("init backfill is idempotent", async () => {
-    const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
+    const root = os.tmpdir()
     const dir = await fs.mkdtemp(path.join(root, "mem-cjk-"))
     const file = path.join(dir, "db.sqlite")
     const boot = async (seed: boolean) => {
@@ -104,7 +105,7 @@ describe("memory CJK recall", () => {
     // Field state of 2026-12-06: every row had body_idx = '' and memory_fts_idx had been
     // rebuilt from that column under the old fallback triggers; the next init died with
     // SQLITE_CORRUPT_VTAB on the first backfill UPDATE.
-    const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
+    const root = os.tmpdir()
     const dir = await fs.mkdtemp(path.join(root, "mem-cjk-empty-"))
     const file = path.join(dir, "db.sqlite")
     const boot = async (seed: boolean) => {
@@ -149,7 +150,7 @@ describe("memory CJK recall", () => {
   })
 
   test("rebuilds a legacy FTS index that predates body_idx", async () => {
-    const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
+    const root = os.tmpdir()
     const dir = await fs.mkdtemp(path.join(root, "mem-cjk-legacy-"))
     const file = path.join(dir, "db.sqlite")
     const boot = async () => {
