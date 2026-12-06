@@ -409,9 +409,6 @@ const layer = Layer.effect(
 
     const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
       const s = yield* InstanceState.get(state)
-      // FORK_DELTA: expose the non-MCP builtin tree to CodeMode; source
-      // packages/cli/src/tool/tool-script.ts:599-680 (registry-fed exec tool set).
-      if (codeMode) codeMode.builtinRegistry.current = s.builtin
       return [...s.builtin, ...s.custom] as Tool.Def[]
     })
 
