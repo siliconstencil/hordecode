@@ -18,7 +18,6 @@ import { errorMessage } from "../util/error"
 import { DialogSessionDeleteFailed } from "./dialog-session-delete-failed"
 import { useCommandShortcut } from "../keymap"
 import { classifySession } from "@opencode-ai/core/session/visibility"
-import { isSystemSession } from "@opencode-ai/core/session/auto-dream"
 
 export type DialogSessionListQueryOptions = {
   filter: { path?: string; scope?: string }
@@ -49,52 +48,6 @@ export async function loadDialogSessionList<T>(input: {
   }
 }
 
-export function toggleSessionListBrief(brief: boolean): boolean {
-  return !brief
-}
-
-// Brief view port: MiMo dialog-session-list.tsx:150-203.
-export type DialogSessionBriefView = {
-  title: string
-  footer: string
-  category: string
-  statusDot: boolean
-}
-
-export function briefSessionView(input: {
-  title: string
-  parentID?: string | null
-  currentID?: string
-  system?: boolean
-  updated: number
-  working?: boolean
-  today: string
-}): DialogSessionBriefView {
-  const isChildOfCurrent = input.currentID !== undefined && input.parentID === input.currentID
-  const title = isChildOfCurrent
-    ? `↳ ${input.title}`
-    : input.system
-      ? `[auto] ${input.title}`
-      : input.title
-  const date = new Date(input.updated)
-  return {
-    title,
-    footer: Locale.time(input.updated),
-    category: date.toDateString() === input.today ? "Today" : date.toDateString(),
-    statusDot: input.working === true,
-  }
-}
-
-export function orderBriefSessionList<T extends { time: { created: number; updated: number } }>(
-  sessions: readonly T[],
-): T[] {
-  return sessions.toSorted((a, b) => {
-    const updatedDay = new Date(b.time.updated).setHours(0, 0, 0, 0) - new Date(a.time.updated).setHours(0, 0, 0, 0)
-    if (updatedDay !== 0) return updatedDay
-    return b.time.created - a.time.created
-  })
-}
-
 export function DialogSessionList() {
   const dialog = useDialog()
   const route = useRoute()
@@ -106,7 +59,6 @@ export function DialogSessionList() {
   const toast = useToast()
   const [toDelete, setToDelete] = createSignal<string>()
   const [search, setSearch] = createDebouncedSignal("", 150)
-  const [brief, setBrief] = createSignal(false)
   const deleteHint = useCommandShortcut("session.delete")
   const quickSwitch1 = useCommandShortcut("session.quick_switch.1")
   const quickSwitch9 = useCommandShortcut("session.quick_switch.9")
@@ -254,27 +206,9 @@ export function DialogSessionList() {
     const pinnedSet = new Set(pinned)
     const slotByID = new Map<string, number>(local.session.slots().map((id, i) => [id, i + 1]))
 
-    function buildOption(id: string, category: string, briefView?: DialogSessionBriefView) {
+    function buildOption(id: string, category: string) {
       const x = sessionMap.get(id)
       if (!x) return undefined
-      const isDeleting = toDelete() === x.id
-
-      if (briefView) {
-        return {
-          title: isDeleting ? `Press ${deleteHint()} again to confirm` : briefView.title,
-          bg: isDeleting ? theme.error : undefined,
-          value: x.id,
-          category,
-          footer: briefView.statusDot ? (
-            <text>
-              {briefView.footer} <span style={{ fg: theme.success }}>●</span>
-            </text>
-          ) : (
-            briefView.footer
-          ),
-        }
-      }
-
       const date = new Date(x.time.created)
       const timeStr =
         date.toDateString() === today
@@ -292,6 +226,7 @@ export function DialogSessionList() {
           : ""
       const footer = `${timeStr}${dirStr}`
 
+      const isDeleting = toDelete() === x.id
       const status = sync.data.session_status?.[x.id]
       const isWorking = status?.type === "busy" || status?.type === "retry"
       const slot = slotByID.get(x.id)
@@ -308,24 +243,6 @@ export function DialogSessionList() {
         footer,
         gutter,
       }
-    }
-
-    if (brief()) {
-      return orderBriefSessionList(filteredForMap)
-        .map((x) => {
-          const status = sync.data.session_status?.[x.id]
-          const view = briefSessionView({
-            title: x.title,
-            parentID: x.parentID,
-            currentID: current,
-            system: isSystemSession(x),
-            updated: x.time.updated,
-            working: status?.type === "busy" || status?.type === "retry",
-            today,
-          })
-          return buildOption(x.id, view.category, view)
-        })
-        .filter((x) => x !== undefined)
     }
 
     const remaining = displayOrder
@@ -363,13 +280,6 @@ export function DialogSessionList() {
         dialog.clear()
       }}
       actions={[
-        {
-          command: "session.list.brief",
-          title: "brief/rich",
-          onTrigger: () => {
-            setBrief(toggleSessionListBrief(brief()))
-          },
-        },
         {
           command: "session.pin.toggle",
           title: "pin/unpin",
@@ -433,7 +343,7 @@ export function DialogSessionList() {
           },
         },
       ]}
-      footerHints={brief() ? [] : quickSwitchFooterHints()}
+      footerHints={quickSwitchFooterHints()}
     />
   )
 }
