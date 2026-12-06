@@ -62,6 +62,10 @@ describe("tool description contracts", () => {
     expect(memoryInstructions.includes(middleDot)).toBe(false)
   })
 
+  test("supervisor doc sends ordinary work to spawn and reserves run for a tiny blocking lookup", () => {
+    expect(supervisorDoc.replace(/\s+/g, " ").includes("NEVER use `run` for ordinary analysis, review, or implementation work")).toBe(true)
+  })
+
   test("supervisor operation list names every valid action, including models", () => {
     const opsStart = supervisorDoc.indexOf("## Operations")
     const opsEnd = supervisorDoc.indexOf("## When to use")

@@ -29,7 +29,8 @@ The exception, `run` blocks the conversation; only for a tiny lookup that gates 
           optional: supervisor_id, context, task_id
 - run:    RARE EXCEPTION. Same launch, but BLOCK until completion; result returned inline.
           Only when your very next decision needs the result in this turn and the work is a
-          tiny, fast lookup. If you are unsure, use `spawn`.
+          tiny, fast lookup. NEVER use `run` for ordinary analysis, review, or implementation
+          work - those go to `spawn`. If you are unsure, use `spawn`.
           required: subagent_type, description, prompt
           optional: supervisor_id, timeout_ms, context, task_id
 - status: poll supervisor state without blocking. required: supervisor_id.
