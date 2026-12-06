@@ -961,6 +961,15 @@ function googleThinkingVariants(model: Provider.Model): Record<string, Record<st
 export function variants(model: Provider.Model): Record<string, Record<string, any>> {
   if (!model.capabilities.reasoning) return {}
 
+  if (model.capabilities.efforts !== undefined) {
+    return Object.fromEntries(
+      model.capabilities.efforts.flatMap((effort) => {
+        const settings = reasoningEffort(model, effort)
+        return settings ? [[effort, settings]] : []
+      }),
+    )
+  }
+
   const id = model.id.toLowerCase()
   const glm52 = ["glm-5.2", "glm-5-2", "glm-5p2"].some(
     (name) => id.includes(name) || model.api.id.toLowerCase().includes(name),
