@@ -398,6 +398,34 @@ describe("session.system", () => {
     }),
   )
 
+  it.effect("environment filters the Hordecode tools block by the agent's visible tools", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const model = {
+        api: { id: "deepseek-v4.1-flash" },
+        capabilities: { input: { image: true } },
+      } as Provider.Model
+      const restricted = {
+        name: "explore",
+        mode: "subagent",
+        permission: Permission.fromConfig({ "*": "deny" }),
+      } as Agent.Info
+      const open = { name: "build", mode: "primary", permission: [] } as unknown as Agent.Info
+
+      const restrictedEnv = yield* prompt.environment(model, restricted)
+      const openEnv = yield* prompt.environment(model, open)
+      const restrictedBlock = restrictedEnv.find((part) => part.includes("Hordecode tools"))!
+      const openBlock = openEnv.find((part) => part.includes("Hordecode tools"))!
+
+      expect(restrictedBlock).not.toContain("- `supervisor`:")
+      expect(restrictedBlock).not.toContain("- `memory`:")
+      expect(restrictedBlock).not.toContain("- `session send`:")
+      expect(restrictedBlock).toContain("/rebuild")
+      expect(openBlock).toContain("- `supervisor`:")
+      expect(openBlock.length).toBeGreaterThan(restrictedBlock.length)
+    }),
+  )
+
   it.effect("environment output carries the language directive and the vision block", () =>
     Effect.gen(function* () {
       const prompt = yield* SystemPrompt.Service

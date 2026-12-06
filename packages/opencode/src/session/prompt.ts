@@ -439,7 +439,7 @@ const layer = Layer.effect(
         // env, instructions (spread directly, already string[]), mcp, skills.
         const [skills, env, instructions, mcpInstructions] = yield* Effect.all([
           sys.skills(ag),
-          sys.environment(model),
+              sys.environment(model, ag),
           instruction.system().pipe(Effect.orDie),
           sys.mcp(ag, captureSession.permission),
         ]).pipe(
@@ -3033,7 +3033,7 @@ const layer = Layer.effect(
             }
             const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
               sys.skills(agent),
-              sys.environment(model),
+              sys.environment(model, agent),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
               // F4: retry history drops the degenerate step's reasoning and payload text.
