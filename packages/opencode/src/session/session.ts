@@ -9,6 +9,8 @@ import { classifySessionListing } from "@opencode-ai/core/session/visibility"
 import { Log } from "@opencode-ai/core/util"
 import { Scheduler } from "@opencode-ai/cron"
 import { BusEvent } from "@opencode-ai/bus/bus-event"
+import { SessionStatus } from "./status"
+import { CronLoop } from "./cron-loop"
 import z from "zod"
 
 const asyncExec = promisify(exec)
@@ -644,6 +646,9 @@ const layer = Layer.effect(
           Effect.provideService(WorkspaceRef, workspace),
         )
 
+      // MiMo v0.1.18 session/cron-bridge.ts:79-143 ends a loop whose turn did not re-arm it.
+      const armedLoops = new Set<string>()
+
       const onFire = (task: { id: string; prompt: string; kind?: string; shell?: string }) => {
         // Gate the cron wake site the same way as Inbox.send. If the user
         // just cancelled this session, do not fork a wake via
@@ -682,6 +687,7 @@ const layer = Layer.effect(
                     ).pipe(Effect.orElseSucceed(() => task.prompt))
                     value = `[cron fire @ ${firedAtISO}] ${resolved}`
                   }
+                  CronLoop.beginLoopTurn(armedLoops, task.prompt)
                   yield* injectScheduledPrompt({
                     sessionID,
                     value,
@@ -694,6 +700,9 @@ const layer = Layer.effect(
                     priority: "later",
                     isMeta: true,
                   })
+                  if (CronLoop.shouldEndLoop(armedLoops, task)) {
+                    yield* cronSched.endLoop(task.prompt, "model_stopped")
+                  }
                 })) as Effect.Effect<void>,
               ).catch((err: unknown) =>
                 cronLog.error("scheduled fire failed", { taskId: task.id, error: String(err) }),
@@ -720,10 +729,11 @@ const layer = Layer.effect(
       }).pipe(Effect.andThen(cronSched.start({
         workspaceRoot: directory,
         sessionID,
-        isLoading: () => false,
+        isLoading: () => SessionStatus.isBusy(sessionID),
         isKilled: () => isCronDisabled(),
         onFire,
         onLoopEnded,
+        onArmLoop: (prompt) => CronLoop.markLoopArmed(armedLoops, prompt),
       }))).pipe(
         Effect.tapError((e) => Effect.logWarning(`[cron start] ${e}`)),
         Effect.onExit((exit) =>

@@ -17,6 +17,12 @@ export type Info = SessionStatusEvent.Info
 
 export const Event = SessionStatusEvent
 
+// Synchronous process-local mirror of the SessionStatus map, for callbacks that
+// cannot yield (the cron scheduler's isLoading predicate). Session IDs are
+// global; idle removes the entry so a finished turn never leaves a stale busy.
+export const busySessions = new Set<SessionID>()
+export const isBusy = (sessionID: SessionID) => busySessions.has(sessionID)
+
 export interface Interface {
   readonly get: (sessionID: SessionID) => Effect.Effect<Info>
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
@@ -76,6 +82,8 @@ const layer = Layer.effect(
 
     const set = Effect.fn("SessionStatus.set")(function* (sessionID: SessionID, status: Info) {
       const data = yield* InstanceState.get(state)
+      if (status.type === "idle") busySessions.delete(sessionID)
+      else busySessions.add(sessionID)
       yield* events.publish(Event.Status, { sessionID, status })
       if (status.type === "idle") {
         yield* events.publish(Event.Idle, { sessionID })
