@@ -74,7 +74,7 @@ Memory writing is disabled in this project (\`memory.disable_write\`): do not ed
   const sections = [
     `# Memory system
 
-You have a persistent file-based memory system. Four file types:
+You have a persistent file-based memory system. Four core files, plus the notes scratchpad described below:
 
 ${files.join("\n")}
 

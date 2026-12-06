@@ -8,8 +8,8 @@ preferences.
 Session checkpoints (`sessions/<sid>/checkpoint.md`) written by the
 checkpoint-writer subagent are also indexed.
 
-Memory layout: <data>/memory/<scope>/<scope_id>/<key>.md
-Scopes: global | projects | sessions | cc (opt-in, see below)
+Memory layout: `<data>/memory/global/<key>.md`; `<data>/memory/projects/<project_id>/<key>.md`; `<data>/memory/sessions/<session_id>/<key>.md`. CC memory lives under `~/.claude/projects/<slug>/memory/`.
+Scopes: global | projects | sessions | episodic (written by memory_session) | cc (opt-in, see below)
 With no scope argument the search covers the current project plus global memory;
 pass a scope (and scope_id) only when you need another project or a session's rows.
 
@@ -51,7 +51,7 @@ WHEN SEARCH RETURNS 0 (escalate, do not give up):
 Widen scope progressively: session → project → global → history.
 
 Actions:
-- search: OR-joined BM25 query, optional scope/scope_id/type filters
+- search: OR-joined, hybrid-ranked query, optional scope/scope_id/type filters
 
 After search returns paths, use Read on the most relevant ones to
 load full content (snippets are truncated). Use Glob on

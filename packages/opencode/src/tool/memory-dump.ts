@@ -7,7 +7,7 @@ import { dreamMemoryPathAllowed } from "@opencode-ai/core/tool/memory-path-guard
 export const Parameters = Schema.Struct({
   limit: Schema.optional(Schema.Number).annotate({ description: "Max nodes to return (default 50, cap 200)" }),
   offset: Schema.optional(Schema.Number).annotate({ description: "Offset for pagination (default 0)" }),
-  scope: Schema.optional(Schema.String).annotate({ description: "Filter by scope (global, projects, sessions, cc)" }),
+  scope: Schema.optional(Schema.String).annotate({ description: "Filter by scope (global, projects, sessions, episodic, cc)" }),
   scope_id: Schema.optional(Schema.String).annotate({ description: "Filter by scope_id" }),
   type: Schema.optional(Schema.String).annotate({ description: "Filter by type" }),
 })

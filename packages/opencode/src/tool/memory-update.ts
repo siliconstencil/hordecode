@@ -16,7 +16,7 @@ export const MemoryUpdateTool = Tool.define(
     const memory = yield* Memory.Service
     return {
       description:
-        "Memory update (guarded single-id patch). Verifies id exists, then UPDATE memory_fts SET body/type/last_indexed_at=Date.now() WHERE id=? (FTS5 au trigger fires, re-embed async). Single id only, no bulk/regex. At least one of body/type must be provided.",
+        "Memory update (guarded single-id patch). Verifies id exists, then UPDATE memory_fts SET body/type/last_indexed_at=Date.now() WHERE id=? (FTS5 au trigger fires, re-embeds inline when enabled). Single id only, no bulk/regex. At least one of body/type must be provided.",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
