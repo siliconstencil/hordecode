@@ -15,7 +15,7 @@ export type MemoryType =
   | "episodic"
 
 export const CC_TYPES = ["feedback", "project", "reference", "user"] as const
-export const WRITE_SCOPES = ["global", "projects", "sessions", "cc"] as const
+export const WRITE_SCOPES = ["global", "projects", "sessions"] as const
 
 // A caller-supplied value used as one directory or file name under the memory root.
 export function assertSegment(value: string, label: string) {

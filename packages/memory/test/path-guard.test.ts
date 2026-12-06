@@ -72,7 +72,7 @@ describe("path-guard", () => {
 
   describe("WRITE_SCOPES", () => {
     it("equals expected scope list", () => {
-      expect(WRITE_SCOPES).toEqual(["global", "projects", "sessions", "cc"])
+      expect(WRITE_SCOPES).toEqual(["global", "projects", "sessions"])
     })
 
     it("is a read-only const array", () => {
@@ -80,14 +80,14 @@ describe("path-guard", () => {
     })
 
     it("has correct length", () => {
-      expect(WRITE_SCOPES.length).toBe(4)
+      expect(WRITE_SCOPES.length).toBe(3)
     })
 
-    it("includes all required scopes", () => {
+    it("includes all required write scopes and excludes the read-only cc scope", () => {
       expect(WRITE_SCOPES).toContain("global")
       expect(WRITE_SCOPES).toContain("projects")
       expect(WRITE_SCOPES).toContain("sessions")
-      expect(WRITE_SCOPES).toContain("cc")
+      expect((WRITE_SCOPES as readonly string[])).not.toContain("cc")
     })
   })
 })
