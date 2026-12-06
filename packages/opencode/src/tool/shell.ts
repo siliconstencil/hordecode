@@ -32,7 +32,6 @@ import { ProtectedPath } from "@/permission/protected-path"
 // F7: shell redirects into an installed bundle root ask installed_skill_write.
 import { InstalledSkill } from "@/permission/installed-skill"
 import * as BashInteractive from "./bash-interactive"
-import { MergeConflictNotice } from "./merge-conflict-notice"
 
 export { Parameters } from "./shell/prompt"
 
@@ -968,17 +967,6 @@ export const ShellTool = Tool.define(
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
       }
-
-      // Ownership notice for a conflicted integration. Appends to output only;
-      // never changes the exit code or the command that ran.
-      const conflictNotice = yield* MergeConflictNotice.annotate({
-        git: gitSvc,
-        cwd: input.cwd,
-        command: input.command,
-        output,
-      })
-      if (conflictNotice) output += conflictNotice
-
       return {
         title: input.command,
         metadata: {
