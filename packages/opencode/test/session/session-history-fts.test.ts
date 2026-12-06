@@ -61,7 +61,9 @@ describe("session delete history index cleanup", () => {
         sql`INSERT INTO history_fts (part_id, session_id, message_id, project_id, kind, tool_name, body, time_created) VALUES ('prt_c', 'other', 'msg_c', 'proj', 'user_text', NULL, 'body', 3)`,
       )
       yield* session.remove(info.id)
-      const rows = yield* database.db.all<{ session_id: string }>(sql`SELECT session_id FROM history_fts ORDER BY part_id`)
+      const rows = yield* database.db.all<{ session_id: string }>(
+        sql`SELECT session_id FROM history_fts WHERE session_id IN (${info.id}, 'other') ORDER BY part_id`,
+      )
       expect(rows.map((row) => row.session_id)).toEqual(["other"])
     }),
   )
