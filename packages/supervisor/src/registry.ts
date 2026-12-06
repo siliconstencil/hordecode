@@ -1,5 +1,5 @@
 import { Effect, Layer, Context, Schedule, Option } from "effect"
-import { Database, inArray, eq, and, lte, sql, isNull } from "@opencode-ai/core/storage"
+import { Database, inArray, eq, and, or, lte, sql, isNull } from "@opencode-ai/core/storage"
 import { waitIdle as waitWriterIdle } from "@opencode-ai/core/database/writer-gate"
 import { Bus } from "@opencode-ai/bus"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -117,6 +117,13 @@ export interface Interface {
     parentSessionID: SessionID,
     parentSupervisorID: string,
   ) => Effect.Effect<{ supervisor: Supervisor; title: string }[]>
+  // Active CHILD sessions of a parent session (subagent or background),
+  // joined through Session.parent_id. Subagents key their registry row by
+  // their own child session id, so the parent link is Session.parent_id.
+  readonly listActiveChildren: (
+    parentSessionID: SessionID,
+    parentSupervisorID?: string,
+  ) => Effect.Effect<Supervisor[]>
   readonly renderForAgent: (sessionID: SessionID) => Effect.Effect<string>
   readonly agentTypeFor: (sessionID: SessionID, supervisorID: string) => Effect.Effect<string>
   readonly isSystemSpawned: (sessionID: SessionID, supervisorID: string) => Effect.Effect<boolean>
@@ -521,9 +528,41 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
       return rows.map((row) => ({ supervisor: fromRow(row.supervisor), title: row.title }))
     })
 
+    // Active CHILD sessions of a parent session. Ported from MiMo v0.1.16
+    // session/prompt.ts:4809-4912 (waitForSubagents), which finds children of
+    // the calling session. Unlike a parent-keyed lookup, each subagent row is
+    // keyed by the CHILD session id, so the parent link is the Session row's
+    // parent_id -- this join is the child-session key difference.
+    const listActiveChildren = Effect.fn("SupervisorRegistryService.listActiveChildren")(function* (
+      parentSessionID: SessionID,
+      parentSupervisorID?: string,
+    ) {
+      const rows = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .select({ supervisor: SupervisorRegistryTable })
+            .from(SupervisorRegistryTable)
+            .innerJoin(SessionTable, eq(SessionTable.id, SupervisorRegistryTable.session_id))
+            .where(
+              and(
+                eq(SessionTable.parent_id, parentSessionID),
+                inArray(SupervisorRegistryTable.status, ["pending", "running"]),
+                or(
+                  eq(SupervisorRegistryTable.mode, "subagent"),
+                  eq(SupervisorRegistryTable.background, true),
+                ),
+                parentSupervisorID ? eq(SupervisorRegistryTable.parent_supervisor_id, parentSupervisorID) : undefined,
+              ),
+            )
+            .all(),
+        ),
+      )
+      return rows.map((row) => fromRow(row.supervisor))
+    })
+
     const renderForAgent = Effect.fn("SupervisorRegistryService.renderForAgent")(function* (sessionID: SessionID) {
-      const supervisors = yield* listBySession(sessionID)
-      const active = supervisors.filter((supervisor: Supervisor) => supervisor.background && (supervisor.status === "pending" || supervisor.status === "running"))
+      const supervisors = yield* listActiveChildren(sessionID)
+      const active = supervisors.filter((supervisor: Supervisor) => supervisor.background)
       if (active.length === 0) return ""
 
       const lines: string[] = []
@@ -1045,6 +1084,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
       listActive,
       listByParent,
       listPeerChildren,
+      listActiveChildren,
       renderForAgent,
       agentTypeFor,
       isSystemSpawned,
