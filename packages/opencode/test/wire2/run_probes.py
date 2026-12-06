@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """WIRE2 live probes for the WIRE1 UNPROVEN/PARTIAL rows.
 
-Every probe boots the installed hordecode 0.1.7-rc13 (or the live HTTP server it
-starts) against a scratch HORDECODE_HOME and a local mock provider. No real model
-call is made and nothing is written to /tmp.
+Every probe boots the installed hordecode (WIRE2_BIN, default
+~/.hordecode/bin/hordecode; the version is read at run time) or the live HTTP
+server it starts, against a scratch HORDECODE_HOME and a local mock provider.
+No real model call is made and nothing is written to /tmp.
 
 Usage: python3 run_probes.py [name|all]
 """
@@ -1062,11 +1063,12 @@ class _Registry(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
         if path.endswith("/hordecode/latest"):
+            version = _REGISTRY_VERSION
             body = json.dumps({
                 "name": "hordecode",
-                "version": "0.1.7-rc13",
-                "dist-tags": {"latest": "0.1.7-rc13"},
-                "versions": {"0.1.7-rc13": {"name": "hordecode", "version": "0.1.7-rc13"}},
+                "version": version,
+                "dist-tags": {"latest": version},
+                "versions": {version: {"name": "hordecode", "version": version}},
             }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1077,6 +1079,9 @@ class _Registry(http.server.BaseHTTPRequestHandler):
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+
+_REGISTRY_VERSION = "0.1.7-rc13"
 
 
 def probe_installation():
@@ -1100,16 +1105,20 @@ def probe_installation():
         "npm_config_dry_run": "true",
     }
     ver_rc = cli(label + "-version", home, proj, ["--version"], extra_env=env)
+    ver_out = open(os.path.join(LOGS, label + "-version", "cli.out"), encoding="utf-8").read()
+    match = re.search(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)", ver_out)
+    installed = match.group(1) if match else "0.1.7-rc13"
+    global _REGISTRY_VERSION
+    _REGISTRY_VERSION = installed
     # Pin the target to the installed version: the live command exercises
     # detection + the version comparison and skips before any install. A bare
     # `upgrade` would fetch the real registry and attempt a global install.
-    up_rc = cli(label + "-upgrade", home, proj, ["upgrade", "0.1.7-rc13", "--method", "npm"], timeout=120, extra_env=env)
+    up_rc = cli(label + "-upgrade", home, proj, ["upgrade", installed, "--method", "npm"], timeout=120, extra_env=env)
     un_rc = cli(label + "-uninstall", home, proj, ["uninstall", "--dry-run", "--force", "--keep-config", "--keep-data"], extra_env=env)
     httpd.shutdown()
     up_out = open(os.path.join(LOGS, label + "-upgrade", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-upgrade", "cli.err"), encoding="utf-8").read()
     un_out = open(os.path.join(LOGS, label + "-uninstall", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-uninstall", "cli.err"), encoding="utf-8").read()
-    ver_out = open(os.path.join(LOGS, label + "-version", "cli.out"), encoding="utf-8").read()
-    upgrade_resolved = ("already installed" in up_out) or ("From 0.1.7-rc13" in up_out)
+    upgrade_resolved = ("already installed" in up_out) or ("From " + installed in up_out)
     ev = evidence("row84_installation", {
         "version": ver_out.strip(), "version_rc": ver_rc,
         "upgrade_rc": up_rc, "upgrade_resolved_version": upgrade_resolved,
@@ -1118,7 +1127,7 @@ def probe_installation():
         "uninstall_rc": un_rc, "install_method_line": "Installation method:" in un_out,
         "dry_run_line": "Dry run" in un_out, "registry_attempted": registry,
     })
-    if "0.1.7-rc13" in ver_out and up_rc == 0 and upgrade_resolved and un_rc == 0 and "Installation method:" in un_out and "Dry run" in un_out:
+    if installed in ver_out and up_rc == 0 and upgrade_resolved and un_rc == 0 and "Installation method:" in un_out and "Dry run" in un_out:
         return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 installation/index.ts:18", note="version, method detection and uninstall dry-run ran live; the upgrade decision skipped the installed target and was pinned to avoid a global install in the sandbox, so the registry fetch itself is not exercised here")
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/installation/index.ts:19,184,288 not wired", fix="wire installation detection/upgrade/uninstall", mimo_ref="MiMo v0.1.16 installation/index.ts:18")
 

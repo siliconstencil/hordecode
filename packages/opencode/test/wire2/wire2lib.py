@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """WIRE2 scratch probe harness. Not product code.
 
-Boots the installed hordecode 0.1.7-rc13 against a scratch HORDECODE_HOME and a
-local mock provider. Never reaches a real model, never writes to /tmp.
+Boots the installed hordecode against a scratch HORDECODE_HOME and a local mock
+provider. Never reaches a real model, never writes to /tmp.
 """
 import json
 import os
@@ -15,9 +15,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ROOT = "/home/hank/Desktop/developer/build-worktrees/tmp/wire2"
-TMPDIR_ROOT = "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
-BIN = "/home/hank/.hordecode/bin/hordecode"
+TMPDIR_ROOT = os.environ.get("TMPDIR", "/home/hank/Desktop/developer/build-worktrees/suite-tmp")
+ROOT = os.environ.get("WIRE2_ROOT", os.path.join(TMPDIR_ROOT, "wire2"))
+BIN = os.environ.get("WIRE2_BIN", os.environ.get("HORDECODE_BIN", "/home/hank/.hordecode/bin/hordecode"))
 LIB = os.path.join(ROOT, "lib")
 MOCK = os.path.join(LIB, "mock_provider.py")
 MCP = os.path.join(LIB, "mcp_stdio.py")
