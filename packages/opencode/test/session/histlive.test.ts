@@ -74,6 +74,9 @@ describe("HISTLIVE live history writer", () => {
         // The test DB fixture has the tables but not the FTS index/triggers the
         // production migrations create; mirror the current body_idx schema.
         yield* database.db.run(sql`DROP TABLE IF EXISTS history_fts_idx`)
+        yield* database.db.run(sql`DROP TRIGGER IF EXISTS history_fts_ai`)
+        yield* database.db.run(sql`DROP TRIGGER IF EXISTS history_fts_ad`)
+        yield* database.db.run(sql`DROP TRIGGER IF EXISTS history_fts_au`)
         yield* database.db.run(
           sql`CREATE VIRTUAL TABLE history_fts_idx USING fts5(body_idx, content='history_fts', content_rowid='rowid', tokenize='unicode61 remove_diacritics 1')`,
         )
