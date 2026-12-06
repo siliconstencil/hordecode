@@ -12,7 +12,12 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
-import { SessionTools, resetMcpToolSearchDeferral } from "@/session/tools"
+import {
+  SessionTools,
+  hasMcpToolSearchPart,
+  resetMcpToolSearchDeferral,
+  wasMcpDeferred,
+} from "@/session/tools"
 import { McpToolSearchTool } from "@/tool/mcp-tool-search"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
@@ -124,8 +129,41 @@ function completedSearchPart(metadata: Record<string, unknown>): SessionV1.WithP
   }
 }
 
+const userMessageID = MessageID.ascending()
+
+function textMarkerMessage(): SessionV1.WithParts {
+  return {
+    info: {
+      id: userMessageID,
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      agent: "build",
+      model: {
+        providerID: ProviderV2.ID.make("test"),
+        modelID: ModelV2.ID.make("test-model"),
+      },
+    },
+    parts: [
+      {
+        id: PartID.ascending(),
+        sessionID,
+        messageID: userMessageID,
+        type: "text",
+        text: "MCP tools are deferred; use mcp_tool_search to load a schema before calling one.",
+        synthetic: true,
+        metadata: { mcpDeferredTools: true },
+      },
+    ],
+  }
+}
+
 function modelWithContext(context: number) {
   return { ...model, limit: { ...model.limit, context } } as Provider.Model
+}
+
+function modelWithID(id: string, context: number) {
+  return { ...model, api: { ...model.api, id }, limit: { ...model.limit, context } } as Provider.Model
 }
 
 function resolve(
@@ -278,6 +316,46 @@ it.effect("auto mode defers over the threshold and keeps schemas under it", () =
   }),
 )
 
+it.effect("a GPT model forces always mode regardless of the configured auto value", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const under = yield* resolve([], { model: modelWithID("gpt-5-codex", 10_000_000) })
+    expect(under.mcp_tool_search).toBeDefined()
+    expect(under[MCP_TOOL_NAME]).toBeUndefined()
+    expect(under[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+
+    resetMcpToolSearchDeferral()
+    const over = yield* resolve([], { model: modelWithID("gpt-5-codex", 1) })
+    expect(over.mcp_tool_search).toBeDefined()
+    expect(over[MCP_TOOL_NAME]).toBeUndefined()
+    expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "false"
+    resetMcpToolSearchDeferral()
+    const disabled = yield* resolve([], { model: modelWithID("gpt-5-codex", 10_000_000) })
+    expect(disabled.mcp_tool_search).toBeDefined()
+    expect(disabled[MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("gpt-oss models stay on the configured auto path", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    const under = yield* resolve([], { model: modelWithID("gpt-oss-120b", 10_000_000) })
+    expect(under.mcp_tool_search).toBeUndefined()
+    expect(under[MCP_TOOL_NAME]).toBeDefined()
+    expect(under[OTHER_MCP_TOOL_NAME]).toBeDefined()
+
+    resetMcpToolSearchDeferral()
+    const over = yield* resolve([], { model: modelWithID("gpt-oss-120b", 1) })
+    expect(over.mcp_tool_search).toBeDefined()
+    expect(over[MCP_TOOL_NAME]).toBeUndefined()
+    expect(over[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
 it.effect("auto stays deferred after a size-only deferral on the same session", () =>
   Effect.gen(function* () {
     process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
@@ -317,6 +395,45 @@ it.effect("auto stays deferred once a search part is present", () =>
     })
     expect(tools[MCP_TOOL_NAME]).toBeDefined()
     expect(tools[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("hasMcpToolSearchPart recognizes a persisted deferral marker", () =>
+  Effect.sync(() => {
+    expect(hasMcpToolSearchPart([])).toBe(false)
+    expect(hasMcpToolSearchPart([textMarkerMessage()])).toBe(true)
+  }),
+)
+
+it.effect("a persisted marker keeps auto deferred across a process reset", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    resetMcpToolSearchDeferral()
+    const marked = yield* resolve([textMarkerMessage()], { model: modelWithContext(10_000_000) })
+    expect(marked[MCP_TOOL_NAME]).toBeUndefined()
+    expect(marked[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+    expect(marked.mcp_tool_search).toBeDefined()
+
+    resetMcpToolSearchDeferral()
+    const unmarked = yield* resolve([], { model: modelWithContext(10_000_000) })
+    expect(unmarked[MCP_TOOL_NAME]).toBeDefined()
+    expect(unmarked[OTHER_MCP_TOOL_NAME]).toBeDefined()
+    expect(unmarked.mcp_tool_search).toBeUndefined()
+  }),
+)
+
+it.effect("wasMcpDeferred only reports maps that deferred MCP tools", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+
+    resetMcpToolSearchDeferral()
+    const deferred = yield* resolve([], { model: modelWithContext(1) })
+    expect(wasMcpDeferred(deferred)).toBe(true)
+
+    resetMcpToolSearchDeferral()
+    const direct = yield* resolve([], { model: modelWithContext(10_000_000) })
+    expect(wasMcpDeferred(direct)).toBe(false)
   }),
 )
 

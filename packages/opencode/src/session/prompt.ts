@@ -26,6 +26,7 @@ import { Instruction } from "./instruction"
 import { Plugin } from "../plugin"
 import { MAX_STEPS_PROMPT } from "@opencode-ai/core/session/runner/max-steps"
 import { resolveStepLimit, STEP_LIMIT_CEILING } from "@opencode-ai/core/session/step-budget"
+import { resolveInvalidOutputPolicy } from "@opencode-ai/agent/config"
 import { applyHarnessInjection } from "@opencode-ai/core/session/harness-injection"
 import * as MaxMode from "./max-mode"
 import { ToolRegistry } from "@/tool/registry"
@@ -104,7 +105,7 @@ import {
   OUTPUT_LENGTH_REMINDER,
   STRUCTURED_OUTPUT_REPAIR_REMINDER,
 } from "@opencode-ai/core/session/prompt/reminder-texts"
-import { SessionTools } from "./tools"
+import { SessionTools, hasMcpDeferralMarker, wasMcpDeferred } from "./tools"
 import * as DsmlSalvage from "./dsml-salvage"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Goal } from "@opencode-ai/core/session/goal"
@@ -1963,6 +1964,10 @@ const layer = Layer.effect(
               error: lastAssistant.error,
               parts: lastAssistantMsg?.parts ?? [],
             })
+            const invalidOutputPolicy = resolveInvalidOutputPolicy({
+              agentName: lastUser.agent,
+              agentID: lastUser.agentID,
+            })
             if (degenerate && !dsmlToolCallStop && degenerateRetries === 0 && lastAssistantMsg && producedThisLoop) {
               degenerateRetries++
               dropReplay.set(lastAssistantMsg.info.id, degenerate.kind)
@@ -2017,7 +2022,13 @@ const layer = Layer.effect(
                     ? "Re-issue it through the real tool channel; do not paste markup as text."
                     : degenerate.kind === "repetition"
                       ? "Continue the task from where it stopped; do not repeat the same reasoning."
-                      : "Provide a final answer to the user now, or call a valid tool to make progress on the task. Do not respond with only reasoning/thinking.",
+                      : invalidOutputPolicy === "checkpoint"
+                        ? [
+                            "Your checkpoint writer turn ended without a completion signal.",
+                            "Do not answer or continue the parent session's task. Work only on the authorized checkpoint and memory paths already provided to you.",
+                            "If any authorized edits remain, finish them now. If they are complete, call no more tools and reply exactly CHECKPOINT_COMPLETE.",
+                          ].join("\n")
+                        : "Provide a final answer to the user now, or call a valid tool to make progress on the task. Do not respond with only reasoning/thinking.",
                   "</system-reminder>",
                 ].join("\n"),
               } satisfies SessionV1.TextPart)
@@ -2801,6 +2812,25 @@ const layer = Layer.effect(
               Effect.provideService(Truncate.Service, truncate),
               Effect.provideService(RuntimeFlags.Service, flags),
             )
+
+            // FORK_DELTA: persist the sticky MCP deferral once per deferral so a
+            // fresh process rebuilds it from the transcript, not the local Set.
+            // MiMo v0.1.16 session/prompt.ts:1481-1502, :2305-2313.
+            const markerTarget = msgs.findLast(
+              (m) => m.info.role === "user" && m.parts.some((p) => p.type !== "text" || !p.ignored),
+            )
+            if (wasMcpDeferred(tools) && markerTarget && !hasMcpDeferralMarker(msgs)) {
+              const part = yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: markerTarget.info.id,
+                sessionID: markerTarget.info.sessionID,
+                type: "text" as const,
+                synthetic: true,
+                text: "MCP tools are deferred for this session; use mcp_tool_search to load a tool schema before calling one.",
+                metadata: { mcpDeferredTools: true },
+              })
+              markerTarget.parts.push(part)
+            }
 
             if (lastUser.format?.type === "json_schema") {
               tools["StructuredOutput"] = createStructuredOutputTool({

@@ -211,7 +211,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const create = Effect.fn("SessionHttpApi.create")(function* (ctx: { payload?: Session.CreateInput }) {
       if (ctx.payload?.parentID) yield* requireSession(ctx.payload.parentID)
-      return yield* shareSvc.create(ctx.payload)
+      return yield* shareSvc.create(ctx.payload).pipe(
+        Effect.catchTag("SessionIDConflict", () => Effect.fail(new HttpApiError.BadRequest({}))),
+      )
     })
 
     const createRaw = Effect.fn("SessionHttpApi.createRaw")(function* (ctx: {

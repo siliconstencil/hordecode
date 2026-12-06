@@ -28,6 +28,7 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { decideAskRouting } from "@/agent/config"
 import {
   createMcpToolSearchCatalog,
+  isGptModel,
   MCP_TOOL_SEARCH_ID,
   parseMcpToolSearchMode,
   shouldDeferMcpTools,
@@ -54,6 +55,11 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
 // or an empty catalog, without a search part) keeps them deferred across later
 // resolves so the tool list does not flip. Not shared across processes.
 const deferredMcpSessions = new Set<string>()
+
+// Resolved tool maps that deferred MCP tools in this process. Identity-keyed so
+// the caller can persist a marker after resolve without re-deriving the decision;
+// entries die with the map. Not shared across processes.
+const deferredMcpToolMaps = new WeakSet<Record<string, AITool>>()
 
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
@@ -578,9 +584,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // FORK_DELTA: mode/env handling ported from MiMo v0.1.16 session/prompt.ts:1798-1820
   // and tool/mcp-tool-search.ts:279-324. Read at resolve time so tests and env
   // changes between turns take effect.
-  const mode = parseMcpToolSearchMode(
+  const configuredMode = parseMcpToolSearchMode(
     process.env["HORDECODE_MCP_TOOL_SEARCH"] ?? process.env["OPENCODE_MCP_TOOL_SEARCH"],
   )
+  // FORK_DELTA: ported from MiMo v0.1.16 tool/gpt.ts:12-32; GPT models always
+  // use the search tool, gpt-oss and non-GPT models keep the configured mode.
+  const mode = isGptModel(input.model.api.id) ? ({ type: "always" } as const) : configuredMode
   const deferredEarlier = hasMcpToolSearchPart(input.messages) || deferredMcpSessions.has(input.session.id)
   const deferMcpTools = shouldDeferMcpTools(
     mode,
@@ -598,15 +607,34 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     if (!deferMcpTools || loadedMcpTools.has(key)) tools[key] = item
   }
 
-  return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
+  const resolved = applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
+  if (deferMcpTools) deferredMcpToolMaps.add(resolved)
+  return resolved
 })
 
 // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:2305-2317 treats any search/use
 // part as evidence that deferral already happened; the decision is sticky.
-function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
+export function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
   return messages.some((message) =>
-    message.parts.some((part) => part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID),
+    message.parts.some(
+      (part) =>
+        (part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID) || isMcpDeferralMarker(part),
+    ),
   )
+}
+
+// Persisted evidence lives in a synthetic text part's metadata so a fresh
+// process re-reads the decision from the transcript instead of the local Set.
+export function hasMcpDeferralMarker(messages: SessionV1.WithParts[]) {
+  return messages.some((message) => message.parts.some(isMcpDeferralMarker))
+}
+
+function isMcpDeferralMarker(part: SessionV1.Part) {
+  return part.type === "text" && part.synthetic === true && part.metadata?.mcpDeferredTools === true
+}
+
+export function wasMcpDeferred(tools: Record<string, AITool>) {
+  return deferredMcpToolMaps.has(tools)
 }
 
 export function resetMcpToolSearchDeferral() {

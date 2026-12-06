@@ -1,6 +1,12 @@
+import { writeSync } from "node:fs"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
+
+if (process.argv.includes("--stderr-exit")) {
+  writeSync(2, `${"x".repeat(70 * 1024)}\nLAST-STDERR-LINE\n`)
+  process.exit(23)
+}
 
 if (process.argv.includes("--hang")) {
   const pidFile = process.env.MCP_LIFECYCLE_PID_FILE

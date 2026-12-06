@@ -10,8 +10,10 @@ resort, e.g.:
   - you need verbatim recall of something the memory summary glossed over
   - debugging "did I already try X" across the project
 
-Two operations:
+Three operations:
   - search: FTS BM25 over text/tool kinds (returns snippets + message_ids)
-  - around: given a search hit's message_id, pull ±N surrounding messages from the raw store
+  - around: given a search hit's message_id, pull surrounding messages from the raw store
+  - get: read one part by part_id, paged with offset/length (returns type, role, tool name,
+    text slice and attachment locators)
 
 Default scope is current project; pass scope="global" to search every project on this machine.

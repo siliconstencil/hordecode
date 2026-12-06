@@ -264,6 +264,15 @@ const reminders = Effect.fn("degenerate-retry.reminders")(function* (sessionID: 
     )
 })
 
+const userSyntheticText = Effect.fn("degenerate-retry.userSyntheticText")(function* (sessionID: SessionID) {
+  const msgs = yield* MessageV2.filterCompactedEffect(sessionID)
+  return msgs
+    .filter((m) => m.info.role === "user")
+    .flatMap((m) => m.parts)
+    .filter((p) => p.type === "text" && p.synthetic === true)
+    .map((p) => (p as { text: string }).text)
+})
+
 const assistantErrors = Effect.fn("degenerate-retry.assistantErrors")(function* (sessionID: SessionID) {
   const msgs = yield* MessageV2.filterCompactedEffect(sessionID)
   return msgs.flatMap((m) => (m.info.role === "assistant" && m.info.error ? [m.info.error] : []))
@@ -668,6 +677,42 @@ it.instance("loop() retries a fresh think-only step exactly once", () =>
     const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
     expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Done."))).toBe(true)
     expect(result.info.role).toBe("assistant")
+  }),
+)
+
+// A checkpoint-writer empty step must retry with its role reminder, not the generic
+// user-facing answer nudge, and still bound at one retry.
+it.instance("a checkpoint-writer empty step retries with the checkpoint reminder", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "checkpoint degenerate", permission: allowAll })
+    const user = yield* sessions.updateMessage({
+      id: MessageID.ascending(),
+      role: "user",
+      sessionID: chat.id,
+      agent: "checkpoint-writer",
+      model: modelRef,
+      time: { created: Date.now() },
+    })
+    yield* sessions.updatePart({
+      id: PartID.ascending(),
+      messageID: user.id,
+      sessionID: chat.id,
+      type: "text",
+      text: "write the checkpoint",
+    })
+
+    yield* llm.push(reply().stop())
+    yield* llm.text("CHECKPOINT_COMPLETE")
+
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(2)
+    const text = (yield* userSyntheticText(chat.id)).at(-1) ?? ""
+    expect(text).toContain("CHECKPOINT_COMPLETE")
+    expect(text).not.toContain("Provide a final answer to the user")
   }),
 )
 

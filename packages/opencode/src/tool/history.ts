@@ -9,7 +9,9 @@ import type { Kind } from "@opencode-ai/core/history/extract"
 const AROUND_MAX_BYTES = 20 * 1024
 
 export const Parameters = Schema.Struct({
-  operation: Schema.String.annotate({ description: "search: FTS BM25; around: pull message context" }),
+  operation: Schema.String.annotate({
+    description: "search: FTS BM25; around: pull message context; get: read one part by id",
+  }),
   query: Schema.optional(Schema.String).annotate({
     description: "FTS query (BM25 over text/tool bodies). Required for operation=search.",
   }),
@@ -27,6 +29,13 @@ export const Parameters = Schema.Struct({
   }),
   before: Schema.optional(Schema.Number).annotate({ description: "Default 5" }),
   after: Schema.optional(Schema.Number).annotate({ description: "Default 5" }),
+  part_id: Schema.optional(Schema.String).annotate({
+    description: "Part id to read. Required for operation=get.",
+  }),
+  offset: Schema.optional(Schema.Number).annotate({
+    description: "UTF-16 cursor into the part text; use next_offset from the previous page",
+  }),
+  length: Schema.optional(Schema.Number).annotate({ description: "Default 4000, max 8000" }),
 })
 
 export const HistoryTool = Tool.define<typeof Parameters, { count?: number; truncated?: boolean; outputPath?: string }, History.Service | Truncate.Service | Agent.Service>(
@@ -77,6 +86,45 @@ export const HistoryTool = Tool.define<typeof Parameters, { count?: number; trun
               title: `History search: ${hits.length} match${hits.length === 1 ? "" : "es"}`,
               output: lines.join("\n"),
               metadata: { count: hits.length },
+            }
+          }
+
+          if (args.operation === "get") {
+            if (!args.part_id) {
+              return {
+                title: "History get: missing part_id",
+                output: "operation=get requires a `part_id` argument.",
+                metadata: { count: 0 },
+              }
+            }
+            const part = yield* history.get({
+              part_id: args.part_id,
+              offset: args.offset,
+              length: args.length,
+            })
+            if (!part) {
+              return {
+                title: "History get: part not found",
+                output: `No part with id ${args.part_id}.`,
+                metadata: { count: 0 },
+              }
+            }
+            const lines = [
+              `Part ${part.part_id} (${part.type}, ${part.role}${part.tool_name ? ` . ${part.tool_name}` : ""})`,
+              `offset: ${part.offset}, next_offset: ${part.next_offset}, total_length: ${part.total_length}, has_more: ${part.has_more}`,
+              "",
+              part.text,
+            ]
+            if (part.attachments.length > 0) {
+              lines.push("")
+              lines.push(`Attachments (${part.attachments.length}):`)
+              for (const a of part.attachments)
+                lines.push(`attachment=${a.id} mime=${a.mime}${a.filename ? ` filename=${a.filename}` : ""}`)
+            }
+            return {
+              title: `History get ${part.part_id}`,
+              output: lines.join("\n"),
+              metadata: { count: 1, truncated: false },
             }
           }
 

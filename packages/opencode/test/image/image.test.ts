@@ -26,6 +26,31 @@ function part(mime: string, data: string) {
   }
 }
 
+function bmp(width: number, height: number) {
+  const rowBytes = Math.floor((24 * width + 31) / 32) * 4
+  const dataSize = rowBytes * height
+  const bytes = Buffer.alloc(54 + dataSize)
+  bytes.write("BM", 0, "ascii")
+  bytes.writeUInt32LE(54 + dataSize, 2)
+  bytes.writeUInt32LE(54, 10)
+  bytes.writeUInt32LE(40, 14)
+  bytes.writeInt32LE(width, 18)
+  bytes.writeInt32LE(height, 22)
+  bytes.writeUInt16LE(1, 26)
+  bytes.writeUInt16LE(24, 28)
+  bytes.writeUInt32LE(0, 30)
+  bytes.writeUInt32LE(dataSize, 34)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = 54 + y * rowBytes + x * 3
+      bytes[offset] = x * 40
+      bytes[offset + 1] = y * 40
+      bytes[offset + 2] = 200
+    }
+  }
+  return bytes
+}
+
 describe("Image", () => {
   it.effect("normalizes generated png and jpeg attachments", () =>
     Effect.gen(function* () {
@@ -44,6 +69,35 @@ describe("Image", () => {
       source.free()
       expect(results.map((result) => result.url.startsWith(`data:${result.mime};base64,`))).toEqual([true, true])
       expect(results.every((result) => result.mime === "image/png" || result.mime === "image/jpeg")).toBe(true)
+    }),
+  )
+
+  it.effect("accepts png attachments that are already within limits", () =>
+    Effect.gen(function* () {
+      const photon = yield* Effect.promise(() => import("@silvia-odwyer/photon-node"))
+      const source = new photon.PhotonImage(new Uint8Array(Array.from({ length: 2 * 2 * 4 }, () => 255)), 2, 2)
+      const image = yield* Image.Service
+      const input = part("image/png", Buffer.from(source.get_bytes()).toString("base64"))
+
+      source.free()
+      expect(yield* image.normalize(input)).toEqual(input)
+    }),
+  )
+
+  it.effect("transcodes in-limit bmp attachments to png", () =>
+    Effect.gen(function* () {
+      const photon = yield* Effect.promise(() => import("@silvia-odwyer/photon-node"))
+      const image = yield* Image.Service
+      const result = yield* image.normalize(part("image/bmp", bmp(2, 2).toString("base64")))
+      const decoded = photon.PhotonImage.new_from_byteslice(
+        Buffer.from(result.url.slice(result.url.indexOf(";base64,") + ";base64,".length), "base64"),
+      )
+
+      expect(result.mime).toBe("image/png")
+      expect(result.url.startsWith("data:image/png;base64,")).toBe(true)
+      expect(decoded.get_width()).toBe(2)
+      expect(decoded.get_height()).toBe(2)
+      decoded.free()
     }),
   )
 

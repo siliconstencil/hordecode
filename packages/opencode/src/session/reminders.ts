@@ -27,6 +27,13 @@ export function hasSyntheticReminder(parts: readonly SessionV1.Part[], marker: s
   return parts.some((p) => p.type === "text" && p.synthetic === true && !p.ignored && p.text.includes(marker))
 }
 
+// A DCP/compaction notice is persisted as an ignored-only user message. It is
+// not a turn, so it must not receive per-window reminders: doing so gives the
+// notice non-ignored content and makes the next loop process it as a request.
+function ignoredOnly(message: SessionV1.WithParts): boolean {
+  return message.parts.length > 0 && message.parts.every((p) => p.type === "text" && p.ignored === true)
+}
+
 export function buildMemoryPathsReminderText(input: { projectMemoryFile: string; sessionDir: string }): string {
   return [
     "<system-reminder>",
@@ -48,7 +55,9 @@ export function memoryPathsReminderTarget(input: {
   sessionID: string
   dir: string
 }): SessionV1.WithParts | undefined {
-  const users = input.messages.filter((m) => m.info.role === "user" && m.info.sessionID === input.sessionID)
+  const users = input.messages.filter(
+    (m) => m.info.role === "user" && m.info.sessionID === input.sessionID && !ignoredOnly(m),
+  )
   if (users.some((m) => hasSyntheticReminder(m.parts, `${SESSION_MEMORY_DIR_MARKER} ${input.dir}/`))) return undefined
   const unsent = (target: SessionV1.WithParts | undefined) =>
     target &&
@@ -72,7 +81,7 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   const fsys = yield* FSUtil.Service
   const sessions = yield* Session.Service
   const userMessage = input.messages.findLast((msg) => msg.info.role === "user")
-  if (!userMessage) return input.messages
+  if (!userMessage || ignoredOnly(userMessage)) return input.messages
 
   if (input.memoryPaths) {
     const ctx = yield* InstanceState.context

@@ -53,6 +53,18 @@ export function parseMcpToolSearchMode(value: string | undefined): McpToolSearch
   return { type: "always" }
 }
 
+/**
+ * GPT models get the Codex-style always-on tool search regardless of the
+ * configured mode. `gpt-oss` is excluded because it does not use that toolset.
+ * FORK_DELTA: ported from MiMo v0.1.16 tool/gpt.ts:12-32.
+ */
+export function isGptModel(modelID: string | undefined) {
+  if (!modelID) return false
+  const id = modelID.toLowerCase()
+  if (id.includes("gpt-oss")) return false
+  return id.includes("gpt")
+}
+
 export function mcpToolDefinitionTokens(entries: McpToolSearchEntry[]) {
   return entries.reduce(
     (sum, entry) =>

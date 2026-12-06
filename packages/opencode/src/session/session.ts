@@ -321,6 +321,7 @@ export type GlobalInfo = Types.DeepMutable<Schema.Schema.Type<typeof GlobalInfo>
 
 export const CreateInput = Schema.optional(
   Schema.Struct({
+    id: Schema.optional(SessionID),
     parentID: Schema.optional(SessionID),
     title: Schema.optional(Schema.String),
     agent: Schema.optional(Schema.String),
@@ -501,6 +502,10 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
   sessionID: SessionID,
 }) {}
 
+export class SessionIDConflict extends Schema.TaggedErrorClass<SessionIDConflict>()("SessionIDConflict", {
+  sessionID: SessionID,
+}) {}
+
 export type NotFound = NotFoundError
 
 export interface Interface {
@@ -508,6 +513,7 @@ export interface Interface {
   readonly listGlobal: (input?: GlobalListInput) => Effect.Effect<GlobalInfo[]>
   readonly listByIDPrefix: (input: IDPrefixInput) => Effect.Effect<Info[]>
   readonly create: (input?: {
+    id?: SessionID
     parentID?: SessionID
     title?: string
     agent?: string
@@ -519,7 +525,7 @@ export interface Interface {
     // child in its own directory (supervisor spawnPeer / spawnSubagent with cwd). Mirrors
     // packages/core/src/session/session.ts:579-598 (create honors input.directory).
     directory?: string
-  }) => Effect.Effect<Info>
+  }) => Effect.Effect<Info, SessionIDConflict>
   readonly fork: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Info, NotFound>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
@@ -1011,6 +1017,7 @@ const layer = Layer.effect(
     })
 
     const create = Effect.fn("Session.create")(function* (input?: {
+      id?: SessionID
       parentID?: SessionID
       title?: string
       agent?: string
@@ -1026,7 +1033,13 @@ const layer = Layer.effect(
       // (packages/core/src/session/session.ts:588, `input?.directory ?? instance dir`).
       // Upstream opencode-1.19.0 has no such input and always uses ctx.directory.
       const directory = input?.directory ?? ctx.directory
+      if (input?.id) {
+        const id = SessionID.descending(input.id)
+        const existing = yield* db.select().from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(Effect.orDie)
+        if (existing) return yield* new SessionIDConflict({ sessionID: id })
+      }
       return yield* createNext({
+        id: input?.id,
         parentID: input?.parentID,
         directory,
         path: sessionPath(ctx.worktree, directory),
