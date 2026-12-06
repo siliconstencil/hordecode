@@ -7,9 +7,12 @@ import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import * as Tool from "./tool"
 
-// Fork delta: MiMo 0.1.18 PR #2828 splits media reads out of `read` into
-// read_image/read_audio/read_video (v0.1.16 only has read + view_image).
-// Hordecode uses camelCase parameters (filePath) like `read`; MiMo uses file_path.
+// Fork delta: MiMo v0.1.18 tool/read-media.ts:24-50 splits media reads out of
+// `read` into read_image/read_audio/read_video (v0.1.16 only has read +
+// view_image). Deviations: Hordecode keeps camelCase `filePath` like `read`
+// (MiMo uses `file_path`), gates on model capabilities rather than MiMo's
+// ModelCapability helper, and attaches the original bytes instead of
+// transcoding to png/wav/mp4.
 const Parameters = Schema.Struct({
   filePath: Schema.String.annotate({ description: "Absolute path to the media file." }),
 })
@@ -28,11 +31,9 @@ function makeMediaTool(id: "read_image" | "read_audio" | "read_video", kind: "im
         parameters: Parameters,
         execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
           Effect.gen(function* () {
-            if (kind === "image") {
-              const model = (ctx.extra as { model?: { capabilities?: { input?: { image?: boolean } } } } | undefined)?.model
-              if (!model?.capabilities?.input?.image) {
-                return yield* Effect.fail(new Error("read_image is not allowed because you do not support image inputs"))
-              }
+            const model = (ctx.extra as { model?: { capabilities?: { input?: Record<string, boolean | undefined> } } } | undefined)?.model
+            if (!model?.capabilities?.input?.[kind]) {
+              return yield* Effect.fail(new Error(`${id} is not allowed because you do not support ${kind} inputs`))
             }
             const instance = yield* InstanceState.context
             const cwd = SessionCwd.get(ctx.sessionID, instance.directory)

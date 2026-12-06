@@ -38,6 +38,11 @@ const visionModel = () => {
   return ProviderTest.model({ capabilities: { ...base.capabilities, input: { ...base.capabilities.input, image: true } } })
 }
 const visionCtx = { ...ctx, extra: { model: visionModel() } }
+const mediaModel = (kind: "audio" | "video") => {
+  const base = ProviderTest.model()
+  return ProviderTest.model({ capabilities: { ...base.capabilities, input: { ...base.capabilities.input, [kind]: true } } })
+}
+const mediaCtx = (kind: "audio" | "video") => ({ ...ctx, extra: { model: mediaModel(kind) } })
 
 const put = (file: string, data: Uint8Array | string) => Effect.promise(() => Bun.write(file, data))
 
@@ -69,7 +74,7 @@ describe("media read tools", () => {
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
       yield* put(path.join(dir, "a.wav"), wav)
-      const result = yield* run(ReadAudioTool, dir, { filePath: path.join(dir, "a.wav") }, ctx)
+      const result = yield* run(ReadAudioTool, dir, { filePath: path.join(dir, "a.wav") }, mediaCtx("audio"))
       expect(result.attachments).toHaveLength(1)
       expect(result.attachments?.[0]?.mime).toBe("audio/wav")
     }),
@@ -79,9 +84,18 @@ describe("media read tools", () => {
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
       yield* put(path.join(dir, "a.mp4"), mp4)
-      const result = yield* run(ReadVideoTool, dir, { filePath: path.join(dir, "a.mp4") }, ctx)
+      const result = yield* run(ReadVideoTool, dir, { filePath: path.join(dir, "a.mp4") }, mediaCtx("video"))
       expect(result.attachments).toHaveLength(1)
       expect(result.attachments?.[0]?.mime).toBe("video/mp4")
+    }),
+  )
+
+  it.live("read_audio rejects a model without audio input", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* put(path.join(dir, "a.wav"), wav)
+      const exit = yield* run(ReadAudioTool, dir, { filePath: path.join(dir, "a.wav") }, ctx).pipe(Effect.exit)
+      expect(exit._tag).toBe("Failure")
     }),
   )
 
