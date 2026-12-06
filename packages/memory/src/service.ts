@@ -191,6 +191,27 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Me
 
 const initFtsUnlocked = Effect.gen(function* () {
   const { db } = yield* Database.Service
+  // A DB opened from a schema snapshot predating the body_idx migration (the
+  // checkpoint harness mounts the app without running every migration) would
+  // otherwise take every insert down with "no such column: body_idx".
+  const columns = yield* db
+    .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts')`)
+    .pipe(Effect.orDie)
+  if (!columns.some((column) => column.name === "body_idx")) {
+    yield* db
+      .run(`ALTER TABLE \`memory_fts\` ADD \`body_idx\` text DEFAULT '' NOT NULL;`)
+      .pipe(Effect.orDie)
+  }
+  // An FTS index created before the CJK column cannot be altered in place:
+  // DROP/CREATE is the only path (the rebuild below repopulates it).
+  // pragma_table_info on an external-content FTS table reports the content
+  // table's columns, so read the CREATE statement instead.
+  const index = yield* db
+    .get<{ sql: string }>(sql`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts_idx'`)
+    .pipe(Effect.orDie)
+  if (index?.sql && !index.sql.includes("body_idx")) {
+    yield* db.run(`DROP TABLE \`memory_fts_idx\``).pipe(Effect.orDie)
+  }
   yield* db
     .run(
       `

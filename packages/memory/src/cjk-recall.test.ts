@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { describe, expect, test } from "bun:test"
+import { Database as BunSqlite } from "bun:sqlite"
 import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import * as fs from "fs/promises"
@@ -96,6 +97,43 @@ describe("memory CJK recall", () => {
     expect(second.rows).toBe(first.rows)
     expect(second.idx).toBe(first.idx)
     expect(second.body_idx).toBe("npm 打 包 脚 本 2")
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  test("rebuilds a legacy FTS index that predates body_idx", async () => {
+    const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
+    const dir = await fs.mkdtemp(path.join(root, "mem-cjk-legacy-"))
+    const file = path.join(dir, "db.sqlite")
+    const boot = async () => {
+      const dbLayer = Database.layerFromPath(file)
+      const combined = Layer.merge(
+        (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
+          Layer.provide(dbLayer),
+          Layer.provide(makeConfigLayer()),
+        ),
+        dbLayer,
+      )
+      return Effect.runPromise(
+        Effect.gen(function* () {
+          const memory = yield* MemoryService
+          const database = yield* Database.Service
+          yield* memory.add({ scope: "global", type: "concept", body: "npm打包脚本2" })
+          const columns = yield* database.db
+            .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts_idx')`)
+            .pipe(Effect.orDie)
+          return columns.map((column) => column.name)
+        }).pipe(Effect.provide(combined), Effect.scoped) as Effect.Effect<string[]>,
+      )
+    }
+    await boot()
+    const raw = new BunSqlite(file)
+    raw.exec("DROP TABLE IF EXISTS memory_fts_idx")
+    raw.exec(
+      "CREATE VIRTUAL TABLE memory_fts_idx USING fts5(body, content='memory_fts', content_rowid='id', tokenize='unicode61 remove_diacritics 1')",
+    )
+    raw.close()
+    const columns = await boot()
+    expect(columns).toContain("body_idx")
     await fs.rm(dir, { recursive: true, force: true })
   })
 })
