@@ -110,6 +110,7 @@ export const EditTool = Tool.define(
                 const desiredBom = next.bom
                 contentOld = ""
                 contentNew = next.text
+                // MiMo v0.1.17 tool/edit.ts:95,108 publishes the untrimmed patch so it applies; trim only the permission preview.
                 diff = createTwoFilesPatch(filePath, filePath, contentOld, contentNew)
                 yield* askEditUnlessMemory(ctx, filePath, {
                   patterns: [path.relative(instance.worktree, filePath)],
@@ -141,6 +142,7 @@ export const EditTool = Tool.define(
               const desiredBom = source.bom || next.bom
               contentNew = next.text
 
+              // MiMo v0.1.17 tool/edit.ts:123,142 keeps `diff` applicable; the permission ask trims a copy.
               diff = createTwoFilesPatch(
                 filePath,
                 filePath,
@@ -161,6 +163,7 @@ export const EditTool = Tool.define(
                 file: filePath,
                 event: "change",
               })
+              // MiMo v0.1.17 tool/edit.ts:123,142 keeps `diff` applicable; the permission ask trims a copy.
               diff = createTwoFilesPatch(
                 filePath,
                 filePath,

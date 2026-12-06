@@ -233,6 +233,7 @@ export const HashlineEditTool = Tool.define(
                 throw error
               }
 
+              // MiMo v0.1.17 tool/hashline.ts keeps the published patch untrimmed; the permission ask trims a copy.
               diff = createTwoFilesPatch(
                 filePath,
                 filePath,
@@ -253,6 +254,7 @@ export const HashlineEditTool = Tool.define(
                 file: filePath,
                 event: "change",
               })
+              // MiMo v0.1.17 tool/hashline.ts keeps the published patch untrimmed; the permission ask trims a copy.
               diff = createTwoFilesPatch(
                 filePath,
                 filePath,

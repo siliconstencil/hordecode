@@ -83,6 +83,7 @@ export const ApplyPatchTool = Tool.define(
             const newContent =
               hunk.contents.length === 0 || hunk.contents.endsWith("\n") ? hunk.contents : `${hunk.contents}\n`
             const next = Bom.split(newContent)
+            // MiMo v0.1.17 tool/apply_patch.ts:76,119,158 publishes untrimmed patches; `diff` is the trimmed permission preview.
             const patch = createTwoFilesPatch(filePath, filePath, oldContent, next.text)
             const diff = trimDiff(patch)
 
