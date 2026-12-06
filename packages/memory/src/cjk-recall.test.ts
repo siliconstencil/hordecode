@@ -100,6 +100,54 @@ describe("memory CJK recall", () => {
     await fs.rm(dir, { recursive: true, force: true })
   })
 
+  test("backfills rows whose index was rebuilt over an empty body_idx", async () => {
+    // Field state of 2026-12-06: every row had body_idx = '' and memory_fts_idx had been
+    // rebuilt from that column under the old fallback triggers; the next init died with
+    // SQLITE_CORRUPT_VTAB on the first backfill UPDATE.
+    const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
+    const dir = await fs.mkdtemp(path.join(root, "mem-cjk-empty-"))
+    const file = path.join(dir, "db.sqlite")
+    const boot = async (seed: boolean) => {
+      const dbLayer = Database.layerFromPath(file)
+      const combined = Layer.merge(
+        (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
+          Layer.provide(dbLayer),
+          Layer.provide(makeConfigLayer()),
+        ),
+        dbLayer,
+      )
+      return Effect.runPromise(
+        Effect.gen(function* () {
+          const memory = yield* MemoryService
+          if (seed) {
+            yield* memory.add({ scope: "global", type: "concept", body: "checkpoint anchor npm打包脚本2" })
+            return [] as unknown[]
+          }
+          return yield* memory.search({ query: "打包" })
+        }).pipe(Effect.provide(combined), Effect.scoped) as Effect.Effect<unknown[]>,
+      )
+    }
+    await boot(true)
+    const raw = new BunSqlite(file)
+    raw.run("DROP TRIGGER IF EXISTS memory_fts_ai")
+    raw.run("DROP TRIGGER IF EXISTS memory_fts_ad")
+    raw.run("DROP TRIGGER IF EXISTS memory_fts_au")
+    raw.run("UPDATE memory_fts SET body_idx = ''")
+    raw.run("INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')")
+    raw.run(`CREATE TRIGGER memory_fts_au AFTER UPDATE ON memory_fts BEGIN
+      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, CASE WHEN old.body_idx = '' THEN old.body ELSE old.body_idx END);
+      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, CASE WHEN new.body_idx = '' THEN new.body ELSE new.body_idx END);
+    END`)
+    raw.close()
+    const hits = await boot(false)
+    expect(hits.length).toBeGreaterThanOrEqual(1)
+    const check = new BunSqlite(file)
+    check.run("INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('integrity-check')")
+    expect(check.query("SELECT count(*) AS c FROM memory_fts WHERE body_idx = ''").get()).toEqual({ c: 0 })
+    check.close()
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
   test("rebuilds a legacy FTS index that predates body_idx", async () => {
     const root = process.env.TMPDIR ?? "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
     const dir = await fs.mkdtemp(path.join(root, "mem-cjk-legacy-"))
