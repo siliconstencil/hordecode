@@ -63,5 +63,6 @@ export const migrations = (
     import("./migration/20261123042705_wild_expediter"),
     import("./migration/20261123043406_lush_texas_twister"),
     import("./migration/20261128224230_memory_embedding_stale"),
+    import("./migration/20261205000001_session_title_revision"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

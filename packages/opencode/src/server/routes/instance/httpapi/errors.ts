@@ -1,4 +1,5 @@
 import { Schema } from "effect"
+import { Session } from "@/session/session"
 
 export class InvalidRequestError extends Schema.TaggedErrorClass<InvalidRequestError>()(
   "InvalidRequestError",
@@ -27,6 +28,16 @@ export class ConflictError extends Schema.TaggedErrorClass<ConflictError>()(
   {
     message: Schema.String,
     resource: Schema.optional(Schema.String),
+  },
+  { httpApiStatus: 409 },
+) {}
+
+export class ApiTitleConflictError extends Schema.ErrorClass<ApiTitleConflictError>("TitleConflictError")(
+  {
+    name: Schema.Literal("TitleConflictError"),
+    data: Schema.Struct({
+      current: Session.TitleSnapshot,
+    }),
   },
   { httpApiStatus: 409 },
 ) {}

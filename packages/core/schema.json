@@ -1016,6 +1016,26 @@
       "type": "text",
       "notNull": true,
       "autoincrement": false,
+      "default": "'user'",
+      "generated": null,
+      "name": "title_source",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "title_revision",
+      "entityType": "columns",
+      "table": "session"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
       "default": null,
       "generated": null,
       "name": "version",

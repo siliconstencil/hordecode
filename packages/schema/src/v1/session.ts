@@ -585,6 +585,8 @@ export const SessionInfo = Schema.Struct({
   tokens: optional(SessionTokens),
   share: optional(SessionShare),
   title: Schema.String,
+  titleSource: optional(Schema.Literals(["fallback", "generated", "user"])),
+  titleRevision: optional(NonNegativeInt),
   agent: optional(Schema.String),
   model: optional(SessionModel),
   version: Schema.String,

@@ -883,8 +883,13 @@ export const SessionTool = Tool.define<
             if (createOp.topic) {
               const topic = createOp.topic
               const base = createOp.title ?? `${createOp.mode ?? "build"}: ${taskText.slice(0, 40)}`
-              yield* sessions.setTitle({ sessionID: result.sessionID, title: tagTitle(topic, base) })
-            } else if (createOp.title) yield* sessions.setTitle({ sessionID: result.sessionID, title: createOp.title })
+              yield* sessions
+                .setTitle({ sessionID: result.sessionID, title: tagTitle(topic, base), expectedRevision: 0 })
+                .pipe(Effect.orDie)
+            } else if (createOp.title)
+              yield* sessions
+                .setTitle({ sessionID: result.sessionID, title: createOp.title, expectedRevision: 0 })
+                .pipe(Effect.orDie)
             return {
               title: `Session created: ${result.sessionID}`,
               output:

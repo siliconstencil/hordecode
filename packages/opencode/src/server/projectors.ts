@@ -40,6 +40,8 @@ export function toPartialRow(info: DeepPartial<Session.Info>) {
     slug: grab(info, "slug"),
     directory: grab(info, "directory"),
     title: grab(info, "title"),
+    title_source: grab(info, "titleSource"),
+    title_revision: grab(info, "titleRevision"),
     version: grab(info, "version"),
     share_url: grab(info, "share", (v) => grab(v, "url")),
     summary_additions: grab(info, "summary", (v) => grab(v, "additions")),

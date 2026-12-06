@@ -80,6 +80,8 @@ export function fromRow(row: SessionRow): Info {
     contextFrom: row.context_from ?? undefined,
     contextWatermark: row.context_watermark ?? undefined,
     title: row.title,
+    titleSource: row.title_source,
+    titleRevision: row.title_revision,
     version: row.version,
     summary,
     share,
@@ -105,6 +107,8 @@ export function toRow(info: Info) {
     slug: info.slug,
     directory: info.directory,
     title: info.title,
+    title_source: info.titleSource ?? (info.title ? "user" : "fallback"),
+    title_revision: info.titleRevision ?? 0,
     version: info.version,
     share_url: info.share?.url,
     summary_additions: info.summary?.additions,
@@ -154,6 +158,8 @@ export const Info = z
       })
       .optional(),
     title: z.string(),
+    titleSource: z.enum(["fallback", "generated", "user"]).optional(),
+    titleRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     version: z.string(),
     time: z.object({
       created: z.number(),
@@ -207,7 +213,34 @@ export const CreateInput = z
 export type CreateInput = z.output<typeof CreateInput>
 
 // Intended input for setTitle -- opencode handler uses UpdatePayload.title instead of this Struct directly.
-export const SetTitleInput = z.object({ sessionID: SessionID.zod, title: z.string() })
+export const TitleSource = z.enum(["fallback", "generated", "user"])
+export type TitleSource = z.output<typeof TitleSource>
+export const TitleSnapshot = z.object({
+  sessionID: SessionID.zod,
+  title: z.string(),
+  titleSource: TitleSource,
+  titleRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+})
+export type TitleSnapshot = z.output<typeof TitleSnapshot>
+export class TitleRevisionError extends Error {
+  override readonly name = "TitleRevisionError"
+}
+export class TitleConflictError extends Error {
+  override readonly name = "TitleConflictError"
+  constructor(readonly current: TitleSnapshot) {
+    super("Title changed by another writer")
+  }
+  toObject() {
+    return { name: this.name, data: { current: this.current } }
+  }
+}
+export const SetTitleInput = z.object({
+  sessionID: SessionID.zod,
+  title: z.string(),
+  expectedRevision: Info.shape.titleRevision,
+  source: TitleSource.optional(),
+})
+export type AutoTitleInput = { sessionID: SessionID; title: string; expectedRevision: number; source?: "fallback" | "generated" }
 // Intended input for setArchived -- opencode handler decomposes UpdatePayload.time.archived instead of this Struct directly.
 export const SetArchivedInput = z.object({ sessionID: SessionID.zod, time: z.number().optional() })
 // Intended input for setPermission -- opencode handler uses UpdatePayload.permission instead of this Struct directly.
@@ -292,6 +325,62 @@ export const Event = {
       }),
     }),
   ) as unknown as BusEvent.Definition,
+}
+
+export function titleSnapshot(info: Info): TitleSnapshot {
+  return {
+    sessionID: info.id,
+    title: info.title,
+    titleSource: info.titleSource ?? (info.title ? "user" : "fallback"),
+    titleRevision: info.titleRevision ?? 0,
+  }
+}
+
+// The read, arbitration, projection and event log share this immediate
+// transaction. No process-local mutex can arbitrate a second SQLite connection.
+export function writeTitle(
+  input: { sessionID: SessionID; title: string; expectedRevision?: number },
+  source: TitleSource,
+  mode: "initial" | "machine" = "initial",
+): TitleSnapshot | false {
+  return Database.transaction(
+    (tx) => {
+      const row = tx.select().from(SessionTable).where(eq(SessionTable.id, input.sessionID)).get()
+      if (!row) throw new NotFoundError({ message: `Session not found: ${input.sessionID}` })
+      const current = titleSnapshot(fromRow(row))
+      const expectedRevision = input.expectedRevision ?? current.titleRevision
+      if (source === "user") {
+        if (expectedRevision > current.titleRevision) throw new TitleRevisionError("expectedRevision is in the future")
+        if (expectedRevision < current.titleRevision && current.titleSource === "user")
+          throw new TitleConflictError(current)
+      } else if (
+        current.titleSource === "user" ||
+        (mode === "initial" && current.titleSource !== "fallback") ||
+        expectedRevision !== current.titleRevision
+      )
+        return false
+      // Revision zero is uninitialized; the first fallback commit records completion even for identical text.
+      if (((source === "fallback" && current.titleRevision > 0) || mode === "machine") && current.title === input.title)
+        return false
+      if (current.titleRevision === Number.MAX_SAFE_INTEGER) throw new RangeError("Title revision exhausted")
+      const next: TitleSnapshot = {
+        ...current,
+        title: input.title,
+        titleSource: source,
+        titleRevision: current.titleRevision + 1,
+      }
+      SyncEvent.run(
+        Event.Updated,
+        {
+          sessionID: input.sessionID,
+          info: { title: next.title, titleSource: next.titleSource, titleRevision: next.titleRevision },
+        },
+        { publish: false },
+      )
+      return next
+    },
+    { behavior: "immediate" },
+  )
 }
 
 export function plan(input: { slug: string; time: { created: number } }) {
@@ -384,7 +473,13 @@ export interface Interface {
   readonly fork: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Info>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info>
-  readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
+  readonly setTitle: (input: {
+    sessionID: SessionID
+    title: string
+    expectedRevision?: number
+    source?: TitleSource
+  }) => Effect.Effect<TitleSnapshot, TitleRevisionError | TitleConflictError>
+  readonly setTitleIfDefault: (input: AutoTitleInput) => Effect.Effect<boolean, TitleRevisionError | TitleConflictError>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setPermission: (input: { sessionID: SessionID; permission: Ruleset }) => Effect.Effect<void>
   readonly setRevert: (input: {
@@ -476,6 +571,8 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
         contextFrom: input.contextFrom,
         contextWatermark: input.contextWatermark,
         title: input.title ?? createDefaultTitle(!!input.parentID),
+        titleSource: input.title ? "user" : "fallback",
+        titleRevision: 0,
         permission: input.permission,
         time: {
           created: Date.now(),
@@ -671,9 +768,26 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       yield* patch(sessionID, { time: { updated: Date.now() } })
     })
 
-    const setTitle = Effect.fn("Session.setTitle")(function* (input: { sessionID: SessionID; title: string }) {
-      yield* patch(input.sessionID, { title: input.title })
+    const setTitle = Effect.fn("Session.setTitle")(function* (input: {
+      sessionID: SessionID
+      title: string
+      expectedRevision?: number
+      source?: TitleSource
+    }) {
+      return yield* Effect.try({
+        try: () => writeTitle(input, input.source ?? "user") as TitleSnapshot,
+        catch: (error) => error as TitleRevisionError | TitleConflictError,
+      })
     })
+
+    const setTitleIfDefault = Effect.fn("Session.setTitleIfDefault")(
+      function* (input: AutoTitleInput) {
+        return yield* Effect.try({
+          try: () => writeTitle(input, input.source ?? "generated") !== false,
+          catch: (error) => error as TitleRevisionError | TitleConflictError,
+        })
+      },
+    )
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* patch(input.sessionID, { time: { archived: input.time } })
@@ -800,6 +914,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       touch,
       get,
       setTitle,
+      setTitleIfDefault,
       setArchived,
       setPermission,
       setRevert,

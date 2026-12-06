@@ -35,6 +35,8 @@ export const SessionTable = sqliteTable(
     directory: DatabasePath.directoryColumn().notNull(),
     path: DatabasePath.pathColumn(),
     title: text().notNull(),
+    title_source: text().$type<"fallback" | "generated" | "user">().notNull().default("user"),
+    title_revision: integer().notNull().default(0),
     version: text().notNull(),
     share_url: text(),
     summary_additions: integer(),

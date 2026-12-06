@@ -148,6 +148,8 @@ export default {
           \`directory\` text NOT NULL,
           \`path\` text,
           \`title\` text NOT NULL,
+          \`title_source\` text DEFAULT 'user' NOT NULL,
+          \`title_revision\` integer DEFAULT 0 NOT NULL,
           \`version\` text NOT NULL,
           \`share_url\` text,
           \`summary_additions\` integer,

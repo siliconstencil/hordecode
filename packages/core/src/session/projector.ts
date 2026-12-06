@@ -54,6 +54,8 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     directory: info.directory,
     path: info.path,
     title: info.title,
+    title_source: info.titleSource ?? (info.title ? "user" : "fallback"),
+    title_revision: info.titleRevision ?? 0,
     agent: info.agent,
     model: info.model,
     version: info.version,

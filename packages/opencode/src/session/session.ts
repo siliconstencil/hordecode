@@ -137,6 +137,8 @@ export function fromRow(row: SessionRow): Info {
     path: row.path ?? undefined,
     parentID: row.parent_id ?? undefined,
     title: row.title,
+    titleSource: row.title_source,
+    titleRevision: row.title_revision,
     agent: row.agent ?? undefined,
     model: row.model
       ? {
@@ -189,6 +191,8 @@ export function toRow(info: Info) {
     directory: info.directory,
     path: info.path,
     title: info.title,
+    title_source: info.titleSource ?? (info.title ? "user" : "fallback"),
+    title_revision: info.titleRevision ?? 0,
     agent: info.agent,
     model: info.model,
     version: info.version,
@@ -283,6 +287,17 @@ const Model = Schema.Struct({
 
 export const Metadata = Schema.Record(Schema.String, Schema.Any)
 
+export const TitleSource = Schema.Literals(["fallback", "generated", "user"])
+export type TitleSource = typeof TitleSource.Type
+
+export const TitleSnapshot = Schema.Struct({
+  sessionID: SessionID,
+  title: Schema.String,
+  titleSource: TitleSource,
+  titleRevision: NonNegativeInt,
+}).annotate({ identifier: "TitleSnapshot" })
+export type TitleSnapshot = typeof TitleSnapshot.Type
+
 export const Info = Schema.Struct({
   id: SessionID,
   slug: Schema.String,
@@ -296,6 +311,8 @@ export const Info = Schema.Struct({
   tokens: optional(Tokens),
   share: optional(Share),
   title: Schema.String,
+  titleSource: optional(TitleSource),
+  titleRevision: optional(NonNegativeInt),
   agent: optional(Schema.String),
   model: optional(Model),
   version: Schema.String,
@@ -338,7 +355,32 @@ export const ForkInput = Schema.Struct({
   messageID: Schema.optional(MessageID),
 })
 // Intended input for session.setTitle — handler uses UpdatePayload.title instead of this Struct directly (see groups/session.ts UpdatePayload and handlers/session.ts update).
-export const SetTitleInput = Schema.Struct({ sessionID: SessionID, title: Schema.String })
+export const SetTitleInput = Schema.Struct({
+  sessionID: SessionID,
+  title: Schema.String,
+  expectedRevision: Schema.optional(NonNegativeInt),
+  source: Schema.optional(TitleSource),
+})
+export type SetTitleInput = typeof SetTitleInput.Type
+export type AutoTitleInput = {
+  sessionID: SessionID
+  title: string
+  expectedRevision: number
+  source?: "fallback" | "generated"
+}
+
+export class TitleRevisionError extends Schema.TaggedErrorClass<TitleRevisionError>()(
+  "TitleRevisionError",
+  {},
+) {}
+
+export class TitleConflictError extends Schema.TaggedErrorClass<TitleConflictError>()("TitleConflictError", {
+  current: TitleSnapshot,
+}) {
+  toObject() {
+    return { name: this.name, data: { current: this.current } }
+  }
+}
 // Intended input for session.setArchived — handler decomposes UpdatePayload.time.archived instead of this Struct directly.
 export const SetArchivedInput = Schema.Struct({
   sessionID: SessionID,
@@ -532,7 +574,13 @@ export interface Interface {
   /** Bind the cron scheduler to this root session. Called only on an explicit
    * activation (a user turn), never on a background or tool read. */
   readonly activate: (id: SessionID) => Effect.Effect<void>
-  readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
+  readonly setTitle: (input: {
+    sessionID: SessionID
+    title: string
+    expectedRevision?: number
+    source?: TitleSource
+  }) => Effect.Effect<TitleSnapshot, TitleRevisionError | TitleConflictError>
+  readonly setTitleIfDefault: (input: AutoTitleInput) => Effect.Effect<boolean, TitleRevisionError | TitleConflictError>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly setAgentModel: (input: {
@@ -789,6 +837,8 @@ const layer = Layer.effect(
         workspaceID: input.workspaceID,
         parentID: input.parentID,
         title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
+        titleSource: input.title ? "user" : "fallback",
+        titleRevision: 0,
         agent: input.agent,
         model: input.model,
         metadata: input.metadata,
@@ -1114,9 +1164,109 @@ const layer = Layer.effect(
       yield* patch(sessionID, { time: { updated: Date.now() } }).pipe(Effect.orDie)
     })
 
-    const setTitle = Effect.fn("Session.setTitle")(function* (input: { sessionID: SessionID; title: string }) {
-      yield* patch(input.sessionID, { title: input.title }).pipe(Effect.orDie)
+    const titleSnapshot = (info: Info): TitleSnapshot => ({
+      sessionID: info.id,
+      title: info.title,
+      titleSource: info.titleSource ?? (info.title ? "user" : "fallback"),
+      titleRevision: info.titleRevision ?? 0,
     })
+
+    // Read, arbitrate and write share one immediate transaction: no
+    // process-local mutex can arbitrate a second SQLite connection.
+    const writeTitle = (
+      input: { sessionID: SessionID; title: string; expectedRevision?: number },
+      source: TitleSource,
+      mode: "initial" | "machine" = "initial",
+    ) =>
+      Effect.gen(function* () {
+        const result = yield* db
+          .transaction(
+            (tx) =>
+              Effect.gen(function* () {
+                const row = yield* tx
+                  .select()
+                  .from(SessionTable)
+                  .where(eq(SessionTable.id, input.sessionID))
+                  .get()
+                  .pipe(Effect.orDie)
+                if (!row)
+                  return yield* Effect.die(new NotFoundError({ message: `Session not found: ${input.sessionID}` }))
+                const current = titleSnapshot(fromRow(row))
+                const expectedRevision = input.expectedRevision ?? current.titleRevision
+                if (source === "user") {
+                  if (expectedRevision > current.titleRevision)
+                    return { ok: false as const, error: new TitleRevisionError() }
+                  if (expectedRevision < current.titleRevision && current.titleSource === "user")
+                    return { ok: false as const, error: new TitleConflictError({ current }) }
+                } else if (
+                  current.titleSource === "user" ||
+                  (mode === "initial" && current.titleSource !== "fallback") ||
+                  expectedRevision !== current.titleRevision
+                )
+                  return { ok: true as const, snapshot: false as const }
+                // Revision zero is uninitialized; the first fallback commit records completion even for identical text.
+                if (
+                  ((source === "fallback" && current.titleRevision > 0) || mode === "machine") &&
+                  current.title === input.title
+                )
+                  return { ok: true as const, snapshot: false as const }
+                if (current.titleRevision === Number.MAX_SAFE_INTEGER)
+                  return yield* Effect.die(new RangeError("Title revision exhausted"))
+                const next: TitleSnapshot = {
+                  ...current,
+                  title: input.title,
+                  titleSource: source,
+                  titleRevision: current.titleRevision + 1,
+                }
+                yield* tx
+                  .update(SessionTable)
+                  .set({ title: next.title, title_source: next.titleSource, title_revision: next.titleRevision })
+                  .where(eq(SessionTable.id, input.sessionID))
+                  .run()
+                  .pipe(Effect.orDie)
+                return { ok: true as const, snapshot: next }
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
+        if (result.ok) return result.snapshot
+        return yield* Effect.fail(result.error)
+      })
+
+    const publishTitle = (snapshot: TitleSnapshot) =>
+      Effect.gen(function* () {
+        const current = yield* get(snapshot.sessionID).pipe(Effect.orDie)
+        yield* events.publish(SessionV1.Event.Updated, {
+          sessionID: snapshot.sessionID,
+          info: {
+            ...current,
+            title: snapshot.title,
+            titleSource: snapshot.titleSource,
+            titleRevision: snapshot.titleRevision,
+          },
+        })
+      })
+
+    const setTitle = Effect.fn("Session.setTitle")(function* (input: {
+      sessionID: SessionID
+      title: string
+      expectedRevision?: number
+      source?: TitleSource
+    }) {
+      const written = yield* writeTitle(input, input.source ?? "user")
+      if (written === false) return yield* Effect.die(new Error("User title write produced no snapshot"))
+      yield* publishTitle(written)
+      return written
+    })
+
+    const setTitleIfDefault = Effect.fn("Session.setTitleIfDefault")(
+      function* (input: AutoTitleInput) {
+        const snapshot = yield* writeTitle(input, input.source ?? "generated")
+        if (snapshot === false) return false
+        yield* publishTitle(snapshot)
+        return true
+      },
+    )
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
@@ -1317,6 +1467,7 @@ const layer = Layer.effect(
       get,
       activate,
       setTitle,
+      setTitleIfDefault,
       setArchived,
       setMetadata,
       setAgentModel,
