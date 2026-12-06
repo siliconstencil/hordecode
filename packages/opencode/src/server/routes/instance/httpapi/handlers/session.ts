@@ -40,7 +40,7 @@ import {
   SummarizePayload,
   UpdatePayload,
 } from "../groups/session"
-import { PermissionNotFoundError, ApiTitleConflictError, notFound } from "../errors"
+import { PermissionNotFoundError, notFound } from "../errors"
 import * as SessionError from "./session-errors"
 import { inScope, requireSession } from "./session-access"
 
@@ -247,23 +247,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       const current = yield* requireSession(ctx.params.sessionID)
       if (ctx.payload.title !== undefined) {
-        yield* session
-          .setTitle({
-            sessionID: ctx.params.sessionID,
-            title: ctx.payload.title,
-            expectedRevision: ctx.payload.expectedRevision,
-          })
-          .pipe(
-            Effect.catchTag("TitleConflictError", (error) =>
-              Effect.fail(
-                new ApiTitleConflictError({
-                  name: "TitleConflictError",
-                  data: { current: error.current },
-                }),
-              ),
-            ),
-            Effect.catchTag("TitleRevisionError", () => Effect.fail(new HttpApiError.BadRequest({}))),
-          )
+        yield* session.setTitle({ sessionID: ctx.params.sessionID, title: ctx.payload.title })
       }
       if (ctx.payload.metadata !== undefined) {
         yield* session.setMetadata({ sessionID: ctx.params.sessionID, metadata: ctx.payload.metadata })

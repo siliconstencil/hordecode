@@ -26,7 +26,6 @@ import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import sessionMetadataMigration from "@opencode-ai/core/database/migration/20260511173437_session-metadata"
 import permissionSavedDirectoryMigration from "@opencode-ai/core/database/migration/20261121212436_permission_saved_directory"
-import sessionTitleRevisionMigration from "@opencode-ai/core/database/migration/20261205000001_session_title_revision"
 
 import type { SqlClient as SqlClientService } from "effect/unstable/sql/SqlClient"
 import { Database } from "@opencode-ai/core/database/database"
@@ -857,31 +856,6 @@ describe("permission_saved directory migration (SX2-A)", () => {
               (i.sql ?? "").includes("IS NOT NULL"),
           ),
         ).toBe(true)
-      }),
-    )
-  })
-
-  test("session title revision migration adds both defaults and is idempotent", async () => {
-    await run(
-      Effect.gen(function* () {
-        const db = yield* makeDb
-        yield* db.run(sql`CREATE TABLE session (id text PRIMARY KEY, title text NOT NULL)`)
-        yield* db.transaction((tx) => sessionTitleRevisionMigration.up(tx))
-        yield* db.transaction((tx) => sessionTitleRevisionMigration.up(tx))
-
-        const columns = yield* db.all<{ name: string; dflt_value: string | null }>(
-          sql`PRAGMA table_info(\`session\`)`,
-        )
-        expect(columns.filter((column) => column.name === "title_source")).toHaveLength(1)
-        expect(columns.filter((column) => column.name === "title_revision")).toHaveLength(1)
-        expect(columns.find((column) => column.name === "title_source")?.dflt_value).toBe("'user'")
-        expect(columns.find((column) => column.name === "title_revision")?.dflt_value).toBe("0")
-
-        yield* db.run(sql`INSERT INTO session (id, title) VALUES ('ses_defaults', 'Kept')`)
-        expect(yield* db.get(sql`SELECT title_source, title_revision FROM session WHERE id = 'ses_defaults'`)).toEqual({
-          title_source: "user",
-          title_revision: 0,
-        })
       }),
     )
   })
