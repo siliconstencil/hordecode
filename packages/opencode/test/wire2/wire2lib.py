@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 
 ROOT = "/home/hank/Desktop/developer/build-worktrees/tmp/wire2"
+TMPDIR_ROOT = "/home/hank/Desktop/developer/build-worktrees/suite-tmp"
 BIN = "/home/hank/.hordecode/bin/hordecode"
 LIB = os.path.join(ROOT, "lib")
 MOCK = os.path.join(LIB, "mock_provider.py")
@@ -99,7 +100,7 @@ def env_for(home, extra=None):
     env["XDG_DATA_HOME"] = os.path.join(home, "data")
     env["XDG_CACHE_HOME"] = os.path.join(home, "cache")
     env["XDG_STATE_HOME"] = os.path.join(home, "state")
-    env["TMPDIR"] = os.path.join(ROOT, "tmp")
+    env["TMPDIR"] = TMPDIR_ROOT
     env["OPENCODE_DISABLE_FFF"] = "1"
     env.pop("HORDECODE_DISABLE_CLAUDE_CODE_SKILLS", None)
     if extra:
