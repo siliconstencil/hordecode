@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test"
-import { CODE_MODE_TOOL, CodeModeTool, Parameters, describeCatalog } from "@/tool/code-mode"
+import { beforeEach, describe, expect, test } from "bun:test"
+import { CODE_MODE_TOOL, CodeModeTool, Parameters, builtinRegistry, describeCatalog } from "@/tool/code-mode"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
@@ -34,6 +34,27 @@ function mcpTool(
     client: {
       callTool: async (params: { arguments?: Record<string, unknown> }) => handler(params.arguments ?? {}),
     } as unknown as MCP.McpTool["client"],
+  }
+}
+
+beforeEach(() => {
+  builtinRegistry.current = []
+})
+
+function builtinDef(id: string, run: (args: Record<string, unknown>, ctx: Tool.Context) => string): Tool.Def {
+  return {
+    id,
+    description: `${id} builtin`,
+    parameters: Schema.Struct({
+      command: Schema.optional(Schema.String),
+      cmd: Schema.optional(Schema.String),
+      yield_time_ms: Schema.optional(Schema.Number),
+      timeout: Schema.optional(Schema.Number),
+      workdir: Schema.optional(Schema.String),
+      description: Schema.optional(Schema.String),
+    }),
+    execute: (args: unknown, ctx: Tool.Context) =>
+      Effect.sync(() => ({ title: id, metadata: {}, output: run(args as Record<string, unknown>, ctx) })),
   }
 }
 
@@ -653,6 +674,69 @@ describe("code mode execute", () => {
     const error = await failure(tool.execute({ code: "console.log('before the throw'); throw new Error('boom')" }, ctx))
     expect(error.message).toContain("Uncaught: boom")
     expect(error.message).toContain("Logs:\nbefore the throw")
+  })
+
+  test("exposes builtin tools and routes exec_command through bash", async () => {
+    const calls: { args: Record<string, unknown>; sameCtx: boolean }[] = []
+    builtinRegistry.current = [
+      builtinDef("bash", (args, callCtx) => {
+        calls.push({ args, sameCtx: callCtx === ctx })
+        return `ran: ${String(args.command)}`
+      }),
+    ]
+    const tool = await build({})
+
+    const bash = await Effect.runPromise(tool.execute({ code: "return await tools.bash({ command: 'echo hi' })" }, ctx))
+    expect(bash.output).toBe("ran: echo hi")
+
+    const alias = await Effect.runPromise(
+      tool.execute({ code: "return await tools.exec_command({ cmd: 'echo hi', yield_time_ms: 1234 })" }, ctx),
+    )
+    expect(alias.output).toBe("ran: echo hi")
+    expect(calls).toEqual([
+      { args: { command: "echo hi" }, sameCtx: true },
+      { args: { command: "echo hi", timeout: 1234 }, sameCtx: true },
+    ])
+  })
+
+  test("does not expose recursive or internal builtins", async () => {
+    builtinRegistry.current = [
+      "execute",
+      "mcp_tool_search",
+      "invalid",
+      "session",
+      "workflow",
+      "task",
+      "supervisor",
+      "todo",
+    ].map((id) => builtinDef(id, () => id))
+    const tool = await build({})
+
+    const out = await Effect.runPromise(tool.execute({ code: "return Object.keys(tools)" }, ctx))
+    const names = JSON.parse(out.output) as string[]
+    for (const id of ["execute", "mcp_tool_search", "invalid", "session", "workflow", "task", "supervisor"]) {
+      expect(names).not.toContain(id)
+    }
+    expect(names).toContain("todo")
+  })
+
+  test("keeps the MCP tree and lets a builtin win a server-name collision", async () => {
+    builtinRegistry.current = [builtinDef("bash", (args) => `builtin:${String(args.command)}`)]
+    const tool = await build(
+      {
+        bash_shadowed: mcpTool("shadowed", () => ({ content: [{ type: "text", text: "mcp" }] })),
+        echo_ping: mcpTool("ping", () => ({ content: [{ type: "text", text: "pong" }] })),
+      },
+      ["bash", "echo"],
+    )
+
+    const out = await Effect.runPromise(
+      tool.execute(
+        { code: "const b = await tools.bash({ command: 'x' }); const e = await tools.echo.ping({}); return [b, e]" },
+        ctx,
+      ),
+    )
+    expect(JSON.parse(out.output)).toEqual(["builtin:x", "pong"])
   })
 })
 
