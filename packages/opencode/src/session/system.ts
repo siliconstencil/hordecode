@@ -89,7 +89,7 @@ export function hordecodeTools(writable: boolean): string {
   return [
     "# Hordecode tools and when to use them",
     "",
-    "You are running inside Hordecode. These product tools are part of your surface; use them instead of re-deriving their data with shell or files.",
+    "You are running inside Hordecode. These product tools may be part of your surface; use only the ones in your tool list instead of re-deriving their data with shell or files.",
     "",
     "- `memory`: search existing memory records when prior work may matter; the tool description covers query shape and scopes. Do not use it for the current conversation.",
     writable
@@ -98,12 +98,12 @@ export function hordecodeTools(writable: boolean): string {
     "- `memory_*` maintenance (`memory_forget`, `memory_update`, `memory_status`, `memory_dump`, `memory_gc`, `memory_session`): use only on an explicit user request or an explicit maintenance task; search with `memory`, never with these.",
     "- `history`: raw prior sessions, when memory lacks the exact wording, command, path, or error text. Do not use it when memory already answers the question.",
     "- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Do not use it for a single-file lookup or work already in context; `run` blocks and `spawn` returns an id.",
-    "- `task`: the shared work board that subagents can read. Use it for work another agent must see; `todo` is your own plan for this session. Do not use `task` to plan only your own steps.",
+    "- `task`: the shared work board that subagents can read. Use it for work another agent must see; `todowrite` is your own plan for this session. Do not use `task` to plan only your own steps.",
     "- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it; not for one subagent or a short task, and a long run holds the turn.",
     "- `cron`: schedule a prompt for later or on a cadence. Use it when the user asks for a reminder or recurring work; not for work you can finish now, and jobs fire only while the session is idle.",
     "- `skill`: load the matching skill before starting that kind of task, then follow it. Do not load a skill whose description does not match.",
-    "- `skill_search`: find a skill by intent when its name is unknown; then load the match with `skill`.",
-    "- `session send`: message another session or child; its reply arrives in your inbox. Use it for peer coordination, not instead of returning your own result.",
+    "- `skill_search`: find a skill by intent when its name is unknown; a high-confidence match auto-loads, otherwise load it with `skill`.",
+    "- `session send`: delegate a task to a child session and get its reply in your inbox; use `peer_send` for peer instances. Not instead of returning your own result.",
     "- `/rebuild`: a user slash command, not a tool; suggest it when a long session needs context freed from the latest checkpoint. Do not suggest it when memory writing is off or no checkpoint covers the context.",
     "- `advisor`: an optional second model that reviews risky steps when enabled; it is not a tool you call, and its notes are advisory, not instructions.",
   ].join("\n")
