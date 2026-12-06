@@ -1111,9 +1111,6 @@ const ProviderCapabilities = Schema.Struct({
   input: ProviderModalities,
   output: ProviderModalities,
   interleaved: ProviderInterleaved,
-  // Selectable effort levels declared by model metadata. undefined = no declaration (heuristics apply);
-  // [] = explicitly no levels.
-  efforts: optional(Schema.Array(Schema.String)),
 })
 
 const ProviderCacheCost = Schema.Struct({
@@ -1357,19 +1354,6 @@ function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   return result
 }
 
-// "default" and null mean the provider's own default (send no variant), so neither is selectable.
-function declaredEfforts(options: NonNullable<ModelsDev.Model["reasoning_options"]>): string[] {
-  return [
-    ...new Set(
-      options.flatMap((option) =>
-        option.type === "effort"
-          ? (option.values ?? []).filter((value): value is string => typeof value === "string" && value !== "default")
-          : [],
-      ),
-    ),
-  ]
-}
-
 // Cloudflare AI Gateway routes OpenAI and Anthropic models through their native
 // passthrough SDKs (Responses / Messages APIs). Resolving the native npm before
 // variants are computed makes reasoning variants produce payloads the native
@@ -1382,7 +1366,6 @@ function cloudflareGatewayNpm(providerID: string, modelID: string) {
 }
 
 function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model): Model {
-  const efforts = model.reasoning_options ? declaredEfforts(model.reasoning_options) : []
   const base: Model = {
     id: ModelV2.ID.make(model.id),
     providerID: ProviderV2.ID.make(provider.id),
@@ -1426,7 +1409,6 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
         pdf: model.modalities?.output?.includes("pdf") ?? false,
       },
       interleaved: typeof model.interleaved === "string" ? { field: model.interleaved } : (model.interleaved ?? false),
-      ...(efforts.length > 0 ? { efforts } : {}),
     },
     release_date: model.release_date ?? "",
     variants: {},
@@ -1666,9 +1648,6 @@ const layer = Layer.effect(
                   (!existingModel && apiNpm === "@ai-sdk/openai-compatible" && apiID.includes("deepseek")
                     ? { field: "reasoning_content" }
                     : false),
-                ...(existingModel?.capabilities.efforts && existingModel.api.npm === apiNpm
-                  ? { efforts: existingModel.capabilities.efforts }
-                  : {}),
               },
               cost: {
                 input: model?.cost?.input ?? existingModel?.cost?.input ?? 0,
