@@ -18,7 +18,7 @@ export const MemorySessionTool = Tool.define(
   Effect.gen(function* () {
     const memory = yield* Memory.Service
     return {
-      description: "Record a session episode: summary + decisions + problems + next_steps. Stored in memory_episodes and searchable via `memory` with scope=episodic.",
+      description: "Record a session episode: summary + decisions + problems + next_steps. Stored in memory_episodes; only summary, decisions, and next_steps are searchable via `memory` with scope=episodic.",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

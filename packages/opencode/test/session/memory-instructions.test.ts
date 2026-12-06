@@ -44,7 +44,7 @@ describe("memory instructions", () => {
 
   test("read-only text keeps the four file entries with neutral wording", () => {
     const ro = buildMemoryInstructions({ memoryRoot: root, writable: false })
-    expect(ro).toContain("Four file types")
+    expect(ro).toContain("Four core files")
     expect(ro).toContain(`${root}/projects/<project_id>/MEMORY.md`)
     expect(ro).toContain(`${root}/sessions/<session_id>/checkpoint.md`)
     expect(ro).toContain(`${root}/sessions/<session_id>/tasks/<id>/progress.md`)

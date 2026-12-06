@@ -41,7 +41,7 @@ export const MemoryForgetTool = Tool.define(
     const config = yield* Config.Service
     return {
       description:
-        "Remove one memory record by id. Default mode=archive moves the markdown file under memory/.archive/ with a JSON sidecar and deletes the index row; mode=hard permanently removes both. Single id only, no query or bulk delete. This is index removal, not a privacy wipe: checkpoints, MEMORY.md, dream output and the archived copy are not cascaded. Current project and current session rows are allowed; global or foreign rows need confirm_foreign=true. Episodic rows are refused in v1. Plan mode and dream/distill runs are refused. A human confirmation is required (forced ask).",
+        "Remove one memory record by id. Default mode=archive moves the markdown file under memory/.archive/ with a JSON sidecar and deletes the index row; mode=hard permanently removes both. Single id only, no query or bulk delete. This is index removal, not a privacy wipe: checkpoints, MEMORY.md, dream output and the archived copy are not cascaded. Current project and current session rows are allowed; global or foreign rows need confirm_foreign=true; cc rows are always refused (read-only). Episodic rows are refused in v1. Plan mode and dream/distill runs are refused. A human confirmation is required (forced ask).",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

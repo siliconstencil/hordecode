@@ -7,7 +7,7 @@ export const MemoryStatusTool = Tool.define(
   Effect.gen(function* () {
     const memory = yield* Memory.Service
     return {
-      description: "Memory status: file counts by scope/type, health (warn/stale), vector count, last reconcile, checkpoint pointer",
+      description: "Memory status: file counts by scope/type, health (warn/stale), vector count, last indexed at",
       parameters: Schema.Struct({}),
       execute: () =>
         Effect.gen(function* () {

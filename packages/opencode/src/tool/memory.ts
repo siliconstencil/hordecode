@@ -11,7 +11,7 @@ export const Parameters = Schema.Struct({
   operation: Schema.optional(Schema.Literals(["search"])).annotate({
     description: "Memory operation to perform",
   }),
-  query: Schema.String.annotate({ description: "Search query (BM25 over markdown bodies)" }),
+  query: Schema.String.annotate({ description: "Search query (hybrid: BM25 plus semantic/RRF when embeddings are enabled)" }),
   scope: Schema.optional(Schema.Literals(["global", "projects", "sessions", "cc", "episodic"])).annotate({
     description: "Filter by memory scope; when omitted, searches the current project and global memory",
   }),
@@ -100,7 +100,7 @@ export const MemoryTool = Tool.define(
             }
           }
           const lines = [
-            `Found ${results.length} match${results.length === 1 ? "" : "es"} (BM25-ranked, best first).`,
+            `Found ${results.length} match${results.length === 1 ? "" : "es"} (hybrid-ranked).`,
             `A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`,
             `If you need the FULL body (snippets are truncated), Read the path.`,
             `If you need an EXACT literal (a connection string, port, token, full command line, path) and the snippet/body only paraphrases or partially shows it, the curated memory may have dropped the precise form — query the history tool for the original message, which holds it verbatim.`,

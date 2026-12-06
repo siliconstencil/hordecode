@@ -17,7 +17,7 @@ Skip when:
 
 ## States
 - `pending` - not started
-- `in_progress` - actively working (exactly ONE at a time)
+- `in_progress` - actively working (keep one at a time; a convention, not validated)
 - `completed` - finished successfully
 - `cancelled` - no longer needed
 

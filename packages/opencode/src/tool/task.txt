@@ -1,7 +1,7 @@
 Persistent work-item tool. Tasks are bounded, referenceable entities with
-IDs (T1, T2, ...; subtasks T1.1, T1.2, ...). This is the only work-item
-tool — use it to track every multi-step piece of work: what you're doing
-now, what's queued, what's blocked, what's done.
+IDs (T1, T2, ...; subtasks T1.1, T1.2, ...). This is the durable, shared work
+board that subagents can read; use `todowrite` for your own session checklist.
+Keep work another agent must see on the board, not only your own steps.
 
 JSON calls always wrap the action in an `operation` object — see examples below.
 
@@ -12,6 +12,7 @@ JSON calls always wrap the action in an `operation` object — see examples belo
               optional: `status` filter, `include_terminal`, `include_archived`.
 - get:        fetch one task by id.
 - start:      mark a task in_progress (you're working on it now). `id` required.
+              A terminal (done/abandoned) task refuses start.
 - block:      transition → blocked. `id` + `event_summary` required (nonEmptyString).
 - unblock:    transition blocked → open. `id` + `event_summary` required (nonEmptyString).
 - done:       mark task complete. `id` + `event_summary` required (nonEmptyString).
@@ -20,9 +21,9 @@ JSON calls always wrap the action in an `operation` object — see examples belo
 
 `event_summary` is required for done/abandon/block/unblock — must be a non-empty string describing why (e.g. "all tests pass", "waiting on spec", "out of scope"). Empty or missing values are rejected.
 
-Status lifecycle: open ⇄ in_progress, either → blocked → open, either → done | abandoned.
+Status states: open, in_progress, blocked, done, abandoned; transitions are not enforced.
 Mark a task `start` before working it; `done` immediately after finishing.
-Terminal states clean up automatically after `checkpoint.task_archive_days` (default 7 days).
+Terminal states are excluded (archived) from the default list after `checkpoint.task_archive_days` (default 7 days); rows are not deleted.
 
 ## JSON examples
 
