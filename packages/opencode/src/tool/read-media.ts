@@ -21,12 +21,6 @@ const IMAGE = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"])
 const AUDIO = new Set(["audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/flac"])
 const VIDEO = new Set(["video/mp4", "video/webm", "video/quicktime"])
 
-type MediaModel = { capabilities?: { input?: Record<string, boolean | undefined> } }
-
-export function supportsMedia(model: MediaModel | undefined, kind: "image" | "audio" | "video") {
-  return model?.capabilities?.input?.[kind] === true
-}
-
 function makeMediaTool(id: "read_image" | "read_audio" | "read_video", kind: "image" | "audio" | "video", description: string) {
   return Tool.define(
     id,
@@ -37,8 +31,8 @@ function makeMediaTool(id: "read_image" | "read_audio" | "read_video", kind: "im
         parameters: Parameters,
         execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
           Effect.gen(function* () {
-            const model = (ctx.extra as { model?: MediaModel } | undefined)?.model
-            if (!supportsMedia(model, kind)) {
+            const model = (ctx.extra as { model?: { capabilities?: { input?: Record<string, boolean | undefined> } } } | undefined)?.model
+            if (!model?.capabilities?.input?.[kind]) {
               return yield* Effect.fail(new Error(`${id} is not allowed because you do not support ${kind} inputs`))
             }
             const instance = yield* InstanceState.context

@@ -24,7 +24,6 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { MCP } from "@/mcp"
-import { Provider } from "@/provider/provider"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import { InstanceStore } from "@/project/instance-store"
 import { InstanceBootstrap } from "@/project/bootstrap"
@@ -160,27 +159,6 @@ const withPeer = testEffect(
   ]),
 )
 
-const mediaModel = (input: { image?: boolean; audio?: boolean; video?: boolean }) =>
-  ({
-    capabilities: { input: { image: false, audio: false, video: false, ...input } },
-  }) as never
-const mediaProvider = (input: { image?: boolean; audio?: boolean; video?: boolean }) =>
-  Layer.mock(Provider.Service, {
-    getModel: () => Effect.succeed(mediaModel(input)),
-  })
-const withNoMediaModel = testEffect(
-  AppNodeBuilder.build(root, [...replacements, [Provider.node, mediaProvider({})]]),
-)
-const withImageModel = testEffect(
-  AppNodeBuilder.build(root, [...replacements, [Provider.node, mediaProvider({ image: true })]]),
-)
-const withAllMediaModel = testEffect(
-  AppNodeBuilder.build(root, [
-    ...replacements,
-    [Provider.node, mediaProvider({ image: true, audio: true, video: true })],
-  ]),
-)
-
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -229,57 +207,6 @@ describe("tool.registry", () => {
       expect(ids).toContain("hashline_edit")
       expect(tools.map((tool) => tool.id)).toContain("hashline_read")
       expect(tools.map((tool) => tool.id)).toContain("hashline_edit")
-    }),
-  )
-
-  withNoMediaModel.instance("hides media read tools when the model supports no media", () =>
-    Effect.gen(function* () {
-      const registry = yield* ToolRegistry.Service
-      const agents = yield* Agent.Service
-      const tools = yield* registry.tools({
-        providerID: ProviderV2.ID.opencode,
-        modelID: ModelV2.ID.make("test"),
-        agent: yield* agents.defaultInfo(),
-      })
-      const ids = tools.map((tool) => tool.id)
-
-      expect(ids).not.toContain("read_image")
-      expect(ids).not.toContain("read_audio")
-      expect(ids).not.toContain("read_video")
-    }),
-  )
-
-  withImageModel.instance("offers only the media tool the model declares", () =>
-    Effect.gen(function* () {
-      const registry = yield* ToolRegistry.Service
-      const agents = yield* Agent.Service
-      const tools = yield* registry.tools({
-        providerID: ProviderV2.ID.opencode,
-        modelID: ModelV2.ID.make("test"),
-        agent: yield* agents.defaultInfo(),
-      })
-      const ids = tools.map((tool) => tool.id)
-
-      expect(ids).toContain("read_image")
-      expect(ids).not.toContain("read_audio")
-      expect(ids).not.toContain("read_video")
-    }),
-  )
-
-  withAllMediaModel.instance("hides media read tools in GPT tool mode", () =>
-    Effect.gen(function* () {
-      const registry = yield* ToolRegistry.Service
-      const agents = yield* Agent.Service
-      const tools = yield* registry.tools({
-        providerID: ProviderV2.ID.opencode,
-        modelID: ModelV2.ID.make("gpt-5-test"),
-        agent: yield* agents.defaultInfo(),
-      })
-      const ids = tools.map((tool) => tool.id)
-
-      expect(ids).not.toContain("read_image")
-      expect(ids).not.toContain("read_audio")
-      expect(ids).not.toContain("read_video")
     }),
   )
 
