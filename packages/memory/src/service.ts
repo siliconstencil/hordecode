@@ -224,6 +224,11 @@ const initFtsUnlocked = Effect.gen(function* () {
   `,
     )
     .pipe(Effect.orDie)
+  // The triggers index body_idx as stored, as MiMo v0.1.18
+  // migration/20261102000000_memory_cjk_unigram/migration.sql:12-20 does. A fallback to
+  // body for body_idx = '' (the earlier fork form) disagrees with 'rebuild', which reads
+  // the stored column: an index rebuilt over '' rows then got a 'delete' of body tokens
+  // it never held, and every backfill UPDATE failed with SQLITE_CORRUPT_VTAB.
   yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_ai`).pipe(Effect.orDie)
   yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_ad`).pipe(Effect.orDie)
   yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_au`).pipe(Effect.orDie)
@@ -231,7 +236,7 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_ai AFTER INSERT ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, CASE WHEN new.body_idx = '' THEN new.body ELSE new.body_idx END);
+      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
     END
   `,
     )
@@ -240,7 +245,7 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_ad AFTER DELETE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, CASE WHEN old.body_idx = '' THEN old.body ELSE old.body_idx END);
+      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
     END
   `,
     )
@@ -249,19 +254,25 @@ const initFtsUnlocked = Effect.gen(function* () {
     .run(
       `
     CREATE TRIGGER IF NOT EXISTS memory_fts_au AFTER UPDATE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, CASE WHEN old.body_idx = '' THEN old.body ELSE old.body_idx END);
-      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, CASE WHEN new.body_idx = '' THEN new.body ELSE new.body_idx END);
+      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
+      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
     END
   `,
     )
     .pipe(Effect.orDie)
 
   // Idempotent, resumable backfill of the search column for rows written before
-  // CJK segmentation existed; direct inserts with body_idx='' index raw body via
-  // the trigger fallback and are upgraded here on the next service init.
+  // CJK segmentation existed; a row with body_idx = '' is unsearchable until the next
+  // service init fills it (MiMo memory/migration.ts backfills the same way).
   const pending = yield* db
     .all<{ id: number; body: string }>(sql`SELECT id, body FROM memory_fts WHERE body_idx = ''`)
     .pipe(Effect.orDie)
+  // Bring the index in line with the stored column before the backfill UPDATEs: an
+  // index written by the old fallback triggers holds body tokens for '' rows, and the
+  // 'delete' in memory_fts_au must match what the index holds.
+  if (pending.length > 0) {
+    yield* db.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
+  }
   for (let i = 0; i < pending.length; i += 500) {
     const chunk = pending.slice(i, i + 500)
     yield* db
