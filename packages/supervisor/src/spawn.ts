@@ -1189,8 +1189,11 @@ export const layer = Layer.effect(
 
     const cancel: (sessionID: SessionID, supervisorID: string, mode: "graceful" | "forced") => Effect.Effect<void> =
       Effect.fn("Supervisor.cancel")(function* (sessionID: SessionID, supervisorID: string, mode: "graceful" | "forced") {
-        const children = yield* supervisorReg.listByParent(sessionID, supervisorID)
-        yield* Effect.forEach(children, (c) => cancel(sessionID, c.supervisorID, mode), {
+        // FORK_DELTA: MiMo 0.1.12 actor/spawn.ts:935 uses listByParent because
+        // actors share the parent session; Hordecode subagents own child
+        // sessions, so resolve children through Session.parent_id.
+        const children = yield* supervisorReg.listActiveChildren(sessionID, supervisorID)
+        yield* Effect.forEach(children, (c) => cancel(c.sessionID as SessionID, c.supervisorID, mode), {
           concurrency: "unbounded",
           discard: true,
         })
