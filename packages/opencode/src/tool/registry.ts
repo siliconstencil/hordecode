@@ -11,7 +11,7 @@ import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
 import { ReadTool } from "./read"
 import { ViewImageTool } from "./view-image"
-import { ReadAudioTool, ReadImageTool, ReadVideoTool } from "./read-media"
+import { ReadAudioTool, ReadImageTool, ReadVideoTool, supportsMedia } from "./read-media"
 import { TaskTool } from "./task"
 import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
@@ -144,6 +144,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const config = yield* Config.Service
     const plugin = yield* Plugin.Service
+    const provider = yield* Provider.Service
     const skill = yield* Skill.Service
     const truncate = yield* Truncate.Service
     const flags = yield* RuntimeFlags.Service
@@ -423,13 +424,30 @@ const layer = Layer.effect(
     })
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
+      const usePatch =
+        input.modelID.includes("gpt-") && !input.modelID.includes("oss") && !input.modelID.includes("gpt-4")
+      // Fork delta: MiMo v0.1.18 tool/registry.ts:370 hides the media tools
+      // unless the turn's model declares the modality, and never in GPT tool
+      // mode. A plugin tool that replaces one of these ids stays visible.
+      const model = yield* provider
+        .getModel(input.providerID, input.modelID)
+        .pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const builtin = new Set((yield* InstanceState.get(state)).builtin.map((tool) => tool.id))
       const filtered = (yield* all()).filter((tool) => {
+        const mediaKind =
+          tool.id === ReadImageTool.id
+            ? "image"
+            : tool.id === ReadAudioTool.id
+              ? "audio"
+              : tool.id === ReadVideoTool.id
+                ? "video"
+                : undefined
+        if (mediaKind && builtin.has(tool.id)) return !usePatch && supportsMedia(model, mediaKind)
+
         if (tool.id === WebSearchTool.id) {
           return webSearchEnabled(input.providerID, { exa: flags.enableExa, parallel: flags.enableParallel })
         }
 
-        const usePatch =
-          input.modelID.includes("gpt-") && !input.modelID.includes("oss") && !input.modelID.includes("gpt-4")
         if (tool.id === ApplyPatchTool.id) return usePatch
         if (tool.id === EditTool.id || tool.id === WriteTool.id) return !usePatch
         if (tool.id === SessionTool.id) return hasSessionTool(input.agent)
