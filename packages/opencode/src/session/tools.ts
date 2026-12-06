@@ -56,11 +56,6 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
 // resolves so the tool list does not flip. Not shared across processes.
 const deferredMcpSessions = new Set<string>()
 
-// Resolved tool maps that deferred MCP tools in this process. Identity-keyed so
-// the caller can persist a marker after resolve without re-deriving the decision;
-// entries die with the map. Not shared across processes.
-const deferredMcpToolMaps = new WeakSet<Record<string, AITool>>()
-
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
@@ -607,34 +602,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     if (!deferMcpTools || loadedMcpTools.has(key)) tools[key] = item
   }
 
-  const resolved = applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
-  if (deferMcpTools) deferredMcpToolMaps.add(resolved)
-  return resolved
+  return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 })
 
 // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:2305-2317 treats any search/use
 // part as evidence that deferral already happened; the decision is sticky.
-export function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
+function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
   return messages.some((message) =>
-    message.parts.some(
-      (part) =>
-        (part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID) || isMcpDeferralMarker(part),
-    ),
+    message.parts.some((part) => part.type === "tool" && part.tool === MCP_TOOL_SEARCH_ID),
   )
-}
-
-// Persisted evidence lives in a synthetic text part's metadata so a fresh
-// process re-reads the decision from the transcript instead of the local Set.
-export function hasMcpDeferralMarker(messages: SessionV1.WithParts[]) {
-  return messages.some((message) => message.parts.some(isMcpDeferralMarker))
-}
-
-function isMcpDeferralMarker(part: SessionV1.Part) {
-  return part.type === "text" && part.synthetic === true && part.metadata?.mcpDeferredTools === true
-}
-
-export function wasMcpDeferred(tools: Record<string, AITool>) {
-  return deferredMcpToolMaps.has(tools)
 }
 
 export function resetMcpToolSearchDeferral() {
