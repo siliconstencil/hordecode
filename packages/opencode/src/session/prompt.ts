@@ -2295,7 +2295,11 @@ const layer = Layer.effect(
             }
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4809-4912 (waitForSubagents reminder)
             if ((agentID ?? "main") === "main" && !session.parentID) {
-              const active = yield* supervisorRegistry.listActiveChildren(sessionID, "main")
+              const active = (yield* supervisorRegistry.listBySession(sessionID)).filter(
+                (sup) =>
+                  (sup.mode === "subagent" || sup.background) &&
+                  (sup.status === "pending" || sup.status === "running"),
+              )
               const activeIds = active.map((sup) => sup.supervisorID)
               const waitAction = subagentWaitAction({
                 mainAgent: true,

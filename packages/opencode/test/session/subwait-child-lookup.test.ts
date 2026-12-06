@@ -2,11 +2,17 @@
 // registry rows are keyed by the CHILD session id and linked only through
 // Session.parent_id. Boots the real AppLayer (Database, Session, registry).
 import { describe, expect, it } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
 import { Session } from "@opencode-ai/core/session"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
+import { SupervisorWaiter } from "@opencode-ai/supervisor/waiter"
 import type { SessionID } from "@opencode-ai/core/session/schema"
-import { run, ensureProject } from "../supervisor/supervisor-harness"
+import { SupervisorTool } from "../../src/tool/supervisor"
+import { TaskRegistry } from "@opencode-ai/task/registry"
+import { Bus } from "@opencode-ai/bus"
+import { Inbox } from "@opencode-ai/inbox"
+import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
+import { run, ensureProject, ctxFor } from "../supervisor/supervisor-harness"
 
 describe("active child lookup", () => {
   it("finds running subagent children keyed by their own session id", async () => {
@@ -47,8 +53,29 @@ describe("active child lookup", () => {
 
         const children = yield* registry.listActiveChildren(main.id as SessionID, "main")
         const rendered = yield* registry.renderForAgent(main.id as SessionID)
-        return { main, child, backgroundChild, children, rendered }
+        yield* registry.updateStatus(child.id as SessionID, "general-1", { status: "idle" })
+        const info = yield* SupervisorTool
+        const def = yield* info.init()
+        const result = yield* def.execute(
+          { operation: { action: "wait", supervisor_id: "general-1", timeout_ms: 1_000 } } as never,
+          ctxFor(main.id as SessionID, "main"),
+        )
+        return {
+          main,
+          child,
+          backgroundChild,
+          children,
+          rendered,
+          waited: JSON.parse(result.output),
+        }
       }),
+      Layer.mergeAll(
+        Bus.layer,
+        Inbox.layer,
+        SupervisorWaiter.layer,
+        Layer.mock(TaskRegistry.Service, {}) as Layer.Layer<any, never, never>,
+        Layer.mock(SessionCheckpoint.Service, {}) as Layer.Layer<any, never, never>,
+      ),
     )
 
     const foreground = out.children.find((c) => c.supervisorID === "general-1")
@@ -59,5 +86,7 @@ describe("active child lookup", () => {
 
     expect(out.rendered).toContain("general-2")
     expect(out.rendered).not.toContain("general-1")
+    expect(out.waited.status).toBe("idle")
+    expect(out.waited.supervisor_id).toBe("general-1")
   }, 60_000)
 })
