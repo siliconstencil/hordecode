@@ -11,6 +11,7 @@ import { Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { Service } from "./bootstrap-service"
 import { Bus } from "@opencode-ai/bus"
+import { EventV2 } from "@opencode-ai/core/event"
 import { Service as BackfillService, layer as backfillLayer } from "@opencode-ai/core/history/backfill"
 import { Service as WriterService, layer as writerLayer } from "@opencode-ai/core/history/writer"
 import { startIndexMigration } from "@opencode-ai/core/history/index-migration"
@@ -38,7 +39,7 @@ const BackfillNode = makeGlobalNode({
   deps: [Config.node],
 })
 
-const writerLayerBranded = writerLayer as unknown as Layer.Layer<WriterService, never, Config.Service | Bus.Service>
+const writerLayerBranded = writerLayer as unknown as Layer.Layer<WriterService, never, Config.Service | Bus.Service | EventV2.Service>
 
 export const BusNode = makeGlobalNode({
   service: Bus.Service,
@@ -49,7 +50,7 @@ export const BusNode = makeGlobalNode({
 const WriterNode = makeGlobalNode({
   service: WriterService,
   layer: writerLayerBranded,
-  deps: [Config.node, BusNode],
+  deps: [Config.node, BusNode, EventV2.node],
 })
 
 // Bridge core Config.Service into the opencode-package brand, like the writer node.
