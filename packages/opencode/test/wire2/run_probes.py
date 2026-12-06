@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""WIRE2 live probes for the WIRE1 UNPROVEN/PARTIAL rows.
+
+Every probe boots the installed hordecode (WIRE2_BIN, default
+~/.hordecode/bin/hordecode; the version is read at run time) or the live HTTP
+server it starts, against a scratch HORDECODE_HOME and a local mock provider.
+No real model call is made and nothing is written to /tmp.
+
+Usage: python3 run_probes.py [name|all]
+"""
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from wire2lib import (  # noqa: E402
+    BIN, EVIDENCE, LOGS, MCP, PY, ROOT, Serve, Mock, all_text, cli, compose_home, db_path,
+    db_ro, db_rw, evidence, main_bodies, project, run_cli, session_id_from_serve,
+    send_prompt, system_text, tool_by_name, tool_names, wait_until,
+)
+
+
+def post_status(srv, path, body):
+    try:
+        return {"status": 200, "body": srv.post(path, body)}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            data = json.loads(raw or b"{}")
+        except Exception:
+            data = raw.decode("utf-8", "replace")
+        return {"status": exc.code, "body": data}
+
+RESULTS = {}
+
+
+def rec(row, verdict, ev, root_cause=None, fix=None, note=None, **extra):
+    data = {
+        "wire1_row": row,
+        "verdict": verdict,
+        "evidence": ev,
+        "root_cause": root_cause,
+        "mimo_ref": extra.pop("mimo_ref", None),
+        "smallest_fix": fix,
+        "note": note,
+        "measured": extra,
+    }
+    RESULTS[row] = data
+    return data
+
+
+def count_table(home, table):
+    con = db_ro(home)
+    try:
+        return con.execute("SELECT count(*) FROM %s" % table).fetchone()[0]
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# Boot services
+# ---------------------------------------------------------------------------
+
+def probe_memory_migration():
+    row = "Project memory legacy-file migration (memory.md -> MEMORY.md)"
+    label, port = "mig3", 19603
+    home = compose_home(label, port)
+    proj = project(label)
+    key = "dir-" + hashlib.sha256(proj.encode()).hexdigest()[:12]
+    d = os.path.join(home, "data", "memory", "projects", key)
+    os.makedirs(d, exist_ok=True)
+    lower = os.path.join(d, "memory.md")
+    upper = os.path.join(d, "MEMORY.md")
+    with open(lower, "w", encoding="utf-8") as fh:
+        fh.write("# legacy project memory\nLEGACY-MIGRATION-MARKER\n")
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello migration probe")
+    finally:
+        mock.stop()
+    up = os.path.exists(upper)
+    lo = os.path.exists(lower)
+    text = open(upper, encoding="utf-8").read() if up else ""
+    ev = evidence("row03_memory_migration", {
+        "rc": rc, "project": proj, "project_key": key,
+        "lower_before": True, "lower_after": lo, "upper_after": up,
+        "upper_has_marker": "LEGACY-MIGRATION-MARKER" in text,
+        "requests": len(mock.bodies()),
+    })
+    if up and not lo and "LEGACY-MIGRATION-MARKER" in text:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/llm.ts:357-369", note="memory.md renamed to MEMORY.md by the live main-agent prompt")
+    return rec(row, "DEAD", ev, root_cause="packages/core/src/session/checkpoint-paths.ts:65 migrateProjectMemory not reached", fix="call migrateProjectMemory before the first project-memory read/write")
+
+
+def probe_history_backfill():
+    row = "History backfill"
+    label, port = "hist19", 19619
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "alpha history backfill marker")
+    finally:
+        mock.stop()
+    con = db_rw(home)
+    before = con.execute("SELECT count(*) FROM history_fts").fetchone()[0]
+    parts = con.execute("SELECT count(*) FROM part").fetchone()[0]
+    con.execute("DELETE FROM history_fts")
+    con.execute("DELETE FROM history_index_migration")
+    con.commit()
+    con.close()
+    srv = Serve(label + "b", home, proj, port + 1)
+    try:
+        after = wait_until(lambda: count_table(home, "history_fts"), timeout=40)
+    finally:
+        srv.stop()
+    ev = evidence("row19_history_backfill", {
+        "rc": rc, "parts": parts, "history_rows_after_first_run": before,
+        "history_rows_after_boot_without_prompts": after,
+        "serve_log": os.path.join(LOGS, label + "b", "serve.log"),
+    })
+    if after and after >= min(before, parts):
+        return rec(row, "LIVE", ev, mimo_ref="Hordecode-only history/backfill.ts", note="boot backfill repopulated history_fts with no prompt after boot")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/project/bootstrap.ts:128 backfill.init not producing rows", fix="fork backfillAll at boot")
+
+
+def probe_history_index_migration():
+    row = "History index migration (resumable CJK body_idx rebuild)"
+    label, port = "hist20", 19620
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv0 = Serve(label + "seed", home, proj, port + 2)
+    try:
+        sid = session_id_from_serve(srv0, proj)
+        send_prompt(srv0, sid, proj, "npm打包脚本2")
+        time.sleep(4)
+    finally:
+        srv0.stop()
+    # A second boot runs the history backfill; the writer does not persist a
+    # prompt on its own in this scratch setup.
+    srv1 = Serve(label + "fill", home, proj, port + 3)
+    try:
+        wait_until(lambda: count_table(home, "history_fts"), timeout=30)
+    finally:
+        srv1.stop()
+        mock.stop()
+    con = db_rw(home)
+    row0 = con.execute("SELECT body, body_idx FROM history_fts WHERE body LIKE '%打包%' LIMIT 1").fetchone()
+    rows = con.execute("SELECT count(*) FROM history_fts").fetchone()[0]
+    if row0:
+        con.execute("UPDATE history_fts SET body_idx='' WHERE body LIKE '%打包%'")
+    con.execute("DELETE FROM history_index_migration")
+    con.commit()
+    forced = con.execute("SELECT body, body_idx FROM history_fts WHERE body LIKE '%打包%' LIMIT 1").fetchone()
+    con.close()
+    seed_rc = 0
+    srv = Serve(label + "b", home, proj, port + 1)
+    try:
+        def repaired():
+            try:
+                con = db_ro(home)
+                st = con.execute("SELECT phase FROM history_index_migration WHERE version=1").fetchone()
+                idx = con.execute("SELECT body_idx FROM history_fts WHERE body LIKE '%打包%' LIMIT 1").fetchone()
+                con.close()
+            except Exception:
+                return None
+            if idx and idx[0]:
+                return {"phase": st[0] if st else None, "body_idx": idx[0]}
+            return None
+        state = wait_until(repaired, timeout=40)
+    finally:
+        srv.stop()
+    srv2 = Serve(label + "done", home, proj, port + 4)
+    try:
+        def phase_done():
+            try:
+                con = db_ro(home)
+                st = con.execute("SELECT phase FROM history_index_migration WHERE version=1").fetchone()
+                con.close()
+            except Exception:
+                return None
+            return "done" if st and st[0] == "done" else None
+        final_phase = wait_until(phase_done, timeout=20)
+    finally:
+        srv2.stop()
+    con = db_ro(home)
+    final_idx = con.execute("SELECT body_idx FROM history_fts WHERE body LIKE '%打包%' LIMIT 1").fetchone()
+    con.close()
+    ev = evidence("row20_history_index_migration", {
+        "seed_rc": seed_rc, "history_rows": rows, "body_before": row0[0] if row0 else None,
+        "body_idx_original": row0[1] if row0 else None,
+        "body_idx_forced_empty": forced[1] if forced else None, "repair_state": state,
+        "final_phase": final_phase, "final_body_idx": final_idx[0] if final_idx else None,
+        "serve_log": os.path.join(LOGS, label + "b", "serve.log"),
+    })
+    if forced and forced[1] == "" and final_idx and final_idx[0] and final_phase == "done":
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 history/migration.ts:17-69", note="boot migration reached phase=done and repaired the forced-empty body_idx of the existing CJK row")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/project/bootstrap.ts:131 startIndexMigration not reaching done", fix="schedule startIndexMigration at boot")
+
+
+def probe_checkpoint_retry():
+    row = "Checkpoint validator retry and splitover plugin"
+    label, port = "ck13", 19613
+    home = compose_home(label, port, context=128000)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        d = os.path.join(home, "data", "memory", "sessions", sid)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "checkpoint.md"), "w", encoding="utf-8") as fh:
+            fh.write("Topic: invalid probe\n")
+        send_prompt(srv, sid, proj, "hello checkpoint retry")
+        time.sleep(4)
+        try:
+            srv.post("/session/%s/command?directory=%s" % (sid, urllib.parse.quote(proj)), {"command": "rebuild", "arguments": ""}, timeout=180)
+        except Exception as exc:
+            evidence("row13_rebuild_error", {"error": str(exc)})
+        time.sleep(5)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    marker = "The previous attempt at this checkpoint had validation errors"
+    hits = raw.count(marker)
+    writer_reqs = raw.count("checkpoint-writer mode")
+    ev = evidence("row13_checkpoint_retry", {
+        "session": sid, "writer_requests": writer_reqs,
+        "reflection_requests": hits, "marker": marker,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if writer_reqs >= 1 and hits >= 1:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 plugin/checkpoint-splitover.ts:15-50", note="writer preStop validator produced a reflection retry request")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/plugin/checkpoint-splitover.ts:13 hook not producing a retry", fix="register the preStop hook and propagate output.continue", mimo_ref="MiMo v0.1.16 plugin/checkpoint-splitover.ts:15-50")
+
+
+def probe_empty_step_bound():
+    row = "Checkpoint-writer empty-step bound (CHECKPOINT_COMPLETE)"
+    label, port = "ck15", 19615
+    home = compose_home(label, port, context=128000)
+    proj = project(label)
+    mock = Mock(label, port, "writer_empty")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "hello empty writer")
+        time.sleep(4)
+        try:
+            srv.post("/session/%s/command?directory=%s" % (sid, urllib.parse.quote(proj)), {"command": "rebuild", "arguments": ""}, timeout=180)
+        except Exception as exc:
+            evidence("row15_rebuild_error", {"error": str(exc)})
+        time.sleep(6)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    marker = "reply exactly CHECKPOINT_COMPLETE"
+    hits = raw.count(marker)
+    writer_reqs = raw.count("checkpoint-writer mode")
+    ev = evidence("row15_empty_step_bound", {
+        "session": sid, "writer_requests": writer_reqs,
+        "checkpoint_complete_reminders": hits,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if writer_reqs >= 2 and hits >= 1:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts generic retry", note="checkpoint-writer empty step was retried with the CHECKPOINT_COMPLETE instruction")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:2035 empty-step checkpoint branch not reached", fix="route invalid checkpoint-writer output to the CHECKPOINT_COMPLETE reminder", mimo_ref="MiMo v0.1.16 session/prompt.ts")
+
+
+def probe_upkeep():
+    row = "Database upkeep scheduler"
+    label, port = "upk27", 19627
+    home = compose_home(label, port, extra={"db": {"upkeep": True, "idle_minutes": 0, "min_size_mb": 0}})
+    proj = project(label)
+    srv = Serve(label, home, proj, port + 1)
+    started = time.time()
+    found = None
+    try:
+        while time.time() - started < 145:
+            try:
+                con = db_ro(home)
+                found = con.execute("SELECT last_run_at, last_status FROM db_upkeep WHERE id=1").fetchone()
+                con.close()
+            except Exception:
+                found = None
+            if found and found[0]:
+                break
+            time.sleep(5)
+    finally:
+        srv.stop()
+    ev = evidence("row27_database_upkeep", {
+        "elapsed_s": round(time.time() - started, 1),
+        "db_upkeep_row": found,
+        "config": {"upkeep": True, "idle_minutes": 0, "min_size_mb": 0},
+        "serve_log": os.path.join(LOGS, label, "serve.log"),
+    })
+    if found and found[0]:
+        return rec(row, "LIVE", ev, mimo_ref="Hordecode-only database/upkeep.ts", note="idle upkeep cycle ran after the startup grace and wrote db_upkeep.last_run_at")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/project/bootstrap.ts:143 UpkeepScheduler.start produced no cycle", fix="run a cycle after the grace and idle gate", mimo_ref="Hordecode-only")
+
+
+# ---------------------------------------------------------------------------
+# Tool exposure / guards
+# ---------------------------------------------------------------------------
+
+def probe_read_state():
+    row = "Read-state read-before-edit gate"
+    label, port = "state22", 19622
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "edit_unread")
+    try:
+        rc = run_cli(label, home, proj, "edit a.txt without reading")
+    finally:
+        mock.stop()
+    raw = mock.raw()
+    blocked = "has not been read in this conversation" in raw
+    final = open(os.path.join(proj, "a.txt"), encoding="utf-8").read()
+    ev = evidence("row22_read_state", {
+        "rc": rc, "blocked_unread_edit": blocked, "final_a_txt": final,
+        "requests": len(mock.bodies()), "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if blocked and "beta" in final:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 tool/read-state.ts:1-72", note="live edit of an unread file was refused, then succeeded after a read")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/edit.ts:94 assertFileRead not refusing", fix="call assertFileRead for oldString!=\"\" edits", mimo_ref="MiMo v0.1.11 tool/read-state.ts")
+
+
+def probe_external_directory():
+    row = "External-directory permission guard"
+    label, port = "ext23", 19623
+    home = compose_home(label, port)
+    proj = project(label)
+    outside = os.path.join(ROOT, "projects", "ext23_outside.txt")
+    os.makedirs(os.path.dirname(outside), exist_ok=True)
+    with open(outside, "w", encoding="utf-8") as fh:
+        fh.write("OUTSIDE-MARKER\n")
+    mock = Mock(label, port, "outside_read", path=outside)
+    srv = Serve(label, home, proj, port + 1)
+    pending = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "read a file outside the worktree")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                lst = srv.get("/permission?directory=" + urllib.parse.quote(proj))
+            except Exception:
+                lst = []
+            if lst:
+                pending = lst
+                break
+            time.sleep(0.5)
+        if pending:
+            try:
+                srv.post("/permission/%s/reply?directory=%s" % (pending[0]["id"], urllib.parse.quote(proj)), {"reply": "reject"})
+            except Exception:
+                pass
+        time.sleep(1)
+    finally:
+        srv.stop()
+        mock.stop()
+    perm = [p.get("permission") for p in pending] if pending else []
+    ev = evidence("row23_external_directory", {
+        "pending": pending, "permissions": perm, "outside": outside,
+        "serve_log": os.path.join(LOGS, label, "serve.log"),
+    })
+    if pending and "external_directory" in perm:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 tool/external-directory.ts:145", note="live read outside the worktree surfaced an external_directory permission request")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/read.ts:319 assertExternalDirectoryEffect no ask", fix="ask external_directory before reads outside the worktree", mimo_ref="MiMo v0.1.16 tool/external-directory.ts:145")
+
+
+def probe_session_cwd():
+    row = "Session cwd map with caller fallback"
+    label, port = "cwd24", 19624
+    home = compose_home(label, port)
+    proj = project(label, files={"a.txt": "root-marker\n", "sub/b.txt": "subdir-marker\n"})
+    mock = Mock(label, port, "changedir", dir="sub", file="b.txt")
+    try:
+        rc = run_cli(label, home, proj, "change into sub and read b.txt")
+    finally:
+        mock.stop()
+    raw = mock.raw()
+    ev = evidence("row24_session_cwd", {
+        "rc": rc, "read_subdir_marker": "subdir-marker" in raw,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "subdir-marker" in raw:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 tool/session-cwd.ts:17-18", note="change_directory set the session cwd; the later relative read resolved inside it")
+    return rec(row, "DEAD", ev, root_cause="packages/core/src/tool/session-cwd.ts:30 get not consulted by read", fix="resolve relative paths against SessionCwd.get", mimo_ref="MiMo v0.1.16 tool/session-cwd.ts")
+
+
+def probe_session_scope():
+    row = "Session exact-directory scope and isolation"
+    label, port = "scope25", 19625
+    home = compose_home(label, port)
+    proj_a = project(label + "a")
+    proj_b = project(label + "b")
+    srv = Serve(label, home, proj_a, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj_a)
+        a = srv.get_status("/session/%s?directory=%s" % (sid, urllib.parse.quote(proj_a)))
+        b = srv.get_status("/session/%s?directory=%s" % (sid, urllib.parse.quote(proj_b)))
+        lst_b = srv.get_status("/session?directory=%s" % urllib.parse.quote(proj_b))
+    finally:
+        srv.stop()
+    ids_b = [s.get("id") for s in lst_b.get("body", [])] if isinstance(lst_b.get("body"), list) else []
+    ev = evidence("row25_session_scope", {
+        "session": sid, "same_dir": {"status": a["status"], "id": a["body"].get("id")},
+        "foreign_dir": {"status": b["status"], "body": b["body"]},
+        "foreign_list_has_session": sid in ids_b,
+    })
+    if a["status"] == 200 and b["status"] == 404 and sid not in ids_b:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/session.ts:1105-1112", note="same-directory read returned 200; a foreign-directory read and list returned 404/no row")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/handlers/session-access.ts:38 inScope not applied", fix="apply sessionInDirectory to by-id routes", mimo_ref="MiMo v0.1.16 session/session.ts:1105-1112")
+
+
+def probe_applyable_diff():
+    row = "applyable file-tool diffs (B7)"
+    label, port = "diff30", 19630
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "edit_read")
+    try:
+        rc = run_cli(label, home, proj, "read then edit a.txt")
+    finally:
+        mock.stop()
+    con = db_ro(home)
+    rows = con.execute("SELECT data FROM part WHERE json_extract(data,'$.tool')='edit'").fetchall()
+    con.close()
+    diff = None
+    for (data,) in rows:
+        try:
+            part = json.loads(data)
+            diff = part.get("state", {}).get("metadata", {}).get("diff")
+        except Exception:
+            diff = None
+        if diff:
+            break
+    applied = None
+    patch_rc = None
+    if diff:
+        body = diff.split("\n")
+        for i, line in enumerate(body):
+            if line.startswith("--- "):
+                body[i] = "--- a.txt"
+            elif line.startswith("+++ "):
+                body[i] = "+++ a.txt"
+        clean = "\n".join(body)
+        diff_path = os.path.join(LOGS, label, "edit.diff")
+        os.makedirs(os.path.dirname(diff_path), exist_ok=True)
+        with open(diff_path, "w", encoding="utf-8") as fh:
+            fh.write(clean if clean.endswith("\n") else clean + "\n")
+        with open(os.path.join(proj, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("alpha rc12 e2e\n")
+        proc = subprocess.run(["patch", "-p0", "-i", diff_path], cwd=proj, capture_output=True, text=True, timeout=30)
+        patch_rc = proc.returncode
+        applied = open(os.path.join(proj, "a.txt"), encoding="utf-8").read()
+    ev = evidence("row30_applyable_diff", {
+        "rc": rc, "diff_found": bool(diff), "diff": diff, "patch_rc": patch_rc,
+        "applied_a_txt": applied,
+    })
+    if diff and patch_rc == 0 and applied == "beta rc12 e2e\n":
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.17 tool/edit.ts:95,108,123,142", note="the live edit request's published diff applied cleanly to the before-content")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/edit.ts:113 diff trimmed or missing", fix="publish the untrimmed createTwoFilesPatch diff", mimo_ref="MiMo v0.1.17 tool/edit.ts:95,108,123,142")
+
+
+def probe_apply_patch_gate():
+    row = "apply_patch tool and GPT model gate"
+    label, port = "gpt34", 19634
+    home = compose_home(label, port, model="mock/gpt-5.1")
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello gpt")
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    names = tool_names(bodies[0]) if bodies else []
+    shell = tool_by_name(bodies[0], "bash") if bodies else None
+    shell_desc = (shell or {}).get("function", {}).get("description", "")
+    ev = evidence("row34_apply_patch_gate", {
+        "rc": rc, "model": "mock/gpt-5.1", "tools": names,
+        "apply_patch": "apply_patch" in names, "edit": "edit" in names,
+        "write": "write" in names, "gpt_shell_marker": "In this GPT tool set" in shell_desc,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "apply_patch" in names and "edit" not in names and "write" not in names:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 tool/gpt.ts:12-39; tool/apply_patch.ts", note="a gpt-5 model request exposed apply_patch and dropped edit/write")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/registry.ts:436-439 usePatch gate not applied", fix="gate apply_patch and swap edit/write on the GPT toolset", mimo_ref="MiMo v0.1.16 tool/gpt.ts:12-39")
+
+
+def probe_bash_gpt():
+    row = "bash.gpt selector (A5)"
+    label, port = "gpt38", 19638
+    home = compose_home(label, port, model="mock/gpt-5.1")
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello gpt shell")
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    shell = tool_by_name(bodies[0], "bash") if bodies else None
+    desc = (shell or {}).get("function", {}).get("description", "")
+    marker = "In this GPT tool set, the dedicated `write` and `edit` tools are unavailable."
+    ev = evidence("row38_bash_gpt", {
+        "rc": rc, "model": "mock/gpt-5.1", "bash_description_chars": len(desc),
+        "gpt_marker": marker in desc, "description_head": desc[:200],
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if marker in desc:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 tool/bash.gpt.txt:1", note="the GPT-model request carried the Codex-style bash description")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/registry.ts:449 usesGPTToolset selector not applied", fix="select bash.gpt.txt for GPT models", mimo_ref="MiMo v0.1.16 tool/bash.gpt.txt:1")
+
+
+def probe_lsp_tool():
+    row = "lsp tool description with experimental gate"
+    label, port = "lsp35", 19635
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello lsp", extra_env={"OPENCODE_EXPERIMENTAL_LSP_TOOL": "true"})
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    names = tool_names(bodies[0]) if bodies else []
+    ev = evidence("row35_lsp_tool", {
+        "rc": rc, "env": {"OPENCODE_EXPERIMENTAL_LSP_TOOL": "true"}, "tools": names,
+        "lsp": "lsp" in names, "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "lsp" in names:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 tool/lsp.txt:1", note="with the experimental flag on, the live request exposed the lsp tool")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/registry.ts:383 experimentalLspTool gate not applied", fix="register lsp when the flag is set", mimo_ref="MiMo v0.1.16 tool/lsp.txt:1")
+
+
+def probe_hashline_tool():
+    row = "hashline read/edit tools"
+    label, port = "hash36", 19636
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello hashline", extra_env={"HORDECODE_HASHLINE": "1"})
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    names = tool_names(bodies[0]) if bodies else []
+    ev = evidence("row36_hashline", {
+        "rc": rc, "env": {"HORDECODE_HASHLINE": "1"}, "tools": names,
+        "hashline_read": "hashline_read" in names, "hashline_edit": "hashline_edit" in names,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "hashline_read" in names and "hashline_edit" in names:
+        return rec(row, "LIVE", ev, mimo_ref="fork-only (HORDECODE_HASHLINE); provenance cites v0.1.17 absent", note="with HORDECODE_HASHLINE=1 the live request exposed hashline_read/hashline_edit")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/registry.ts:382 experimentalHashline gate not applied", fix="register hashline_read/hashline_edit when HORDECODE_HASHLINE is set", mimo_ref="fork-only")
+
+
+# ---------------------------------------------------------------------------
+# Prompt / loop / agents
+# ---------------------------------------------------------------------------
+
+def probe_agents_general_explore():
+    row = "agent definitions general and explore"
+    label, port = "ag45", 19645
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "supervisor_general_explore")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "delegate to general then explore")
+        wait_until(lambda: ("full-capability general-purpose subagent" in mock.raw() and "file search specialist" in mock.raw()), timeout=45)
+        time.sleep(2)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    general = "You are a full-capability general-purpose subagent for Hordecode" in raw
+    explore = "You are a file search specialist working for a parent agent" in raw
+    ev = evidence("row45_agents", {
+        "general_prompt": general, "explore_prompt": explore,
+        "requests": len(mock.bodies()), "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if general and explore:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 agent/prompt/general.txt:1; explore.txt:1", note="live supervisor children carried both the general and explore system prompts")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/agent/agent.ts:356,378 prompts not served", fix="serve the general and explore prompts on live child requests", mimo_ref="MiMo v0.1.16 agent/prompt")
+
+
+def _skill_md(root, name, body, disable=False):
+    d = os.path.join(root, name)
+    os.makedirs(d, exist_ok=True)
+    lines = ["---", "name: %s" % name, "description: WIRE2 probe skill %s." % name]
+    if disable:
+        lines.append("disable-model-invocation: true")
+    lines += ["---", "", body, ""]
+    with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+
+def probe_tl1_reminders():
+    row = "TL1 reminder texts for skills and active plan"
+    label, port = "rem47", 19647
+    skills = os.path.join(ROOT, "skills47")
+    _skill_md(skills, "probeprobe", "PROBE-SKILL-BODY-MARKER")
+    home = compose_home(label, port, extra={"skills": {"paths": [skills]}})
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "please use /probeprobe to help")
+        time.sleep(4)
+        psid = session_id_from_serve(srv, proj)
+        send_prompt(srv, psid, proj, "make a plan for the change", agent="plan")
+        time.sleep(8)
+        send_prompt(srv, psid, proj, "continue the plan", agent="plan")
+        time.sleep(8)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    skill = "skill_content" in raw and "probeprobe" in raw and "PROBE-SKILL-BODY-MARKER" in raw
+    plan = "Plan mode is still active" in raw
+    ev = evidence("row47_tl1_reminders", {
+        "skill_reminder": skill, "plan_reminder": plan,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if skill and plan:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts:1588,1613-1628,1662", note="a live skill mention loaded the skill body and a live plan turn carried the active-plan reminder")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/reminders.ts:200,296 reminder not applied", fix="apply skill-content and active-plan reminders", mimo_ref="MiMo v0.1.16 session/prompt.ts")
+
+
+def probe_degenerate_retry():
+    row = "degenerate step retry"
+    label, port = "deg50", 19650
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "degenerate_empty")
+    try:
+        rc = run_cli(label, home, proj, "answer the question")
+    finally:
+        mock.stop()
+    raw = mock.raw()
+    marker = "contained no usable answer"
+    ev = evidence("row50_degenerate_retry", {
+        "rc": rc, "reminder": marker in raw, "requests": len(mock.bodies()),
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if marker in raw and rc == 0 and len(mock.bodies()) >= 3:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/classify.ts:8-16", note="an empty live step was dropped and retried with the degenerate reminder")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:1968 degenerate branch not reached", fix="detect and retry a degenerate step", mimo_ref="MiMo v0.1.16 session/classify.ts")
+
+
+def probe_model_value():
+    row = "provider model-value resolution"
+    label, port = "mv60", 19660
+    home = compose_home(label, port)
+    proj = project(label)
+    cfgpath = os.path.join(home, "config", "hordecode.json")
+    cfg = json.load(open(cfgpath, encoding="utf-8"))
+    base = dict(cfg["provider"]["mock"]["models"]["mock-model"])
+    cfg["provider"]["mock"]["models"]["alt-model"] = base
+    cfg["model_groups"] = {"fast": "mock/alt-model"}
+    cfg["agent"] = {"build": {"model": "fast"}}
+    with open(cfgpath, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello model group")
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    models = [b.get("model") for b in bodies]
+    ev = evidence("row60_model_value", {
+        "rc": rc, "model_groups": cfg["model_groups"], "agent_model": "fast",
+        "request_models": models, "resolved_alt": "alt-model" in models,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "alt-model" in models:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 provider/provider.ts:1867 (model_groups is fork-only)", note="an agent model value naming a model_groups key resolved to the group's alternate model on the live request")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/model-value.ts:1 agentModel not resolving modelRef", fix="resolve agent.modelRef through resolveModelValue", mimo_ref="fork-only model_groups")
+
+
+def probe_skill_refresh():
+    row = "skill dynamic refresh (B2)"
+    label, port = "sk62", 19662
+    skills = os.path.join(ROOT, "skills62")
+    os.makedirs(skills, exist_ok=True)
+    for existing in os.listdir(skills):
+        shutil.rmtree(os.path.join(skills, existing), ignore_errors=True)
+    home = compose_home(label, port, extra={"skills": {"paths": [skills]}})
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "first turn")
+        time.sleep(3)
+        _skill_md(skills, "freshprobe", "FRESH-SKILL-MARKER")
+        send_prompt(srv, sid, proj, "now run /freshprobe please")
+        time.sleep(4)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    loaded = "skill_content" in raw and "freshprobe" in raw and "FRESH-SKILL-MARKER" in raw
+    ev = evidence("row62_skill_refresh", {
+        "loaded_after_midsession_create": loaded, "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if loaded:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.18 session/prompt.ts:2403-2412; skill/index.ts:125", note="a SKILL.md created after the first turn was found by the second turn's refresh")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:1528 skill.refresh not rescanned", fix="call skill.refresh at prompt entry", mimo_ref="MiMo v0.1.18 session/prompt.ts:2403-2412")
+
+
+def probe_skill_reachability():
+    row = "skill model reachability (disable_model_invocation)"
+    label, port = "sk74", 19674
+    skills = os.path.join(ROOT, "skills74")
+    _skill_md(skills, "pubprobe", "PUBLIC-SKILL-BODY")
+    _skill_md(skills, "hidprobe", "HIDDEN-SKILL-BODY", disable=True)
+    home = compose_home(label, port, extra={"skills": {"paths": [skills]}})
+    proj = project(label)
+    mock = Mock(label, port, "skill_hidden_search", query="hidprobe")
+    try:
+        rc = run_cli(label, home, proj, "search for the hidden skill")
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    sys_text = system_text(bodies[0]) if bodies else ""
+    catalog_public = "pubprobe" in sys_text
+    catalog_hidden = "hidprobe" in sys_text
+    raw = mock.raw()
+    search_no_match = "no_match" in raw and "HIDDEN-SKILL-BODY" not in raw
+    ev = evidence("row74_skill_reachability", {
+        "rc": rc, "catalog_has_public": catalog_public, "catalog_has_hidden": catalog_hidden,
+        "skill_search_no_match": search_no_match,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if catalog_public and not catalog_hidden and search_no_match:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 skill/index.ts:44-52", note="the hidden skill was absent from the live model catalog and skill_search while the public skill was listed")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/system.ts:274 modelInvocable not filtering disable_model_invocation", fix="filter modelInvocable by disable_model_invocation", mimo_ref="MiMo v0.1.16 skill/index.ts:44-52")
+
+
+def probe_harness_docs():
+    row = "harness (compose) docs-dir injection"
+    label, port = "har75", 19675
+    home = compose_home(label, port, extra={"harness": {"docs": "wire2docs"}})
+    proj = project(label)
+    mock = Mock(label, port, "workflow_harness")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "run the harness workflow")
+        wait_until(lambda: "harness_docs_dir" in mock.raw(), timeout=60)
+        time.sleep(2)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    injected = "<harness_docs_dir>" in raw and "wire2docs/specs" in raw
+    ev = evidence("row75_harness_docs", {
+        "injected": injected, "docs": "wire2docs",
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if injected:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 session/prompt.ts:936-944", note="the harness workflow child prompt carried the configured docs dir block")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/workflow.ts:146 resolveDocsDir not injected", fix="inject _harnessDocsDir into the harness workflow args", mimo_ref="MiMo v0.1.11 session/prompt.ts:936-944")
+
+
+def probe_subagent_wait():
+    row = "subagent wait reminder"
+    label, port = "wait61", 19661
+    home = compose_home(label, port, extra={"steps": 1000})
+    proj = project(label)
+    mock = Mock(label, port, "subagent_wait", child_sleep=720, delay=2)
+    srv = Serve(label, home, proj, port + 1)
+    sid = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "spawn a slow helper")
+        wait_until(lambda: count_table(home, "supervisor_registry") > 1, timeout=30)
+        # The reminder cannot fire before SUBAGENT_WAIT_TIMEOUT_MS (600s); a
+        # 720s run already produced 0 reminders. Give the loop a bounded window
+        # and combine it with the registry-key source proof below.
+        wait_until(lambda: "Automatic subagent wait timed out" in mock.raw(), timeout=90, interval=5)
+        time.sleep(1)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    fired = "Automatic subagent wait timed out" in raw
+    con = db_ro(home)
+    reg = list(con.execute("SELECT session_id, supervisor_id, mode, parent_supervisor_id, status FROM supervisor_registry"))
+    con.close()
+    parent_rows = [r for r in reg if r[0] == sid]
+    child_rows = [r for r in reg if r[0] != sid and r[2] == "subagent" and r[3] == "main"]
+    ev = evidence("row61_subagent_wait", {
+        "reminder": fired, "requests": len(mock.bodies()),
+        "main_session": sid,
+        "parent_listBySession_rows": parent_rows,
+        "child_rows_keyed_by_child_session": child_rows,
+        "fullrun_evidence": os.path.join(EVIDENCE, "row61_subagent_wait_fullrun.json"),
+        "source": {
+            "loop_lookup": "packages/opencode/src/session/prompt.ts:2297-2300 listBySession(sessionID)",
+            "registry_key": "packages/supervisor/src/registry.ts:445-452 WHERE session_id = sessionID",
+        },
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if fired:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912", note="after the wait timeout a live main turn got the still-active-subagent reminder")
+    if child_rows and not any(r[2] == "subagent" or r[2] == "peer" for r in parent_rows):
+        return rec(row, "DEAD", ev,
+                   root_cause="packages/opencode/src/session/prompt.ts:2297-2300 scans supervisorRegistry.listBySession(sessionID), but a child subagent row is keyed by its own child session id (packages/supervisor/src/registry.ts:445-452); the parent loop never sees an active child, so the reminder cannot fire (a 720 s / 334-request run produced 0 reminders)",
+                   fix="look up active children with listByParent(sessionID, 'main') or join session.parent_id instead of listBySession(sessionID)",
+                   mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912")
+    return rec(row, "DEAD", ev,
+               root_cause="packages/opencode/src/session/prompt.ts:2304 subagentWaitAction not injecting",
+               fix="inject the subagent wait reminder after the timeout",
+               mimo_ref="MiMo v0.1.16 session/prompt.ts:4809-4912")
+
+
+# ---------------------------------------------------------------------------
+# CLI / server / UI
+# ---------------------------------------------------------------------------
+
+def probe_mcp_modes():
+    row = "MCP tool-search modes never/auto/auto:N"
+    out = {}
+    for label, env, port in (("mcpauto", {"HORDECODE_MCP_TOOL_SEARCH": "auto"}, 19655),
+                             ("mcpauto0", {"HORDECODE_MCP_TOOL_SEARCH": "auto:0"}, 19656)):
+        home = compose_home(label, port, extra={"mcp": {"e2e": {"type": "local", "command": [PY, MCP]}}})
+        proj = project(label)
+        mock = Mock(label, port, "mcp")
+        try:
+            rc = run_cli(label, home, proj, "use the ping tool", extra_env=env)
+        finally:
+            mock.stop()
+        bodies = mock.bodies()
+
+        def mcp_aware(body):
+            names = tool_names(body)
+            return "mcp_tool_search" in names or any(n.startswith("e2e_") for n in names)
+
+        names = next((tool_names(b) for b in bodies if mcp_aware(b)), tool_names(bodies[0]) if bodies else [])
+        out[label] = {
+            "rc": rc, "search": "mcp_tool_search" in names,
+            "e2e": [n for n in names if n.startswith("e2e_")],
+            "requests": len(bodies),
+        }
+    ev = evidence("row55_mcp_modes", out)
+    auto = out["mcpauto"]
+    auto0 = out["mcpauto0"]
+    if auto["e2e"] and not auto["search"] and auto0["search"] and not auto0["e2e"]:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts:1798-1820", note="auto left the small catalog undeferred; auto:0 deferred it behind mcp_tool_search")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/tools.ts:579-599 mode not applied", fix="honor never/auto/auto:N at resolve time", mimo_ref="MiMo v0.1.16 session/prompt.ts:1798-1820")
+
+
+def probe_mcp_failure():
+    row = "MCP stdio failure observation (B11)"
+    label, port = "mcpfail", 19657
+    home = compose_home(label, port)
+    proj = project(label)
+    script = os.path.join(proj, "fail_mcp.py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write("import sys\nsys.stderr.write('WIRE2-STDERR-TAIL\\n')\nsys.stderr.flush()\nsys.exit(1)\n")
+    cfg = os.path.join(home, "config", "hordecode.json")
+    data = json.load(open(cfg, encoding="utf-8"))
+    data["mcp"] = {"bad": {"type": "local", "command": [PY, script]}}
+    with open(cfg, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    srv = Serve(label, home, proj, port + 1)
+    status = None
+    try:
+        def failed():
+            try:
+                st = srv.get("/mcp?directory=" + urllib.parse.quote(proj))
+            except Exception:
+                return None
+            bad = st.get("bad") if isinstance(st, dict) else None
+            if bad and bad.get("status") == "failed" and bad.get("error"):
+                return bad
+            return None
+        status = wait_until(failed, timeout=30)
+    finally:
+        srv.stop()
+    ev = evidence("row57_mcp_failure", {"status": status, "script": script,
+                                        "serve_log": os.path.join(LOGS, label, "serve.log")})
+    err = (status or {}).get("error", "")
+    if status and "exit code 1" in err and "WIRE2-STDERR-TAIL" in err:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 mcp/stdio-transport.ts:116-180", note="a failing stdio server's status carried its exit code and stderr tail")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/mcp/index.ts:384 failureDetail not appended", fix="append exit code and stderr tail to the failed status", mimo_ref="MiMo v0.1.16 mcp/stdio-transport.ts:116-180")
+
+
+def probe_btw():
+    row = "TUI /btw side question"
+    label, port = "btw76", 19676
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "hello")
+        time.sleep(3)
+        con = db_ro(home)
+        before = con.execute("SELECT count(*) FROM message WHERE session_id=?", (sid,)).fetchone()[0]
+        con.close()
+        asks_before = len(mock.bodies())
+        answer = srv.post("/session/%s/ask?directory=%s" % (sid, urllib.parse.quote(proj)), {"question": "what is this project?"})
+        bad = post_status(srv, "/session/%s/ask?directory=%s" % (sid, urllib.parse.quote(proj)), {"question": "/btw"})
+        time.sleep(1)
+        con = db_ro(home)
+        after = con.execute("SELECT count(*) FROM message WHERE session_id=?", (sid,)).fetchone()[0]
+        con.close()
+    finally:
+        srv.stop()
+        mock.stop()
+    bodies = mock.bodies()
+    ask_models = [b.get("model") for b in bodies[asks_before:]]
+    ans = answer.get("answer")
+    ev = evidence("row76_btw", {
+        "answer": ans, "bare_btw_status": bad["status"], "messages_before": before,
+        "messages_after": after, "fork_requests": len(ask_models),
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if ans and bad["status"] == 400 and after == before and len(ask_models) >= 1:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 cli/cmd/tui/routes/session/index.tsx:696-737", note="the live ask route returned a fork-query answer without adding a conversation message; bare /btw returned 400")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts:365 ask not wired", fix="wire /session/:id/ask to fork-query", mimo_ref="MiMo v0.1.16 session route")
+
+
+def probe_skip_all():
+    row = "permission skipAll route and TUI mirror"
+    label, port = "skip79", 19679
+    home = compose_home(label, port)
+    proj = project(label)
+    srv = Serve(label, home, proj, port + 1)
+    q = "?directory=" + urllib.parse.quote(proj)
+    try:
+        first = srv.get("/permission/skip-all" + q)
+        on = srv.post("/permission/skip-all" + q, {"enabled": True})
+        second = srv.get("/permission/skip-all" + q)
+        off = srv.post("/permission/skip-all" + q, {"enabled": False})
+        third = srv.get("/permission/skip-all" + q)
+    finally:
+        srv.stop()
+    ev = evidence("row79_skip_all", {"initial": first, "after_on": second, "after_off": third,
+                                     "on_response": on, "off_response": off})
+    if first is False and second is True and third is False:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 server/routes/instance/permission.ts:72-124", note="GET/POST /permission/skip-all toggled the live instance-wide switch (TUI mirror calls the same route)")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/groups/permission-runtime.ts:14 route not mounted", fix="mount the permission-runtime group", mimo_ref="MiMo v0.1.11 server/routes/instance/permission.ts")
+
+
+def probe_stats_export():
+    row = "CLI stats and export session reporting"
+    label, port = "stat80", 19680
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "hello stats")
+        time.sleep(4)
+    finally:
+        srv.stop()
+        mock.stop()
+    stats_rc = cli(label + "-stats", home, proj, ["stats"])
+    export_rc = cli(label + "-export", home, proj, ["export", sid])
+    sanitize_rc = cli(label + "-sanitize", home, proj, ["export", sid, "--sanitize"])
+    stats_out = open(os.path.join(LOGS, label + "-stats", "cli.out"), encoding="utf-8").read()
+    export_out = open(os.path.join(LOGS, label + "-export", "cli.out"), encoding="utf-8").read()
+    sanitize_out = open(os.path.join(LOGS, label + "-sanitize", "cli.out"), encoding="utf-8").read()
+    one_ok = False
+    sanitize_ok = False
+    try:
+        one = json.loads(export_out)
+        one_ok = isinstance(one, dict) and "info" in one and "messages" in one and len(one["messages"]) > 0
+    except Exception:
+        one = None
+    try:
+        san = json.loads(sanitize_out)
+        sanitize_ok = isinstance(san, dict) and "info" in san and "messages" in san
+    except Exception:
+        san = None
+    ev = evidence("row80_stats_export", {
+        "session": sid, "stats_rc": stats_rc, "stats_has_sessions": "Sessions" in stats_out,
+        "export_rc": export_rc, "export_one_ok": one_ok,
+        "sanitize_rc": sanitize_rc, "sanitize_ok": sanitize_ok,
+        "stats_head": stats_out[:300],
+    })
+    if stats_rc == 0 and ("Sessions" in stats_out or "Total" in stats_out) and one_ok and sanitize_ok:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 cli/cmd/stats.ts:312; cli/cmd/export.ts:225", note="the live CLI rendered text stats and exported one session to JSON, plain and sanitized (all sessions is an interactive picker)")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/cli/cmd/stats.ts / export.ts not producing output", fix="wire stats/export commands", mimo_ref="MiMo v0.1.11 cli/cmd/stats.ts")
+
+
+def probe_session_admission():
+    row = "CLI session admission"
+    label, port = "adm82", 19682
+    home = compose_home(label, port)
+    proj_a = project(label + "a")
+    proj_b = project(label + "b")
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj_a, port + 1)
+    try:
+        sid = session_id_from_serve(srv, proj_a)
+        send_prompt(srv, sid, proj_a, "hello admission")
+        time.sleep(3)
+    finally:
+        srv.stop()
+        mock.stop()
+    rc_b = cli(label + "-b", home, proj_b, ["session", "delete", sid])
+    out_b = open(os.path.join(LOGS, label + "-b", "cli.err"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-b", "cli.out"), encoding="utf-8").read()
+    rc_a = cli(label + "-a", home, proj_a, ["session", "delete", sid])
+    out_a = open(os.path.join(LOGS, label + "-a", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-a", "cli.err"), encoding="utf-8").read()
+    ev = evidence("row82_session_admission", {
+        "session": sid, "foreign_rc": rc_b, "foreign_has_not_found": "Session not found" in out_b,
+        "same_rc": rc_a, "same_deleted": "deleted" in out_a.lower(),
+    })
+    if rc_b != 0 and "Session not found" in out_b and rc_a == 0 and "deleted" in out_a.lower():
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 session/session.ts:868-871", note="the CLI refused a foreign-directory delete and removed the session in its own directory")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/cli/cmd/session.ts:75-82 removeInDirectory not applied", fix="admit the caller directory on CLI delete", mimo_ref="MiMo v0.1.11 session/session.ts:868-871")
+
+
+def probe_mcp_cli():
+    row = "CLI mcp add/list/auth"
+    label, port = "mcpcli", 19683
+    home = compose_home(label, port)
+    proj = project(label)
+    add_rc = cli(label + "-add", home, proj, ["mcp", "add", "wireprobe", "--", "/bin/echo", "hi"])
+    list_rc = cli(label + "-list", home, proj, ["mcp", "list"])
+    auth_rc = cli(label + "-auth", home, proj, ["mcp", "auth"])
+    list_out = open(os.path.join(LOGS, label + "-list", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-list", "cli.err"), encoding="utf-8").read()
+    auth_out = open(os.path.join(LOGS, label + "-auth", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-auth", "cli.err"), encoding="utf-8").read()
+    cfg = json.load(open(os.path.join(home, "config", "hordecode.json"), encoding="utf-8"))
+    added = "wireprobe" in (cfg.get("mcp") or {})
+    ev = evidence("row83_mcp_cli", {
+        "add_rc": add_rc, "config_has_wireprobe": added, "list_rc": list_rc,
+        "list_has_wireprobe": "wireprobe" in list_out, "auth_rc": auth_rc,
+        "auth_output": auth_out[:300],
+    })
+    if added and "wireprobe" in list_out and auth_rc == 0:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 cli/cmd/mcp.ts:1-30", note="the live CLI added a server to config, listed it, and ran the auth command (no OAuth servers)")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/cli/cmd/mcp.ts:451,713 add/list/auth not wired", fix="wire mcp add/list/auth", mimo_ref="MiMo v0.1.16 cli/cmd/mcp.ts")
+
+
+class _Registry(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if path.endswith("/hordecode/latest"):
+            version = _REGISTRY_VERSION
+            body = json.dumps({
+                "name": "hordecode",
+                "version": version,
+                "dist-tags": {"latest": version},
+                "versions": {version: {"name": "hordecode", "version": version}},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+_REGISTRY_VERSION = "0.1.7-rc13"
+
+
+def probe_installation():
+    row = "CLI installation detection and upgrade"
+    label, port = "inst84", 19684
+    home = compose_home(label, port)
+    proj = project(label)
+    reg_port = port + 5
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", reg_port), _Registry)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    registry = "http://127.0.0.1:%d" % reg_port
+    user_npmrc = os.path.join(home, "home", ".npmrc")
+    os.makedirs(os.path.dirname(user_npmrc), exist_ok=True)
+    for path in (os.path.join(proj, ".npmrc"), user_npmrc):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("registry=%s\n" % registry)
+    env = {
+        "npm_config_registry": registry,
+        "NPM_CONFIG_USERCONFIG": user_npmrc,
+        "npm_config_dry_run": "true",
+    }
+    ver_rc = cli(label + "-version", home, proj, ["--version"], extra_env=env)
+    ver_out = open(os.path.join(LOGS, label + "-version", "cli.out"), encoding="utf-8").read()
+    match = re.search(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)", ver_out)
+    installed = match.group(1) if match else "0.1.7-rc13"
+    global _REGISTRY_VERSION
+    _REGISTRY_VERSION = installed
+    # Pin the target to the installed version: the live command exercises
+    # detection + the version comparison and skips before any install. A bare
+    # `upgrade` would fetch the real registry and attempt a global install.
+    up_rc = cli(label + "-upgrade", home, proj, ["upgrade", installed, "--method", "npm"], timeout=120, extra_env=env)
+    un_rc = cli(label + "-uninstall", home, proj, ["uninstall", "--dry-run", "--force", "--keep-config", "--keep-data"], extra_env=env)
+    httpd.shutdown()
+    up_out = open(os.path.join(LOGS, label + "-upgrade", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-upgrade", "cli.err"), encoding="utf-8").read()
+    un_out = open(os.path.join(LOGS, label + "-uninstall", "cli.out"), encoding="utf-8").read() + open(os.path.join(LOGS, label + "-uninstall", "cli.err"), encoding="utf-8").read()
+    upgrade_resolved = ("already installed" in up_out) or ("From " + installed in up_out)
+    ev = evidence("row84_installation", {
+        "version": ver_out.strip(), "version_rc": ver_rc,
+        "upgrade_rc": up_rc, "upgrade_resolved_version": upgrade_resolved,
+        "upgrade_skipped": "already installed" in up_out,
+        "upgrade_failed_install_stage": "Upgrade failed for npm" in up_out,
+        "uninstall_rc": un_rc, "install_method_line": "Installation method:" in un_out,
+        "dry_run_line": "Dry run" in un_out, "registry_attempted": registry,
+    })
+    if installed in ver_out and up_rc == 0 and upgrade_resolved and un_rc == 0 and "Installation method:" in un_out and "Dry run" in un_out:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 installation/index.ts:18", note="version, method detection and uninstall dry-run ran live; the upgrade decision skipped the installed target and was pinned to avoid a global install in the sandbox, so the registry fetch itself is not exercised here")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/installation/index.ts:19,184,288 not wired", fix="wire installation detection/upgrade/uninstall", mimo_ref="MiMo v0.1.16 installation/index.ts:18")
+
+
+def probe_permission_routing():
+    row = "permission ask routing from supervisor row"
+    out = {}
+    for kind, label, port in (("run", "permrun", 19658), ("spawn", "permspawn", 19659)):
+        home = compose_home(label, port, extra={"permission": {"bash": "ask"}})
+        proj = project(label)
+        mock = Mock(label, port, "supervisor_permission_" + kind)
+        srv = Serve(label, home, proj, port + 1)
+        pending = []
+        main_sid = None
+        try:
+            main_sid = session_id_from_serve(srv, proj)
+            send_prompt(srv, main_sid, proj, "delegate a bash call")
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                try:
+                    lst = srv.get("/permission?directory=" + urllib.parse.quote(proj))
+                except Exception:
+                    lst = []
+                if lst:
+                    pending = lst
+                    break
+                time.sleep(0.5)
+            for p in pending:
+                try:
+                    srv.post("/permission/%s/reply?directory=%s" % (p["id"], urllib.parse.quote(proj)), {"reply": "once"})
+                except Exception:
+                    pass
+            time.sleep(3)
+        finally:
+            srv.stop()
+            mock.stop()
+        raw = mock.raw()
+        out[kind] = {
+            "main_session": main_sid,
+            "pending": [{"permission": p.get("permission"), "sessionID": p.get("sessionID")} for p in pending],
+            "child_denied": ("only a human can grant" in raw) or ("no human attached to ask" in raw),
+            "dump": os.path.join(LOGS, label, "dump.jsonl"),
+        }
+    ev = evidence("row58_permission_routing", out)
+    run = out["run"]
+    spawn = out["spawn"]
+    run_interactive = any(p["permission"] == "bash" and p["sessionID"] != run["main_session"] for p in run["pending"])
+    if run_interactive and not spawn["pending"] and spawn["child_denied"]:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 session/prompt.ts:1253-1270", note="a foreground run child surfaced a bash ask; a background spawn child inherited and failed closed with no pending ask")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:2770 ask routing ignores the supervisor row", fix="route asks by the supervisor row", mimo_ref="MiMo v0.1.16 session/prompt.ts:1253-1270")
+
+
+def probe_task_owner():
+    row = "task registry, gate and owner binding"
+    label, port = "task71", 19671
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "task_owner")
+    srv = Serve(label, home, proj, port + 1)
+    sid = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "create a task and delegate it")
+        wait_until(lambda: "child start" in mock.raw(), timeout=40)
+        time.sleep(3)
+    finally:
+        srv.stop()
+        mock.stop()
+    con = db_ro(home)
+    rows = con.execute("SELECT id, status, owner FROM task WHERE session_id=?", (sid,)).fetchall()
+    con.close()
+    raw = mock.raw()
+    ev = evidence("row71_task_owner", {
+        "session": sid, "tasks": [{"id": r[0], "status": r[1], "owner": r[2]} for r in rows],
+        "child_start_requested": "child start" in raw,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if rows and all(r[2] == "main" for r in rows) and any(r[1] == "in_progress" for r in rows) and "child start" in raw:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.11 tool/task.ts:343,395-396", note="a subagent started the parent task and the registry kept owner=main")
+    return rec(row, "DEAD", ev, root_cause="packages/task/src/registry.ts:294-301 keepOwner guard not applied", fix="keep the existing owner when a subagent starts a foreign task", mimo_ref="MiMo v0.1.11 tool/task.ts:395-396")
+
+
+def probe_inbox_drain():
+    row = "inbox drain seed and refs"
+    label, port = "inbox72", 19672
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, port + 1)
+    sid = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "first turn to create a model-bearing message")
+        time.sleep(4)
+        con = db_rw(home)
+        now = int(time.time() * 1000)
+        con.execute(
+            "INSERT INTO inbox (id, receiver_session_id, receiver_supervisor_id, type, content, state, created_at) VALUES (?,?,?,?,?,?,?)",
+            ("inb_wire2_probe", sid, "main", "text", json.dumps({"text": "INBOX-PROBE-TEXT"}), "queued", now),
+        )
+        con.commit()
+        con.close()
+        send_prompt(srv, sid, proj, "second turn to drain the inbox")
+        wait_until(lambda: "INBOX-PROBE-TEXT" in mock.raw(), timeout=30)
+        time.sleep(2)
+    finally:
+        srv.stop()
+        mock.stop()
+    con = db_ro(home)
+    inbox_row = con.execute("SELECT state, delivery_message_id FROM inbox WHERE id='inb_wire2_probe'").fetchone()
+    msg = None
+    if inbox_row and inbox_row[1]:
+        msg = con.execute("SELECT data FROM message WHERE id=?", (inbox_row[1],)).fetchone()
+    part = con.execute("SELECT data FROM part WHERE data LIKE '%INBOX-PROBE-TEXT%' LIMIT 1").fetchone()
+    con.close()
+    agent = model = None
+    if msg:
+        try:
+            info = json.loads(msg[0])
+            agent = info.get("agent")
+            model = info.get("model")
+        except Exception:
+            pass
+    ev = evidence("row72_inbox_drain", {
+        "session": sid, "inbox_state": inbox_row[0] if inbox_row else None,
+        "delivery_message_id": inbox_row[1] if inbox_row else None,
+        "delivered_agent": agent, "delivered_model": model,
+        "part_found": bool(part), "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if inbox_row and inbox_row[0] == "delivered" and agent and model and part:
+        return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 inbox/inbox.ts:102", note="a queued inbox row was drained by the live loop into a user message seeded with the prior agent/model")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:1836 inbox.drain not draining", fix="drain queued inbox rows with a resolved seed", mimo_ref="MiMo v0.1.16 inbox/inbox.ts:102")
+
+
+PROBES = {
+    "memory_migration": probe_memory_migration,
+    "history_backfill": probe_history_backfill,
+    "history_index_migration": probe_history_index_migration,
+    "checkpoint_retry": probe_checkpoint_retry,
+    "empty_step_bound": probe_empty_step_bound,
+    "upkeep": probe_upkeep,
+    "read_state": probe_read_state,
+    "external_directory": probe_external_directory,
+    "session_cwd": probe_session_cwd,
+    "session_scope": probe_session_scope,
+    "applyable_diff": probe_applyable_diff,
+    "apply_patch_gate": probe_apply_patch_gate,
+    "bash_gpt": probe_bash_gpt,
+    "lsp_tool": probe_lsp_tool,
+    "hashline_tool": probe_hashline_tool,
+    "agents": probe_agents_general_explore,
+    "tl1_reminders": probe_tl1_reminders,
+    "degenerate_retry": probe_degenerate_retry,
+    "model_value": probe_model_value,
+    "skill_refresh": probe_skill_refresh,
+    "skill_reachability": probe_skill_reachability,
+    "harness_docs": probe_harness_docs,
+    "subagent_wait": probe_subagent_wait,
+    "mcp_modes": probe_mcp_modes,
+    "mcp_failure": probe_mcp_failure,
+    "btw": probe_btw,
+    "skip_all": probe_skip_all,
+    "stats_export": probe_stats_export,
+    "session_admission": probe_session_admission,
+    "mcp_cli": probe_mcp_cli,
+    "installation": probe_installation,
+    "permission_routing": probe_permission_routing,
+    "task_owner": probe_task_owner,
+    "inbox_drain": probe_inbox_drain,
+}
+
+
+def bootstrap_scratch():
+    """Install the committed mocks into the scratch root, then run."""
+    suite = os.path.dirname(os.path.abspath(__file__))
+    for sub in ("lib", "logs", "homes", "projects", "evidence", "tmp"):
+        os.makedirs(os.path.join(ROOT, sub), exist_ok=True)
+    for name in ("mock_provider.py", "mcp_stdio.py"):
+        shutil.copyfile(os.path.join(suite, name), os.path.join(ROOT, "lib", name))
+
+
+def main():
+    which = sys.argv[1] if len(sys.argv) > 1 else "all"
+    bootstrap_scratch()
+    names = list(PROBES) if which == "all" else [which]
+    out = {}
+    for name in names:
+        print("== probe", name, flush=True)
+        try:
+            res = PROBES[name]()
+            out[res["wire1_row"]] = res
+            print("   ->", res["verdict"], flush=True)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            out[name] = {"wire1_row": name, "verdict": "ERROR", "error": str(exc)}
+    path = os.path.join(EVIDENCE, "results_%s.json" % (which if which != "all" else "all"))
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2, default=str)
+        fh.write("\n")
+    print("wrote", path)
+
+
+if __name__ == "__main__":
+    main()

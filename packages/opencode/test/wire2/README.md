@@ -1,0 +1,31 @@
+# WIRE2 live probes (opt-in e2e, not part of `bun test`)
+
+These probes boot an installed hordecode binary (the version is read at run time) against a
+scratch HORDECODE_HOME and a local mock provider. They never reach a real model and never write
+to /tmp. They are a manual regression guard for the WIRE1 rows, not part of the package suite:
+the full set took 9m30s on 2026-12-06 (34 probes, 0.1.7-rc14), and every probe needs the
+installed binary, so the package suite would be slowed unreasonably.
+
+## Run
+
+```sh
+TMPDIR=/path/to/scratch \
+  python3 packages/opencode/test/wire2/run_probes.py all
+```
+
+One probe: `python3 run_probes.py mcp_modes`.
+
+## Environment
+
+- `TMPDIR` (required by lab rules): the scratch root defaults to `$TMPDIR/wire2`.
+- `WIRE2_ROOT`: override the scratch root.
+- `WIRE2_BIN` (or `HORDECODE_BIN`): binary under test; default
+  `~/.hordecode/bin/hordecode`.
+- Results: `$WIRE2_ROOT/evidence/results_all.json`; logs under `$WIRE2_ROOT/logs`.
+
+## Verdicts on 0.1.7-rc14 (2026-12-06)
+
+32 LIVE, 2 DEAD. The subagent wait reminder is a product defect (see
+`BRIEF-local-subwait-parent-child-lookup-20261206.md`). The installation probe used to pin
+0.1.7-rc13 in its fixture; it now reads the installed version and no longer fails on a version
+bump.
