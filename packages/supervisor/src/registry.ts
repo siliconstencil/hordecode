@@ -124,6 +124,13 @@ export interface Interface {
     parentSessionID: SessionID,
     parentSupervisorID?: string,
   ) => Effect.Effect<Supervisor[]>
+  // All CHILD supervisor rows of a parent session, joined through
+  // Session.parent_id. No status/mode filter: the cancel cascade needs every
+  // child row, including foreground peers.
+  readonly listChildren: (
+    parentSessionID: SessionID,
+    parentSupervisorID?: string,
+  ) => Effect.Effect<Supervisor[]>
   readonly renderForAgent: (sessionID: SessionID) => Effect.Effect<string>
   readonly agentTypeFor: (sessionID: SessionID, supervisorID: string) => Effect.Effect<string>
   readonly isSystemSpawned: (sessionID: SessionID, supervisorID: string) => Effect.Effect<boolean>
@@ -552,6 +559,28 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
                   eq(SupervisorRegistryTable.mode, "subagent"),
                   eq(SupervisorRegistryTable.background, true),
                 ),
+                parentSupervisorID ? eq(SupervisorRegistryTable.parent_supervisor_id, parentSupervisorID) : undefined,
+              ),
+            )
+            .all(),
+        ),
+      )
+      return rows.map((row) => fromRow(row.supervisor))
+    })
+
+    const listChildren = Effect.fn("SupervisorRegistryService.listChildren")(function* (
+      parentSessionID: SessionID,
+      parentSupervisorID?: string,
+    ) {
+      const rows = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .select({ supervisor: SupervisorRegistryTable })
+            .from(SupervisorRegistryTable)
+            .innerJoin(SessionTable, eq(SessionTable.id, SupervisorRegistryTable.session_id))
+            .where(
+              and(
+                eq(SessionTable.parent_id, parentSessionID),
                 parentSupervisorID ? eq(SupervisorRegistryTable.parent_supervisor_id, parentSupervisorID) : undefined,
               ),
             )
@@ -1086,6 +1115,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
       listByParent,
       listPeerChildren,
       listActiveChildren,
+      listChildren,
       renderForAgent,
       agentTypeFor,
       isSystemSpawned,

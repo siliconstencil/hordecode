@@ -101,8 +101,17 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
       return sync.data.cron ?? []
     },
     supervisor() {
+      const seen = new Set<string>()
       return Object.values(sync.data.supervisor)
         .flat()
+        // A child row can be hydrated under both the parent route key and its
+        // own session key; keep one row per (session, supervisor).
+        .filter((item) => {
+          const key = `${item.session_id}\0${item.supervisor_id}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
         .map((item) => (item.status === "stuck" ? { ...item, status: "unknown" as const } : item))
         .toSorted((a, b) => b.time_created - a.time_created) as ReturnType<TuiPluginApi["state"]["supervisor"]>
     },

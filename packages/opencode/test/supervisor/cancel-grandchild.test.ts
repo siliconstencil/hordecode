@@ -45,14 +45,28 @@ describe("supervisor cancel cascade", () => {
             lifecycle: "ephemeral",
           })
           yield* registry.updateStatus(grandchild.id, "general-2", { status: "running" })
+          yield* registry.register({
+            sessionID: grandchild.id,
+            supervisorID: "general-3",
+            mode: "peer",
+            parentSupervisorID: "general-1",
+            agent: "general",
+            description: "supcancel peer grandchild",
+            contextMode: "none",
+            background: false,
+            lifecycle: "ephemeral",
+          })
+          yield* registry.updateStatus(grandchild.id, "general-3", { status: "running" })
 
           yield* supervisor.cancel(child.id, "general-1", "graceful")
 
           const row = yield* registry.get(grandchild.id, "general-2")
-          return { outcome: row?.lastOutcome, status: row?.status }
+          const peerRow = yield* registry.get(grandchild.id, "general-3")
+          return { outcome: row?.lastOutcome, peerOutcome: peerRow?.lastOutcome }
         }).pipe(Effect.ensuring(Effect.sync(() => void (spawnRef.current = previous))))
       }),
     )
     expect(out.outcome).toBe("cancelled")
+    expect(out.peerOutcome).toBe("cancelled")
   })
 })

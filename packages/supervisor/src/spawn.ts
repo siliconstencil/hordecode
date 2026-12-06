@@ -1192,7 +1192,7 @@ export const layer = Layer.effect(
         // FORK_DELTA: MiMo 0.1.12 actor/spawn.ts:935 uses listByParent because
         // actors share the parent session; Hordecode subagents own child
         // sessions, so resolve children through Session.parent_id.
-        const children = yield* supervisorReg.listActiveChildren(sessionID, supervisorID)
+        const children = yield* supervisorReg.listChildren(sessionID, supervisorID)
         yield* Effect.forEach(children, (c) => cancel(c.sessionID as SessionID, c.supervisorID, mode), {
           concurrency: "unbounded",
           discard: true,
