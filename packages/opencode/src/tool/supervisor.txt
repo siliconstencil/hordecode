@@ -2,23 +2,36 @@ Launch a new supervisor (subagent) to handle complex, multi-step tasks autonomou
 
 JSON calls wrap the action payload inside an `operation` object; `action` is the discriminator field.
 
+**`spawn` is the DEFAULT.** It launches the subagent in the BACKGROUND and returns
+its supervisor_id immediately, so several subagents run in PARALLEL and you keep
+responding while they work; the result reaches this session's inbox and wakes the loop.
+`run` BLOCKS the entire conversation until the subagent finishes; it is the rare
+exception, not the normal path.
+
 Examples:
-{"operation":{"action":"run","subagent_type":"explore","description":"Find error recovery","prompt":"<full task>"}}
-{"operation":{"action":"run","subagent_type":"explore","description":"Investigate T4","prompt":"<full task>","task_id":"T4"}}
+{"operation":{"action":"spawn","subagent_type":"explore","description":"Find error recovery","prompt":"<full task>"}}
+{"operation":{"action":"spawn","subagent_type":"explore","description":"Investigate T4","prompt":"<full task>","task_id":"T4"}}
 {"operation":{"action":"spawn","subagent_type":"general","description":"Long-running search","prompt":"<full task>"}}
 {"operation":{"action":"status","supervisor_id":"<existing>"}}
 {"operation":{"action":"wait","supervisor_id":"<existing>"}}
 {"operation":{"action":"cancel","supervisor_id":"<existing>"}}
 {"operation":{"action":"send","to_supervisor_id":"<existing>","content":"<message>"}}
+The exception, `run` blocks the conversation; only for a tiny lookup that gates this very turn:
+{"operation":{"action":"run","subagent_type":"explore","description":"One tiny blocking lookup","prompt":"<full task>"}}
 
 ## Operations (the `operation.action` field selects one)
 
-- run:    spawn a subagent and BLOCK until completion; result returned inline.
-          required: subagent_type, description, prompt
-          optional: supervisor_id, timeout_ms, context, task_id
-- spawn:  spawn a subagent and return supervisor_id IMMEDIATELY (background).
+- spawn:  THE DEFAULT. Spawn a subagent in the BACKGROUND and return supervisor_id
+          IMMEDIATELY, so work proceeds in parallel and your turn stays responsive.
+          Use it for essentially all delegation: investigation, analysis, review,
+          implementation, long searches.
           required: subagent_type, description, prompt
           optional: supervisor_id, context, task_id
+- run:    RARE EXCEPTION. Same launch, but BLOCK until completion; result returned inline.
+          Only when your very next decision needs the result in this turn and the work is a
+          tiny, fast lookup. If you are unsure, use `spawn`.
+          required: subagent_type, description, prompt
+          optional: supervisor_id, timeout_ms, context, task_id
 - status: poll supervisor state without blocking. required: supervisor_id.
           Returns: { status: "pending"|"running"|"idle"|"unknown", supervisor_id, turnCount, ... }
           An `idle` status only means no turn is currently executing; it does not mean the task completed.
