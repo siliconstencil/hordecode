@@ -13,7 +13,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wire2lib import EVIDENCE, ROOT  # noqa: E402
 
-WIRE1_TSV = "/home/hank/Desktop/developer/reports/0.1.7/wire1.tsv"
+# Path to the WIRE1 matrix (wire1.tsv); required for compile_results.
+WIRE1_TSV = os.environ.get("WIRE1_TSV", "wire1.tsv")
 TARGET = {"UNPROVEN", "PARTIAL"}
 
 records = {}

@@ -10,14 +10,15 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-TMPDIR_ROOT = os.environ.get("TMPDIR", "/home/hank/Desktop/developer/build-worktrees/suite-tmp")
+TMPDIR_ROOT = os.environ.get("TMPDIR") or tempfile.gettempdir()
 ROOT = os.environ.get("WIRE2_ROOT", os.path.join(TMPDIR_ROOT, "wire2"))
-BIN = os.environ.get("WIRE2_BIN", os.environ.get("HORDECODE_BIN", "/home/hank/.hordecode/bin/hordecode"))
+BIN = os.environ.get("WIRE2_BIN") or os.environ.get("HORDECODE_BIN") or os.path.expanduser("~/.hordecode/bin/hordecode")
 LIB = os.path.join(ROOT, "lib")
 MOCK = os.path.join(LIB, "mock_provider.py")
 MCP = os.path.join(LIB, "mcp_stdio.py")

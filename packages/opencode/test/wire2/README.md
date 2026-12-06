@@ -9,7 +9,7 @@ installed binary, so the package suite would be slowed unreasonably.
 ## Run
 
 ```sh
-TMPDIR=/home/hank/Desktop/developer/build-worktrees/suite-tmp \
+TMPDIR=/path/to/scratch \
   python3 packages/opencode/test/wire2/run_probes.py all
 ```
 
