@@ -93,15 +93,7 @@ import {
   isWorkingTreeDirty,
   probeUncommittedGitStatus,
 } from "./uncommitted-hint"
-import {
-  LOOP_STREAK_MAX_SPAN,
-  LOOP_STREAK_TRIGGER_COUNT,
-  applyAllPersistedCrops,
-  cropMetadata,
-  cropMessagesForStreak,
-  detectStreak,
-  streakKey,
-} from "./loop-streak"
+import { detectStreak, LOOP_STREAK_TRIGGER_COUNT, streakKey } from "./loop-streak"
 import { textLoopReminder } from "./text-loop"
 import {
   normalizeForLoopDetection,
@@ -2735,77 +2727,29 @@ const layer = Layer.effect(
               .pipe(Effect.ignore)
           }
 
-          // FORK_DELTA: MiMo v0.1.18 session/prompt.ts:5741-5825 + session/prompt/loop-streak.ts.
-          // Request-layer recovery: re-apply every persisted span before the next request so the
-          // view is stable, then detect a new trailing streak, persist ONE synthetic span part on
-          // the parent user, and omit the streak assistants from this and later requests. With the
-          // switch off, keep the reminder-only behavior.
-          const streakCfg = (yield* config.get()).experimental?.loop_streak_recovery
-          if (streakCfg?.enabled) {
-            const reapplied = applyAllPersistedCrops(msgs, true)
-            if (reapplied.omitted.length > 0) msgs = reapplied.kept as typeof msgs
-            // A new streak is still detectable on the cropped view (the model can loop again).
-            if (lastFinished && lastUser.id < lastFinished.id) {
-              const triggerCount = streakCfg.trigger_count ?? LOOP_STREAK_TRIGGER_COUNT
-              const maxSpan = streakCfg.max_span ?? LOOP_STREAK_MAX_SPAN
-              const entries = msgs.flatMap((message) => {
-                if (message.info.role !== "assistant" || !message.info.finish) return []
-                const key = streakKey(message.parts)
-                if (!key) return []
-                return [{ id: message.info.id, key }]
+          // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:5333-5356 + session/prompt/loop-streak.ts
+          const streakStart = msgs.findLastIndex((message) => message.info.role === "user")
+          const streak = detectStreak(
+            (streakStart >= 0 ? msgs.slice(streakStart + 1) : msgs).flatMap((message) =>
+              message.info.role === "assistant"
+                ? [{ id: message.info.id, key: streakKey(message.parts) }]
+                : [],
+            ),
+          )
+          if (streak) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            if (
+              target &&
+              !target.parts.some((part) => part.type === "text" && part.text?.includes("steps have been identical"))
+            ) {
+              target.parts.push({
+                id: PartID.ascending(),
+                messageID: target.info.id,
+                sessionID: target.info.sessionID,
+                type: "text",
+                text: loopStreakReminder(LOOP_STREAK_TRIGGER_COUNT),
+                synthetic: true,
               })
-              const span = detectStreak(entries, triggerCount, maxSpan)
-              // detectStreak.toId is the last keyed finished assistant; an empty-key tail
-              // means the streak already broke, so leave the historical span to re-apply.
-              if (span && span.toId === lastFinished.id) {
-                const crop = cropMessagesForStreak(msgs, span)
-                if (crop.omitted.length > 0) {
-                  msgs = crop.kept as typeof msgs
-                  const parentMsg =
-                    msgs.findLast((message) => message.info.id === lastUser.id) ??
-                    msgs.findLast((message) => message.info.role === "user")
-                  if (parentMsg) {
-                    const spanPart = yield* sessions.updatePart({
-                      id: PartID.ascending(),
-                      messageID: parentMsg.info.id,
-                      sessionID: parentMsg.info.sessionID,
-                      type: "text" as const,
-                      synthetic: true,
-                      ignored: true,
-                      text: "",
-                      metadata: cropMetadata(span),
-                    })
-                    parentMsg.parts.push(spanPart)
-                  }
-                }
-              }
-            }
-          } else {
-            const streakStart = msgs.findLastIndex((message) => message.info.role === "user")
-            const streak = detectStreak(
-              (streakStart >= 0 ? msgs.slice(streakStart + 1) : msgs).flatMap((message) =>
-                message.info.role === "assistant"
-                  ? [{ id: message.info.id, key: streakKey(message.parts) }]
-                  : [],
-              ),
-            )
-            if (streak) {
-              const target = msgs.findLast((m) => m.info.role === "user")
-              if (
-                target &&
-                !target.parts.some(
-                  (part) => part.type === "text" && part.text?.includes("steps have been identical"),
-                )
-              ) {
-                target.parts.push({
-                  id: PartID.ascending(),
-                  messageID: target.info.id,
-                  sessionID: target.info.sessionID,
-                  type: "text",
-                  text: loopStreakReminder(LOOP_STREAK_TRIGGER_COUNT),
-                  synthetic: true,
-                })
-              }
             }
           }
 
