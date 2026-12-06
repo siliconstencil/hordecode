@@ -2816,17 +2816,20 @@ const layer = Layer.effect(
             // FORK_DELTA: persist the sticky MCP deferral once per deferral so a
             // fresh process rebuilds it from the transcript, not the local Set.
             // MiMo v0.1.16 session/prompt.ts:1481-1502, :2305-2313.
-            if (wasMcpDeferred(tools) && lastUserMsg && !hasMcpDeferralMarker(msgs)) {
+            const markerTarget = msgs.findLast(
+              (m) => m.info.role === "user" && m.parts.some((p) => p.type !== "text" || !p.ignored),
+            )
+            if (wasMcpDeferred(tools) && markerTarget && !hasMcpDeferralMarker(msgs)) {
               const part = yield* sessions.updatePart({
                 id: PartID.ascending(),
-                messageID: lastUserMsg.info.id,
-                sessionID: lastUserMsg.info.sessionID,
+                messageID: markerTarget.info.id,
+                sessionID: markerTarget.info.sessionID,
                 type: "text" as const,
                 synthetic: true,
                 text: "MCP tools are deferred for this session; use mcp_tool_search to load a tool schema before calling one.",
                 metadata: { mcpDeferredTools: true },
               })
-              lastUserMsg.parts.push(part)
+              markerTarget.parts.push(part)
             }
 
             if (lastUser.format?.type === "json_schema") {
