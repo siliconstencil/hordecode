@@ -405,7 +405,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       const { embedOpt, vecOpt } = yield* embedDeps()
       const embedding = Option.isSome(embedOpt) ? embedOpt.value : null
       const vectorStore = Option.isSome(vecOpt) ? vecOpt.value : null
-      if (input.reconcileOnSearch ?? cfg.checkpoint?.memory_reconcile_on_search ?? true) {
+      if ((input.reconcileOnSearch ?? cfg.checkpoint?.memory_reconcile_on_search ?? true) && isMemoryWriteEnabled(cfg as MemoryWriteConfig)) {
         const cc = yield* ccRoot()
         const deps = embedding && vectorStore ? { embedding, vectorStore } : undefined
         yield* reconcileMemory({ hordecode: root, cc }, database.db, deps as never)
@@ -945,6 +945,12 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         .get()
         .pipe(Effect.orDie)
       if (!existing) return yield* Effect.fail(new Error(`memory_update: id ${input.id} not found`))
+      const cc = yield* ccRoot()
+      if (cc) {
+        const rel = path.relative(cc, existing.path as string)
+        if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel))
+          return yield* Effect.fail(new Error("memory_update: cc memory is read-only"))
+      }
       // Same reconcile-safety requirement as add()/saveSession(): the DB `path` column is compared verbatim
       // against real files by reconcileMemory() (auto-run before every search). update() patches the row's
       // body in memory_fts but never overwrote the file on disk, so every patched row looked orphaned and

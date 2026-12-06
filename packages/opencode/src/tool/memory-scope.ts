@@ -4,10 +4,12 @@ import { Session } from "@/session/session"
 import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { memoryScopeFor, type DreamMemoryScope } from "@opencode-ai/core/session/dream-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
+import { WRITE_SCOPES } from "@opencode-ai/memory/paths"
 
 // cc is read-only: reconcile indexes the CC store, but a write through this tool
 // lands under the memory root and is not parsed as a CC file. Reject it at the tool.
-export const WRITE_SCOPES = ["global", "projects", "sessions"] as const
+// The list lives in packages/memory/src/paths.ts so the service and the tools share it.
+export { WRITE_SCOPES }
 export type WriteScope = (typeof WRITE_SCOPES)[number]
 
 // Same project key the checkpoint writer uses (core/src/session/checkpoint.ts:895),
