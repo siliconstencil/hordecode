@@ -171,6 +171,10 @@ export type SupervisorOutcome = "success" | "failure" | "cancelled"
 export type SupervisorStopBaseInput = {
   readonly sessionID: string
   readonly parentSessionID?: string
+  // Root of the child's session tree. Task artifacts (progress journals) live
+  // at the root, so a nested subagent's postStop hook must not use the immediate
+  // parent session.
+  readonly rootSessionID?: string
   readonly supervisorID: string
   readonly parentSupervisorID?: string
   readonly agentType: string

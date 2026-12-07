@@ -6,7 +6,7 @@ import { Effect, Layer } from "effect"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode, SupervisorRegistryNode, TaskRegistryNode } from "@/effect/supervisor-node"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -185,6 +185,7 @@ const promptRoot = LayerNode.group([
   RuntimeFlags.node,
   SupervisorNode,
   SupervisorRegistryNode,
+  TaskRegistryNode,
 ])
 
 function makeHttp() {

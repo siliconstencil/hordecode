@@ -119,10 +119,12 @@ export async function SubagentProgressCheckerPlugin(pluginInput: PluginInput): P
         // subagent-progress-checker.ts:99.
         if (!(await memoryWriteEnabled(pluginInput.client))) return
 
-        // The task row and its journal live in the parent session; the subagent runs in
-        // its own child session. Ported from MiMo plugin/src/index.ts:253-255 (read
-        // parentSessionID ?? sessionID); precedent: plugin/checkpoint-splitover.ts:20.
-        const sessionID = (input.parentSessionID ?? input.sessionID) as SessionID
+        // The task row and its journal live at the session tree root; the
+        // subagent runs in its own child session. Ported from MiMo
+        // plugin/src/index.ts:253-255 (read parentSessionID ?? sessionID).
+        // TASKBOX: our subagents own child sessions, so a depth >= 2 spawn's
+        // immediate parent is another child; spawn passes the resolved root.
+        const sessionID = (input.rootSessionID ?? input.parentSessionID ?? input.sessionID) as SessionID
         const filePath = progressPath(sessionID, taskId)
 
         let body: string | undefined

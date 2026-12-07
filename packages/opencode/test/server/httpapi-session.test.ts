@@ -32,6 +32,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import * as DateTime from "effect/DateTime"
 import { eq } from "drizzle-orm"
+import { TaskTable } from "@opencode-ai/task/task.sql"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, provideInstanceEffect, TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { TestLLMServer } from "../lib/llm-server"
@@ -384,6 +385,39 @@ describe("session HttpApi", () => {
             headers,
           })).data,
         ).toMatchObject([{ type: "assistant" }])
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  // D10: the task board lives at the session tree root. Viewing a subagent must
+  // show the root's board, not an empty one.
+  it.instance(
+    "task route resolves the session tree root",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory }
+        const parent = yield* createSession({ title: "task parent" })
+        const child = yield* createSession({ title: "task child", parentID: parent.id })
+        const now = Date.now()
+        yield* Database.Service.use(({ db }) =>
+          db
+            .insert(TaskTable)
+            .values({ id: "T1", session_id: parent.id, status: "open", summary: "root task", created_at: now, last_event_at: now })
+            .run(),
+        )
+
+        const viaChild = yield* requestJson<Array<{ id: string }>>(
+          pathFor(SessionPaths.task, { sessionID: child.id }),
+          { headers },
+        )
+        expect(viaChild.map((row) => row.id)).toEqual(["T1"])
+
+        const viaRoot = yield* requestJson<Array<{ id: string }>>(
+          pathFor(SessionPaths.task, { sessionID: parent.id }),
+          { headers },
+        )
+        expect(viaRoot.map((row) => row.id)).toEqual(["T1"])
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

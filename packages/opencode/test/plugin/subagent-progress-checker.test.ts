@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Hooks, PluginInput } from "@opencode-ai/plugin"
+import { progressPath } from "@opencode-ai/core/session/checkpoint-paths"
+import type { SessionID } from "@opencode-ai/core/session/schema"
 import { SubagentProgressCheckerPlugin } from "@/plugin/subagent-progress-checker"
 
 // The plugin client is an async boundary (plain `client.config.get()` with no
@@ -79,5 +81,23 @@ describe("subagent-progress-checker write gate", () => {
     })
     expect(output.continue).toBe(true)
     expect(output.reason).toContain("task progress journal")
+  })
+
+  // D12: a depth >= 2 subagent's immediate parent is another child session; the
+  // journal lives at the tree root, which spawn passes as rootSessionID.
+  test("uses the tree root for a nested subagent journal", async () => {
+    const root = "ses_root" as SessionID
+    const parent = "ses_parent" as SessionID
+    const output = await runPostStop(makeClient(false), {
+      task_id: "T1",
+      sessionID: "ses_child",
+      parentSessionID: parent,
+      rootSessionID: root,
+      agentType: "explore",
+      canWrite: true,
+    })
+    expect(output.continue).toBe(true)
+    expect(output.reason).toContain(progressPath(root, "T1"))
+    expect(output.reason).not.toContain(progressPath(parent, "T1"))
   })
 })
