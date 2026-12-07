@@ -1634,6 +1634,11 @@ export const layer = (options: LayerOptions) => Layer.effect(
         const read = yield* WorkflowPersistence.readScript(input.runID).pipe(Effect.exit)
         const script = Exit.isSuccess(read) ? read.value : ""
         if (!script) return { runID: input.runID, resumed: false }
+        // A persisted script may predate the current meta validation. Validate before
+        // launch/instance lookup so the caller sees the validation error, not the raw
+        // script failing in the guest as a SyntaxError.
+        const parsed = parseMeta(script)
+        if (!parsed.ok) return yield* Effect.die(parsed.error)
         // Script-change invalidation: the journal keys results by
         // {prompt,agentType,model,schema,phase}+occ, NOT by the script body -- so a
         // between-cycle edit would replay OLD results onto NEW code paths (silent

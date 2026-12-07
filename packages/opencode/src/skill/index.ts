@@ -222,6 +222,7 @@ const discoverSkills = Effect.fnUntraced(function* (
   global: Global.Interface,
   disableExternalSkills: boolean,
   disableClaudeCodeSkills: boolean,
+  disableHarnessSkills: boolean,
   directory: string,
   worktree: string,
 ) {
@@ -285,17 +286,21 @@ const discoverSkills = Effect.fnUntraced(function* (
     yield* scan(state, builtinRoot, SKILL_PATTERN, { dot: true, scope: "builtin" })
   }
 
-  // Extract harness skills to disk
-  const harnessRoot = yield* extractHarnessBundle(fsys as never).pipe(
-    Effect.catch((e) =>
-      Effect.logWarning("failed to extract harness skills", { error: e }).pipe(
-        Effect.as("" as string),
+  // Extract harness skills to disk. Ported from MiMo 0.1.12
+  // packages/opencode/src/skill/index.ts:206 (skip the bundle extraction when
+  // the matching disable flag is set), with HORDECODE_DISABLE_HARNESS_SKILLS.
+  if (!disableHarnessSkills) {
+    const harnessRoot = yield* extractHarnessBundle(fsys as never).pipe(
+      Effect.catch((e) =>
+        Effect.logWarning("failed to extract harness skills", { error: e }).pipe(
+          Effect.as("" as string),
+        ),
       ),
-    ),
-  )
-  if (harnessRoot) {
-    bundledRoots.push(harnessRoot)
-    yield* scan(state, harnessRoot, SKILL_PATTERN, { dot: true, scope: "harness" })
+    )
+    if (harnessRoot) {
+      bundledRoots.push(harnessRoot)
+      yield* scan(state, harnessRoot, SKILL_PATTERN, { dot: true, scope: "harness" })
+    }
   }
 
   // Extract research skills to disk
@@ -351,6 +356,7 @@ const layer = Layer.effect(
           global,
           flags.disableExternalSkills,
           flags.disableClaudeCodeSkills,
+          flags.disableHarnessSkills,
           ctx.directory,
           ctx.worktree,
         )

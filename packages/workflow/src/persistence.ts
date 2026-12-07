@@ -5,7 +5,7 @@ import { WorkflowRunTable } from "./workflow.sql"
 import { Effect } from "effect"
 import { createHash } from "node:crypto"
 import path from "path"
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, existsSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs"
 
 type JournalEvent =
   | { t: "agent"; key: string; result: unknown; pass: number }
@@ -158,6 +158,11 @@ const WorkflowPersistence = {
             script_sha: input.scriptSha,
             agent_timeout_ms: input.agentTimeoutMs,
           })
+          // Ported from MiMo 0.1.12 packages/opencode/src/workflow/persistence.ts:153-175:
+          // a resume re-stamps the current script's sha (the comparison happens in
+          // resume() against the pre-launch load), while agent_timeout_ms is
+          // overwritten only when the caller supplies an explicit override so an
+          // omitted timeout preserves the persisted launch value.
           .onConflictDoUpdate({
             target: WorkflowRunTable.id,
             set: {
@@ -165,7 +170,8 @@ const WorkflowPersistence = {
               running: 0,
               succeeded: 0,
               failed: 0,
-              agent_timeout_ms: input.agentTimeoutMs,
+              script_sha: input.scriptSha ?? null,
+              ...(input.agentTimeoutMs !== undefined ? { agent_timeout_ms: input.agentTimeoutMs } : {}),
               error: null,
             },
           })
@@ -173,12 +179,15 @@ const WorkflowPersistence = {
       ),
     ),
 
+  // Ported from MiMo 0.1.12 packages/opencode/src/workflow/persistence.ts:230-237:
+  // overwrite the script body so a resume replaces source.ts instead of appending
+  // a duplicate copy of the script.
   writeScript: (runID: string, script: string) =>
     Effect.sync(() => {
       ensureRootDir()
       const dir = path.join(getRootDir(), "scripts", safeRunID(runID))
       mkdirSync(dir, { recursive: true })
-      appendFileSync(path.join(dir, "source.ts"), script)
+      writeFileSync(path.join(dir, "source.ts"), script)
     }),
 
   load: (runID: string): Effect.Effect<WorkflowRecord | undefined> =>

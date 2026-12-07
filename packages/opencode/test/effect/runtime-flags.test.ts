@@ -676,4 +676,32 @@ describe("RuntimeFlags", () => {
       expect(flags.experimentalWorkspaces).toBe(false)
     }),
   )
+
+  it.effect("disableHarnessSkills defaults to false", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(Effect.provide(fromConfig({})))
+
+      expect(flags.disableHarnessSkills).toBe(false)
+    }),
+  )
+
+  it.effect("disableHarnessSkills reads HORDECODE_DISABLE_HARNESS_SKILLS", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(fromConfig({ HORDECODE_DISABLE_HARNESS_SKILLS: "true" })),
+      )
+
+      expect(flags.disableHarnessSkills).toBe(true)
+    }),
+  )
+
+  it.effect("disableHarnessSkills reads OPENCODE_DISABLE_HARNESS_SKILLS fallback", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(fromConfig({ OPENCODE_DISABLE_HARNESS_SKILLS: "true" })),
+      )
+
+      expect(flags.disableHarnessSkills).toBe(true)
+    }),
+  )
 })

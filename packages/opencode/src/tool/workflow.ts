@@ -55,11 +55,45 @@ export const Parameters = Schema.Struct({
     Schema.String.check(Schema.isMinLength(1)).annotate({ description: "Workflow run id. Required for status/wait/cancel/resume." }),
   ),
   timeout_ms: Schema.optional(
-    Schema.Number.check(Schema.isInt()).check(Schema.isGreaterThanOrEqualTo(0)).annotate({ description: "Optional timeout in ms for wait." }),
+    Schema.Number.check(Schema.isInt()).check(Schema.isGreaterThan(0)).annotate({ description: "Optional timeout in ms for wait." }),
   ),
 })
 
 type Input = Schema.Schema.Type<typeof Parameters>
+
+// MiMo 0.1.12 tool/workflow.ts:71-85 makes run_id required and timeout_ms
+// positive in a strict discriminated union. Our single Effect Schema keeps
+// run_id optional (its own operation literal lives in `operation`), so enforce
+// the same per-operation contract at execute entry instead of duplicating the
+// whole struct as a union.
+export function validateWorkflowInput(input: Input): Error | undefined {
+  if (input.operation !== "run") {
+    if (!input.run_id || input.run_id.length === 0) {
+      return new Error(`workflow ${input.operation}: run_id is required and must be non-empty.`)
+    }
+    const runOnly = ["name", "script", "args", "workspace", "async"].filter((key) => input[key as keyof Input] !== undefined)
+    if (runOnly.length > 0) {
+      return new Error(`workflow ${input.operation}: ${runOnly.join(", ")} only apply to run.`)
+    }
+    if (input.operation !== "wait" && input.timeout_ms !== undefined) {
+      return new Error(`workflow ${input.operation}: timeout_ms only applies to wait.`)
+    }
+    return
+  }
+  if (input.run_id !== undefined) {
+    return new Error("workflow run: run_id only applies to status, wait, cancel, and resume.")
+  }
+  if (input.timeout_ms !== undefined) {
+    return new Error("workflow run: timeout_ms only applies to wait.")
+  }
+  if (input.name && input.script) {
+    return new Error("workflow run: provide either `name` (a built-in) or `script` (inline), not both.")
+  }
+  if (!input.name && !input.script) {
+    return new Error("workflow run requires either `name` (a built-in) or `script` (inline).")
+  }
+  return
+}
 
 type TranscriptEntry = { kind: "phase" | "log"; text: string }
 type Metadata = {
@@ -172,14 +206,15 @@ export const WorkflowTool = Tool.define<typeof Parameters, Metadata, Config.Serv
 
     const run = (input: Input, ctx: Tool.Context) =>
       Effect.gen(function* () {
+        // MiMo 0.1.12 tool/workflow.ts:71-85,201-206: every non-run operation
+        // needs a run_id, and run needs exactly one of name/script. Validate
+        // before resolving the runtime so a malformed call reports the contract
+        // violation, not an unavailable runtime.
+        const invalid = validateWorkflowInput(input)
+        if (invalid) return yield* Effect.fail(invalid)
         const runtime = yield* requireRuntime()
 
         if (input.operation === "run") {
-          if (input.name && input.script) {
-            return yield* Effect.fail(
-              new Error("workflow run: provide either `name` or `script`, not both."),
-            )
-          }
           const instance = yield* InstanceState.context
           const roots = namedWorkflowRoots(input.workspace, instance)
           const script = input.name
@@ -194,9 +229,7 @@ export const WorkflowTool = Tool.define<typeof Parameters, Metadata, Config.Serv
               .join(", ")
             return yield* Effect.fail(
               new Error(
-                input.name
-                  ? `Unknown workflow "${input.name}". Looked for a built-in and for .hordecode/workflows/${input.name}.js and .claude/workflows/${input.name}.js. Known built-ins: ${known || "(none)"}.`
-                  : "workflow run requires either `name` or `script`.",
+                `Unknown workflow "${input.name}". Looked for a built-in and for .hordecode/workflows/${input.name}.js and .claude/workflows/${input.name}.js. Known built-ins: ${known || "(none)"}.`,
               ),
             )
           }
@@ -296,6 +329,10 @@ export const WorkflowTool = Tool.define<typeof Parameters, Metadata, Config.Serv
     return {
       description: DESCRIPTION + catalog,
       parameters: Parameters,
+      // MiMo 0.1.12 tool/workflow.ts:36-85 uses z.strictObject: unknown keys are
+      // a caller error, never silently stripped. Effect's default is "ignore",
+      // so opt this tool into the strict decode explicitly.
+      parseOptions: { onExcessProperty: "error" },
       execute: (input: Input, ctx: Tool.Context) =>
         run(input, ctx).pipe(Effect.scoped, Effect.orDie),
     }

@@ -31,6 +31,13 @@ const itWithoutExternalSkills = testEffect(
     testInstanceStoreLayer,
   ),
 )
+const itWithoutHarnessSkills = testEffect(
+  Layer.mergeAll(
+    LayerNode.compile(Skill.node, [[RuntimeFlags.node, RuntimeFlags.layer({ disableHarnessSkills: true })]]),
+    node,
+    testInstanceStoreLayer,
+  ),
+)
 
 async function createGlobalSkill(homeDir: string) {
   const skillDir = path.join(homeDir, ".claude", "skills", "global-test-skill")
@@ -646,5 +653,23 @@ description: A skill reachable from two default roots.
         }),
       { git: true },
     ),
+  )
+
+  it.instance("discovers harness skills by default", () =>
+    Effect.gen(function* () {
+      const skill = yield* Skill.Service
+      const names = (yield* skill.all()).map((s) => s.name)
+
+      expect(names).toContain("harness:tdd")
+    }),
+  )
+
+  itWithoutHarnessSkills.instance("omits harness skills when disableHarnessSkills is set", () =>
+    Effect.gen(function* () {
+      const skill = yield* Skill.Service
+      const names = (yield* skill.all()).map((s) => s.name)
+
+      expect(names.filter((name) => name.startsWith("harness:"))).toEqual([])
+    }),
   )
 })
