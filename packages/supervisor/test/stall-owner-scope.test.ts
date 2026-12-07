@@ -1,4 +1,4 @@
-// Owner-scoped stall notification (OC1 fix, OD-1 Option A).
+// Owner-scoped stall notification: only the owning session is notified.
 //
 // Two Supervisor layers built with separate memo maps (two ManagedRuntimes) share
 // one isolated database. A supervisor row registered by runtime A belongs to A's

@@ -15,7 +15,7 @@ import path from "path"
 // test/preload.ts pins OPENCODE_MODELS_PATH to a fixture so other tests can
 // resolve providers without network. These tests need to drive the on-disk
 // cache themselves and silence the eager refresh fork. Save/restore around
-// the suite — never leak the mutation to subsequent test files in the same
+// the suite - never leak the mutation to subsequent test files in the same
 // bun process.
 const ORIGINAL_MODELS_PATH = Flag.OPENCODE_MODELS_PATH
 const ORIGINAL_DISABLE_FETCH = Flag.OPENCODE_DISABLE_MODELS_FETCH
@@ -23,7 +23,7 @@ const ORIGINAL_DISABLE_FETCH = Flag.OPENCODE_DISABLE_MODELS_FETCH
 // concurrent `bun test` runners (full-suite, other packages) don't contend on
 // the shared Global.Path.cache/models.json and Global.Path.state/locks.
 // Without this the fetch tests hang on Flock and bun kills them at its 5s
-// default test timeout — the observed run-to-run flake (pass on one run,
+// default test timeout - the observed run-to-run flake (pass on one run,
 // 5000ms timeout on another depending on whether another runner holds the
 // lock). ModelsDev reads Global.Path.cache/state at layer-build time, so
 // pointing them at a temp dir before building isolates the file + lock.
@@ -33,7 +33,7 @@ const ORIGINAL_STATE = Global.Path.state
 // database.ts path() -> Flag.OPENCODE_DB (a getter over process.env.OPENCODE_DB)
 // else the shared StorageDbPath. Two concurrent `bun test` processes opening
 // that shared file hit SQLITE_BUSY ("database is locked" on PRAGMA journal_mode
-// = WAL) — the second half of the observed cross-process flake. Pointing
+// = WAL) - the second half of the observed cross-process flake. Pointing
 // process.env.OPENCODE_DB at a per-suite absolute temp path isolates the DB
 // file per process. The Database node layer is Layer.suspend(() => layerFromPath(path())),
 // so path() is re-evaluated at build time and reads this env mutation.
