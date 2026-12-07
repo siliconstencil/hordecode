@@ -71,7 +71,20 @@ export function validateWorkflowInput(input: Input): Error | undefined {
     if (!input.run_id || input.run_id.length === 0) {
       return new Error(`workflow ${input.operation}: run_id is required and must be non-empty.`)
     }
+    const runOnly = ["name", "script", "args", "workspace", "async"].filter((key) => input[key as keyof Input] !== undefined)
+    if (runOnly.length > 0) {
+      return new Error(`workflow ${input.operation}: ${runOnly.join(", ")} only apply to run.`)
+    }
+    if (input.operation !== "wait" && input.timeout_ms !== undefined) {
+      return new Error(`workflow ${input.operation}: timeout_ms only applies to wait.`)
+    }
     return
+  }
+  if (input.run_id !== undefined) {
+    return new Error("workflow run: run_id only applies to status, wait, cancel, and resume.")
+  }
+  if (input.timeout_ms !== undefined) {
+    return new Error("workflow run: timeout_ms only applies to wait.")
   }
   if (input.name && input.script) {
     return new Error("workflow run: provide either `name` (a built-in) or `script` (inline), not both.")

@@ -89,6 +89,22 @@ describe("workflow tool per-operation validation", () => {
     }),
   )
 
+  it.effect("status with timeout_ms fails at execute entry", () =>
+    Effect.gen(function* () {
+      const defect = yield* executeFailure({ operation: "status", run_id: "wf_x", timeout_ms: 10 })
+      expect(defect).toBeInstanceOf(Error)
+      expect(String((defect as Error).message)).toContain("timeout_ms")
+    }),
+  )
+
+  it.effect("run with run_id fails at execute entry", () =>
+    Effect.gen(function* () {
+      const defect = yield* executeFailure({ operation: "run", script: "return 1", run_id: "wf_x" })
+      expect(defect).toBeInstanceOf(Error)
+      expect(String((defect as Error).message)).toContain("run_id")
+    }),
+  )
+
   it.effect("an unknown key fails decode instead of being stripped", () =>
     Effect.gen(function* () {
       const defect = yield* executeFailure({ operation: "status", run_id: "wf_x", bogus_key: true })
