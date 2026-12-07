@@ -1,5 +1,5 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { Effect, Schema } from "effect"
+import { Effect, Schema, type SchemaAST } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import type { MessageV2 } from "../session/message-v2"
@@ -91,6 +91,10 @@ export interface Def<
   description: string
   parameters: Parameters
   jsonSchema?: JSONSchema7
+  /** Optional decode options for strict tools (e.g. `onExcessProperty: "error"`).
+   * Effect's default `"ignore"` silently strips unknown keys, which hides
+   * caller mistakes behind a schema that looks stricter than it is. */
+  parseOptions?: SchemaAST.ParseOptions
   execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
   formatValidationError?(error: unknown): string
 }
@@ -203,7 +207,7 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
       // Compile the parser closure once per tool init; `decodeUnknownEffect`
       // allocates a new closure per call, so hoisting avoids re-closing it for
       // every LLM tool invocation.
-      const decode = Schema.decodeUnknownEffect(toolInfo.parameters)
+      const decode = Schema.decodeUnknownEffect(toolInfo.parameters, toolInfo.parseOptions)
       const parameterJsonSchema = (() => {
         if (toolInfo.jsonSchema) return toolInfo.jsonSchema
         try {
