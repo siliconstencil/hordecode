@@ -326,6 +326,20 @@ class Handler(BaseHTTPRequestHandler):
                 call("supervisor", {"action": "spawn", "description": "task child", "prompt": "create a task", "subagent_type": "general"}, "call_tb_sup_%d" % COUNT)
             else:
                 done()
+        elif mode == "cwdchild":
+            system = "\n".join(str(m.get("content", "")) for m in body.get("messages", []) if m.get("role") == "system")
+            lt = last_tool(body)
+            if "full-capability general-purpose subagent" in system:
+                if lt is None:
+                    call("read", {"filePath": "b.txt"}, "call_cdchild_read_%d" % COUNT)
+                else:
+                    done("child cwd read done")
+            elif lt is None:
+                call("change_directory", {"path": "sub"}, "call_cdparent_%d" % COUNT)
+            elif lt.get("tool_call_id", "").startswith("call_cdparent_"):
+                call("supervisor", {"action": "spawn", "description": "cwd child", "prompt": "read b.txt", "subagent_type": "general"}, "call_cdchild_spawn_%d" % COUNT)
+            else:
+                done()
         elif mode == "workflow_validate":
             lt = last_tool(body)
             if lt is None:

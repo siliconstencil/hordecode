@@ -39,3 +39,10 @@ Eight G probes cover the merged RC16 changes: `g1_checkpoint_active_supervisors`
 `g6_child_task_root_board` (TASKBOX), `g7_workflow_validation` and
 `g8_harness_skills_gate` (HARNESSMAP). `g9_history_live_index` (HISTLIVE) was added after the
 RC16 run. The set now has 42 probes; the full set was LIVE 41/41 on 0.1.7-rc16 before G9.
+
+## Probes added for 0.1.7-rc17/rc18 (2026-12-06)
+
+Three probes cover SWEEPFIX-A/B: `g10_child_cwd_inherit` (a spawned child reads inside the
+parent's changed directory), `g11_tree_always_reply` (an `always` reply clears a pending child
+bash ask and the child executes), and `g12_child_task_route_root` (GET /session/<child>/task
+returns the root board). The set now has 45 probes.
