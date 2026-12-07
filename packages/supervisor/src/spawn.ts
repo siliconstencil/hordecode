@@ -975,7 +975,10 @@ export const layer = Layer.effect(
         ...(input.cwd ? { directory: input.cwd } : {}),
         ...(permission ? { permission } : {}),
       })
-      SessionCwd.set(child.id, input.cwd ?? SessionCwd.get(input.sessionID, parent.directory))
+      // Seed only a directory the parent explicitly changed to (or the caller's cwd); with no
+      // entry the child keeps its own context, e.g. a workflow worktree bound via Instance.provide.
+      const peerCwd = input.cwd ?? (SessionCwd.get(input.sessionID, "") || undefined)
+      if (peerCwd) SessionCwd.set(child.id, peerCwd)
       yield* Effect.annotateCurrentSpan({ "supervisor.id": child.id, "agent.type": input.agentType })
       yield* supervisorReg.register({
         sessionID: child.id,
@@ -1067,7 +1070,10 @@ export const layer = Layer.effect(
           })
       // MiMo 0.1.12 actor spawn seeds the child cwd from its tree root; copy the
       // parent's changed directory at create so file tools start where the parent is.
-      if (parent) SessionCwd.set(child.id, input.cwd ?? SessionCwd.get(parentSessionID, parent.directory))
+      // Seed only a directory the parent explicitly changed to (or the caller's cwd); with no
+      // entry the child keeps its own context, e.g. a workflow worktree bound via Instance.provide.
+      const childCwd = parent ? (input.cwd ?? (SessionCwd.get(parentSessionID, "") || undefined)) : undefined
+      if (childCwd) SessionCwd.set(child.id, childCwd)
       // The owned session's ruleset is replaced, so the base is the inherited ruleset or,
       // when none, the session's current ruleset (keeps its own rules). No write when unchanged.
       if (input.ownsSession) {
