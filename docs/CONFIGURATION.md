@@ -5,6 +5,48 @@ Settings that change how Hordecode prices, caches and asks. Config files are `ho
 Hordecode reads its configuration when a project starts and keeps it for that session of the
 project: after editing a file, restart Hordecode or reopen the project.
 
+## Settings added or changed in 0.1.7
+
+These keys are new or changed in 0.1.7. A key that is not set uses the default shown, which is the
+value the loader applies.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `subagent_depth` | `3` | Deepest subagent nesting (main agent, coordinating supervisor, workers, helpers). Values above 8 are capped at 8; `1` stops subagents from launching subagents. |
+| `tool.read.reuse` | `true` | Reuse an earlier read of an unchanged file in the same session (same path, offset, limit, mtime and size) instead of returning its content again, while the earlier output is still visible. |
+| `skill.list_description_max` | unset | Cut each skill description in the model-facing list to at most this many characters, counting the ellipsis, at a word boundary. Limits below 4 keep the first characters without a marker. Unset leaves descriptions untouched. |
+| `checkpoint.model` | parent model | Model for the checkpoint writer, `provider/model`. A malformed or unavailable value logs a warning and falls back to the parent session's selected model. |
+| `supervisor.max_subagents` | `8` | Subagents the supervisor tool runs at once in one session tree. Values above 16 are capped at 16. Workflow agents use `workflow.maxConcurrentAgents`. |
+| `experimental.uncommitted_hint.enabled` | `false` | Inject a commit reminder at the end of a dirty explicit user turn. Only user-source main turns inject. |
+| `compaction.prune` | `true` | Prune old tool outputs. When the key is absent the loader now applies `true`, and the v1 and v2 loaders agree. |
+| `db.upkeep` | `true` | Autonomous database upkeep: delete superseded event snapshots in bounded batches when every session is idle. |
+| `db.idle_minutes` | `10` | Minutes without a session update before autonomous upkeep may run. |
+| `db.batch_size` | `5000` | Rows deleted per upkeep transaction. |
+| `db.cycle_budget_ms` | `60000` | Wall-clock budget for one upkeep cycle's delete batches. |
+| `db.min_size_mb` | `128` | Skip upkeep until the main database file reaches this size. |
+| `db.vacuum` | `"manual"` | `manual` runs VACUUM only through `horde db vacuum`; `auto` lets an idle upkeep cycle VACUUM when free pages reach 25% and free disk is at least 2x the file. `auto_vacuum` is never changed. |
+| `dream.session_interval` | `5` | Root sessions created in the project since the last automatic dream before another may run. |
+| `dream.token_cap` | `200000` | Maximum input+output tokens for one automatic dream run. |
+| `dream.wall_time_ms` | `900000` | Maximum wall time for one automatic dream run (15 minutes). |
+| `distill.session_interval` | `10` | Root sessions created in the project since the last automatic distill. |
+| `distill.token_cap` | `200000` | Maximum input+output tokens for one automatic distill run. |
+| `distill.wall_time_ms` | `900000` | Maximum wall time for one automatic distill run (15 minutes). |
+| `peer.enabled` | `false` | Same-machine peer-db/1 channel between Hordecode instances that share one data home. |
+| `peer.accept` | `"off"` | Who may deliver a peer message: `off`, `same-directory`, or `allowlist`. |
+| `peer.allowlist` | `[]` | Absolute directories admitted when `peer.accept` is `allowlist`. Relative entries are ignored. |
+
+A skill can also opt out of model use with `disable-model-invocation: true` in its frontmatter: the
+skill stays out of the model-facing list and skill search, the skill tool refuses it, and the user
+can still invoke it.
+
+### Environment flags added in 0.1.7
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `HORDECODE_DISABLE_HARNESS_SKILLS` | off | Skip the harness skill bundle entirely, so no `harness:*` skill is extracted or discovered. Falls back to `OPENCODE_DISABLE_HARNESS_SKILLS`. |
+| `HORDECODE_DB_UPKEEP` | on | `0` turns autonomous database upkeep off for the process, on top of `db.upkeep`. Falls back to `OPENCODE_DB_UPKEEP`. |
+| `HORDECODE_MCP_TOOL_SEARCH` | `always` | MCP tool search mode: `true`/`1` (always), `auto` (defer once MCP schemas exceed 10% of the context window), `auto:N` (N percent), or `false`/`0` (never). Falls back to `OPENCODE_MCP_TOOL_SEARCH`. |
+
 ## Model prices
 
 Hordecode takes model prices from the model catalog. If a price is missing or wrong, set your own
