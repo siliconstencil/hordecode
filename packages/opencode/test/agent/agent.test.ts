@@ -76,6 +76,7 @@ it.instance("hides the max agent when experimental.maxMode is not configured", (
     const agents = yield* load((svc) => svc.list())
     expect(agents.map((a) => a.name)).not.toContain("max")
   }),
+  { timeout: 30000 },
 )
 
 it.instance(

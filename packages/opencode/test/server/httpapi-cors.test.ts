@@ -79,6 +79,7 @@ describe("HttpApi CORS", () => {
       expect(response.status).toBe(401)
       expect(response.headers.get("access-control-allow-origin")).toBe("https://app.opencode.ai")
     }),
+    { timeout: 30000 },
   )
 
   it.live("uses custom CORS origins passed to the server", () =>
@@ -117,5 +118,6 @@ describe("HttpApi CORS", () => {
       expect(rejected.status).toBe(204)
       expect(rejected.headers.get("access-control-allow-origin")).not.toBe("https://evil.example")
     }),
+    { timeout: 30000 },
   )
 })

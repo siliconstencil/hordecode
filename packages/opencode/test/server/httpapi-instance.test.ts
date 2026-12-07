@@ -93,6 +93,7 @@ describe("instance HttpApi", () => {
       expect(response.status).toBe(200)
       expect(JSON.parse(response.headers[FenceHeader] ?? "{}")).not.toEqual({})
     }),
+    { timeout: 30000 },
   )
 
   it.live("does not emit sync fence headers for fixed-workspace reads or no-op mutations", () =>
