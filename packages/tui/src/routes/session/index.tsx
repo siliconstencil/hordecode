@@ -3371,8 +3371,9 @@ type SupervisorRecord = {
  *
  * Lookup order:
  * 1. Child session from metadata (the session the tool part targets)
- * 2. The session this tool call part belongs to (partSessionID)
- * 3. One-level children: sessions whose parentID === partSessionID
+ * 2. One-level children: sessions whose parentID === partSessionID, read from
+ *    the child's own bucket so a parent-bucket copy cannot shadow it
+ * 3. The session this tool call part belongs to (partSessionID)
  */
 export function resolveSupervisorEntry(
   supervisorId: string | undefined,
@@ -3387,11 +3388,9 @@ export function resolveSupervisorEntry(
     const hit = supervisorStore[metaSessionId]?.find((a) => a.supervisor_id === supervisorId)
     if (hit) return hit
   }
-  // 2. The session this tool call part belongs to
-  const direct = supervisorStore[partSessionID]
-  const found = direct?.find((a) => a.supervisor_id === supervisorId)
-  if (found) return found
-  // 3. One-level children: sessions whose parentID is this part's session
+  // 2. One-level children: sessions whose parentID is this part's session.
+  // Read the child's own bucket first; the parent route can also hold a copy
+  // of the child row under the parent key, and that copy may be staler.
   for (const sid of Object.keys(supervisorStore)) {
     const session = sessionStore.find((s) => s.id === sid)
     if (session && session.parentID === partSessionID) {
@@ -3399,6 +3398,10 @@ export function resolveSupervisorEntry(
       if (hit) return hit
     }
   }
+  // 3. The session this tool call part belongs to
+  const direct = supervisorStore[partSessionID]
+  const found = direct?.find((a) => a.supervisor_id === supervisorId)
+  if (found) return found
   return undefined
 }
 

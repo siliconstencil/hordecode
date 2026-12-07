@@ -111,6 +111,26 @@ describe("resolveSupervisorEntry -- behavioral", () => {
     expect(result!.description).toBe("child task")
   })
 
+  it("prefers the child-keyed row over a parent-bucket copy when metadata is absent", () => {
+    // The parent route hydrates the child supervisor under both keys. Without
+    // metadata the parent bucket must not shadow the child-keyed row.
+    const supervisorStore = {
+      "session-A": [makeRecord({ supervisor_id: "general-1", session_id: "session-B", description: "stale parent copy" })],
+      "session-B": [makeRecord({ supervisor_id: "general-1", session_id: "session-B", description: "rich child row" })],
+    }
+    const sessionStore = [{ id: "session-B", parentID: "session-A" }]
+
+    const result = resolveSupervisorEntry(
+      "general-1",
+      undefined, // no metadata
+      "session-A", // part is in A
+      supervisorStore,
+      sessionStore,
+    )
+    expect(result).toBeDefined()
+    expect(result!.description).toBe("rich child row")
+  })
+
   it("does NOT resolve from grandchild session (two levels deep)", () => {
     // Part is in session A. general-1 lives in session D, which is a child of C,
     // which is a child of A. Two levels deep -- should NOT match.
