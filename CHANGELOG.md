@@ -4,49 +4,6 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed from 0.1.6
-
-- Scheduled tasks and loops created in one session could fire in every other session running in
-  the same directory, so a stale loop ran work that belonged to another conversation. A
-  session-scoped task now runs only in the session that created it and stays dormant until that
-  session is active again; durable project tasks are unchanged.
-
-- A forced confirmation for a destructive shell delete could be answered automatically in some
-  auto-approve clients. The forced flag now travels with the permission request and every auto
-  path honors it, so a delete that requires a person cannot be approved by auto mode, by a
-  blanket allow, or by the dangerous-flag setting.
-
-- File search in a large directory that is not a git repository, or anywhere in the home
-  directory, could use up the system's file-watch limit and make other programs on the machine
-  stop seeing file changes. Those locations now use the plain search path; the watch-based index
-  is kept for git projects outside the home directory.
-
-- Memory could be written under the wrong key and then be unreachable. The project key now comes
-  from the session's own record, so a child session or a session started from another directory
-  reads and writes the memory of its own project, and the checkpoint writer no longer falls back
-  to the shared global file. When a project id changes, its memory files and index rows move with
-  it instead of staying behind under the old key.
-
-- A quota limit that arrives as a 429 response could be treated as a transient rate limit and
-  retried, so a turn kept waiting on a limit that would not clear. A terminal quota response now
-  stops the turn at once with the provider's message, while a plain rate limit still retries.
-
-- A forced confirmation dialog could open without saying what it would remove: a destructive
-  shell command could show no command, and a memory removal showed only the tool name. The
-  dialog now reads the request's own details: for a shell delete it shows the full command and
-  each delete step inside it; for a memory removal it shows the file, path, id, scope, type, size
-  and mode.
-
-- Several Hordecode processes running in the same directory could each post a stalled-subagent
-  notice for the same subagent, so one stall produced duplicate notices. A stall notice is now
-  sent only by the process that owns the subagent. A stuck-subagent notice now wakes the waiting
-  session the same way other subagent notices do, unless the person stopped that session.
-
-- Opening several Hordecode terminals at the same moment on a new machine, or right after an
-  upgrade that changes the database, could make some of them exit at start with a database error,
-  because each one tried to set up or upgrade the database at the same time. Startup now waits
-  its turn: one process prepares the database and the others continue once it is done.
-
 ### Added
 
 - `memory_forget` removes one memory record by id: archive by default (the markdown file moves
@@ -60,14 +17,6 @@ All notable changes to this project will be documented in this file.
 - Memory search tool parts record every returned hit's id, path, scope, scope_id, type and score
   under `state.metadata.hits`. The model-facing output is unchanged; MEMTEL G2 can join this
   metadata against later reads to measure hit use deterministically.
-
-- Read reuse works in a live session again. The digest that proves the earlier read is still
-  intact now covers the file content the model read instead of the wrapper text around it, so a
-  plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no
-  longer turns a repeated read into a full read. The earlier read has to be visible to the tool,
-  so it comes from an earlier step or turn; two reads issued in the same step stay independent. A
-  prune soft-trim still invalidates the match, and a file that changed on disk is still read in
-  full.
 
 - Skills can opt out of model use: a `disable-model-invocation: true` frontmatter flag keeps the
   skill out of the model-facing list and out of skill search, and makes the skill tool refuse it,
@@ -164,6 +113,41 @@ All notable changes to this project will be documented in this file.
   the session id, and every pruned tool part keeps its original output size in
   `metadata.originalBytes`. The effect of pruning is no longer invisible in stored data.
 - A checkpoint writer records how it ran on its own session row (`checkpointForkMode`, `checkpointDeltaMessages`, `checkpointDeltaBytes`, `checkpointParentMessages`) and in the spawn log, so the fork and delta-only writer populations can be separated afterwards.
+
+- MCP tool search has a mode: `HORDECODE_MCP_TOOL_SEARCH` accepts `true`/`1` (always, the default),
+  `auto`, `auto:N`, or `false`/`0`; matched schemas load on the next resolve. GPT models always use
+  the Codex-style search, and an empty catalog counts as deferred.
+- The history tool has a `get` operation that reads one part by id, so an older part can be read
+  without loading its message.
+- `session create` accepts a caller-supplied id and returns a collision error instead of creating a
+  second session under an id that already exists.
+- File-tool edits publish a diff that applies cleanly to the file that was edited.
+- Memory recall segments CJK text, so Chinese, Japanese and Korean queries match content written
+  in those scripts.
+
+### Changed
+
+- Session-scoped cron and loop jobs bind the process-wide scheduler only on an explicit user-turn activation. Creating or reading a root session no longer re-binds it, so a background read of another session cannot steal the active session's jobs. Loop keepalive state is keyed by (session, prompt), with legacy prompt-keyed entries claimed on first read.
+- The dream and distill permission ruleset is built from one exported tool list that the G2 release gate also reads, so the gate cannot report a different contract than the agents enforce. The resulting ruleset is unchanged.
+- The dream and distill agents no longer have bash: their prompts and slash-command templates use the memory tool plus read, glob and grep for the memory tree and Scope-block artifacts. An executed bash call is now out of contract in gate G2. The gate accepts repeatable `--allow-tool <name>` entries, for example DCP's `compress`; the names are reported separately and do not fail the gate, and the gate does not check that a named tool is installed.
+- Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable
+  cursor, so no single statement blocks the event loop (worst 82 ms on the 1.2M-row store, down
+  from a 48.5 s full-table window); a budget-limited cycle resumes where it stopped. Sequence
+  checks now cover only the aggregates scanned in that cycle.
+- `horde db status` shows the cached estimate from the last cycle; `--estimate` runs a fresh full
+  count and warns that it may take a minute. `horde db vacuum` truncates the WAL after VACUUM and
+  reports WAL bytes before and after.
+- The supervisor prompt teaches `spawn` as the default and `run` as the rare exception, matching
+  the child-session model, on root requests that carry the supervisor tool.
+- The workflow tool validates its input strictly: operation-irrelevant tool keys, invalid resume
+  metadata and unknown inputs are rejected before a run starts, and resume persistence is hardened
+  so a resume replaces its source instead of appending to it.
+- Skills are rescanned at the user-turn boundary, so a skill added or changed during a session is
+  visible on the next turn without a restart.
+- GPT models get the Codex-style always-on shell prompt and MCP tool search, selected from the
+  model id.
+- `HORDECODE_DISABLE_HARNESS_SKILLS` (default false) skips the harness skill bundle entirely, so no
+  `harness:*` skill is extracted or discovered; `OPENCODE_DISABLE_HARNESS_SKILLS` is the fallback.
 
 ### Fixed
 
@@ -269,21 +253,6 @@ All notable changes to this project will be documented in this file.
   refused for those agents outside the run's project (global memory stays read-only). Other
   agents are unchanged.
 
-### Changed
-
-- Session-scoped cron and loop jobs bind the process-wide scheduler only on an explicit user-turn activation. Creating or reading a root session no longer re-binds it, so a background read of another session cannot steal the active session's jobs. Loop keepalive state is keyed by (session, prompt), with legacy prompt-keyed entries claimed on first read.
-- The dream and distill permission ruleset is built from one exported tool list that the G2 release gate also reads, so the gate cannot report a different contract than the agents enforce. The resulting ruleset is unchanged.
-- The dream and distill agents no longer have bash: their prompts and slash-command templates use the memory tool plus read, glob and grep for the memory tree and Scope-block artifacts. An executed bash call is now out of contract in gate G2. The gate accepts repeatable `--allow-tool <name>` entries, for example DCP's `compress`; the names are reported separately and do not fail the gate, and the gate does not check that a named tool is installed.
-- Database upkeep scans one idle aggregate at a time in newest-first chunks and keeps a resumable
-  cursor, so no single statement blocks the event loop (worst 82 ms on the 1.2M-row store, down
-  from a 48.5 s full-table window); a budget-limited cycle resumes where it stopped. Sequence
-  checks now cover only the aggregates scanned in that cycle.
-- `horde db status` shows the cached estimate from the last cycle; `--estimate` runs a fresh full
-  count and warns that it may take a minute. `horde db vacuum` truncates the WAL after VACUUM and
-  reports WAL bytes before and after.
-
-### Fixed
-
 - Session delete now removes that session's `history_fts` rows (and optimizes the index after a
   large delete); memory files and `memory_fts` are knowledge and stay.
 - Trust gate: a project command runs when its lexical location or its real location is inside a trusted root, so a venv symlink in a trusted project is no longer denied; an absolute project command in an untrusted root is now denied like its relative spelling. Trust warnings stay on stderr in non-TUI CLI paths, go to the log, and appear as a toast in the TUI instead of painting over the screen.
@@ -313,6 +282,51 @@ All notable changes to this project will be documented in this file.
 - Writer gate: a woken waiter re-checks whether a transaction is still open before it proceeds, so a second transaction that starts between the wake and the write keeps the legacy write gated instead of letting it run inside that transaction. The overall 10 s wait bound is unchanged.
 - Config references: the agent state reloads the reference list once the `core/config-reference` plugin is ready, so an `external_directory` request inside a configured reference is allowed at startup instead of asking when the plugin load and the reference materialization raced.
 - The sidebar telemetry header and timing panel show whole-session user turns and completed assistant steps from a server count instead of the loaded 100-message window; the counter text cycles turns, steps or both and remembers the choice. The counts refresh as soon as a prompt is sent and a completion that lands during a load is not lost. The tools row is titled `Tools(100)` with a `/step` suffix so its 100-step scope is visible.
+- Memory could be written under the wrong key and then be unreachable. The project key now comes
+  from the session's own record, so a child session or a session started from another directory
+  reads and writes the memory of its own project, and the checkpoint writer no longer falls back
+  to the shared global file.
+- A forced confirmation dialog could open without saying what it would remove: a destructive
+  shell command could show no command, and a memory removal showed only the tool name. The dialog
+  now shows the full command and each delete step inside it, or the memory file, path, id, scope,
+  type, size and mode.
+- Several Hordecode processes in the same directory could each post a stalled-subagent notice for
+  the same subagent. A stall notice is now sent only by the process that owns the subagent, and it
+  wakes the waiting session the same way other subagent notices do unless the person stopped that
+  session.
+- Opening several Hordecode terminals at the same moment on a new machine, or right after an
+  upgrade that changes the database, could make some exit at start with a database error. Startup
+  now serializes the first start: one process prepares the database and the others continue once
+  it is done.
+- Supervisor child-session fixes: the checkpoint's Active Supervisors list finds children by their
+  parent session instead of only parent-keyed rows; a cancel cancels every child-keyed descendant
+  and the parent route lists them; and the TUI deduplicates supervisor rows that arrive under
+  different hydration keys.
+- Child sessions use the root task board: creating, listing, finding and updating a task by id acts
+  on the tree board, so a child can see and update the task its parent created.
+- Memory search survives a first boot on a database written before the CJK index: `body_idx` is
+  indexed as stored and the index is rebuilt before the backfill, so the backfill cannot corrupt
+  the FTS table with a delete of tokens the index never held.
+- History search indexes live part updates from EventV2 instead of only the initial write, so a
+  message written during a turn is searchable without a restart.
+- A cron job honors the idle state, and a loop with no keepalive ends instead of staying armed.
+- A request whose system prompt alone exceeds the model's context stops before it is sent instead
+  of failing at the provider.
+- A degenerate retry uses the checkpoint-writer reminder, and reminders and the MCP marker are not
+  attached to notices that are ignored.
+- The index migration stops cleanly on a closed handle instead of erroring mid-migration.
+- History FTS gains a `body_idx` search column and a resumable first-boot index migration,
+  matching memory, so a store written before the column exists indexes cleanly.
+- An MCP server that exits reports its stdio exit code and the tail of its stderr.
+- A sync replay validates the complete history it is about to replay before it starts.
+- An in-limit BMP attachment is transcoded to PNG so a model that does not accept BMP still sees it.
+- Read reuse works in a live session again. The digest that proves the earlier read is still
+  intact now covers the file content the model read instead of the wrapper text around it, so a
+  plugin that rewrites the tool output (the harness DCP plugin appends a message-id marker) no
+  longer turns a repeated read into a full read. The earlier read has to be visible to the tool,
+  so it comes from an earlier step or turn; two reads issued in the same step stay independent. A
+  prune soft-trim still invalidates the match, and a file that changed on disk is still read in
+  full.
 
 ### Security
 
