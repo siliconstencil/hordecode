@@ -2,6 +2,8 @@ Persistent work-item tool. Tasks are bounded, referenceable entities with
 IDs (T1, T2, ...; subtasks T1.1, T1.2, ...). This is the durable, shared work
 board that subagents can read; use `todowrite` for your own session checklist.
 Keep work another agent must see on the board, not only your own steps.
+Bare operations from a child session act on the ROOT session's board of its
+tree; pass `session_id` only to target a different session explicitly.
 
 JSON calls always wrap the action in an `operation` object — see examples below.
 

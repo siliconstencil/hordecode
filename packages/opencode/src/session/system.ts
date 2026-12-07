@@ -132,7 +132,7 @@ export function hordecodeTools(writable: boolean, visible?: ReadonlySet<string>)
       ? ["- `supervisor`: delegate parallel independent investigations or long work that would flood your context. Do not use it for a single-file lookup or work already in context; `run` blocks and `spawn` returns an id."]
       : []),
     ...(show(["task"])
-      ? ["- `task`: the shared work board that subagents can read. Use it for work another agent must see; `todowrite` is your own plan for this session. Do not use `task` to plan only your own steps."]
+      ? ["- `task`: the shared work board that subagents can read. Use it for work another agent must see; `todowrite` is your own plan for this session. Do not use `task` to plan only your own steps. A child session's bare task operations act on the root board of its tree."]
       : []),
     ...(show(["workflow"])
       ? ["- `workflow`: scripted multi-subagent orchestration. Use only when the user asks for it or a skill instructs it; not for one subagent or a short task, and a long run holds the turn."]
