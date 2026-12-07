@@ -306,6 +306,12 @@ All notable changes to this project will be documented in this file.
   different hydration keys.
 - Child sessions use the root task board: creating, listing, finding and updating a task by id acts
   on the tree board, so a child can see and update the task its parent created.
+- Supervisor session trees: the HTTP task route, a nested task's auto-start and nested progress all
+  resolve to the tree root's board, so a grandchild's work lands on the same board as its parent's.
+- Permission answers reach the whole session tree: an "always" or "reject" reply clears the matching
+  pending asks of the child sessions in that tree, and only in that tree.
+- A child session starts in the directory its parent changed to with `change_directory`; without a
+  change it keeps its own directory (a workflow worktree stays bound to its worktree).
 - Memory search survives a first boot on a database written before the CJK index: `body_idx` is
   indexed as stored and the index is rebuilt before the backfill, so the backfill cannot corrupt
   the FTS table with a delete of tokens the index never held.
