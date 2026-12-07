@@ -9,6 +9,9 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Question } from "@/question"
 import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
 import { isForcedAsk } from "@opencode-ai/core/permission/forced-ask"
+import type { SessionID } from "@opencode-ai/core/session/schema"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { Database, eq } from "@opencode-ai/core/storage"
 import { PermissionAudit } from "./audit"
 import { PermissionHook } from "./hook"
 import { toolPermission } from "./tool-permission"
@@ -93,6 +96,20 @@ export function evaluate(permission: string, pattern: string, ...rulesets: Permi
 // (tool/external-directory.ts:150, tool/apply_patch.ts:222), shell asks "bash"
 // (tool/shell/id.ts:16), and webfetch asks "webfetch" (tool/webfetch.ts:43).
 const CAREFUL = new Set(["edit", "bash", "webfetch"])
+
+// A reply applies to the session tree it was given in, never to an unrelated tree
+// (MiMo 0.1.12 shared-actor semantics). The tree root is the top of parent_id.
+function sessionRoot(sessionID: SessionID): SessionID {
+  let current = sessionID
+  for (let hop = 0; hop < 8; hop++) {
+    const row = Database.use((db) =>
+      db.select({ parent_id: SessionTable.parent_id }).from(SessionTable).where(eq(SessionTable.id, current)).get(),
+    )
+    if (!row?.parent_id) break
+    current = row.parent_id
+  }
+  return current
+}
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 
@@ -343,6 +360,7 @@ const layer = Layer.effect(
       const { approved, pending } = yield* InstanceState.get(state)
       const existing = pending.get(input.requestID)
       if (!existing) return yield* new PermissionV1.NotFoundError({ requestID: input.requestID })
+      const existingRoot = sessionRoot(existing.info.sessionID)
 
       pending.delete(input.requestID)
       yield* events.publish(Event.Replied, {
@@ -360,7 +378,7 @@ const layer = Layer.effect(
         )
 
         for (const [id, item] of pending.entries()) {
-          if (item.info.sessionID !== existing.info.sessionID) continue
+          if (sessionRoot(item.info.sessionID) !== existingRoot) continue
           pending.delete(id)
           yield* events.publish(Event.Replied, {
             sessionID: item.info.sessionID,
@@ -389,7 +407,7 @@ const layer = Layer.effect(
       }
 
       for (const [id, item] of pending.entries()) {
-        if (item.info.sessionID !== existing.info.sessionID) continue
+        if (sessionRoot(item.info.sessionID) !== existingRoot) continue
         const ok = item.info.patterns.every(
           (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
         )
