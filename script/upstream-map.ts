@@ -26,7 +26,7 @@ const root = path.resolve(import.meta.dir, "..")
 // P196A: the header cites the canonical path from the main checkout, which is what a reader there can open.
 const mainRoot = path.resolve(root, path.dirname((await $`git -C ${root} rev-parse --git-common-dir`.text()).trim()))
 const base = opt("--base", "v1.17.18")
-const ref = path.resolve(root, opt("--ref", "../repos/opencode-1.19.3"))
+const ref = path.resolve(root, opt("--ref", "../repos/opencode-1.19.6"))
 const parityLabel = path.basename(ref).replace(/^opencode-/, "")
 const skip = (p: string) => p.startsWith("node_modules") || p === "bun.lock"
 // Directories in the parity checkout that are not part of upstream (residue in the local copy).

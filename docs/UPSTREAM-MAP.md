@@ -20,7 +20,7 @@ Reference points:
 | kept (upstream removed) | Hordecode still carries a file upstream deleted | Decide per file at the next port. |
 | UPSTREAM_ONLY | present in 1.19.6, absent here | Not yet ported (deliberately dropped: `packages/console`, `packages/stats`). |
 
-Totals: PARITY 4881, LAGGING 17, FORK_DELTA 979, FORK_ONLY 1514, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
+Totals: PARITY 4855, LAGGING 17, FORK_DELTA 1005, FORK_ONLY 1624, FORK_KEPT_UPSTREAM_REMOVED 20, UPSTREAM_ONLY 72.
 
 ## Packages that are entirely Hordecode's
 
@@ -32,11 +32,11 @@ agent, bus, control-plane, cron, global, inbox, memory, project, shared, skill, 
 
 | path | parity | lagging | fork delta | fork only | kept (upstream removed) | upstream only |
 |---|---|---|---|---|---|---|
-| packages/opencode | 542 | 0 | 285 | 402 | 3 | 5 |
-| packages/core | 360 | 0 | 128 | 380 | 0 | 5 |
-| packages/tui | 120 | 1 | 118 | 166 | 0 | 5 |
+| packages/opencode | 521 | 0 | 306 | 461 | 3 | 5 |
+| packages/core | 357 | 0 | 131 | 408 | 0 | 5 |
+| packages/tui | 120 | 1 | 118 | 171 | 0 | 5 |
 | packages/desktop | 132 | 3 | 170 | 3 | 1 | 1 |
-| packages/app | 554 | 4 | 86 | 0 | 4 | 4 |
+| packages/app | 552 | 4 | 88 | 0 | 4 | 4 |
 | packages/web | 646 | 0 | 59 | 0 | 0 | 0 |
 | packages/ui | 1651 | 0 | 45 | 0 | 0 | 1 |
 | packages/server | 27 | 0 | 4 | 14 | 0 | 0 |
@@ -92,6 +92,7 @@ A package with zero LAGGING and zero UPSTREAM_ONLY rows is at parity. LAGGING an
 | SECURITY.md | 0 | 0 | 1 | 0 | 0 | 0 |
 | sst.config.ts | 0 | 0 | 1 | 0 | 0 | 0 |
 | TOOLBOX.md | 0 | 0 | 0 | 1 | 0 | 0 |
+| USE_RESTRICTIONS.md | 0 | 0 | 0 | 1 | 0 | 0 |
 | .dockerignore | 1 | 0 | 0 | 0 | 0 | 0 |
 | .editorconfig | 1 | 0 | 0 | 0 | 0 | 0 |
 | .gitattributes | 1 | 0 | 0 | 0 | 0 | 0 |
