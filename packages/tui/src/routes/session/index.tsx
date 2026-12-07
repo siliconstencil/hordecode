@@ -20,6 +20,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData, useCurrentAgentID } from "../../context/route"
 import { useProject } from "../../context/project"
 import { selectMessages, useSync } from "../../context/sync"
+import { dedupeSupervisors } from "../../context/supervisor-rows"
 import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
@@ -517,7 +518,7 @@ export function Session() {
       return
     }
     const list = filterSupervisorList(
-      Object.values(sync.data.supervisor).flat(),
+      dedupeSupervisors(Object.values(sync.data.supervisor).flat()),
       route.sessionID,
       { get: (id) => sync.session.get(id) },
     )
@@ -540,7 +541,7 @@ export function Session() {
       return
     }
     const list = filterSupervisorList(
-      Object.values(sync.data.supervisor).flat(),
+      dedupeSupervisors(Object.values(sync.data.supervisor).flat()),
       route.sessionID,
       { get: (id) => sync.session.get(id) },
     )
@@ -562,7 +563,7 @@ export function Session() {
       const isSubagentView =
         !!route.agentID &&
         filterSupervisorList(
-          Object.values(sync.data.supervisor).flat(),
+          dedupeSupervisors(Object.values(sync.data.supervisor).flat()),
           route.sessionID,
           { get: (id) => sync.session.get(id) },
         ).some((a) => a.supervisor_id === route.agentID)
@@ -1162,7 +1163,7 @@ export function Session() {
       keybind: "session_child_cycle",
       category: "Session",
       hidden: true,
-      enabled: !!session()?.parentID || !!(route.agentID && filterSupervisorList(Object.values(sync.data.supervisor).flat(), route.sessionID, { get: (id) => sync.session.get(id) }).some((a) => a.supervisor_id === route.agentID && a.mode === "subagent")),
+      enabled: !!session()?.parentID || !!(route.agentID && filterSupervisorList(dedupeSupervisors(Object.values(sync.data.supervisor).flat()), route.sessionID, { get: (id) => sync.session.get(id) }).some((a) => a.supervisor_id === route.agentID && a.mode === "subagent")),
       run: childSessionHandler(() => {
         dialog.clear()
         moveChild(1)
@@ -1174,7 +1175,7 @@ export function Session() {
       keybind: "session_child_cycle_reverse",
       category: "Session",
       hidden: true,
-      enabled: !!session()?.parentID || !!(route.agentID && filterSupervisorList(Object.values(sync.data.supervisor).flat(), route.sessionID, { get: (id) => sync.session.get(id) }).some((a) => a.supervisor_id === route.agentID && a.mode === "subagent")),
+      enabled: !!session()?.parentID || !!(route.agentID && filterSupervisorList(dedupeSupervisors(Object.values(sync.data.supervisor).flat()), route.sessionID, { get: (id) => sync.session.get(id) }).some((a) => a.supervisor_id === route.agentID && a.mode === "subagent")),
       run: childSessionHandler(() => {
         dialog.clear()
         moveChild(-1)
