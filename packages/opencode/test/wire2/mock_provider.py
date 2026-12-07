@@ -196,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
                 done()
         elif mode == "history_search":
             lt = last_tool(body)
-            if lt is None:
+            if lt is None or "0 matches" in text_of(lt):
                 call("history", {"operation": "search", "query": sc.get("query", "HISTMARK")}, "call_hist_%d" % COUNT)
             else:
                 done()

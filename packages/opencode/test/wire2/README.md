@@ -37,5 +37,5 @@ Eight G probes cover the merged RC16 changes: `g1_checkpoint_active_supervisors`
 `g2_no_auto_wait_reminder` (auto-wait revert), `g3_supervisor_spawn_default` (SUPMAP),
 `g4_parent_cancel_child` and `g5_supervisor_route_child` (SUPCANCEL),
 `g6_child_task_root_board` (TASKBOX), `g7_workflow_validation` and
-`g8_harness_skills_gate` (HARNESSMAP). The set now has 41 probes; the full set was LIVE 41/41
-on 0.1.7-rc16.
+`g8_harness_skills_gate` (HARNESSMAP). `g9_history_live_index` (HISTLIVE) was added after the
+RC16 run. The set now has 42 probes; the full set was LIVE 41/41 on 0.1.7-rc16 before G9.
