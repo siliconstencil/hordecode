@@ -4,7 +4,7 @@ import { ConfigPermission } from "@opencode-ai/core/config/permission"
 import { InstanceState } from "@opencode-ai/core/effect"
 import { ProjectID } from "@opencode-ai/project/schema"
 import { MessageID, SessionID } from "@opencode-ai/core/session/schema"
-import { PermissionTable } from "@opencode-ai/core/session/session.sql"
+import { PermissionTable, SessionTable } from "@opencode-ai/core/session/session.sql"
 import { Database, eq } from "@opencode-ai/core/storage"
 import { zod } from "@opencode-ai/core/util/effect-zod"
 import { Log, Wildcard } from "@opencode-ai/core/util"
@@ -156,6 +156,20 @@ interface State {
 
 export function evaluate(permission: string, pattern: string, ...rulesets: Ruleset[]): Rule {
   return evalRule(permission, pattern, ...rulesets)
+}
+
+// A reply applies to the session tree it was given in, never to an unrelated tree
+// (MiMo 0.1.12 shared-actor semantics). The tree root is the top of parent_id.
+function sessionRoot(sessionID: SessionID): SessionID {
+  let current = sessionID
+  for (let hop = 0; hop < 64; hop++) {
+    const row = Database.use((db) =>
+      db.select({ parent_id: SessionTable.parent_id }).from(SessionTable).where(eq(SessionTable.id, current)).get(),
+    )
+    if (!row?.parent_id) break
+    current = row.parent_id
+  }
+  return current
 }
 
 /** Convert a core legacy Ruleset ({permission, pattern, action}) to the V2
@@ -330,6 +344,7 @@ export const layer = Layer.effect(
       const { approved, pending } = yield* InstanceState.get(state)
       const existing = pending.get(input.requestID)
       if (!existing) return
+      const existingRoot = sessionRoot(existing.info.sessionID)
 
       pending.delete(input.requestID)
       yield* bus.publish(Event.Replied, {
@@ -345,7 +360,7 @@ export const layer = Layer.effect(
         )
 
         for (const [id, item] of pending.entries()) {
-          if (item.info.sessionID !== existing.info.sessionID) continue
+          if (sessionRoot(item.info.sessionID) !== existingRoot) continue
           pending.delete(id)
           yield* bus.publish(Event.Replied, {
             sessionID: item.info.sessionID,
@@ -370,7 +385,7 @@ export const layer = Layer.effect(
       }
 
       for (const [id, item] of pending.entries()) {
-        if (item.info.sessionID !== existing.info.sessionID) continue
+        if (sessionRoot(item.info.sessionID) !== existingRoot) continue
         const ok = item.info.patterns.every(
           (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
         )

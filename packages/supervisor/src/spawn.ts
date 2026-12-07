@@ -35,6 +35,7 @@ import { SupervisorForkContextTable } from "./fork-context.sql"
 import { linkSupervisorTask } from "./task-link"
 import { Instance, type InstanceContext } from "@opencode-ai/project/instance"
 import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
+import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 
 const log = Log.create({ service: "supervisor.spawn" })
 
@@ -67,6 +68,13 @@ export function childPermission(input: {
   }
   return [...base, ...denies]
 }
+
+// Mirrors opencode 1.19.6 tool/task.ts:139 deriveSubagentSessionPermission: only the
+// parent session's deny and external_directory rules cross into a spawned child.
+const parentSessionCeiling = (
+  ruleset: ReadonlyArray<SessionRuleset[number]> | undefined,
+): SessionRuleset =>
+  (ruleset ?? []).filter((rule) => rule.permission === "external_directory" || rule.action === "deny")
 
 /**
  * Cap on preStop ReAct re-entries per spawn -- prevents infinite loops.
@@ -945,11 +953,15 @@ export const layer = Layer.effect(
           )
         : undefined
 
-      const inheritedPeerPermission = input.forkContext?.parentPermission?.map((p) => ({
-        permission: p.action,
-        pattern: p.resource,
-        action: p.effect,
-      }))
+      const parent = yield* session.get(input.sessionID)
+      // MiMo 0.1.12 actor spawn seeds the child cwd from its tree root; copy the
+      // parent's changed directory at create so file tools start where the parent is.
+      const inheritedPeerPermission =
+        input.forkContext?.parentPermission?.map((p) => ({
+          permission: p.action,
+          pattern: p.resource,
+          action: p.effect,
+        })) ?? parentSessionCeiling(parent.permission)
       const permission = childPermission({
         inherited: inheritedPeerPermission,
         primaryTools: (yield* config.get()).experimental?.primary_tools,
@@ -964,6 +976,7 @@ export const layer = Layer.effect(
         ...(input.cwd ? { directory: input.cwd } : {}),
         ...(permission ? { permission } : {}),
       })
+      SessionCwd.set(child.id, input.cwd ?? SessionCwd.get(input.sessionID, parent.directory))
       yield* Effect.annotateCurrentSpan({ "supervisor.id": child.id, "agent.type": input.agentType })
       yield* supervisorReg.register({
         sessionID: child.id,
@@ -1032,11 +1045,15 @@ export const layer = Layer.effect(
       // (session-agent drift) or the parent executes the child's task
       // inline (double delivery). The supervisor row is keyed by (child.id, supervisorID).
       // With `ownsSession` the caller's dedicated session is the child (see SpawnInput).
-      const inheritedPermission = input.forkContext?.parentPermission?.map((p) => ({
-        permission: p.action,
-        pattern: p.resource,
-        action: p.effect,
-      }))
+      const creating = !input.ownsSession && !resuming
+      const parentSessionID = input.parentSessionID ?? input.sessionID
+      const parent = creating ? yield* session.get(parentSessionID) : undefined
+      const inheritedPermission =
+        input.forkContext?.parentPermission?.map((p) => ({
+          permission: p.action,
+          pattern: p.resource,
+          action: p.effect,
+        })) ?? (parent ? parentSessionCeiling(parent.permission) : undefined)
       const primaryTools = (yield* config.get()).experimental?.primary_tools
       const permission = childPermission({ inherited: inheritedPermission, primaryTools, agentType: input.agentType })
       const child = input.ownsSession || resuming
@@ -1050,6 +1067,9 @@ export const layer = Layer.effect(
             ...(input.cwd ? { directory: input.cwd } : {}),
             ...(permission ? { permission } : {}),
           })
+      // MiMo 0.1.12 actor spawn seeds the child cwd from its tree root; copy the
+      // parent's changed directory at create so file tools start where the parent is.
+      if (parent) SessionCwd.set(child.id, input.cwd ?? SessionCwd.get(parentSessionID, parent.directory))
       // The owned session's ruleset is replaced, so the base is the inherited ruleset or,
       // when none, the session's current ruleset (keeps its own rules). No write when unchanged.
       if (input.ownsSession) {
