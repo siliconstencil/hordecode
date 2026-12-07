@@ -1503,6 +1503,97 @@ def probe_g8_harness_skills_gate():
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/skill/index.ts disableHarnessSkills gate not applied", fix="skip extractHarnessBundle when the runtime flag is set")
 
 
+def probe_g9_history_live_index():
+    row = "G9 live history indexing in one running process (HISTLIVE)"
+    label, port = "g9histlive", 19718
+    marker = "G9HIST" + hashlib.sha256(("%f" % time.time()).encode()).hexdigest()[:12].upper()
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "history_search", query=marker)
+    srv = Serve(label, home, proj, port + 1)
+    part_row = idx_row = None
+    part_at = index_at = prompt_at = None
+    hit = None
+    serve_pid = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        serve_pid = srv.proc.pid
+
+        def user_part():
+            con = db_ro(home)
+            try:
+                return con.execute(
+                    "SELECT time_created FROM part WHERE json_extract(data,'$.type')='text' "
+                    "AND json_extract(data,'$.text') LIKE ? LIMIT 1",
+                    ("%" + marker + "%",),
+                ).fetchone()
+            finally:
+                con.close()
+
+        def indexed():
+            con = db_ro(home)
+            try:
+                return con.execute(
+                    "SELECT part_id, time_created FROM history_fts WHERE body LIKE ? LIMIT 1",
+                    ("%" + marker + "%",),
+                ).fetchone()
+            finally:
+                con.close()
+
+        def tool_output():
+            con = db_ro(home)
+            try:
+                row = con.execute(
+                    "SELECT json_extract(data,'$.state.output') FROM part WHERE session_id=? "
+                    "AND json_extract(data,'$.tool')='history' AND json_extract(data,'$.state.output') LIKE ? "
+                    "ORDER BY time_created DESC LIMIT 1",
+                    (sid, "%" + marker + "%"),
+                ).fetchone()
+                return row[0] if row else None
+            finally:
+                con.close()
+
+        prompt_at = time.time()
+        send_prompt(srv, sid, proj, "live history probe marker " + marker)
+        part_row = wait_until(user_part, timeout=20, interval=0.01)
+        part_at = time.time() if part_row else None
+        idx_row = wait_until(indexed, timeout=20, interval=0.01)
+        index_at = time.time() if idx_row else None
+        hit = wait_until(tool_output, timeout=60)
+        time.sleep(1)
+    finally:
+        srv.stop()
+        mock.stop()
+    requests = len(main_bodies(mock.bodies()))
+    con = db_ro(home)
+    try:
+        session_rows = con.execute("SELECT count(*) FROM history_fts WHERE session_id=?", (sid,)).fetchone()[0]
+    finally:
+        con.close()
+    part_to_index_ms = int((index_at - part_at) * 1000) if part_at and index_at else None
+    prompt_to_index_ms = int((index_at - prompt_at) * 1000) if prompt_at and index_at else None
+    part_ts_to_index_ms = int(index_at * 1000 - part_row[0]) if part_row and index_at else None
+    ev = evidence("g9_history_live_index", {
+        "session": sid, "marker": marker, "serve_pid": serve_pid, "requests": requests,
+        "part_written": bool(part_row), "history_row": list(idx_row) if idx_row else None,
+        "session_history_rows": session_rows,
+        "part_to_index_ms": part_to_index_ms, "prompt_to_index_ms": prompt_to_index_ms,
+        "part_ts_to_index_ms": part_ts_to_index_ms, "poll_resolution_ms": 10,
+        "tool_output_head": (hit or "")[:400],
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+        "serve_log": os.path.join(LOGS, label, "serve.log"),
+    })
+    found = bool(hit and re.search(r"Found \d+ match", hit))
+    if part_row and idx_row and found:
+        return rec(
+            row, "LIVE", ev,
+            note="one serve process indexed the live user part and the history tool returned a hit with no restart; part time_created to index %d ms, prompt POST to index %d ms" % (part_ts_to_index_ms, prompt_to_index_ms),
+            part_to_index_ms=part_to_index_ms, part_ts_to_index_ms=part_ts_to_index_ms,
+            prompt_to_index_ms=prompt_to_index_ms,
+        )
+    return rec(row, "DEAD", ev, root_cause="packages/core/src/history/writer.ts EventV2 PartUpdated path did not index the live part", fix="subscribe the history writer to live EventV2 PartUpdated events")
+
+
 PROBES = {
     "memory_migration": probe_memory_migration,
     "history_backfill": probe_history_backfill,
@@ -1545,6 +1636,7 @@ PROBES = {
     "g6_child_task_root_board": probe_g6_child_task_root_board,
     "g7_workflow_validation": probe_g7_workflow_validation,
     "g8_harness_skills_gate": probe_g8_harness_skills_gate,
+    "g9_history_live_index": probe_g9_history_live_index,
 }
 
 
