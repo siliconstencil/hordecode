@@ -347,6 +347,20 @@ export const findTaskInParents = (
     return yield* findTaskInParents(reg, sessions, id, parent, depth + 1)
   })
 
+const resolveRootSession = (
+  sessions: Session.Interface,
+  from: SessionID,
+  depth: number,
+): Effect.Effect<SessionID> =>
+  Effect.gen(function* () {
+    if (depth >= MAX_PARENT_DEPTH) return from
+    const info = yield* sessions.get(from).pipe(Effect.option)
+    if (Option.isNone(info) || !info.value?.parentID) return from
+    return yield* resolveRootSession(sessions, info.value.parentID, depth + 1)
+  })
+
+// FORK_DELTA: MiMo 0.1.12 tool/task.ts:343 has one board per shared actor session.
+// Our subagents own child sessions, so a bare operation walks to the tree root.
 const resolveTaskSession = (
   reg: TaskRegistry.Interface,
   sessions: Session.Interface,
@@ -354,12 +368,16 @@ const resolveTaskSession = (
   op: TaskInput["operation"],
 ): Effect.Effect<SessionID> =>
   Effect.gen(function* () {
-    const own = (op.session_id || ctx.sessionID) as SessionID
+    if (op.session_id) return op.session_id as SessionID
+    const own = ctx.sessionID
     const id = (op as { id?: string }).id
     const bound = ctx.taskId
-    if (op.session_id || !bound || !id || id !== bound) return own
-    if (yield* reg.get({ session_id: own, id })) return own
-    return (yield* findTaskInParents(reg, sessions, id, own, 0)) ?? own
+    if (bound && id && id === bound) {
+      if (yield* reg.get({ session_id: own, id })) return own
+      const found = yield* findTaskInParents(reg, sessions, id, own, 0)
+      if (found) return found
+    }
+    return yield* resolveRootSession(sessions, own, 0)
   })
 
 export const TaskTool = Tool.define<typeof parameters, Metadata, TaskRegistry.Service | Session.Service>(

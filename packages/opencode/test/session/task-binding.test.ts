@@ -237,7 +237,10 @@ describe("task binding chain", () => {
     expect(outcome).toEqual({ ok: true, status: "done" })
   })
 
-  it("an unbound child cannot close a parent-session task", async () => {
+  // Contract change: 2026-12-06 coordinator audit, item 1 -- a bare operation from a
+  // child session resolves to the root board of its tree. The child can therefore
+  // close a root task it can see; ownership still records who created it.
+  it("an unbound child resolves to the root board and can close a root task", async () => {
     const outcome = await runApp(
       Effect.gen(function* () {
         yield* seedProject
@@ -250,7 +253,7 @@ describe("task binding chain", () => {
         const def = yield* info.init()
         const exit = yield* Effect.exit(
           def.execute(
-            { operation: { action: "done", id: task.id, event_summary: "should not close" } } as never,
+            { operation: { action: "done", id: task.id, event_summary: "root board close" } } as never,
             ctxFor(child.id),
           ),
         )
@@ -258,7 +261,7 @@ describe("task binding chain", () => {
         return { ok: Exit.isSuccess(exit), status: row?.status }
       }),
     )
-    expect(outcome.ok).toBe(false)
-    expect(outcome.status).not.toBe("done")
+    expect(outcome.ok).toBe(true)
+    expect(outcome.status).toBe("done")
   })
 })
