@@ -1594,6 +1594,138 @@ def probe_g9_history_live_index():
     return rec(row, "DEAD", ev, root_cause="packages/core/src/history/writer.ts EventV2 PartUpdated path did not index the live part", fix="subscribe the history writer to live EventV2 PartUpdated events")
 
 
+def _child_session_id(home, parent_sid):
+    con = db_ro(home)
+    try:
+        row = con.execute("SELECT id FROM session WHERE parent_id=? LIMIT 1", (parent_sid,)).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def probe_g10_child_cwd_inherit():
+    row = "G10 a spawned child inherits the parent's changed directory"
+    label, port = "g10cwdchild", 19720
+    home = compose_home(label, port)
+    proj = project(label, files={"a.txt": "root-marker\n", "sub/b.txt": "subdir-marker\n"})
+    mock = Mock(label, port, "cwdchild")
+    srv = Serve(label, home, proj, port + 1)
+    sid = session_id_from_serve(srv, proj)
+    child_sid = None
+    try:
+        send_prompt(srv, sid, proj, "change into sub then spawn a reader child")
+        wait_until(lambda: "subdir-marker" in mock.raw(), timeout=60)
+        child_sid = _child_session_id(home, sid)
+        time.sleep(1)
+    finally:
+        srv.stop()
+        mock.stop()
+    raw = mock.raw()
+    ev = evidence("g10_child_cwd_inherit", {
+        "session": sid, "child": child_sid,
+        "child_read_subdir_marker": "subdir-marker" in raw,
+        "parent_changed_dir": "call_cdparent_" in raw,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child_sid and "subdir-marker" in raw:
+        return rec(row, "LIVE", ev, note="the child read b.txt after the parent change_directory sub and resolved the subdir marker, so the child cwd was seeded from the parent")
+    return rec(row, "DEAD", ev, root_cause="packages/supervisor/src/spawn.ts SessionCwd.set(child.id, ...) did not seed the parent's changed directory", fix="seed the child cwd from SessionCwd.get(parent) at create")
+
+
+def probe_g11_tree_always_reply():
+    row = "G11 a parent always reply resolves a pending child ask in the same tree"
+    label, port = "g11treereply", 19722
+    home = compose_home(label, port, extra={"permission": {"bash": "ask"}})
+    proj = project(label)
+    mock = Mock(label, port, "supervisor_permission_run")
+    srv = Serve(label, home, proj, port + 1)
+    sid = session_id_from_serve(srv, proj)
+    child_ask = None
+    left_before = []
+    left_after = []
+    try:
+        send_prompt(srv, sid, proj, "run a child that asks for bash")
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            try:
+                left_before = srv.get("/permission?directory=" + urllib.parse.quote(proj))
+            except Exception:
+                left_before = []
+            child_ask = next((p for p in left_before if p.get("sessionID") != sid), None)
+            if child_ask:
+                break
+            time.sleep(0.5)
+        if child_ask:
+            srv.post("/permission/%s/reply?directory=%s" % (child_ask["id"], urllib.parse.quote(proj)), {"reply": "always"})
+
+        def child_executed():
+            for b in mock.bodies():
+                msgs = b.get("messages", [])
+                if msgs and msgs[-1].get("role") == "tool" and "permprobe" in str(msgs[-1].get("content", "")):
+                    return True
+            return None
+
+        wait_until(child_executed, timeout=30)
+        time.sleep(1)
+        try:
+            left_after = srv.get("/permission?directory=" + urllib.parse.quote(proj))
+        except Exception:
+            left_after = []
+    finally:
+        srv.stop()
+        mock.stop()
+    child_resolved = child_ask is not None and not any(p.get("id") == child_ask["id"] for p in left_after)
+    child_bash_ran = any(
+        b.get("messages") and b["messages"][-1].get("role") == "tool" and "permprobe" in str(b["messages"][-1].get("content", ""))
+        for b in mock.bodies()
+    )
+    ev = evidence("g11_tree_always_reply", {
+        "session": sid,
+        "child_ask": {"id": child_ask.get("id"), "permission": child_ask.get("permission"), "sessionID": child_ask.get("sessionID")} if child_ask else None,
+        "child_ask_resolved": child_resolved,
+        "child_bash_ran": child_bash_ran,
+        "pending_before": len(left_before), "pending_after": len(left_after),
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child_ask and child_resolved and child_bash_ran:
+        return rec(row, "LIVE", ev, note="an always reply on the child-keyed bash ask cleared it and the child executed; no ask stayed pending")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/permission/index.ts reply loop compared session ids instead of the session root", fix="resolve every pending ask whose sessionRoot matches the replied ask's root")
+
+
+def probe_g12_child_task_route_root():
+    row = "G12 GET /session/<child>/task returns the root session board"
+    label, port = "g12taskroute", 19724
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "taskbox")
+    srv = Serve(label, home, proj, port + 1)
+    sid = session_id_from_serve(srv, proj)
+    task_row = None
+    child_sid = None
+    tasks = []
+    try:
+        send_prompt(srv, sid, proj, "have the child create a task")
+        task_row = wait_until(lambda: _task_row(home), timeout=45)
+        child_sid = _child_session_id(home, sid)
+        if child_sid:
+            tasks = srv.get("/session/%s/task?directory=%s" % (child_sid, urllib.parse.quote(proj)))
+        time.sleep(1)
+    finally:
+        srv.stop()
+        mock.stop()
+    root_row = next((t for t in tasks if t.get("session_id") == sid and t.get("status") == (task_row[1] if task_row else None)), None)
+    ev = evidence("g12_child_task_route_root", {
+        "root_session": sid, "child": child_sid,
+        "task_row": list(task_row) if task_row else None,
+        "route_task_rows": [{"id": t.get("id"), "session_id": t.get("session_id"), "status": t.get("status")} for t in tasks],
+        "route_has_root_task": root_row is not None and root_row.get("session_id") == sid,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child_sid and root_row and root_row.get("session_id") == sid:
+        return rec(row, "LIVE", ev, note="the child-keyed task route returned the root session board row created by the child")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts task handler did not resolve the root session", fix="resolve rootSessionOf before reg.list")
+
+
 PROBES = {
     "memory_migration": probe_memory_migration,
     "history_backfill": probe_history_backfill,
@@ -1637,6 +1769,9 @@ PROBES = {
     "g7_workflow_validation": probe_g7_workflow_validation,
     "g8_harness_skills_gate": probe_g8_harness_skills_gate,
     "g9_history_live_index": probe_g9_history_live_index,
+    "g10_child_cwd_inherit": probe_g10_child_cwd_inherit,
+    "g11_tree_always_reply": probe_g11_tree_always_reply,
+    "g12_child_task_route_root": probe_g12_child_task_route_root,
 }
 
 
