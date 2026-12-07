@@ -6,6 +6,7 @@ import { Command } from "@/command"
 import { Permission } from "@/permission"
 import { Provider } from "@/provider/provider"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
+import { rootSessionOf } from "@opencode-ai/supervisor/limits"
 import { forkQuery } from "@/tool/session"
 import { SessionShare } from "@/share/session"
 import { Session } from "@/session/session"
@@ -110,7 +111,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       const { TaskRegistry } = yield* Effect.promise(() => import("@opencode-ai/task/registry"))
       const reg = yield* TaskRegistry.Service
-      return yield* reg.list({ session_id: ctx.params.sessionID, include_terminal: true })
+      // TASKBOX: the board lives at the session tree root. Resolve it the same
+      // way tool/task.ts resolveTaskSession does, so viewing a subagent shows
+      // the root board instead of an empty one.
+      const rootSessionID = yield* rootSessionOf(session, ctx.params.sessionID)
+      return yield* reg.list({ session_id: rootSessionID, include_terminal: true })
     })
 
     const supervisor = Effect.fn("SessionHttpApi.supervisor")(function* (ctx: { params: { sessionID: SessionID } }) {

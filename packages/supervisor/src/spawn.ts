@@ -20,6 +20,7 @@ import { spawnRef } from "./spawn-ref"
 import { lookupFiber, lookupOutcome, trackFiber, trackOutcome, untrackOutcome } from "./outcome-ref"
 import { Bus } from "@opencode-ai/bus"
 import { SupervisorStalled } from "./events"
+import { rootSessionOf } from "./limits"
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { MessageV2 } from "@opencode-ai/core/session/message-v2"
 import { SessionRetry } from "@opencode-ai/core/session/retry"
@@ -553,18 +554,22 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const outcome = yield* Deferred.make<AgentOutcome>()
         const description = input.description ?? input.agentType
+        // TASKBOX: the task board lives at the session tree root, not the
+        // immediate parent. A depth >= 2 subagent's parent is a child session,
+        // so resolve the root before touching the bound task. MiMo 0.1.12 needs
+        // no walk: its subagents share the parent session.
+        const taskSessionID = yield* rootSessionOf(session, input.parentSessionID)
         // Auto-start the bound task: spawning an supervisor for a task IS that task
         // beginning work. Status transition is a structural side-effect of spawn,
         // not a model action (the model maintains task status unreliably).
-        // `done` stays gate/model-driven. Uses parentSessionID because the task
-        // lives in the parent/main session, not a peer's child session.
+        // `done` stays gate/model-driven.
         // ignoreCause (not ignore): TaskRegistry.start raises a missing task_id as
         // a *defect* (Effect.die), which Effect.ignore does NOT swallow -- only
         // ignoreCause does. A stale/missing task_id must never block the spawn,
         // but log on swallow so a genuine bug in start() leaves a breadcrumb.
         if (input.task_id) {
           yield* taskRegistry
-            .start({ session_id: input.parentSessionID, id: input.task_id, owner: input.supervisorID })
+            .start({ session_id: taskSessionID, id: input.task_id, owner: input.supervisorID })
             .pipe(Effect.ignoreCause({ log: "Warn", message: `auto-start of task ${input.task_id} failed` }))
         }
         const notify = (
@@ -666,6 +671,7 @@ export const layer = Layer.effect(
             const decision = yield* plugin.triggerSupervisorPreStop({
               sessionID: input.sessionID,
               parentSessionID: input.parentSessionID,
+              rootSessionID: taskSessionID,
               supervisorID: input.supervisorID,
               parentSupervisorID: input.parentSupervisorID,
               agentType: input.agentType,
@@ -712,7 +718,7 @@ export const layer = Layer.effect(
                   let gateIter = 0
                   while (true) {
                     const decision = yield* TaskGate.decide({
-                      session_id: input.parentSessionID,
+                      session_id: taskSessionID,
                       owner: input.supervisorID,
                       reactCount: gateIter,
                       maxReact: MAX_TASK_GATE_SUBAGENT_REACT,
@@ -749,7 +755,7 @@ export const layer = Layer.effect(
                 // Reconcile: DB truth wins over the model's self-reported header.
                 const remaining = input.gateEligible
                   ? yield* taskRegistry
-                      .list({ session_id: input.parentSessionID, owner: input.supervisorID, include_terminal: false })
+                      .list({ session_id: taskSessionID, owner: input.supervisorID, include_terminal: false })
                       .pipe(Effect.orElseSucceed(() => []))
                   : []
                 const stillActionable = remaining.filter((t) => t.status === "open" || t.status === "in_progress")
@@ -808,6 +814,7 @@ export const layer = Layer.effect(
                   const decision = yield* plugin.triggerSupervisorPostStop({
                     sessionID: input.sessionID,
                     parentSessionID: input.parentSessionID,
+                    rootSessionID: taskSessionID,
                     supervisorID: input.supervisorID,
                     parentSupervisorID: input.parentSupervisorID,
                     agentType: input.agentType,
