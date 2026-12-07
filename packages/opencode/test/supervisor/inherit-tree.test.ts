@@ -86,10 +86,10 @@ const permissionScenario = Effect.gen(function* () {
   yield* ensureProject
   const parentRule = { permission: "bash", pattern: "*", action: "deny" as const }
   const externalRule = { permission: "external_directory", pattern: `${dir}/outside/*`, action: "deny" as const }
-  const agentOnlyRule = { permission: "read", pattern: "*", action: "allow" as const }
+  const allowRule = { permission: "read", pattern: "*", action: "allow" as const }
   const parent = yield* sessions.create({
     title: "parent",
-    permission: [parentRule, externalRule, agentOnlyRule],
+    permission: [parentRule, externalRule, allowRule],
   })
   const child = yield* spawnChild(parent.id)
   const info = yield* sessions.get(child.sessionID)
@@ -106,7 +106,7 @@ const cwdScenario = Effect.gen(function* () {
 })
 
 describe("child inherits the tree root", () => {
-  it("copies the parent session's deny and external_directory rules", async () => {
+  it("inherits the parent session's full ruleset", async () => {
     const r = await run(permissionScenario)
     expect(r.childPermission).toContainEqual({ permission: "bash", pattern: "*", action: "deny" })
     expect(r.childPermission).toContainEqual({
@@ -114,8 +114,8 @@ describe("child inherits the tree root", () => {
       pattern: `${dir}/outside/*`,
       action: "deny",
     })
-    // A plain allow is agent-local and must not be copied into the child session.
-    expect(r.childPermission).not.toContainEqual({ permission: "read", pattern: "*", action: "allow" })
+    // MiMo 0.1.12 inheritance: the parent's allow rules carry into the child too.
+    expect(r.childPermission).toContainEqual({ permission: "read", pattern: "*", action: "allow" })
   })
 
   it("seeds the child session cwd from the parent's changed directory", async () => {

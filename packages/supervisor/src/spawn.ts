@@ -69,13 +69,6 @@ export function childPermission(input: {
   return [...base, ...denies]
 }
 
-// Mirrors opencode 1.19.6 tool/task.ts:139 deriveSubagentSessionPermission: only the
-// parent session's deny and external_directory rules cross into a spawned child.
-const parentSessionCeiling = (
-  ruleset: ReadonlyArray<SessionRuleset[number]> | undefined,
-): SessionRuleset =>
-  (ruleset ?? []).filter((rule) => rule.permission === "external_directory" || rule.action === "deny")
-
 /**
  * Cap on preStop ReAct re-entries per spawn -- prevents infinite loops.
  * MAX_PRE_REACT is a fixed constant; it is not read from hordecode.json.
@@ -956,12 +949,11 @@ export const layer = Layer.effect(
       const parent = yield* session.get(input.sessionID)
       // MiMo 0.1.12 actor spawn seeds the child cwd from its tree root; copy the
       // parent's changed directory at create so file tools start where the parent is.
-      const inheritedPeerPermission =
-        input.forkContext?.parentPermission?.map((p) => ({
-          permission: p.action,
-          pattern: p.resource,
-          action: p.effect,
-        })) ?? parentSessionCeiling(parent.permission)
+      const inheritedPeerPermission = input.forkContext?.parentPermission?.map((p) => ({
+        permission: p.action,
+        pattern: p.resource,
+        action: p.effect,
+      }))
       const permission = childPermission({
         inherited: inheritedPeerPermission,
         primaryTools: (yield* config.get()).experimental?.primary_tools,
@@ -1048,12 +1040,11 @@ export const layer = Layer.effect(
       const creating = !input.ownsSession && !resuming
       const parentSessionID = input.parentSessionID ?? input.sessionID
       const parent = creating ? yield* session.get(parentSessionID) : undefined
-      const inheritedPermission =
-        input.forkContext?.parentPermission?.map((p) => ({
-          permission: p.action,
-          pattern: p.resource,
-          action: p.effect,
-        })) ?? (parent ? parentSessionCeiling(parent.permission) : undefined)
+      const inheritedPermission = input.forkContext?.parentPermission?.map((p) => ({
+        permission: p.action,
+        pattern: p.resource,
+        action: p.effect,
+      }))
       const primaryTools = (yield* config.get()).experimental?.primary_tools
       const permission = childPermission({ inherited: inheritedPermission, primaryTools, agentType: input.agentType })
       const child = input.ownsSession || resuming

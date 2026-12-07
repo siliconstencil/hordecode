@@ -101,7 +101,7 @@ const CAREFUL = new Set(["edit", "bash", "webfetch"])
 // (MiMo 0.1.12 shared-actor semantics). The tree root is the top of parent_id.
 function sessionRoot(sessionID: SessionID): SessionID {
   let current = sessionID
-  for (let hop = 0; hop < 64; hop++) {
+  for (let hop = 0; hop < 8; hop++) {
     const row = Database.use((db) =>
       db.select({ parent_id: SessionTable.parent_id }).from(SessionTable).where(eq(SessionTable.id, current)).get(),
     )
