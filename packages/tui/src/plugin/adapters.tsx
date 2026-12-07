@@ -16,6 +16,7 @@ import { Prompt } from "../component/prompt"
 import type { useToast } from "../ui/toast"
 import * as Keymap from "../keymap"
 import { createCommandShim } from "./command-shim"
+import { dedupeSupervisors } from "../context/supervisor-rows"
 import type { PluginRoutes } from "./api"
 export type { RouteMap } from "./api"
 export { createPluginRoutes, createTuiApi } from "./api"
@@ -101,8 +102,7 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
       return sync.data.cron ?? []
     },
     supervisor() {
-      return Object.values(sync.data.supervisor)
-        .flat()
+      return dedupeSupervisors(Object.values(sync.data.supervisor).flat())
         .map((item) => (item.status === "stuck" ? { ...item, status: "unknown" as const } : item))
         .toSorted((a, b) => b.time_created - a.time_created) as ReturnType<TuiPluginApi["state"]["supervisor"]>
     },

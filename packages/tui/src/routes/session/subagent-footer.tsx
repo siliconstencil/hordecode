@@ -1,6 +1,7 @@
 import { createMemo, createSignal, Show } from "solid-js"
 import { useCurrentAgentID, useRouteData } from "../../context/route"
 import { selectMessages, useSync } from "../../context/sync"
+import { dedupeSupervisors } from "../../context/supervisor-rows"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
 import type { AssistantMessage } from "@opencode-ai/sdk/v2"
@@ -20,7 +21,7 @@ export function SubagentFooter() {
 
   const subagentInfo = createMemo(() => {
     const list = filterSupervisorList(
-      Object.values(sync.data.supervisor).flat(),
+      dedupeSupervisors(Object.values(sync.data.supervisor).flat()),
       route.sessionID,
       { get: (id) => sync.session.get(id) },
     )

@@ -117,7 +117,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       const { SupervisorRegistryService } = yield* Effect.promise(() => import("@opencode-ai/supervisor/registry"))
       const reg = yield* SupervisorRegistryService.Service
-      const rows = yield* reg.listBySession(ctx.params.sessionID)
+      // FORK_DELTA: MiMo 0.1.12 actors share the parent session; Hordecode
+      // subagents key their own child session rows, so include them here.
+      const own = yield* reg.listBySession(ctx.params.sessionID)
+      const children = yield* session.children(ctx.params.sessionID)
+      const childRows = yield* Effect.forEach(children, (child) => reg.listBySession(child.id), {
+        concurrency: "unbounded",
+      })
+      const rows = [...own, ...childRows.flat()]
       return rows.map((r) => {
         const status =
           r.status === "idle"
