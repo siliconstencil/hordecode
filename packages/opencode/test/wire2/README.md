@@ -3,7 +3,7 @@
 These probes boot an installed hordecode binary (the version is read at run time) against a
 scratch HORDECODE_HOME and a local mock provider. They never reach a real model and never write
 to /tmp. They are a manual regression guard for the WIRE1 rows, not part of the package suite:
-the full set took 9m30s on 2026-12-06 (34 probes, 0.1.7-rc14), and every probe needs the
+the full set took about 9 minutes on 2026-12-06 (0.1.7-rc14), and every probe needs the
 installed binary, so the package suite would be slowed unreasonably.
 
 ## Run
@@ -30,3 +30,12 @@ does not fit the 0.1.12-based supervisor. The feature and its probe were removed
 set now has 33 probes. The installation probe used to pin
 0.1.7-rc13 in its fixture; it now reads the installed version and no longer fails on a version
 bump.
+
+## Probes added for 0.1.7-rc16 (2026-12-06)
+
+Eight G probes cover the merged RC16 changes: `g1_checkpoint_active_supervisors` (SUBWAIT),
+`g2_no_auto_wait_reminder` (auto-wait revert), `g3_supervisor_spawn_default` (SUPMAP),
+`g4_parent_cancel_child` and `g5_supervisor_route_child` (SUPCANCEL),
+`g6_child_task_root_board` (TASKBOX), `g7_workflow_validation` and
+`g8_harness_skills_gate` (HARNESSMAP). The set now has 41 probes; the full set was LIVE 41/41
+on 0.1.7-rc16.

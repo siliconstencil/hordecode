@@ -304,6 +304,34 @@ class Handler(BaseHTTPRequestHandler):
                     call("supervisor", {"action": "spawn", "description": "child", "prompt": "start " + tid + " in parent " + psid, "subagent_type": "general"}, "call_sup_task_%d" % COUNT)
             else:
                 done()
+        elif mode == "supwait":
+            system = "\n".join(str(m.get("content", "")) for m in body.get("messages", []) if m.get("role") == "system")
+            lt = last_tool(body)
+            if "full-capability general-purpose subagent" in system:
+                time.sleep(float(sc.get("child_delay", 25)))
+                done("child slow ok")
+            elif lt is None:
+                call("supervisor", {"action": "spawn", "description": "slow helper", "prompt": "wait a long time", "subagent_type": "general"}, "call_supwait_%d" % COUNT)
+            else:
+                done()
+        elif mode == "taskbox":
+            system = "\n".join(str(m.get("content", "")) for m in body.get("messages", []) if m.get("role") == "system")
+            lt = last_tool(body)
+            if "full-capability general-purpose subagent" in system:
+                if "call_tb_child" in json.dumps(body):
+                    done("child task ok")
+                else:
+                    call("task", {"operation": {"action": "create", "summary": "child board probe"}}, "call_tb_child_%d" % COUNT)
+            elif lt is None:
+                call("supervisor", {"action": "spawn", "description": "task child", "prompt": "create a task", "subagent_type": "general"}, "call_tb_sup_%d" % COUNT)
+            else:
+                done()
+        elif mode == "workflow_validate":
+            lt = last_tool(body)
+            if lt is None:
+                call("workflow", {"operation": "status", "run_id": "probe-run", "name": "harness"}, "call_wf_validate_%d" % COUNT)
+            else:
+                done()
         elif mode == "skill_hidden_search":
             lt = last_tool(body)
             if lt is None:

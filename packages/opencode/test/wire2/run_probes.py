@@ -1206,6 +1206,303 @@ def probe_inbox_drain():
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts:1836 inbox.drain not draining", fix="drain queued inbox rows with a resolved seed", mimo_ref="MiMo v0.1.16 inbox/inbox.ts:102")
 
 
+# ---------------------------------------------------------------------------
+# RC16 merged-change probes (G1-G8)
+# ---------------------------------------------------------------------------
+
+AUTO_WAIT_MARKER = "Automatic subagent wait timed out"
+
+
+def _child_rows(home, parent_sid):
+    con = db_ro(home)
+    try:
+        return con.execute(
+            "SELECT r.session_id, r.supervisor_id, r.status, r.background, r.last_outcome "
+            "FROM supervisor_registry r JOIN session s ON s.id=r.session_id "
+            "WHERE s.parent_id=? ORDER BY r.time_created DESC",
+            (parent_sid,),
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def _running_child(home, parent_sid):
+    for row in _child_rows(home, parent_sid):
+        if row[2] == "running" and row[3] in (1, True):
+            return row
+    return None
+
+
+def _part_with(home, sid, needle):
+    con = db_ro(home)
+    try:
+        row = con.execute(
+            "SELECT json_extract(data,'$.text') FROM part WHERE session_id=? "
+            "AND json_extract(data,'$.text') LIKE ? ORDER BY time_created DESC LIMIT 1",
+            (sid, "%" + needle + "%"),
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def _spawn_slow_child(label, port, mode="supwait", child_delay=25):
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, mode, child_delay=child_delay)
+    srv = Serve(label, home, proj, port + 1)
+    sid = session_id_from_serve(srv, proj)
+    send_prompt(srv, sid, proj, "spawn a slow background helper")
+    child = wait_until(lambda: _running_child(home, sid), timeout=45)
+    return home, proj, mock, srv, sid, child
+
+
+def probe_g1_checkpoint_active_supervisors():
+    row = "G1 checkpoint Active Supervisors lists a running background child"
+    label, port = "g1subwait", 19701
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    part_text = None
+    rebuilt = None
+    try:
+        memdir = os.path.join(home, "data", "memory", "sessions", sid)
+        os.makedirs(memdir, exist_ok=True)
+        with open(os.path.join(memdir, "checkpoint.md"), "w", encoding="utf-8") as fh:
+            fh.write("# G1 checkpoint\nG1-PROBE-CHECKPOINT\n")
+        con = db_rw(home)
+        boundary = con.execute(
+            "SELECT id FROM message WHERE session_id=? AND json_extract(data,'$.role')='user' "
+            "ORDER BY time_created ASC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if boundary:
+            con.execute(
+                "UPDATE session SET last_checkpoint_message_id=? WHERE id=?",
+                (boundary[0], sid),
+            )
+            con.commit()
+        con.close()
+        try:
+            rebuilt = srv.post(
+                "/session/%s/command?directory=%s" % (sid, urllib.parse.quote(proj)),
+                {"command": "rebuild", "arguments": ""},
+                timeout=180,
+            )
+        except Exception as exc:
+            rebuilt = {"error": str(exc)}
+        part_text = wait_until(lambda: _part_with(home, sid, "## Active Supervisors"), timeout=45)
+    finally:
+        srv.stop()
+        mock.stop()
+    ev = evidence("g1_checkpoint_active_supervisors", {
+        "session": sid, "child": list(child[:2]) if child else None,
+        "child_rows": [list(r) for r in _child_rows(home, sid)] if os.path.exists(db_path(home)) else [],
+        "part_found": bool(part_text), "part_head": (part_text or "")[:400],
+        "rebuild_response": str(rebuilt)[:300],
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child and part_text and child[1] in part_text and "background supervisor" in part_text:
+        return rec(row, "LIVE", ev, note="a live /rebuild insert carried the child-keyed background supervisor row in its Active Supervisors block")
+    return rec(row, "DEAD", ev, root_cause="packages/supervisor/src/registry.ts renderForAgent/listActiveChildren did not surface the child row", fix="join child rows through Session.parent_id in listActiveChildren")
+
+
+def probe_g2_no_auto_wait_reminder():
+    row = "G2 no automatic subagent-wait reminder part (auto-wait removed)"
+    label, port = "g2autowait", 19703
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    marker_parts = None
+    try:
+        send_prompt(srv, sid, proj, "second turn while the helper runs")
+        time.sleep(5)
+        con = db_ro(home)
+        marker_parts = con.execute(
+            "SELECT count(*) FROM part WHERE json_extract(data,'$.text') LIKE ?",
+            ("%" + AUTO_WAIT_MARKER + "%",),
+        ).fetchone()[0]
+        con.close()
+    finally:
+        srv.stop()
+        mock.stop()
+    grep = subprocess.run(["grep", "-aFc", AUTO_WAIT_MARKER, BIN], capture_output=True, text=True)
+    binary_hits = int(grep.stdout.strip() or "0")
+    src_file = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "session", "subagent-wait.ts"))
+    src_present = os.path.exists(src_file)
+    ev = evidence("g2_no_auto_wait_reminder", {
+        "session": sid, "child": list(child[:2]) if child else None,
+        "marker_parts": marker_parts, "binary_marker_hits": binary_hits,
+        "src_file_present": src_present, "src_file": "packages/opencode/src/session/subagent-wait.ts",
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child and marker_parts == 0 and binary_hits == 0 and not src_present:
+        return rec(row, "LIVE", ev, note="with a running background child and a second main turn, zero reminder parts were written and the binary carries no reminder string")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts still injects the automatic wait reminder", fix="remove subagentWaitAction/subagentWaitReminder from the loop")
+
+
+def probe_g3_supervisor_spawn_default():
+    row = "G3 supervisor tool description keeps spawn as the default"
+    label, port = "g3supmap", 19705
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "text")
+    try:
+        rc = run_cli(label, home, proj, "hello supervisor text")
+    finally:
+        mock.stop()
+    bodies = main_bodies(mock.bodies())
+    tool = tool_by_name(bodies[0], "supervisor") if bodies else None
+    desc = (tool or {}).get("function", {}).get("description", "")
+    ev = evidence("g3_supervisor_spawn_default", {
+        "rc": rc, "description_chars": len(desc),
+        "spawn_default": "`spawn` is the DEFAULT" in desc,
+        "run_is_exception": "BLOCKS the entire conversation" in desc and "rare" in desc.lower(),
+        "spawn_example": '"action":"spawn"' in desc,
+        "description_head": desc[:600],
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if "`spawn` is the DEFAULT" in desc and "BLOCKS the entire conversation" in desc and '"action":"spawn"' in desc:
+        return rec(row, "LIVE", ev, note="the live supervisor tool description teaches spawn as the default and run as the blocking exception")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/supervisor.txt spawn-default guidance missing", fix="restore spawn-first wording from MiMo 0.1.12 actor.txt:5-33")
+
+
+def probe_g4_parent_cancel_child():
+    row = "G4 cancelling a parent cancels its running child subagent row"
+    label, port = "g4supcancel", 19706
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    abort = None
+    cancelled = None
+    try:
+        abort = srv.post("/session/%s/abort?directory=%s" % (sid, urllib.parse.quote(proj)), {})
+        cancelled = wait_until(
+            lambda: next((r for r in _child_rows(home, sid) if r[4] == "cancelled"), None),
+            timeout=30,
+        )
+    finally:
+        srv.stop()
+        mock.stop()
+    ev = evidence("g4_parent_cancel_child", {
+        "session": sid, "child": list(child[:2]) if child else None,
+        "abort_response": abort, "cancelled_row": list(cancelled) if cancelled else None,
+        "all_child_rows": [list(r) for r in _child_rows(home, sid)] if os.path.exists(db_path(home)) else [],
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child and cancelled and cancelled[0] == child[0] and cancelled[4] == "cancelled":
+        return rec(row, "LIVE", ev, note="POST /session/<parent>/abort cascaded to the running child supervisor row and recorded last_outcome=cancelled")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/prompt.ts cancelDescendants did not cancel the child-keyed row", fix="cancel every live child row found through Session.parent_id")
+
+
+def probe_g5_supervisor_route_child():
+    row = "G5 parent supervisor route returns the child row"
+    label, port = "g5suproute", 19708
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    rows = []
+    matched = None
+    try:
+        rows = srv.get("/session/%s/supervisor?directory=%s" % (sid, urllib.parse.quote(proj)))
+        matched = next(
+            (r for r in rows if r.get("session_id") == (child[0] if child else None)),
+            None,
+        )
+    finally:
+        srv.stop()
+        mock.stop()
+    ev = evidence("g5_supervisor_route_child", {
+        "session": sid, "child": list(child[:2]) if child else None,
+        "route_rows": [{"supervisor_id": r.get("supervisor_id"), "session_id": r.get("session_id"), "status": r.get("status")} for r in rows],
+        "matched": matched,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if child and matched and matched.get("supervisor_id") == child[1]:
+        return rec(row, "LIVE", ev, note="GET /session/<parent>/supervisor listed the child-keyed supervisor row")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts supervisor handler omits child rows", fix="union own and child session registry rows")
+
+
+def _task_row(home):
+    con = db_ro(home)
+    try:
+        return con.execute(
+            "SELECT session_id, status FROM task WHERE summary='child board probe' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        con.close()
+
+
+def probe_g6_child_task_root_board():
+    row = "G6 a child's bare task create lands on the root session board"
+    label, port = "g6taskbox", 19710
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "taskbox")
+    srv = Serve(label, home, proj, port + 1)
+    sid = session_id_from_serve(srv, proj)
+    task_row = None
+    try:
+        send_prompt(srv, sid, proj, "have the child create a task")
+        task_row = wait_until(lambda: _task_row(home), timeout=45)
+    finally:
+        srv.stop()
+        mock.stop()
+    child_ran = any(
+        "full-capability general-purpose subagent" in system_text(b) for b in mock.bodies()
+    )
+    ev = evidence("g6_child_task_root_board", {
+        "root_session": sid, "task_row": list(task_row) if task_row else None,
+        "child_ran": child_ran, "requests": len(mock.bodies()),
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if task_row and task_row[0] == sid and child_ran:
+        return rec(row, "LIVE", ev, note="the child's task create with no session_id was rooted to the tree's main session board")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/task.ts resolveTaskSession did not walk to the tree root", fix="resolve bare child operations to the root session")
+
+
+def probe_g7_workflow_validation():
+    row = "G7 workflow rejects an operation-irrelevant key"
+    label, port = "g7harnessmap", 19712
+    home = compose_home(label, port)
+    proj = project(label)
+    mock = Mock(label, port, "workflow_validate")
+    try:
+        rc = run_cli(label, home, proj, "validate a workflow call")
+    finally:
+        mock.stop()
+    raw = mock.raw()
+    message = "workflow status: name only apply to run."
+    ev = evidence("g7_workflow_validation", {
+        "rc": rc, "message": message, "message_present": message in raw,
+        "requests": len(mock.bodies()),
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    if rc == 0 and message in raw:
+        return rec(row, "LIVE", ev, note="a status call carrying the run-only `name` key was rejected with the per-operation validation message")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/workflow.ts validateWorkflowInput not reached", fix="validate per-operation keys before resolving the runtime")
+
+
+def probe_g8_harness_skills_gate():
+    row = "G8 HORDECODE_DISABLE_HARNESS_SKILLS=1 skips harness skill extraction"
+    out = {}
+    for label, port, env in (
+        ("g8harnessdefault", 19714, None),
+        ("g8harnessoff", 19716, {"HORDECODE_DISABLE_HARNESS_SKILLS": "1"}),
+    ):
+        home = compose_home(label, port)
+        proj = project(label)
+        mock = Mock(label, port, "text")
+        try:
+            rc = run_cli(label, home, proj, "hello harness gate", extra_env=env)
+        finally:
+            mock.stop()
+        root = os.path.join(home, "data", "harness")
+        count = 0
+        if os.path.isdir(root):
+            for _dirpath, _dirnames, filenames in os.walk(root):
+                count += sum(1 for f in filenames if f == "SKILL.md")
+        out[label] = {"rc": rc, "harness_dir": os.path.isdir(root), "skill_files": count}
+    ev = evidence("g8_harness_skills_gate", out)
+    default = out["g8harnessdefault"]
+    off = out["g8harnessoff"]
+    if default["harness_dir"] and default["skill_files"] > 0 and not off["harness_dir"] and off["skill_files"] == 0:
+        return rec(row, "LIVE", ev, note="the default boot extracted the harness bundle; HORDECODE_DISABLE_HARNESS_SKILLS=1 created no harness skills tree")
+    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/skill/index.ts disableHarnessSkills gate not applied", fix="skip extractHarnessBundle when the runtime flag is set")
+
+
 PROBES = {
     "memory_migration": probe_memory_migration,
     "history_backfill": probe_history_backfill,
@@ -1240,6 +1537,14 @@ PROBES = {
     "permission_routing": probe_permission_routing,
     "task_owner": probe_task_owner,
     "inbox_drain": probe_inbox_drain,
+    "g1_checkpoint_active_supervisors": probe_g1_checkpoint_active_supervisors,
+    "g2_no_auto_wait_reminder": probe_g2_no_auto_wait_reminder,
+    "g3_supervisor_spawn_default": probe_g3_supervisor_spawn_default,
+    "g4_parent_cancel_child": probe_g4_parent_cancel_child,
+    "g5_supervisor_route_child": probe_g5_supervisor_route_child,
+    "g6_child_task_root_board": probe_g6_child_task_root_board,
+    "g7_workflow_validation": probe_g7_workflow_validation,
+    "g8_harness_skills_gate": probe_g8_harness_skills_gate,
 }
 
 
