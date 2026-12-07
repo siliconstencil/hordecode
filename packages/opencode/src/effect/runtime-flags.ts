@@ -41,6 +41,13 @@ export class Service extends ConfigService.Service<Service>()("@opencode/Runtime
     Config.orElse(() => Config.boolean("OPENCODE_DISABLE_EXTERNAL_SKILLS")),
     Config.withDefault(false),
   ),
+  // Ported from MiMo 0.1.12 packages/opencode/src/flag/flag.ts:299-300 (the
+  // runtime-evaluated skill-bundle disable getter pattern): skip the harness
+  // bundle entirely when set, so no harness:* skill is extracted or discovered.
+  disableHarnessSkills: Config.boolean("HORDECODE_DISABLE_HARNESS_SKILLS").pipe(
+    Config.orElse(() => Config.boolean("OPENCODE_DISABLE_HARNESS_SKILLS")),
+    Config.withDefault(false),
+  ),
   disableLspDownload: Config.boolean("HORDECODE_DISABLE_LSP_DOWNLOAD").pipe(
     Config.orElse(() => Config.boolean("OPENCODE_DISABLE_LSP_DOWNLOAD")),
     Config.withDefault(false),
