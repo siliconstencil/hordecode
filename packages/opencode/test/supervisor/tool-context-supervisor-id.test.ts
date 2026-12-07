@@ -284,7 +284,10 @@ it.instance("a supervisor-spawned child runs tools with ctx.supervisorID equal t
 
     // A foreground spawn returns before its child turn ends; wait for the outcome first.
     yield* Deferred.await(spawned.outcome)
-    const rows = yield* tasks.list({ session_id: spawned.sessionID, include_terminal: true })
+    // A child's bare task operation acts on the root board of its tree (TASKBOX, as MiMo 0.1.12's
+    // shared actor session); the child's own board stays empty.
+    expect(yield* tasks.list({ session_id: spawned.sessionID, include_terminal: true })).toHaveLength(0)
+    const rows = yield* tasks.list({ session_id: parent.id, include_terminal: true })
     expect(rows.length).toBe(1)
     expect(spawned.supervisorID).not.toBe("main")
     expect(rows[0]?.owner).toBe(spawned.supervisorID)
