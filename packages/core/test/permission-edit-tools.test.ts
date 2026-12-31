@@ -7,6 +7,6 @@ import { EDIT_TOOLS } from "../src/permission/edit-tools"
 
 describe("edit tool list", () => {
   test("pins the tools that answer to the edit permission", () => {
-    expect([...EDIT_TOOLS]).toEqual(["edit", "write", "apply_patch", "multiedit", "hashline_edit"])
+    expect([...EDIT_TOOLS]).toEqual(["edit", "write", "apply_patch", "multiedit", "hashline_edit", "notebook_edit"])
   })
 })

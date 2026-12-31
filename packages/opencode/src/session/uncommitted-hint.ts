@@ -1,4 +1,5 @@
 import { Log } from "@opencode-ai/core/util"
+import { safeGitArgs } from "@opencode-ai/core/git-safe"
 
 const log = Log.create({ service: "session.uncommitted-hint" })
 
@@ -83,10 +84,11 @@ export async function probeUncommittedGitStatus(input: {
 
   const run = async (): Promise<UncommittedGitProbe> => {
     const opts = { cwd: input.cwd, stdout: "pipe" as const, stderr: "ignore" as const }
-    const repo = spawn(["git", "rev-parse", "--is-inside-work-tree"], opts)
+    // Hordecode R6: safe git config (no repo fsmonitor/hooks); departs from opencode session/uncommitted-hint.ts.
+    const repo = spawn(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], opts)
     children.push(repo)
     if ((await repo.exited) !== 0) return skipProbe()
-    const status = spawn(["git", "status", "--porcelain"], opts)
+    const status = spawn(["git", ...safeGitArgs(["status", "--porcelain"])], opts)
     children.push(status)
     const text = await new Response(status.stdout).text()
     return { isRepo: true, status: (await status.exited) === 0 ? text : "" }

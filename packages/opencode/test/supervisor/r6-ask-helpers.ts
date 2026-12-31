@@ -71,7 +71,11 @@ export const ask = Effect.fn("r6.ask")(function* (target: SessionID, question: s
   const llm = yield* TestLLMServer
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
-  const asker = yield* sessions.create({ title: "R6 asker", permission: allowAll })
+  const asker = yield* sessions.create({
+    title: "R6 asker",
+    // The first contact with another session asks the user; "*" does not answer it, a rule that names it does.
+    permission: [...allowAll, { permission: "session_contact", pattern: "*", action: "allow" as const }],
+  })
   yield* llm.toolMatch((hit) => has(hit, "ASK-GO") && lastRole(hit) === "user", "session", {
     operation: { action: "ask", session_id: target, question },
   })

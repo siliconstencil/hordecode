@@ -1,10 +1,16 @@
+import { matchStart } from "./window"
+
+export const ENTITY_MAX_CHARS = 60
+
 export function extractEntities(text: string): string[] {
   if (!text) return []
   const seen = new Set<string>()
   const out: string[] = []
   const push = (raw: string) => {
     const t = raw.trim().replace(/\s+/g, " ")
-    if (!t || t.length < 2) return
+    // Hordecode-own: an entity is a name, not a sentence. Apostrophes in prose ("don't ... it's")
+    // matched as one quoted span and stored 4,103 fragments over 80 chars in a real database.
+    if (!t || t.length < 2 || t.length > ENTITY_MAX_CHARS) return
     const key = t.toLowerCase()
     if (seen.has(key)) return
     seen.add(key)
@@ -12,7 +18,8 @@ export function extractEntities(text: string): string[] {
   }
 
   // Quoted entities: "foo", 'foo', `foo`
-  const quotedRe = /"([^"]{2,})"|'([^']{2,})'|`([^`]{2,})`/g
+  // Single quotes count only when not inside a word (so "don't" and "it's" never open a span); no span crosses a line.
+  const quotedRe = /"([^"\n]{2,60})"|(?<![A-Za-z0-9])'([^'\n]{2,60})'(?![A-Za-z0-9])|`([^`\n]{2,60})`/g
   let m: RegExpExecArray | null
   while ((m = quotedRe.exec(text)) !== null) {
     const val = m[1] ?? m[2] ?? m[3]
@@ -37,8 +44,20 @@ export function extractEntities(text: string): string[] {
   return out
 }
 
-export function expandContext(body: string, snippet: string): string {
+// Hordecode-own: with a query the excerpt is the window around its best match, the one the rerank passage uses
+// (window.ts). The snippet token below does not locate a deep match: a full-text snippet starts with "...".
+// Without a match (vector-only hit) the snippet path applies.
+const EXCERPT_CHARS = 600
+
+export function expandContext(body: string, snippet: string, query?: string): string {
   if (!body || !snippet) return snippet ?? body ?? ""
+  const at = query ? matchStart(body, query, EXCERPT_CHARS) : -1
+  if (at >= 0) {
+    const from = Math.min(at, Math.max(0, body.length - EXCERPT_CHARS))
+    const line = body.lastIndexOf("\n", from) + 1
+    const start = from - line <= 80 && from + EXCERPT_CHARS < body.length ? line : from
+    return body.slice(start, start + EXCERPT_CHARS)
+  }
   const lowerBody = body.toLowerCase()
   const lowerSnip = snippet.toLowerCase().replace(/<<|>>/g, "").trim()
   // find snippet's core token in body

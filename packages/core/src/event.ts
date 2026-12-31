@@ -236,6 +236,7 @@ export const layerWith = (options?: LayerOptions) =>
               const list = projectors.get(event.type) ?? []
               return yield* Effect.uninterruptible(
                 Effect.gen(function* () {
+                  // Upstream opencode v1.19.6 packages/core/src/event.ts:240 has no transaction label.
                   const committed = yield* db
                     .transaction(
                       () =>
@@ -348,7 +349,7 @@ export const layerWith = (options?: LayerOptions) =>
                             .pipe(Effect.orDie)
                           return { aggregateID, seq }
                         }),
-                      { behavior: "immediate" },
+                      { behavior: "immediate", label: "event.commit" },
                     )
                     .pipe(Effect.orDie)
                   if (committed) {
@@ -512,12 +513,14 @@ export const layerWith = (options?: LayerOptions) =>
       }
 
       function remove(aggregateID: string) {
+        // Upstream opencode v1.19.6 packages/core/src/event.ts:516 has no transaction label.
         return db
           .transaction(() =>
             Effect.gen(function* () {
               yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
               yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
             }),
+            { label: "event.remove" },
           )
           .pipe(Effect.orDie)
       }

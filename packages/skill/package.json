@@ -24,7 +24,6 @@
     "@opencode-ai/global": "workspace:*",
     "@opencode-ai/schema": "workspace:*",
     "@opencode-ai/shared": "workspace:*",
-    "effect": "catalog:",
-    "gray-matter": "4.0.3"
+    "effect": "catalog:"
   }
 }

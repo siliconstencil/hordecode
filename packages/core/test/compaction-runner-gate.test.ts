@@ -1,9 +1,5 @@
 import { expect, test } from "bun:test"
 import { DateTime, Effect, Schema, Stream } from "effect"
-// Prime the storage layer before the session graph so the circular-import TDZ in
-// storage.ts:328 does not fire when this test loads under either compaction.ts version.
-import { defaultLayer as _storageDefaultLayer } from "@opencode-ai/core/storage/storage"
-void _storageDefaultLayer
 import { SessionCompaction } from "@opencode-ai/core/session/compaction"
 import { Config } from "@opencode-ai/core/config"
 import { ConfigCompaction } from "@opencode-ai/core/config/compaction"

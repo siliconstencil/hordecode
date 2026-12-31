@@ -254,6 +254,7 @@ export async function migrateProjectMemoryKey(input: MigrateProjectMemoryInput):
             .run()
         }
       }),
+      { label: "memory.migrateProject" },
     ),
   )
 

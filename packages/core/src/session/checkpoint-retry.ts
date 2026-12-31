@@ -45,7 +45,7 @@ export async function runValidatorsForCkpt(
   injected: {
     priorTitles: Set<string>
     expectedRevisions: { id: string; expectedText: string }[]
-    // SX2: resolved key from MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+    // Resolved key from MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
     // (project id for git) plus the directory-derived non-git key.
     projectKey: string
     budgets?: { checkpoint: number; memory: number; progress_per_task: number }

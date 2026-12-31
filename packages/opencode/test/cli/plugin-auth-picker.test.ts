@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test"
-import { resolvePluginProviders } from "../../src/cli/cmd/providers"
+import { matchProviderInput, resolvePluginProviders } from "../../src/cli/cmd/providers"
 import type { Hooks } from "@opencode-ai/plugin"
 
 function hookWithAuth(provider: string): Hooks {
@@ -116,5 +116,25 @@ describe("resolvePluginProviders", () => {
       providerNames: {},
     })
     expect(result).toEqual([])
+  })
+})
+
+describe("matchProviderInput", () => {
+  const catalog = {
+    commandcode: { name: "Command Code" },
+    minimax: { name: "MiniMax" },
+  }
+
+  test("matches a direct provider id", () => {
+    expect(matchProviderInput("commandcode", catalog)).toBe("commandcode")
+  })
+
+  test("matches a display name case-insensitively", () => {
+    expect(matchProviderInput("command code", catalog)).toBe("commandcode")
+    expect(matchProviderInput("MiniMax", catalog)).toBe("minimax")
+  })
+
+  test("returns undefined for an unknown input", () => {
+    expect(matchProviderInput("nope", catalog)).toBeUndefined()
   })
 })

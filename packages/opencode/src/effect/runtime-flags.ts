@@ -1,9 +1,15 @@
 import { Config, ConfigProvider, Context, Effect, Layer, Option } from "effect"
 import { ConfigService } from "@/effect/config-service"
 
-const bool = (name: string) => Config.boolean(name).pipe(Config.withDefault(false))
+// An OPENCODE_ name is read as HORDECODE_ first, OPENCODE_ as fallback (CLAUDE.md env rule),
+// the same pairing enabledByExperimental below already uses.
+const paired = <A>(name: string, make: (name: string) => Config.Config<A>) =>
+  name.startsWith("OPENCODE_")
+    ? make(`HORDECODE_${name.slice("OPENCODE_".length)}`).pipe(Config.orElse(() => make(name)))
+    : make(name)
+const bool = (name: string) => paired(name, Config.boolean).pipe(Config.withDefault(false))
 const positiveInteger = (name: string) =>
-  Config.number(name).pipe(
+  paired(name, Config.number).pipe(
     Config.map((value) => (Number.isInteger(value) && value > 0 ? value : undefined)),
     Config.orElse(() => Config.succeed(undefined)),
   )
@@ -19,6 +25,12 @@ const enabledByExperimental = (name: string) => {
     Config.map((flags) => Option.getOrElse(flags.enabled, () => flags.experimental)),
   )
 }
+
+// Hordecode-own: HORDECODE_CORE_ONLY promises that nothing of Claude Code is inherited; core/src/flag/flag.ts has the same rule.
+const claudeCodeOff = Config.all({
+  core: bool("OPENCODE_CORE_ONLY"),
+  all: bool("OPENCODE_DISABLE_CLAUDE_CODE"),
+}).pipe(Config.map((flags) => flags.core || flags.all))
 
 export class Service extends ConfigService.Service<Service>()("@opencode/RuntimeFlags", {
   autoShare: Config.boolean("HORDECODE_AUTO_SHARE").pipe(
@@ -53,20 +65,14 @@ export class Service extends ConfigService.Service<Service>()("@opencode/Runtime
     Config.withDefault(false),
   ),
   disableClaudeCodePrompt: Config.all({
-    broad: Config.boolean("HORDECODE_DISABLE_CLAUDE_CODE").pipe(
-      Config.orElse(() => Config.boolean("OPENCODE_DISABLE_CLAUDE_CODE")),
-      Config.withDefault(false),
-    ),
+    broad: claudeCodeOff,
     direct: Config.boolean("HORDECODE_DISABLE_CLAUDE_CODE_PROMPT").pipe(
       Config.orElse(() => Config.boolean("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")),
       Config.withDefault(false),
     ),
   }).pipe(Config.map((flags) => flags.broad || flags.direct)),
   disableClaudeCodeSkills: Config.all({
-    broad: Config.boolean("HORDECODE_DISABLE_CLAUDE_CODE").pipe(
-      Config.orElse(() => Config.boolean("OPENCODE_DISABLE_CLAUDE_CODE")),
-      Config.withDefault(false),
-    ),
+    broad: claudeCodeOff,
     direct: Config.boolean("HORDECODE_DISABLE_CLAUDE_CODE_SKILLS").pipe(
       Config.orElse(() => Config.boolean("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")),
       Config.withDefault(false),

@@ -1,3 +1,5 @@
+import { errorMessage } from "./error"
+
 type Definition = {
   [method: string]: (input: any) => any
 }
@@ -14,10 +16,16 @@ export function listen(rpc: Definition) {
         const result = await rpc[parsed.method](parsed.input)
         postMessage(JSON.stringify({ type: "rpc.result", result, id: parsed.id }))
       } catch (error) {
-        postMessage(JSON.stringify({ type: "rpc.error", error: String(error), id: parsed.id }))
+        postMessage(JSON.stringify({ type: "rpc.error", error: failureMessage(error), id: parsed.id }))
       }
     }
   }
+}
+
+// Some failures keep their text on the cause: a taken --port rejects with an empty ServeError.
+function failureMessage(error: unknown): string {
+  if (error instanceof Error && !error.message && error.cause) return failureMessage(error.cause)
+  return errorMessage(error)
 }
 
 export function emit(event: string, data: unknown) {
@@ -31,6 +39,7 @@ export function client<T extends Definition>(target: {
   const pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void }>()
   const listeners = new Map<string, Set<(data: any) => void>>()
   let id = 0
+  let closed: Error | undefined
   target.onmessage = async (evt) => {
     const parsed = JSON.parse(evt.data)
     if (parsed.type === "rpc.result") {
@@ -59,10 +68,17 @@ export function client<T extends Definition>(target: {
   return {
     call<Method extends keyof T>(method: Method, input: Parameters<T[Method]>[0]): Promise<ReturnType<T[Method]>> {
       const requestId = id++
+      if (closed) return Promise.reject(closed)
       return new Promise((resolve, reject) => {
         pending.set(requestId, { resolve, reject })
         target.postMessage(JSON.stringify({ type: "rpc.request", method, input, id: requestId }))
       })
+    },
+    // The other side is gone: nothing answers any more, so every waiting and every later call fails with the reason.
+    close(reason: Error) {
+      closed = reason
+      for (const entry of pending.values()) entry.reject(reason)
+      pending.clear()
     },
     on<Data>(event: string, handler: (data: Data) => void) {
       let handlers = listeners.get(event)
@@ -77,3 +93,5 @@ export function client<T extends Definition>(target: {
     },
   }
 }
+
+export * as Rpc from "./rpc"

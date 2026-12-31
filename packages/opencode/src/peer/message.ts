@@ -5,12 +5,14 @@ import { Session } from "@/session/session"
 import { MessageID, PartID } from "@/session/schema"
 import type { SessionID } from "@/session/schema"
 import { Log } from "@opencode-ai/core/util"
-import { and, eq, gt, gte, inArray, lte, ne, sql } from "drizzle-orm"
+import { and, eq, gt, gte, inArray, lte, ne, notInArray, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ulid } from "ulid"
-import { PeerAuditTable, PeerInstanceTable, PeerMessageTable } from "./sql"
+import { PeerAuditTable, PeerInstanceTable, PeerMessageTable, PeerSessionTable } from "./sql"
+import { pidAlive } from "./run-state-owner"
+import { PeerExchange } from "./exchange"
 import type { PeerAuditAction, PeerMessageRow, PeerMessageState } from "./sql"
 import { PROTOCOL, STALE_MS } from "./identity"
 import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
@@ -21,7 +23,7 @@ import type { PeerAcceptMode } from "./policy"
 
 const log = Log.create({ service: "peer-message" })
 
-// XH slice 1 limits (OD7). Every value is checked at send; the recipient
+// Limits. Every value is checked at send; the recipient
 // re-checks the ones that decide whether a queued row becomes an effect.
 export const LIMITS = {
   textBytes: 16 * 1024,
@@ -37,7 +39,7 @@ export const LIMITS = {
   holdMs: 5 * 60 * 1000,
 } as const
 
-// XH slice 3 (injection defence). The body is escaped and wrapped in a fixed,
+// The body is escaped and wrapped in a fixed,
 // machine-recognisable envelope; the model is told the content is data, not an
 // instruction, before it sees a single line of it. Slash commands in peer text
 // are inert because the drain writes a text part, never a prompt command.
@@ -53,10 +55,26 @@ export function escapePeerBody(body: string): string {
  * Wrap the body for the synthetic text part. Attributes are escaped as well so
  * a crafted id cannot close the tag.
  */
-export function renderPeerEnvelope(row: Pick<PeerMessageRow, "message_id" | "sender_instance_id" | "hop" | "body">) {
-  const id = escapePeerBody(row.message_id)
-  const from = escapePeerBody(row.sender_instance_id)
-  return `${PEER_ENVELOPE}\n\n<peer_message id="${id}" from="${from}" hop="${row.hop}" trust="untrusted">\n${escapePeerBody(sanitizeText(row.body))}\n</peer_message>`
+// Attribute values also escape quotes: message_id and session ids come from the sender, and an unescaped `"` would
+// let a crafted id forge another attribute (for example the reply target).
+export function escapePeerAttribute(value: string): string {
+  return escapePeerBody(value).replace(/"/g, "&quot;").replace(/'/g, "&#39;")
+}
+
+export function renderPeerEnvelope(
+  row: Pick<PeerMessageRow, "message_id" | "sender_instance_id" | "hop" | "body"> &
+    Partial<Pick<PeerMessageRow, "sender_session_id" | "created_at">>,
+) {
+  const id = escapePeerAttribute(row.message_id)
+  const from = escapePeerAttribute(row.sender_instance_id)
+  // Hordecode-own: the sender session makes a reply addressable; absent for a session-less CLI send.
+  const session = row.sender_session_id ? ` from_session="${escapePeerAttribute(row.sender_session_id)}"` : ""
+  const hint = row.sender_session_id
+    ? `\nIf a reply is needed: peer_send with session="${escapePeerAttribute(row.sender_session_id)}" and reply_to="${id}" (to_instance is resolved from the session).`
+    : ""
+  // Hordecode-own: local send time, so the receiver can tell how old the message is.
+  const sent = row.created_at ? ` sent="${new Date(row.created_at).toLocaleString("sv-SE")}"` : ""
+  return `${PEER_ENVELOPE}${hint}\n\n<peer_message id="${id}" from="${from}"${session}${sent} hop="${row.hop}" trust="untrusted">\n${escapePeerBody(sanitizeText(row.body))}\n</peer_message>`
 }
 
 export class PeerRejected extends Schema.TaggedErrorClass<PeerRejected>()("PeerRejected", {
@@ -66,6 +84,15 @@ export class PeerRejected extends Schema.TaggedErrorClass<PeerRejected>()("PeerR
   override get message() {
     return `peer message rejected: ${this.reason} (${this.detail})`
   }
+}
+
+// Hordecode-own: sender identity used for dedup. The instance id changes on
+// every process or CLI call, so a retry would never match; the session id (or
+// the directory for a session-less CLI send) is stable. Prefixes keep the two
+// namespaces apart, and rows written before this key existed carry
+// `inst:<instance id>` so their behavior is unchanged.
+export function senderKeyOf(input: { senderSessionId?: string; senderDirectory: string }) {
+  return input.senderSessionId ? `ses:${input.senderSessionId}` : `dir:${input.senderDirectory}`
 }
 
 export interface SendInput {
@@ -148,10 +175,28 @@ export interface Interface {
   readonly list: (input?: { directory?: string }) => Effect.Effect<
     { id: string; pid: number; directory: string; version: string; startedAt: number; heartbeatAt: number }[]
   >
-  // XH slice 3 (SX1): what THIS instance may talk to. Policy-filtered before
+  // What THIS instance may talk to. Policy-filtered before
   // any name or directory is shown; the instance's own row is excluded.
   readonly listPeers: () => Effect.Effect<VisiblePeer[]>
+  // Hordecode-own: admitted peers with the root sessions each one last ran a turn in.
+  readonly listPeerSessions: (input?: { perInstance?: number }) => Effect.Effect<PeerWithSessions[]>
+  // Hordecode-own: the live instance that serves a session, or the admitted candidates when it is ambiguous.
+  readonly resolveSession: (input: { sessionId: string; directory?: string }) => Effect.Effect<SessionResolution>
 }
+
+export interface PeerSession {
+  id: string
+  title: string
+  at: number
+}
+
+export interface PeerWithSessions extends VisiblePeer {
+  sessions: PeerSession[]
+}
+
+export type SessionResolution =
+  | { ok: true; instanceId: string; via: "owner" | "directory" }
+  | { ok: false; reason: "unknown-session" | "no-instance" | "ambiguous"; candidates: VisiblePeer[] }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/PeerMessage") {}
 
@@ -178,7 +223,7 @@ function takeToken(sender: string, now: number): boolean {
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
 
-// Slice 1 keeps newlines and tabs; every other C0 control and DEL is removed
+// The body keeps newlines and tabs; every other C0 control and DEL is removed
 // before the text can reach a message part. The envelope and slash-command
 // inertness are slice 3.
 export function sanitizeText(text: string): string {
@@ -246,7 +291,7 @@ export const layer = Layer.effect(
     const policy = Effect.fnUntraced(function* () {
       const cfg = yield* config.get()
       const mode: PeerAcceptMode = cfg.peer?.enabled === true ? (cfg.peer?.accept ?? "off") : "off"
-      return { mode, allowlist: cfg.peer?.allowlist ?? [] }
+      return { mode, allowlist: cfg.peer?.allowlist ?? [], inbound: cfg.peer?.inbound }
     })
 
     const localDirectory = Effect.fnUntraced(function* () {
@@ -285,8 +330,8 @@ export const layer = Layer.effect(
       // Held first-contact rows are released once the human adds the sender
       // instance id to the allowlist (the row cannot expire between sweeps:
       // its expires_at is the hold deadline and the expired pass above owns
-      // that boundary). The UPDATE bumps data_version, so the poller drains a
-      // released row within one probe.
+      // that boundary). `requeued` in the result tells the poller to drain: this
+      // connection's own UPDATE does not move data_version.
       const { mode, allowlist } = yield* policy()
       const directory = yield* localDirectory()
       const heldRows = yield* db
@@ -311,6 +356,8 @@ export const layer = Layer.effect(
           known: true,
         })
         if (!verdict.admitted || verdict.hold) continue
+        // A row waiting for the receiving user's answer is released by that answer, not by the sweep.
+        if (PeerExchange.byRef(row.id)?.state === "pending") continue
         yield* db
           .update(PeerMessageTable)
           .set({ state: "queued", claim_id: null, claimed_at: null })
@@ -327,15 +374,49 @@ export const layer = Layer.effect(
         released += 1
       }
 
-      if (expiredRows.length > 0 || requeuedRows.length > 0 || released > 0) {
+      // Hordecode-own: a restarted receiver gets a new instance id, so rows still
+      // addressed to a dead instance of this directory are re-addressed to this
+      // live one. Dead means no active, fresh heartbeat row (pruned rows count).
+      // Admission is unchanged: the drain still applies the receiver policy.
+      let readdressed = 0
+      if (mode !== "off") {
+        const live = (yield* db
+          .select({ id: PeerInstanceTable.id, pid: PeerInstanceTable.pid })
+          .from(PeerInstanceTable)
+          .where(and(eq(PeerInstanceTable.state, "active"), gte(PeerInstanceTable.heartbeat_at, now - STALE_MS)))
+          .all()
+          .pipe(Effect.orDie)).filter((row) => row.id === PeerIdentity.id || pidAlive(row.pid))
+        const moved = yield* db
+          .update(PeerMessageTable)
+          .set({ receiver_instance_id: PeerIdentity.id })
+          .where(
+            and(
+              inArray(PeerMessageTable.state, ["queued", "held"]),
+              eq(PeerMessageTable.receiver_directory, directory),
+              gt(PeerMessageTable.expires_at, now),
+              notInArray(PeerMessageTable.receiver_instance_id, [PeerIdentity.id, ...live.map((row) => row.id)]),
+              // Never re-address this instance's own message back to it; that ran a
+              // turn of the exited receiver's session headless in the sender's process.
+              ne(PeerMessageTable.sender_instance_id, PeerIdentity.id),
+            ),
+          )
+          .returning({ id: PeerMessageTable.id })
+          .all()
+          .pipe(Effect.orDie)
+        readdressed = moved.length
+      }
+
+      if (expiredRows.length > 0 || requeuedRows.length > 0 || released > 0 || readdressed > 0) {
         log.info("peer sweep", {
           expired: expiredRows.length,
           requeued: requeuedRows.length,
           released,
+          readdressed,
           pruned: prunedRows.length,
         })
       }
-      return { requeued: requeuedRows.length + released, expired: expiredRows.length, prunedAudit: prunedRows.length }
+      // Hordecode-own: `requeued` counts every row this sweep made deliverable to this instance.
+      return { requeued: requeuedRows.length + released + readdressed, expired: expiredRows.length, prunedAudit: prunedRows.length }
     })
 
     const init = Effect.fn("PeerMessage.init")(function* () {
@@ -369,7 +450,7 @@ export const layer = Layer.effect(
       }))
     })
 
-    // XH slice 3 (SX1). Filtering happens here, before any name, session or
+    // Filtering happens here, before any name, session or
     // directory is returned to a caller: a peer outside the receiver's
     // admitted set is not listed at all. Stale rows stay visible (marked) so
     // the user can see what went away; only admission decides visibility.
@@ -403,8 +484,82 @@ export const layer = Layer.effect(
           startedAt: row.started_at,
           heartbeatAt: row.heartbeat_at,
           state: row.state,
-          stale: row.state !== "active" || row.heartbeat_at < now - STALE_MS,
+          // A dead owner pid is stale at once, as in liveTargets below,
+          // not only after the 90 s heartbeat window.
+          stale: row.state !== "active" || row.heartbeat_at < now - STALE_MS || !pidAlive(row.pid),
         }))
+    })
+
+    // Live = active heartbeat inside the stale window, peer protocol, and a process that still exists (the same
+    // test as run-state ownership), so a SIGKILLed instance stops resolving before its heartbeat goes stale.
+    const liveTargets = Effect.fnUntraced(function* () {
+      const rows = yield* db
+        .select()
+        .from(PeerInstanceTable)
+        .where(
+          and(
+            eq(PeerInstanceTable.state, "active"),
+            eq(PeerInstanceTable.protocol, PROTOCOL),
+            gte(PeerInstanceTable.heartbeat_at, Date.now() - STALE_MS),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      return rows.filter((row) => row.id === PeerIdentity.id || pidAlive(row.pid))
+    })
+
+    const sessionsOf = Effect.fnUntraced(function* (instanceId: string, limit: number) {
+      const rows = yield* db
+        .select({ id: PeerSessionTable.session_id, at: PeerSessionTable.at, title: SessionTable.title })
+        .from(PeerSessionTable)
+        .innerJoin(SessionTable, eq(SessionTable.id, PeerSessionTable.session_id as never))
+        .where(and(eq(PeerSessionTable.instance_id, instanceId), sql`${SessionTable.parent_id} IS NULL`))
+        .orderBy(sql`${PeerSessionTable.at} DESC`)
+        .limit(limit)
+        .all()
+        .pipe(Effect.orDie)
+      return rows.map((row) => ({ id: row.id, title: row.title, at: row.at }))
+    })
+
+    // Sessions are attached only to peers listPeers already admitted.
+    const listPeerSessions = Effect.fn("PeerMessage.listPeerSessions")(function* (input?: { perInstance?: number }) {
+      const peers = yield* listPeers()
+      const limit = Math.max(1, Math.min(input?.perInstance ?? 10, 50))
+      return yield* Effect.forEach(peers, (peer) =>
+        Effect.map(sessionsOf(peer.id, limit), (sessions) => ({ ...peer, sessions })),
+      )
+    })
+
+    const resolveSession = Effect.fn("PeerMessage.resolveSession")(function* (input: {
+      sessionId: string
+      directory?: string
+    }) {
+      const admitted = yield* listPeers()
+      const session = yield* db
+        .select({ directory: SessionTable.directory })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, input.sessionId as SessionID))
+        .get()
+        .pipe(Effect.orDie)
+      if (!session) return { ok: false, reason: "unknown-session", candidates: [] } satisfies SessionResolution
+      const live = yield* liveTargets()
+      const owner = yield* db
+        .select({ instance: PeerSessionTable.instance_id })
+        .from(PeerSessionTable)
+        .where(eq(PeerSessionTable.session_id, input.sessionId))
+        .get()
+        .pipe(Effect.orDie)
+      if (owner && live.some((row) => row.id === owner.instance && row.directory === session.directory))
+        return { ok: true, instanceId: owner.instance, via: "owner" } satisfies SessionResolution
+      const directory = input.directory ?? session.directory
+      const others = live.filter((row) => row.id !== PeerIdentity.id && row.directory === directory && row.directory === session.directory)
+      if (others.length === 1) return { ok: true, instanceId: others[0].id, via: "directory" } satisfies SessionResolution
+      const candidates = admitted.filter((peer) => !peer.stale && others.some((row) => row.id === peer.id))
+      return {
+        ok: false,
+        reason: others.length === 0 ? "no-instance" : "ambiguous",
+        candidates,
+      } satisfies SessionResolution
     })
 
     const pending = Effect.fn("PeerMessage.pending")(function* (input: { instanceId: string }) {
@@ -462,13 +617,14 @@ export const layer = Layer.effect(
       if (!input.messageId || input.messageId.length > 128)
         return yield* Effect.fail(new PeerRejected({ reason: "bad-message-id", detail: "message id must be 1..128 chars" }))
 
+      const senderKey = senderKeyOf(input)
       const duplicate = yield* db
         .select({ id: PeerMessageTable.id, state: PeerMessageTable.state, expires_at: PeerMessageTable.expires_at })
         .from(PeerMessageTable)
         .where(
           and(
             eq(PeerMessageTable.receiver_session_id, input.receiverSessionId),
-            eq(PeerMessageTable.sender_instance_id, input.senderInstanceId),
+            eq(PeerMessageTable.sender_key, senderKey),
             eq(PeerMessageTable.message_id, input.messageId),
             ne(PeerMessageTable.state, "failed"),
           ),
@@ -506,7 +662,9 @@ export const layer = Layer.effect(
         )
         .get()
         .pipe(Effect.orDie)
-      if (!target)
+      // An exited receiver inside the heartbeat window is not active either
+      // (same pid test as liveTargets), so nothing is queued to it.
+      if (!target || (target.id !== PeerIdentity.id && !pidAlive(target.pid)))
         return yield* Effect.fail(new PeerRejected({ reason: "unknown-instance", detail: "receiver is not an active instance" }))
       if (target.protocol !== PROTOCOL)
         return yield* Effect.fail(new PeerRejected({ reason: "protocol", detail: `receiver advertises ${target.protocol}` }))
@@ -555,6 +713,7 @@ export const layer = Layer.effect(
         sender_directory: input.senderDirectory,
         sender_session_id: input.senderSessionId ?? null,
         sender_name: input.senderName ?? null,
+        sender_key: senderKey,
         body: text,
         state: "queued" as const,
         claim_id: null,
@@ -661,12 +820,12 @@ export const layer = Layer.effect(
       const rows = yield* claim(input)
       if (rows.length === 0) return { claimed: 0, delivered: 0, deferred: false } satisfies DrainResult
 
-      // XH slice 3 (SX1 + authority). Every claimed row passes the receiver's
+      // Every claimed row passes the receiver's
       // own admission policy before it becomes an effect. A refusal is durable
       // (state refused, receipt visible to the sender) and audited; a hold
       // waits for the human to admit the sender instance id, bounded by the
       // hold window.
-      const { mode, allowlist } = yield* policy()
+      const { mode, allowlist, inbound } = yield* policy()
       const sessionRow = yield* db
         .select({ directory: SessionTable.directory })
         .from(SessionTable)
@@ -727,13 +886,33 @@ export const layer = Layer.effect(
           yield* settle("held", "first-contact", { expires_at: Math.min(row.expires_at, Date.now() + LIMITS.holdMs) })
           continue
         }
+        // Hordecode-own (peer.inbound): after admission, the receiver decides whether its user approves first.
+        const gate = PeerExchange.inboundMode(inbound, row.sender_directory, row.receiver_directory)
+        if (gate === "deny") {
+          yield* settle("refused", "inbound-deny")
+          yield* PeerExchange.peerRecord(row, "refused", "peer.inbound is deny")
+          continue
+        }
+        if (gate === "ask") {
+          const answer = PeerExchange.byRef(row.id) ?? (yield* PeerExchange.peerRecord(row, "pending"))
+          if (answer.state === "refused") {
+            yield* settle("refused", "inbound-refused")
+            continue
+          }
+          if (answer.state === "pending") {
+            yield* settle("held", "inbound-approval", {
+              expires_at: Math.min(row.expires_at, Date.now() + PeerExchange.APPROVAL_MS),
+            })
+            continue
+          }
+        }
         deliverable.push(row)
       }
       if (deliverable.length === 0) return { claimed: rows.length, delivered: 0, deferred: false } satisfies DrainResult
 
       const seed = yield* Effect.gen(function* () {
         const messages = yield* sessions
-          .messages({ sessionID: input.sessionId as SessionID, limit: 100 })
+          .messages({ sessionID: input.sessionId as SessionID, limit: 100, agentID: input.agentID ?? "main" })
           .pipe(Effect.catchCause(() => Effect.succeed([])))
         for (let i = messages.length - 1; i >= 0; i--) {
           const info = messages[i]?.info
@@ -754,7 +933,7 @@ export const layer = Layer.effect(
           id: MessageID.make(`msg_peer_${row.id}`),
           role: "user" as const,
           sessionID: input.sessionId as SessionID,
-          agentID: input.agentID ?? seed.agent,
+          agentID: input.agentID ?? "main",
           time: { created: row.created_at },
           agent: seed.agent,
           model: seed.model,
@@ -768,6 +947,9 @@ export const layer = Layer.effect(
           text: renderPeerEnvelope(row),
           metadata: {
             peer: "peer-db/1",
+            peer_from: row.sender_session_id ?? row.sender_instance_id,
+            peer_from_name: PeerExchange.title(row.sender_session_id) ?? row.sender_name ?? "",
+            peer_text: sanitizeText(row.body),
             peer_message_id: row.message_id,
             peer_sender_instance_id: row.sender_instance_id,
             peer_sender_directory: row.sender_directory,
@@ -775,13 +957,15 @@ export const layer = Layer.effect(
           },
         })
         yield* markDelivered(row)
+        const record = PeerExchange.byRef(row.id) ?? (yield* PeerExchange.peerRecord(row, "delivered"))
+        if (record.state !== "delivered") yield* PeerExchange.update(record.id, { state: "delivered" })
         yield* audit({ instanceId: input.instanceId, peerId: row.sender_instance_id, action: "deliver", directory: row.receiver_directory })
         delivered += 1
       }
       return { claimed: rows.length, delivered, deferred: false } satisfies DrainResult
     })
 
-    const implementation = Service.of({ init, send, receipt, pending, drain, sweep, list, listPeers })
+    const implementation = Service.of({ init, send, receipt, pending, drain, sweep, list, listPeers, listPeerSessions, resolveSession })
     const drainRef = {
       drain: (sessionID: string, agentID: string) =>
         drain({ instanceId: PeerIdentity.id, sessionId: sessionID, agentID }).pipe(Effect.map((result) => result.delivered)),

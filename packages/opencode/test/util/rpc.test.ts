@@ -50,4 +50,15 @@ describe("Rpc", () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(seen).toEqual([{ n: 1 }])
   })
+
+  test("when the worker is gone, waiting and later calls fail with the reason", async () => {
+    const other = new Worker(new URL("./rpc-worker.fixture.ts", import.meta.url).href)
+    const link = Rpc.client<Definition>(other)
+    expect(await link.call("add", { a: 1, b: 1 })).toBe(2)
+    const waiting = link.call("slow", { ms: 60_000, value: "never" })
+    other.addEventListener("close", () => link.close(new Error("worker ended")))
+    link.call("quit", undefined).catch(() => {})
+    await expect(waiting).rejects.toThrow("worker ended")
+    await expect(link.call("add", { a: 1, b: 1 })).rejects.toThrow("worker ended")
+  })
 })

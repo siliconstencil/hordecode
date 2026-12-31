@@ -233,6 +233,18 @@ describe("assertMemoryWriteAllowed", () => {
       ).not.toThrow()
     })
 
+    test("allows projects/<pid>/MEMORY-<topic>.md spill file", () => {
+      expect(() =>
+        assertMemoryWriteAllowed({
+          target: `${MEMORY_ROOT}/projects/${PROJECT_ID}/MEMORY-rules.md`,
+          agentName: "checkpoint-writer",
+          memoryRoot: MEMORY_ROOT,
+          projectID: PROJECT_ID,
+          sessionID: SESSION_ID,
+        }),
+      ).not.toThrow()
+    })
+
     test("blocks projects/<pid>/pinned.md (v4 name drift)", () => {
       expect(() =>
         assertMemoryWriteAllowed({
@@ -263,6 +275,18 @@ describe("assertMemoryWriteAllowed", () => {
       expect(() =>
         assertMemoryWriteAllowed({
           target: memoryFile,
+          agentName: "build",
+          memoryRoot: MEMORY_ROOT,
+          projectID: PROJECT_ID,
+          sessionID: SESSION_ID,
+        }),
+      ).not.toThrow()
+    })
+
+    test("main agent can write projects/<pid>/MEMORY-<topic>.md spill file", () => {
+      expect(() =>
+        assertMemoryWriteAllowed({
+          target: `${MEMORY_ROOT}/projects/${PROJECT_ID}/MEMORY-discovered.md`,
           agentName: "build",
           memoryRoot: MEMORY_ROOT,
           projectID: PROJECT_ID,
@@ -452,17 +476,18 @@ describe("assertMemoryWriteAllowed", () => {
 
 describe("checkpointWriterToolRefusal", () => {
   test("writer contract tools are permitted", () => {
-    for (const tool of ["read", "write", "edit", "glob", "grep", "task"]) {
+    // apply_patch is the GPT-5+ file tool (MiMo 0.1.12 checkpoint-writer.txt:154).
+    for (const tool of ["read", "write", "edit", "apply_patch", "glob", "grep", "task"]) {
       expect(checkpointWriterToolRefusal("checkpoint-writer", tool)).toBeUndefined()
     }
   })
 
   test("tools outside the contract are refused with a model-visible message", () => {
-    for (const tool of ["bash", "multiedit", "supervisor", "apply_patch", "webfetch", "notebook_edit"]) {
+    for (const tool of ["bash", "multiedit", "supervisor", "webfetch", "notebook_edit"]) {
       const message = checkpointWriterToolRefusal("checkpoint-writer", tool)
       expect(message).toBeDefined()
       expect(message).toContain(tool)
-      expect(message).toContain("read, write, edit, glob, grep, task")
+      expect(message).toContain("read, write, edit, apply_patch, glob, grep, task")
     }
   })
 

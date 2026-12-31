@@ -57,6 +57,27 @@ const executeFailure = (input: unknown) =>
   })
 
 describe("workflow tool per-operation validation", () => {
+  it.instance("list returns runnable workflow names with a purpose through execute", () =>
+    Effect.gen(function* () {
+      const tool = yield* getTool
+      const result = (yield* (tool.execute as (args: unknown, ctx: Tool.Context) => Effect.Effect<{ output: string; title: string }>)(
+        { operation: "list" },
+        ctx,
+      )) as { output: string; title: string }
+      expect(result.title).toStartWith("workflow list (")
+      expect(result.output).toContain("- deep-research (built-in): ")
+      expect(result.output).toContain("- harness (built-in): ")
+      expect(result.output).toContain('operation: "run"')
+    }),
+  )
+
+  it.effect("list with a run-only field fails at execute entry", () =>
+    Effect.gen(function* () {
+      const defect = yield* executeFailure({ operation: "list", name: "harness" })
+      expect(String((defect as Error).message)).toContain("do not apply to list")
+    }),
+  )
+
   it.effect("status without run_id fails at execute entry", () =>
     Effect.gen(function* () {
       const defect = yield* executeFailure({ operation: "status" })

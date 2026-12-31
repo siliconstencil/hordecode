@@ -23,13 +23,13 @@ Decompose the brief into subtopics and run parallel research with isolated conte
 ## Parallelism Pattern
 
 ```
-Brief subtopics: [S1, S2, S3, S4]
+Brief subtopics: [T1, T2, T3, T4]
   |
   v
-[supervisor(subagent_type=general, prompt=researcher-prompt+S1+evidence_policy)] -> evidence-S1.md
-[supervisor(subagent_type=general, prompt=researcher-prompt+S2+evidence_policy)] -> evidence-S2.md
-[supervisor(subagent_type=general, prompt=researcher-prompt+S3+evidence_policy)] -> evidence-S3.md
-[supervisor(subagent_type=general, prompt=researcher-prompt+S4+evidence_policy)] -> evidence-S4.md
+[supervisor(subagent_type=general, prompt=researcher-prompt+T1+evidence_policy)] -> evidence-T1.md
+[supervisor(subagent_type=general, prompt=researcher-prompt+T2+evidence_policy)] -> evidence-T2.md
+[supervisor(subagent_type=general, prompt=researcher-prompt+T3+evidence_policy)] -> evidence-T3.md
+[supervisor(subagent_type=general, prompt=researcher-prompt+T4+evidence_policy)] -> evidence-T4.md
   |
   v (all complete)
 VERIFY phase audits all evidence files

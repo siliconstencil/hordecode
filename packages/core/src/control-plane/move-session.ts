@@ -25,6 +25,11 @@ export const Input = Schema.Struct({
 }).annotate({ identifier: "MoveSession.Input" })
 export type Input = typeof Input.Type
 
+export const Output = Schema.Struct({
+  skipped: Schema.Array(SessionSchema.ID),
+}).annotate({ identifier: "MoveSession.Output" })
+export type Output = typeof Output.Type
+
 export class DestinationProjectMismatchError extends Schema.TaggedErrorClass<DestinationProjectMismatchError>()(
   "MoveSession.DestinationProjectMismatchError",
   {
@@ -61,7 +66,7 @@ export type Error =
   | ResetSourceChangesError
 
 export interface Interface {
-  readonly moveSession: (input: Input) => Effect.Effect<void, Error>
+  readonly moveSession: (input: Input) => Effect.Effect<Output, Error>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ControlPlaneMoveSession") {}
@@ -78,7 +83,7 @@ const layer = Layer.effect(
       const current = yield* sessions.get(input.sessionID)
       if (!current) return yield* new SessionV2.NotFoundError({ sessionID: input.sessionID })
       const directory = AbsolutePath.make(input.destination.directory)
-      if (current.location.directory === directory) return
+      if (current.location.directory === directory) return { skipped: [] }
 
       const source = yield* project.resolve(current.location.directory)
       const destination = yield* project.resolve(directory)
@@ -103,12 +108,35 @@ const layer = Layer.effect(
           .pipe(Effect.mapError((error) => new ApplyChangesError({ message: error.message })))
       }
 
-      yield* events.publish(SessionEvent.Moved, {
-        sessionID: input.sessionID,
-        location: Location.Ref.make({ directory }),
-        subdirectory: RelativePath.make(path.relative(destination.directory, directory).replaceAll("\\", "/")),
-        timestamp: yield* DateTime.now,
-      })
+      const subdirectory = RelativePath.make(path.relative(destination.directory, directory).replaceAll("\\", "/"))
+      const timestamp = yield* DateTime.now
+      const publishMoved = (sessionID: SessionSchema.ID) =>
+        events.publish(SessionEvent.Moved, {
+          sessionID,
+          location: Location.Ref.make({ directory }),
+          subdirectory,
+          timestamp,
+        })
+
+      // MiMo 0.1.12 packages/opencode/src/session/session.ts:411 keeps subagents under their parent session.
+      const collectDescendants = (sessionID: SessionSchema.ID): Effect.Effect<SessionSchema.Info[]> =>
+        sessions.children(sessionID).pipe(
+          Effect.flatMap((children) =>
+            Effect.forEach(children, (child) => collectDescendants(child.id)).pipe(
+              Effect.map((nested) => [...children, ...nested.flat()]),
+            ),
+          ),
+        )
+
+      yield* publishMoved(input.sessionID)
+      const descendants = yield* collectDescendants(input.sessionID)
+      const skipped = descendants
+        .filter((descendant) => descendant.location.directory !== current.location.directory)
+        .map((descendant) => descendant.id)
+      yield* Effect.forEach(
+        descendants.filter((descendant) => descendant.location.directory === current.location.directory),
+        (descendant) => publishMoved(descendant.id),
+      )
 
       if (patch) {
         const repository = yield* git.repo.discover(current.location.directory)
@@ -135,6 +163,8 @@ const layer = Layer.effect(
             ),
           )
       }
+
+      return { skipped }
     })
 
     return Service.of({ moveSession })

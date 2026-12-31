@@ -18,13 +18,17 @@ export class CorrectedError extends Schema.TaggedErrorClass<CorrectedError>()("P
   }
 }
 
+export const TIMEOUT_ADVICE =
+  "The user did not answer; do not retry the same call in this turn. If it is still needed, ask the user to approve it in your reply."
+
 // No reply arrived within the wait bound. The message is shown in the transcript and returned to the model as the tool result.
 export class TimeoutError extends Schema.TaggedErrorClass<TimeoutError>()("PermissionTimeoutError", {
   seconds: Schema.Number,
   command: Schema.Boolean,
 }) {
   override get message() {
-    return `Permission request timed out after ${this.seconds}s, ${this.command ? "command" : "tool call"} not run.`
+    // Hordecode D1: the advice sentence follows the fixed prefix, which session/ask-timeout-note.ts parses.
+    return `Permission request timed out after ${this.seconds}s, ${this.command ? "command" : "tool call"} not run. ${TIMEOUT_ADVICE}`
   }
 }
 

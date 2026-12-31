@@ -38,6 +38,15 @@ export * from "./visual"
 
 export type Theme = {
   readonly primary: RGBA
+  /** Text drawn in the brand colour; falls back to `primary` (only themes whose primary fails text contrast set it). */
+  readonly primaryText: RGBA
+  /** The prompt footer advisor badge; falls back to `accent`. */
+  readonly advisor: RGBA
+  /** Optional role colours (defined only by themes that opt in; other themes fall back to the 1.19.6 selection). */
+  readonly agentBuild?: RGBA
+  readonly agentPlan?: RGBA
+  readonly agentResearch?: RGBA
+  readonly agentMax?: RGBA
   readonly secondary: RGBA
   readonly accent: RGBA
   readonly error: RGBA
@@ -123,9 +132,25 @@ type ColorValue = HexColor | RefName | Variant | RGBA
 export type ThemeJson = {
   $schema?: string
   defs?: Record<string, HexColor | RefName>
-  theme: Omit<Record<ThemeColor, ColorValue>, "selectedListItemText" | "backgroundMenu"> & {
+  theme: Omit<
+    Record<ThemeColor, ColorValue>,
+    | "selectedListItemText"
+    | "backgroundMenu"
+    | "primaryText"
+    | "advisor"
+    | "agentBuild"
+    | "agentPlan"
+    | "agentResearch"
+    | "agentMax"
+  > & {
     selectedListItemText?: ColorValue
     backgroundMenu?: ColorValue
+    primaryText?: ColorValue
+    advisor?: ColorValue
+    agentBuild?: ColorValue
+    agentPlan?: ColorValue
+    agentResearch?: ColorValue
+    agentMax?: ColorValue
     thinkingOpacity?: number
   }
 }
@@ -269,7 +294,18 @@ export function resolveTheme(theme: ThemeJson, mode: "dark" | "light") {
 
   const resolved = Object.fromEntries(
     Object.entries(theme.theme)
-      .filter(([key]) => key !== "selectedListItemText" && key !== "backgroundMenu" && key !== "thinkingOpacity")
+      .filter(
+        ([key]) =>
+          key !== "selectedListItemText" &&
+          key !== "backgroundMenu" &&
+          key !== "primaryText" &&
+          key !== "advisor" &&
+          key !== "agentBuild" &&
+          key !== "agentPlan" &&
+          key !== "agentResearch" &&
+          key !== "agentMax" &&
+          key !== "thinkingOpacity",
+      )
       .map(([key, value]) => {
         return [key, resolveColor(value as ColorValue)]
       }),
@@ -291,6 +327,17 @@ export function resolveTheme(theme: ThemeJson, mode: "dark" | "light") {
   } else {
     resolved.backgroundMenu = resolved.backgroundElement
   }
+
+  // Handle primaryText - optional with fallback to primary (hordecode splits text from decor)
+  resolved.primaryText = theme.theme.primaryText !== undefined ? resolveColor(theme.theme.primaryText) : resolved.primary
+
+  resolved.advisor = theme.theme.advisor !== undefined ? resolveColor(theme.theme.advisor) : resolved.accent
+
+  // Agent role keys apply only when a theme defines them; other themes keep the 1.19.6 selection.
+  if (theme.theme.agentBuild !== undefined) resolved.agentBuild = resolveColor(theme.theme.agentBuild)
+  if (theme.theme.agentPlan !== undefined) resolved.agentPlan = resolveColor(theme.theme.agentPlan)
+  if (theme.theme.agentResearch !== undefined) resolved.agentResearch = resolveColor(theme.theme.agentResearch)
+  if (theme.theme.agentMax !== undefined) resolved.agentMax = resolveColor(theme.theme.agentMax)
 
   // Handle thinkingOpacity - optional with default of 0.6
   const thinkingOpacity = theme.theme.thinkingOpacity ?? 0.6

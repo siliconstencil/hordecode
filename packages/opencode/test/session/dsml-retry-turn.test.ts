@@ -5,7 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -92,10 +93,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -135,8 +134,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in dsml retry tests"),
       authenticate: () => Effect.die("unexpected MCP auth in dsml retry tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in dsml retry tests"),
@@ -366,8 +365,8 @@ const readCall = (file: string) =>
     `</${D} calls>`,
   ].join("\n")
 
-const toolParts = Effect.fn("dsml-retry.toolParts")(function* (sessionID: SessionID) {
-  const msgs = yield* MessageV2.filterCompactedEffect(sessionID)
+const toolParts = Effect.fn("dsml-retry.toolParts")(function* (sessionID: SessionID, agentID?: string) {
+  const msgs = yield* MessageV2.filterCompactedEffect(sessionID, { agentID })
   return msgs.flatMap((m) => m.parts).filter((p) => p.type === "tool")
 })
 
@@ -762,7 +761,7 @@ it.instance("DSML salvage honours the supervisor tool allowlist (through Session
 
       // read is not on the worker's allowlist: SessionTools.resolve swaps its executor for the rejection stub, so
       // the salvaged call ends exactly like a structured one would ("Tool not permitted"), the file is not read.
-      const parts = yield* toolParts(chat.id)
+      const parts = yield* toolParts(chat.id, "worker")
       expect(parts).toHaveLength(1)
       const state = parts[0].state as { output?: string; metadata?: { rejected?: boolean; reason?: string } }
       expect(state.metadata).toMatchObject({ rejected: true, reason: "tool-whitelist" })

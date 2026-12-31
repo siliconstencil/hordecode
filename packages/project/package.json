@@ -21,8 +21,10 @@
     "@opencode-ai/global": "workspace:*",
     "effect": "catalog:",
     "@effect/platform-node": "catalog:",
-    "zod": "catalog:",
-    "drizzle-orm": "catalog:"
+    "zod": "catalog:"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@tsconfig/bun": "catalog:",
+    "@types/bun": "catalog:"
+  }
 }

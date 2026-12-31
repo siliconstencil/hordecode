@@ -36,6 +36,8 @@ export interface Prepared {
   command?: Command
   // Set once per settings key when mode "auto" found no driver.
   warning?: string
+  // What the agent has to know about this command: a write that vanished or a sandbox that is not there.
+  note?: string
 }
 
 export function create(deps: { resolve?: typeof resolve } = {}) {
@@ -67,12 +69,13 @@ export function create(deps: { resolve?: typeof resolve } = {}) {
     if (input.settings.mode === "off") return {}
     const { key, value } = await resolution(input.settings)
     if (!value.driver) {
-      if (warned.has(key)) return {}
+      const note = "Sandbox: switched on, but none is available here (install bubblewrap); this command ran without it."
+      if (warned.has(key)) return { note }
       warned.add(key)
       const reasons = Object.entries(value.detections)
         .map(([name, d]) => `${name}: ${d?.reason ?? "unknown"}`)
         .join("; ")
-      return { warning: `sandbox mode ${value.mode} found no driver (${reasons}); running without a sandbox` }
+      return { warning: `sandbox mode ${value.mode} found no driver (${reasons}); running without a sandbox`, note }
     }
     const outside = path.relative(input.worktree, input.cwd).startsWith("..")
     const policy = makePolicy({
@@ -83,7 +86,14 @@ export function create(deps: { resolve?: typeof resolve } = {}) {
       readwrite: outside ? [input.cwd] : [],
       tmp: input.tmp,
     })
-    return { command: wrapCommand(value, { shell: input.shell, command: input.command, policy }) }
+    return {
+      command: wrapCommand(value, { shell: input.shell, command: input.command, policy }),
+      // bwrap covers the home and temporary folders with an empty one, so such a write reports success and is gone.
+      note:
+        value.driver.name === "bwrap"
+          ? `Sandbox: only writes inside the project${outside ? " and this command's own folder" : ""} are kept; a file written to the home or temporary folder is gone.`
+          : undefined,
+    }
   }
 
   return { prepare }

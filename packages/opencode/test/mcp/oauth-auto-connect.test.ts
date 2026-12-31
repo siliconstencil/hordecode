@@ -5,7 +5,7 @@ import { ListResourcesRequestSchema, ListToolsRequestSchema } from "@modelcontex
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
 import { Config } from "../../src/config/config"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { McpAuth } from "../../src/mcp/auth"
@@ -22,6 +22,7 @@ const mcpTest = testEffect(
 
 interface OAuthMcpOptions {
   capabilities?: "tools" | "resources"
+  tokenDelayMs?: number
 }
 
 function serveOAuthMcp(options: OAuthMcpOptions = {}) {
@@ -91,6 +92,7 @@ function serveOAuthMcp(options: OAuthMcpOptions = {}) {
             return Response.json({ ...metadata, client_id: "replacement-client" }, { status: 201 })
           }
           if (url.pathname === "/token") {
+            if (options.tokenDelayMs) await Bun.sleep(options.tokenDelayMs)
             const body = new URLSearchParams(await request.text())
             if (body.get("code") !== "valid-code") {
               return Response.json(
@@ -131,10 +133,15 @@ function serveOAuthMcp(options: OAuthMcpOptions = {}) {
   )
 }
 
-const remote = (url: string, enabled = true) => ({
+const remote = (
+  url: string,
+  enabled = true,
+  timeout?: number | { startup?: number; catalog?: number; idle?: number; execution?: number },
+) => ({
   type: "remote" as const,
   url,
   enabled,
+  timeout,
 })
 
 const stopOAuthCallback = Effect.addFinalizer(() => Effect.promise(() => McpOAuthCallback.stop()).pipe(Effect.ignore))
@@ -245,6 +252,31 @@ mcpTest.instance("successful reauthentication commits replacement credentials", 
     expect(entry?.tokens?.accessToken).toBe("replacement-token")
     expect(entry?.clientInfo?.clientId).toBe("replacement-client")
     expect(entry?.serverUrl).toBe(server.url)
+  }),
+)
+
+mcpTest.instance("finishAuth timeout fails with the startup limit and drops the pending flow", () =>
+  Effect.gen(function* () {
+    yield* stopOAuthCallback
+    const server = yield* serveOAuthMcp({ tokenDelayMs: 1_500 })
+    const mcp = yield* MCP.Service
+    const name = "test-finish-timeout"
+
+    yield* mcp.add(name, remote(server.url, true, { startup: 200 }))
+    expect((yield* mcp.startAuth(name)).authorizationUrl).toContain("/authorize")
+
+    const started = Date.now()
+    const status = yield* mcp.finishAuth(name, "valid-code")
+    expect(Date.now() - started).toBeLessThan(1_200)
+    expect(status.status).toBe("failed")
+    if (status.status === "failed") {
+      expect(status.error).toContain(
+        "MCP server test-finish-timeout timed out: startup 200ms (mcp.test-finish-timeout.timeout.startup)",
+      )
+    }
+
+    const again = yield* Effect.exit(mcp.finishAuth(name, "valid-code"))
+    expect(Exit.isFailure(again)).toBe(true)
   }),
 )
 

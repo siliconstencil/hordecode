@@ -8,14 +8,14 @@
 // the agent's own `steps` (soft) > the global `steps` config key (soft) > the
 // caller's fallback.
 //
-// No default cap (owner, 2026-11-07): the caller fallback is Infinity in both
+// No default cap: the caller fallback is Infinity in both
 // loops, as upstream opencode 1.19.5 (agent.steps ?? Infinity) and MiMo 0.1.11.
 // The main loop's hard cap follows a configured limit only and never fires when
 // the limit is Infinity: `step > Math.max(STEP_LIMIT_CEILING, Infinity)` is false.
 
 export const STEP_LIMIT_CEILING = 200
 
-// The bounds of the global `steps` config key (packages/core/src/config/config.ts:96
+// The bounds of the global `steps` config key (packages/core/src/v1/config/config.ts
 // MAX_GLOBAL_STEPS = 1000). The root key accepts 0 as the UI's no-limit sentinel; the
 // resolver treats a global 0 as unset. `agent.<name>.steps` (packages/core/src/config/agent.ts:56)
 // and a workflow/spawn `steps` argument (packages/supervisor/src/spawn.ts:258) reach the

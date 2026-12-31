@@ -66,6 +66,28 @@ function seedDb() {
     db.insert(SessionTable).values({ ...base, id: CHILD, slug: CHILD, title: "child", parent_id: PARENT } as any).onConflictDoNothing().run()
     // Stuck subagent row in the CHILD session; last activity 10 minutes ago (threshold 5 min).
     const old = Date.now() - 10 * 60_000
+    // The parent's main agent is the validated receiver of the stuck notice.
+    db.insert(SupervisorRegistryTable)
+      .values({
+        session_id: PARENT,
+        supervisor_id: "main",
+        mode: "main",
+        parent_supervisor_id: null,
+        status: "idle",
+        lifecycle: "persistent",
+        agent: "build",
+        description: "parent main",
+        context_mode: "none",
+        background: false,
+        last_turn_time: old,
+        last_activity_time: old,
+        turn_count: 1,
+        instance_id: "stuck-notice-live-instance",
+        time_created: old,
+        time_updated: Date.now(),
+      } as any)
+      .onConflictDoNothing()
+      .run()
     db.insert(SupervisorRegistryTable)
       .values({
         session_id: CHILD,

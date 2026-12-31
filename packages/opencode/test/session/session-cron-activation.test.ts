@@ -8,6 +8,7 @@ import type { InstanceContext } from "@opencode-ai/project/instance"
 
 const { Session } = await import("@/session/session")
 const { Scheduler } = await import("@opencode-ai/cron")
+const { writeCronTasks } = await import("@opencode-ai/cron/cron-task")
 const { AppLayer } = await import("@/effect/app-runtime")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { Database } = await import("@opencode-ai/core/storage")
@@ -71,6 +72,25 @@ describe("session cron activation", () => {
         // The explicit user-turn activation is the only rebind path.
         yield* sessions.activate(a.id)
         expect(yield* sched.activeSessionID()).toBe(a.id)
+      }).pipe(Effect.ensuring(sched.stop())),
+    )
+  })
+
+  it("resolves cron files from the project directory, not process.cwd()", async () => {
+    await run((directory, _sessions, sched) =>
+      Effect.gen(function* () {
+        const task = {
+          id: "p7-dir-probe",
+          cron: "* * * * *",
+          prompt: "dir probe",
+          createdAt: Date.now() - 60_000,
+          recurring: false,
+          durable: true,
+          createdBySessionId: "p7-creator",
+        }
+        yield* writeCronTasks([task], directory)
+        const listed = yield* sched.list({})
+        expect(listed.map((t: { id: string }) => t.id)).toContain(task.id)
       }).pipe(Effect.ensuring(sched.stop())),
     )
   })

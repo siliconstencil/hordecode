@@ -171,21 +171,38 @@ describe("maybeAdvise failures are reported", () => {
       stream: () => Stream.fromIterable([{ type: "provider-error", message: "rate limited" }]),
     } as unknown as LLM.Interface
     const out = await run({ cfg: { enabled: true, model: "test/advisor" }, step: 2, sessionID: "f1", llm, provider })
-    expect(out?.failed).toBe("rate limited")
+    // Every chain step (the advisor model, then the session model) fails; each reason is listed.
+    expect(out?.failed).toBe("test/advisor: rate limited; test/main: rate limited")
     expect(out?.notes).toEqual([])
     expect(out?.reminder).toBeUndefined()
   })
 
-  test("an advisor model that does not resolve is reported", async () => {
+  test("a failure whose message is not a string is reported instead of throwing", async () => {
+    const { provider } = fakeProvider()
+    const broken = new Error("placeholder")
+    Object.defineProperty(broken, "message", { value: undefined })
+    const llm = {
+      stream: () => {
+        throw broken
+      },
+    } as unknown as LLM.Interface
+    const out = await run({ cfg: { enabled: true, model: "test/advisor" }, step: 2, sessionID: "f-broken", llm, provider })
+    expect(out?.notes).toEqual([])
+    expect(out?.failed).toBeTruthy()
+    expect(out?.failed).toContain("test/advisor")
+  })
+
+  test("an advisor model that does not resolve is reported and the session model reviews instead", async () => {
     const provider = {
       getModel: () => Effect.fail(new Error("unknown model")),
       resolveModelRef: () => Effect.die(new Error("not used")),
     } as unknown as Provider.Interface
     const fake = fakeLLM(reply)
     const out = await run({ cfg: { enabled: true, model: "test/missing" }, step: 2, sessionID: "f2", llm: fake.llm, provider })
-    expect(out?.failed).toBe("model test/missing is not available")
-    expect(out?.model).toBeUndefined()
-    expect(fake.count()).toBe(0)
+    expect(out?.failed).toBeUndefined()
+    expect(out?.info[0]).toBe("Advisor: test/missing failed (model not available), reviewed by test/main")
+    expect(out?.served).toBe("test/main")
+    expect(fake.count()).toBe(1)
   })
 })
 

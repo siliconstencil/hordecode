@@ -533,6 +533,48 @@ describe("run stream transport", () => {
     }
   })
 
+  test("replays supervisor-slice messages for the session", async () => {
+    const src = eventFeed()
+    const ui = footer()
+    const calls: { sessionID?: string; agent_id?: string }[] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        stream: src.stream,
+        messages: async (input) => {
+          const request = input as { sessionID?: string; agent_id?: string }
+          calls.push(request)
+          if (request.sessionID !== "session-1") return ok([])
+          if (request.agent_id !== "*") return ok([])
+          return ok([
+            assistantMessage({
+              sessionID: "session-1",
+              id: "msg-supervisor",
+              parts: [
+                {
+                  ...textPart("text-supervisor", "msg-supervisor", "Supervisor."),
+                  time: { start: 1, end: 2 },
+                },
+              ],
+            }),
+          ])
+        },
+      }),
+      sessionID: "session-1",
+      thinking: true,
+      replay: true,
+      limits: () => ({}),
+      footer: ui.api,
+    })
+
+    try {
+      await waitFor(() => ui.commits.find((item) => item.kind === "assistant" && item.text === "Supervisor."))
+      expect(calls).toContainEqual({ sessionID: "session-1", agent_id: "*" })
+    } finally {
+      src.close()
+      await transport.close()
+    }
+  })
+
   test("caps replayed bootstrap history to the configured number of messages", async () => {
     const src = eventFeed()
     const ui = footer()
@@ -1401,9 +1443,13 @@ describe("run stream transport", () => {
 
   test("bootstraps child session output before selection", async () => {
     const ui = footer()
+    const calls: { sessionID?: string; agent_id?: string }[] = []
     const transport = await createSessionTransport({
       sdk: sdk({
-        messages: async ({ sessionID }) => {
+        messages: async (input) => {
+          const request = input as { sessionID?: string; agent_id?: string }
+          calls.push(request)
+          const { sessionID } = request
           if (sessionID === "session-1") {
             return ok([
               assistantMessage({
@@ -1474,6 +1520,7 @@ describe("run stream transport", () => {
           }),
         ],
       })
+      expect(calls).toContainEqual(expect.objectContaining({ sessionID: "child-1", agent_id: "*" }))
     } finally {
       await transport.close()
     }
@@ -2101,6 +2148,109 @@ describe("run stream transport", () => {
         }),
         new Promise((_, reject) => setTimeout(() => reject(new Error("turn timed out")), 1_000)),
       ])
+    } finally {
+      src.close()
+      await transport.close()
+    }
+  })
+
+  test("logs transcript polling timeout when the session never becomes idle", async () => {
+    const src = eventFeed()
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        stream: src.stream,
+        promptAsync: async () => {
+          queueMicrotask(() => {
+            src.push(busy())
+          })
+          return ok(undefined)
+        },
+        status: (() => new Promise<never>(() => {})) as unknown as OpencodeClient["session"]["status"],
+      }),
+      sessionID: "session-1",
+      thinking: true,
+      limits: () => ({}),
+      footer: ui.api,
+      timeouts: { turnIdleMs: 30, requestMs: 5 },
+    })
+
+    try {
+      const run = transport.runPromptTurn({
+        agent: undefined,
+        model: undefined,
+        variant: undefined,
+        prompt: { text: "hello", parts: [] },
+        files: [],
+        includeFiles: false,
+      })
+      await expect(
+        Promise.race([
+          run,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("turn test timed out")), 1_500)),
+        ]),
+      ).rejects.toThrow("timed out waiting for session to become idle")
+      expect(
+        ui.commits.some((commit) => commit.kind === "error" && commit.text.includes("timed out waiting for session to become idle")),
+      ).toBe(true)
+    } finally {
+      src.close()
+      await transport.close()
+    }
+  })
+
+  test("stops pending question recovery at the configured deadline", async () => {
+    const src = eventFeed()
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        stream: src.stream,
+        questions: async () => ok([]),
+        promptAsync: async () => {
+          queueMicrotask(() => {
+            src.push(busy())
+            src.push(assistant("msg-1"))
+            src.push(
+              toolUpdated(
+                runningTool({
+                  sessionID: "session-1",
+                  messageID: "msg-1",
+                  id: "question-tool-1",
+                  callID: "call-question-1",
+                  tool: "question",
+                  body: { questions: [] },
+                }),
+              ),
+            )
+          })
+          return ok(undefined)
+        },
+      }),
+      sessionID: "session-1",
+      thinking: true,
+      limits: () => ({}),
+      footer: ui.api,
+      timeouts: { questionRecoveryMs: 30, requestMs: 100 },
+    })
+    const ctrl = new AbortController()
+
+    try {
+      const run = transport.runPromptTurn({
+        agent: undefined,
+        model: undefined,
+        variant: undefined,
+        prompt: { text: "hello", parts: [] },
+        files: [],
+        includeFiles: false,
+        signal: ctrl.signal,
+      })
+      await waitFor(() =>
+        ui.commits.find(
+          (commit) => commit.kind === "error" && commit.text.includes("question recovery stopped"),
+        ),
+      )
+      ctrl.abort()
+      await run
     } finally {
       src.close()
       await transport.close()

@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Location } from "@opencode-ai/core/location"
+import { Npm } from "@opencode-ai/core/npm"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Memory } from "@opencode-ai/memory"
 import { Cause, Effect, Exit, Fiber, Logger } from "effect"
@@ -13,15 +14,20 @@ import { InstanceBootstrap, reconcileMemoryOnBoot } from "../../src/project/boot
 import { InstanceStore } from "../../src/project/instance-store"
 import { TrustGate } from "../../src/project/trust-gate"
 import { disposeAllInstances, tmpdirScoped } from "../fixture/fixture"
+import { NpmTest } from "../fake/npm"
 import { testEffect } from "../lib/effect"
 import { waitGlobalBusEvent } from "../server/global-bus"
 
-setDefaultTimeout(15_000)
+// First CLI bootstrap initializes AppRuntime (real npm reify for the fixture plugin);
+// measured 3.7-3.8s alone and >15s in loaded full-suite runs. Align with package.json test budget.
+setDefaultTimeout(30_000)
 
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([InstanceStore.node, CrossSpawnSpawner.node]), [
     [InstanceStore.bootstrapNode, InstanceBootstrap.node],
     [Location.node, Location.boundNode(Location.Ref.make({ directory: process.cwd() as Location.Ref["directory"] }))],
+    // The fixture declares a file plugin; keep the real npm/arborist install out of the timed path.
+    [Npm.node, NpmTest.noop],
   ]),
 )
 
@@ -149,4 +155,19 @@ test("memory reconcile failure on boot is logged, not fatal", async () => {
   const exit = await Effect.runPromiseExit(reconcileMemoryOnBoot(memory).pipe(Effect.provide(logger)))
   expect(Exit.isSuccess(exit)).toBe(true)
   expect(captured.some((entry) => Array.isArray(entry) && entry[0] === "memory reconcile failed")).toBe(true)
+})
+
+test("memory reconcile failure on boot notifies the supplied hook", async () => {
+  const memory = {
+    reconcile: () => Effect.fail(new Error("boom")),
+  } as unknown as Pick<Memory.Interface, "reconcile">
+  const notices: string[] = []
+  await Effect.runPromise(
+    reconcileMemoryOnBoot(memory, (message) =>
+      Effect.sync(() => {
+        notices.push(message)
+      }),
+    ),
+  )
+  expect(notices.length).toBe(1)
 })

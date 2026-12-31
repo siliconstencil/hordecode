@@ -1,6 +1,5 @@
 // Round 6, slice 1: agent communication through the real loop. Real SessionPrompt, Supervisor, Inbox, registry and
-// SQLite, with the scripted LLM server. Each scenario has a revert-the-feature counterpart recorded in
-// reports/rnd/rnd-r6-agents-tests.md.
+// SQLite, with the scripted LLM server.
 import { describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
 import fs from "node:fs"

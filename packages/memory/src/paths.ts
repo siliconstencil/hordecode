@@ -13,6 +13,8 @@ export type MemoryType =
   | "reference"
   | "user"
   | "episodic"
+  // Failure traces written by the harness (opencode/src/session/memory-traces.ts).
+  | "trace"
 
 export const CC_TYPES = ["feedback", "project", "reference", "user"] as const
 export const WRITE_SCOPES = ["global", "projects", "sessions"] as const
@@ -49,6 +51,7 @@ const TYPE_PATTERNS: Array<{ match: RegExp; type: MemoryType }> = [
   { match: /^checkpoint-/, type: "checkpoint" },
   { match: /^tasks\/[^/]+\/progress$/, type: "progress" },
   { match: /^tasks\/[^/]+\/notes$/, type: "notes" },
+  { match: /^trace\//, type: "trace" },
 ]
 
 function detectType(key: string): MemoryType {

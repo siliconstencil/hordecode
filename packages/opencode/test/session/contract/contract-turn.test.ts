@@ -5,7 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../../src/command"
@@ -91,10 +92,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -134,8 +133,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in contract tests"),
       authenticate: () => Effect.die("unexpected MCP auth in contract tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in contract tests"),
@@ -1308,7 +1307,7 @@ it.instance("F3 re-check: a criterion that touches a directory outside the proje
   }),
 )
 
-// --- round 5: test-count baseline (R1), coverage of unattended runs (R4) ---
+// --- round 5: test-count baseline, coverage of unattended runs ---
 
 const BUN = `"${process.execPath}"`
 const bunProject = (dir: string, files: Record<string, string>) =>

@@ -31,6 +31,12 @@ describe("Flag twins", () => {
     expect(read({ OPENCODE_CONFIG: "/b.json" }, "Flag.OPENCODE_CONFIG")).toBe("/b.json")
   })
 
+  test("HORDECODE_ENABLE_PARALLEL is a registered flag", () => {
+    expect(read({ HORDECODE_ENABLE_PARALLEL: "1" }, "Flag.HORDECODE_ENABLE_PARALLEL")).toBe(true)
+    expect(read({ HORDECODE_EXPERIMENTAL_PARALLEL: "1" }, "Flag.HORDECODE_ENABLE_PARALLEL")).toBe(true)
+    expect(read({}, "Flag.HORDECODE_ENABLE_PARALLEL")).toBe(false)
+  })
+
   test("unset switches stay off", () => {
     expect(read({}, "Flag.OPENCODE_DISABLE_AUTOUPDATE")).toBe(false)
   })

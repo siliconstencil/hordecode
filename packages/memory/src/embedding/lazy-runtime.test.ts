@@ -48,7 +48,9 @@ describe("embedding service native binding", () => {
       ${stub}
       Object.defineProperty(process, "execPath", { value: ${JSON.stringify(fakeExe)}, configurable: true })
       const { Effect } = await import("effect")
-      const { Service, layer } = await import(${JSON.stringify(serviceModule)})
+      const { Service, node } = await import(${JSON.stringify(serviceModule)})
+      const { AppNodeBuilder } = await import(${JSON.stringify(Bun.resolveSync("@opencode-ai/core/effect/app-node-builder", import.meta.dir))})
+      const layer = AppNodeBuilder.build(node)
       const start = Effect.gen(function* () {
         const svc = yield* Service
         yield* svc.available

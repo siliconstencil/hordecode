@@ -21,6 +21,15 @@ const withDb = <A>(filename: string, body: (db: Effect.Success<typeof makeDb>) =
     }).pipe(Effect.provide(SqliteClient.layer({ filename })), Effect.scoped) as Effect.Effect<A, unknown, never>,
   )
 
+// The open-time vacuum step is an incremental batch, so these files are created INCREMENTAL.
+const precreate = (file: string, incremental = true) => {
+  const raw = new BunDatabase(file, { create: true })
+  if (incremental) raw.run("PRAGMA auto_vacuum = INCREMENTAL")
+  raw.run("PRAGMA journal_mode = WAL")
+  raw.run("CREATE TABLE blob (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+  raw.close()
+}
+
 const byStep = (steps: DatabaseMaintenance.Step[]) => Object.fromEntries(steps.map((s) => [s.step, s.status]))
 
 const fill = (db: Effect.Success<typeof makeDb>, rows: number) =>
@@ -93,7 +102,8 @@ describe("DatabaseMaintenance.run", () => {
   test("does not wait for a writer that holds the lock VACUUM needs", async () => {
     await using dir = await tmpdir()
     const file = path.join(dir.path, "e.db")
-    const writer = new BunDatabase(file, { create: true })
+    precreate(file)
+    const writer = new BunDatabase(file)
     try {
       const result = await withDb(file, (db) =>
         Effect.gen(function* () {
@@ -103,7 +113,7 @@ describe("DatabaseMaintenance.run", () => {
           const start = performance.now()
           const steps = yield* DatabaseMaintenance.run(db, {
             ...DatabaseMaintenance.DEFAULTS,
-            vacuum: { minFreeRatio: 0.1, maxBytes: 1024 * 1024 * 1024 },
+            vacuum: { minFreeRatio: 0.1, batchPages: 10_000 },
           })
           const busy = yield* db.get<{ timeout: number }>(sql`PRAGMA busy_timeout`)
           const vacuum = steps.find((s) => s.step === "vacuum")?.status
@@ -119,35 +129,64 @@ describe("DatabaseMaintenance.run", () => {
     }
   }, 30_000)
 
-  test("VACUUM runs only above the free-page ratio and below the size cap", async () => {
+  test("incremental batch runs only above the free-page ratio and only on INCREMENTAL files", async () => {
     await using dir = await tmpdir()
-    const result = await withDb(path.join(dir.path, "d.db"), (db) =>
+    const inc = path.join(dir.path, "d.db")
+    const none = path.join(dir.path, "n.db")
+    precreate(inc)
+    precreate(none, false)
+    const vacuum = { minFreeRatio: 0.25, batchPages: 10_000 }
+    const result = await withDb(inc, (db) =>
       Effect.gen(function* () {
         yield* fill(db, 300)
-        const low = byStep(
-          yield* DatabaseMaintenance.run(db, {
-            ...DatabaseMaintenance.DEFAULTS,
-            vacuum: { minFreeRatio: 0.25, maxBytes: 1024 * 1024 * 1024 },
-          }),
-        )
+        const low = byStep(yield* DatabaseMaintenance.run(db, { ...DatabaseMaintenance.DEFAULTS, vacuum }))
         yield* db.run(sql`DELETE FROM blob`)
-        const capped = byStep(
-          yield* DatabaseMaintenance.run(db, {
-            ...DatabaseMaintenance.DEFAULTS,
-            vacuum: { minFreeRatio: 0.25, maxBytes: 1 },
-          }),
-        )
-        const ran = byStep(
-          yield* DatabaseMaintenance.run(db, {
-            ...DatabaseMaintenance.DEFAULTS,
-            vacuum: { minFreeRatio: 0.25, maxBytes: 1024 * 1024 * 1024 },
-          }),
-        )
+        const ran = byStep(yield* DatabaseMaintenance.run(db, { ...DatabaseMaintenance.DEFAULTS, vacuum }))
         const free = yield* db.get<{ freelist_count: number }>(sql`PRAGMA freelist_count`)
-        return { low: low.vacuum, capped: capped.vacuum, ran: ran.vacuum, free: free?.freelist_count }
+        return { low: low.vacuum, ran: ran.vacuum, free: free?.freelist_count }
       }),
     )
-    expect(result).toEqual({ low: "skipped", capped: "skipped", ran: "done", free: 0 })
+    expect(result).toEqual({ low: "skipped", ran: "done", free: 0 })
+    const legacy = await withDb(none, (db) =>
+      Effect.gen(function* () {
+        yield* fill(db, 300)
+        yield* db.run(sql`DELETE FROM blob`)
+        const steps = yield* DatabaseMaintenance.run(db, { ...DatabaseMaintenance.DEFAULTS, vacuum })
+        const free = yield* db.get<{ freelist_count: number }>(sql`PRAGMA freelist_count`)
+        return { vacuum: byStep(steps).vacuum, free: free?.freelist_count ?? 0 }
+      }),
+    )
+    expect(legacy.vacuum).toBe("skipped")
+    expect(legacy.free).toBeGreaterThan(0)
+  }, 30_000)
+
+  test("does not wait for a writer that holds the lock PRAGMA optimize needs, then recovers", async () => {
+    await using dir = await tmpdir()
+    const file = path.join(dir.path, "f.db")
+    precreate(file)
+    const writer = new BunDatabase(file)
+    try {
+      const result = await withDb(file, (db) =>
+        Effect.gen(function* () {
+          yield* fill(db, 10)
+          writer.run("PRAGMA busy_timeout = 0")
+          writer.run("BEGIN IMMEDIATE")
+          const start = performance.now()
+          const steps = yield* DatabaseMaintenance.run(db)
+          const ms = performance.now() - start
+          const busy = yield* db.get<{ timeout: number }>(sql`PRAGMA busy_timeout`)
+          writer.run("ROLLBACK")
+          const after = yield* DatabaseMaintenance.run(db)
+          return { optimize: byStep(steps).optimize, ms, busy: busy?.timeout, after: byStep(after).optimize }
+        }),
+      )
+      expect(result.optimize).toBe("failed")
+      expect(result.ms).toBeLessThan(1000)
+      expect(result.busy).toBe(5000)
+      expect(result.after).toBe("done")
+    } finally {
+      writer.close()
+    }
   }, 30_000)
 })
 
@@ -159,7 +198,7 @@ describe("DatabaseMaintenance.fromEnv", () => {
       for (const key of keys) delete process.env[key]
       expect(DatabaseMaintenance.fromEnv()).toEqual(DatabaseMaintenance.DEFAULTS)
       process.env["HORDECODE_DB_VACUUM"] = "1"
-      expect(DatabaseMaintenance.fromEnv()?.vacuum).toEqual({ minFreeRatio: 0.25, maxBytes: 512 * 1024 * 1024 })
+      expect(DatabaseMaintenance.fromEnv()?.vacuum).toEqual({ minFreeRatio: 0.25, batchPages: 10_000 })
       process.env["OPENCODE_DB_MAINTENANCE"] = "0"
       expect(DatabaseMaintenance.fromEnv()).toBeUndefined()
     } finally {

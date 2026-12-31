@@ -93,6 +93,19 @@ const pendingRow = {
   time_updated: 3000,
 }
 
+const writerID = "ses_hr16_writer"
+const writer = session({ id: writerID, title: "checkpoint-writer: 1-2", parentID, created: 2500 })
+const writerRow = {
+  supervisor_id: "checkpoint-writer-1",
+  session_id: writerID,
+  mode: "subagent",
+  status: "running",
+  agent: "checkpoint-writer",
+  description: "checkpoint writer",
+  time_created: 2500,
+  time_updated: 2500,
+}
+
 async function wait(fn: () => boolean, timeout = 4000) {
   const start = Date.now()
   while (!fn()) {
@@ -101,7 +114,15 @@ async function wait(fn: () => boolean, timeout = 4000) {
   }
 }
 
-async function renderFooter(root: string, input: { route: Route; hydrate: string[] }) {
+async function renderFooter(
+  root: string,
+  input: {
+    route: Route
+    hydrate: string[]
+    extraSessions?: Record<string, unknown>
+    supervisors?: Record<string, unknown[]>
+  },
+) {
   const state = path.join(root, "state")
   await mkdir(state, { recursive: true })
   await Bun.write(path.join(state, "kv.json"), "{}")
@@ -109,10 +130,13 @@ async function renderFooter(root: string, input: { route: Route; hydrate: string
     [parentID]: parent,
     [childID]: child,
     [pendingChildID]: pendingChild,
+    ...input.extraSessions,
   }
   const calls = createFetch((url) => {
     const single = /^\/session\/([^/]+)$/.exec(url.pathname)
     if (single && sessions[single[1]]) return json(sessions[single[1]])
+    const supervisor = /^\/session\/([^/]+)\/supervisor$/.exec(url.pathname)
+    if (supervisor && input.supervisors?.[supervisor[1]]) return json(input.supervisors[supervisor[1]])
     if (url.pathname === `/session/${childID}/supervisor`) return json([subagentRow])
     if (url.pathname === `/session/${pendingChildID}/supervisor`) return json([pendingRow])
     if (/^\/session\/[^/]+\/(message|todo|diff|task|supervisor)$/.test(url.pathname)) return json([])
@@ -239,6 +263,26 @@ test("parent view of a session with one subagent keeps the registry path", async
   try {
     expect(result.frame).toContain("Subagent")
     expect(result.frame).toContain("0 of 1")
+  } finally {
+    result.destroy()
+  }
+})
+
+test("writer host sibling does not inflate the child-session count when its row is under the parent key", async () => {
+  await using tmp = await tmpdir()
+  const result = await renderFooter(tmp.path, {
+    route: { type: "session", sessionID: childID },
+    hydrate: [parentID, childID, writerID],
+    extraSessions: { [writerID]: writer },
+    supervisors: {
+      [parentID]: [subagentRow, writerRow],
+      [writerID]: [],
+    },
+  })
+  try {
+    expect(result.frame).toContain("General")
+    expect(result.frame).toContain("1 of 1")
+    expect(result.frame).not.toContain("2 of")
   } finally {
     result.destroy()
   }

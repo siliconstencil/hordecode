@@ -11,6 +11,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Git } from "@/git"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { Truncate } from "@/tool/truncate"
 import type { Tool } from "@/tool/tool"
 import { Agent } from "../../src/agent/agent"
@@ -44,6 +45,7 @@ const layer = Layer.mergeAll(
       Agent.node,
       RuntimeFlags.node,
       Git.node,
+      EffectFlock.node,
     ]),
   ),
   testInstanceStoreLayer,
@@ -115,6 +117,62 @@ describe("ProtectedPath.match", () => {
     } finally {
       delete process.env["PP_TEST_DATA"]
     }
+  })
+})
+
+describe("ProtectedPath Windows shell word forms", () => {
+  const withVars = async (vars: Record<string, string | undefined>, fn: () => void | Promise<void>) => {
+    const prev: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(vars)) {
+      prev[k] = process.env[k]
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    try {
+      await fn()
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  }
+
+  test("variable and home forms resolve before matching", async () => {
+    await ensureAuth()
+    const parent = path.dirname(Global.Path.data)
+    const leaf = path.basename(Global.Path.data)
+    await withVars({ HOME: parent, USERPROFILE: parent, APPDATA: parent }, () => {
+      const ps = { ps: true }
+      for (const word of [
+        `$env:USERPROFILE/${leaf}/auth.json`,
+        `$env:USERPROFILE\\${leaf}\\auth.json`,
+        `\${env:USERPROFILE}/${leaf}/auth.json`,
+        `"$env:APPDATA\\${leaf}\\auth.json"`,
+        `-Path:$env:APPDATA/${leaf}/auth.json`,
+        `$HOME/${leaf}/auth.json`,
+        `\${HOME}/${leaf}/auth.json`,
+        `%USERPROFILE%\\${leaf}\\auth.json`,
+        `%APPDATA%/${leaf}/auth.json`,
+        `~\\${leaf}\\auth.json`,
+        `~/${leaf}/auth.json`,
+        `$env:APPDATA/${leaf}/a\`uth.json`,
+      ])
+        expect([word, ProtectedPath.matchWord(word, "/", ps)]).toEqual([word, auth()])
+    })
+  })
+
+  test("a word that cannot be resolved and can name a protected file is flagged, not allowed", async () => {
+    await withVars({ PP_MISSING: undefined }, () => {
+      for (const word of ["$env:PP_MISSING/auth.json", "%PP_MISSING%\\auth.json", "$PP_MISSING/auth.json", "$(pwd)/auth.json", "$PP_MISSING/*auth*"]) {
+        const hit = ProtectedPath.classifyWord(word, "/", { ps: true })
+        expect([word, hit.file, hit.unresolved]).toEqual([word, undefined, auth()])
+      }
+      expect(ProtectedPath.classifyWord("$PP_MISSING/notes.txt", "/").unresolved).toBeUndefined()
+      expect(ProtectedPath.classifyWord("$f", "/", { command: "cp $f out" }).unresolved).toBeUndefined()
+      expect(ProtectedPath.classifyWord("$f", "/", { command: "f=auth.json; cat $f" }).unresolved).toBe(auth())
+      expect(ProtectedPath.classifyWord("$null", "/", { ps: true, command: "gc auth.json > $null" }).unresolved).toBeUndefined()
+    })
   })
 })
 

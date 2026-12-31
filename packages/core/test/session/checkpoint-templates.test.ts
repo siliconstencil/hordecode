@@ -119,5 +119,19 @@ describe("checkpoint-templates (fork port + schema-adapted)", () => {
         expect(out).toContain(`${section}: ${budget}`)
       }
     })
+
+    test("instructs the writer to end with exactly CHECKPOINT_COMPLETE", () => {
+      const out = composeWriterPromptForTest({
+        checkpointFile: "/tmp/p7-95-c-templates/checkpoint.md",
+        memoryFile: "/tmp/p7-95-c-templates/memory.md",
+        taskMemDir: "/tmp/p7-95-c-templates/tasks",
+        notesFile: "/tmp/p7-95-c-templates/notes.md",
+        rangeDesc: "test range",
+        progressDiff: "",
+      })
+
+      expect(out).toContain("reply with exactly CHECKPOINT_COMPLETE")
+      expect(out).not.toContain("stop immediately")
+    })
   })
 })

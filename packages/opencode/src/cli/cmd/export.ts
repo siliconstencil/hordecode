@@ -240,7 +240,8 @@ export const ExportCommand = effectCmd({
   }),
 })
 
-const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; sanitize?: boolean }) {
+// MiMo 0.1.12 packages/opencode/src/cli/cmd/export.ts:238 keeps the export body inline; exported for the supervisor-slice test.
+export const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; sanitize?: boolean }) {
   const svc = yield* Session.Service
   let sessionID = args.sessionID ? SessionID.make(args.sessionID) : undefined
   process.stderr.write(`Exporting session: ${sessionID ?? "latest"}\n`)
@@ -289,7 +290,8 @@ const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; 
     // suffix without copy-pasting the full ses_<rest> string.
     const instance = yield* InstanceState.context
     const resolved = yield* resolveSessionByPrefix(svc, sessionID!, instance.directory)
-    const messages = yield* svc.messages({ sessionID: resolved.id })
+    // MiMo 0.1.12 packages/opencode/src/cli/cmd/export.ts:291 exports every agent slice.
+    const messages = yield* svc.messages({ sessionID: resolved.id, agentID: "*" })
 
     const exportData = { info: resolved, messages }
 
@@ -305,7 +307,7 @@ const run = Effect.fn("Cli.export.body")(function* (args: { sessionID?: string; 
 // matches surface the typed NotFoundError so the caller can present a
 // user-friendly "Session not found" message via Effect.catchCause.
 export function resolveSessionByPrefix(svc: Session.Interface, sessionID: SessionID, directory: string) {
-  // SX3: every resolve path is limited to the caller's exact directory (or a
+  // Every resolve path is limited to the caller's exact directory (or a
   // child whose root ancestor is there). A foreign exact id is not found, and a
   // foreign prefix match is not a candidate. Row is MiMo 0.1.11
   // packages/opencode/src/session/session.ts:868-871; the CLI had no check.
@@ -322,7 +324,7 @@ export function resolveSessionByPrefix(svc: Session.Interface, sessionID: Sessio
     }
 
     const needle = String(sessionID)
-    // SX3: the id lookup runs in SQL, so no row page can hide a candidate. The
+    // The id lookup runs in SQL, so no row page can hide a candidate. The
     // shared scope helper admits it, including the root-ancestor and
     // symlinked-directory cases.
     const candidates = yield* svc.listByIDPrefix({ prefix: needle, limit: 50 })

@@ -1,7 +1,25 @@
 #!/usr/bin/env python3
-"""Tiny local stdio MCP server for E2E-RC12. One tool: e2e_ping."""
+"""Tiny local stdio MCP server for E2E-RC12. Tools: e2e_ping plus e2e_toolN."""
 import json
+import os
 import sys
+
+COUNT = max(1, int(os.environ.get("MCP_TOOL_COUNT", "1") or "1"))
+
+
+def tool(name):
+    return {
+        "name": name,
+        "description": "Echo the input text back as pong (%s)." % name,
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }
+
+
+TOOLS = [tool("ping")] + [tool("tool%d" % i) for i in range(2, COUNT + 1)]
 
 
 def reply(obj):
@@ -29,25 +47,7 @@ for line in sys.stdin:
             }
         )
     elif method == "tools/list":
-        reply(
-            {
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "ping",
-                            "description": "Echo the input text back as pong.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"text": {"type": "string"}},
-                                "required": ["text"],
-                            },
-                        }
-                    ]
-                },
-            }
-        )
+        reply({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "tools/call":
         args = (msg.get("params") or {}).get("arguments") or {}
         reply(

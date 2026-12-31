@@ -14,11 +14,11 @@ import { checkpointWriterToolRefusal } from "@opencode-ai/core/tool/memory-path-
 import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
 import { SessionProcessor } from "./processor"
-import { PartID } from "./schema"
+import { PartID, SessionID } from "./schema"
 import { EffectBridge } from "@/effect/bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -26,8 +26,10 @@ import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { decideAskRouting } from "@/agent/config"
+import { isPeerOrigin } from "@/peer/origin"
 import {
   createMcpToolSearchCatalog,
+  mcpToolSearchDescription,
   isGptModel,
   MCP_TOOL_SEARCH_ID,
   parseMcpToolSearchMode,
@@ -36,6 +38,10 @@ import {
   type McpToolSearchEntry,
 } from "@/tool/mcp-tool-search"
 import { ReadLedger } from "@/tool/read-ledger"
+// Tool progress/completion refreshes this session's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
+
+const ASK_ACTIVITY_INTERVAL = "60 seconds"
 
 const MCP_RESOURCE_TOOLS = {
   list: "list_mcp_resources",
@@ -51,10 +57,24 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
   "image/webp",
 ])
 
-// Process-local sticky deferral: a session that deferred MCP tools once (by size
-// or an empty catalog, without a search part) keeps them deferred across later
-// resolves so the tool list does not flip. Not shared across processes.
-const deferredMcpSessions = new Set<string>()
+// process-local sticky deferral keyed by session-tree root. A fork
+// child resolves tools from its own history, which does not contain the
+// parent's search part, so it must read the decision and loaded set captured at
+// the root. MiMo v0.1.12 session/prompt.ts:1729-1801 runs subagents in the
+// parent session (actor model), so the history that drives deferral is shared
+// by construction; Hordecode gives each child its own session, so the state is
+// shared explicitly. Not shared across processes.
+const mcpDeferralByRoot = new Map<string, { deferred: boolean; loaded: Set<string> }>()
+
+export const PEER_BLOCKED_TOOLS: ReadonlySet<string> = new Set(["supervisor", "workflow", "cron"])
+
+// Hordecode-own: a turn answering another session starts no agent and schedules nothing, so its
+// restrictions cannot be shed into a fresh session. `peerOrigin` is called only for a blocked tool,
+// so other tools do not pay the origin lookup.
+export function peerToolRefusal(toolID: string, peerOrigin: () => boolean): Error | undefined {
+  if (!PEER_BLOCKED_TOOLS.has(toolID) || !peerOrigin()) return undefined
+  return new Error(`${toolID} is not available while answering a message from another session; ask the user`)
+}
 
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
@@ -76,8 +96,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   toolWhitelist?: readonly string[]
 }) {
   const tools: Record<string, AITool> = {}
-  // FORK_DELTA: request-local MCP search catalog holder. Ported from MiMo v0.1.16
-  // session/prompt.ts:1791-1796. The context() closure below reads it at execute
+  // request-local MCP search catalog holder. Ported from MiMo v0.1.12
+  // session/prompt.ts:1253-1265. The context() closure below reads it at execute
   // time; the holder is filled at the end of this pass.
   const mcpCatalog: { current: McpToolSearchCatalog } = { current: createMcpToolSearchCatalog([]) }
   const run = yield* EffectBridge.make()
@@ -87,8 +107,24 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const mcp = yield* MCP.Service
   const truncate = yield* Truncate.Service
   const flags = yield* RuntimeFlags.Service
+  // Optional supervisor registry so tool progress/completion refreshes this turn's own row (MiMo v0.1.12 session/projectors.ts:134-168).
+  const supervisorRegistry = Option.getOrUndefined(yield* Effect.serviceOption(SupervisorRegistryService.Service))
+  const touchActivity = (force = false) =>
+    supervisorRegistry
+      ? supervisorRegistry
+          .touchActivity(input.session.id, input.supervisorID ?? "main", force ? { force: true } : undefined)
+          // ignoreCause: a busy registry write dies inside Effect.sync/promise, which Effect.ignore lets through.
+          .pipe(Effect.ignoreCause)
+      : Effect.void
+
+  // A call that waits for a person is not stuck: without this a child whose permission ask stayed open past the stall
+  // window was reported to its parent as stalled.
+  const whileWaiting = <A, E, R>(ask: Effect.Effect<A, E, R>) =>
+    Effect.raceFirst(ask, touchActivity().pipe(Effect.delay(ASK_ACTIVITY_INTERVAL), Effect.forever))
 
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => {
+    // Hordecode-own (TOCTOU guard): listeners that run only when a permission question is really shown.
+    const questionListeners: Array<() => void> = []
     const routing = decideAskRouting({
       agentName: input.agent.name,
       sessionParentID: input.session.parentID,
@@ -102,6 +138,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       callID: options.toolCallId,
       extra: {
         model: input.model,
+        variant: input.processor.message.variant,
         bypassAgentCheck: input.bypassAgentCheck,
         promptOps: input.promptOps,
         // FORK_DELTA: MiMo session/prompt.ts:1874 passes the search catalog here.
@@ -114,6 +151,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       supervisorID: input.supervisorID,
       messages: input.messages,
       interactive: routing.interactive,
+      // Tool metadata progress touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
       metadata: (val) =>
         input.processor.updateToolCall(options.toolCallId, (match) => {
           if (!["running", "pending"].includes(match.state.status)) return match
@@ -127,17 +165,28 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               time: match.state.status === "running" ? match.state.time : { start: Date.now() },
             },
           }
-        }),
+        }).pipe(Effect.andThen(touchActivity())),
+      // Hordecode-own (TOCTOU guard): a tool learns whether a permission question was really shown.
+      onQuestionShown: (listener) => {
+        questionListeners.push(listener)
+      },
+      // Forward the tool abort signal so a pending prompt closes when the turn is aborted.
       ask: (req) =>
         permission
-          .ask({
-            ...req,
-            ...routing,
-            sessionID: input.session.id,
-            tool: { messageID: input.processor.message.id, callID: options.toolCallId },
-            ruleset: Agent.runtimePermission(input.agent, input.session.permission),
-          })
-          .pipe(Effect.orDie),
+          .ask(
+            {
+              ...req,
+              ...routing,
+              sessionID: input.session.id,
+              tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+              ruleset: Agent.runtimePermission(input.agent, input.session.permission),
+            },
+            options.abortSignal,
+            () => {
+              for (const listener of questionListeners) listener()
+            },
+          )
+          .pipe(Effect.orDie, whileWaiting),
       denied: (req) =>
         permission
           .ask({
@@ -170,13 +219,23 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options)
+            const refusal = peerToolRefusal(item.id, () => isPeerOrigin(ctx.sessionID, ctx.messageID))
+            if (refusal) return yield* Effect.die(refusal)
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
               { args },
             )
             const result = yield* item.execute(args, ctx)
-            ReadLedger.note({ sessionID: ctx.sessionID, tool: item.id, args, cwd: input.session.directory })
+            // Hordecode-own: apply_patch reports its touched paths (including move targets) in result.metadata.files;
+            // opencode 1.19.6 tool/apply_patch.ts and MiMo 0.1.11 have no read ledger to record them in.
+            ReadLedger.note({
+              sessionID: ctx.sessionID,
+              tool: item.id,
+              args,
+              cwd: input.session.directory,
+              result: result.metadata,
+            })
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -195,7 +254,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               yield* input.processor.completeToolCall(options.toolCallId, output)
             }
             return output
-          }),
+          }).pipe(
+            // Tool completion touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+            Effect.ensuring(touchActivity(true)),
+          ),
         )
       },
     })
@@ -282,7 +344,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               yield* input.processor.completeToolCall(opts.toolCallId, output)
             }
             return output
-          }),
+          }).pipe(
+            // Tool completion touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+            Effect.ensuring(touchActivity(true)),
+          ),
         )
       },
     })
@@ -365,7 +430,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               yield* input.processor.completeToolCall(opts.toolCallId, output)
             }
             return output
-          }),
+          }).pipe(
+            // Tool completion touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+            Effect.ensuring(touchActivity(true)),
+          ),
         )
       },
     })
@@ -415,8 +483,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               always: [`mcp:${parsed.server}:*`],
             })
 
-            const content = yield* mcp.readResource(parsed.server, parsed.uri)
-            if (!content) throw new Error(`Failed to read MCP resource: ${parsed.server}/${parsed.uri}`)
+            const content = yield* mcp.readResource(parsed.server, parsed.uri).pipe(
+              Effect.mapError(
+                (error) => new Error(`Failed to read MCP resource ${parsed.server}/${parsed.uri}: ${error.message}`),
+              ),
+            )
 
             const formatted = formatMcpResourceContent(parsed.server, parsed.uri, content)
             const truncated = yield* truncate.output(formatted.text, {}, input.agent)
@@ -447,27 +518,38 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               yield* input.processor.completeToolCall(opts.toolCallId, output)
             }
             return output
-          }),
+          }).pipe(
+            // Tool completion touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+            Effect.ensuring(touchActivity(true)),
+          ),
         )
       },
     })
   }
+
+  // The tool only refuses on a model that takes no images, so such a model is not offered it.
+  if (!input.model.capabilities?.input?.image) delete tools.view_image
 
   if (flags.experimentalCodeMode)
     return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 
   // FORK_DELTA: defer every MCP tool by default and expose only the names a
   // completed mcp_tool_search loaded in this session's history. Ported from
-  // MiMo v0.1.16 session/prompt.ts:2297-2356 (defer/search exposure); MiMo
+  // MiMo v0.1.12 session/prompt.ts:1253-1711 (defer/search exposure); MiMo
   // dispatches through mcp_tool_use, Hordecode loads the matched schemas into
   // the next resolve instead (see mcp-tool-search.ts:50-52).
   const mcpSearchEntries: McpToolSearchEntry[] = []
   const deferredMcpTools: { key: string; item: AITool }[] = []
   const mcpWhitelist = input.toolWhitelist ? new Set(input.toolWhitelist) : undefined
+  // MiMo 0.1.12 session/prompt.ts:1483,1503 applies the agent allowlist to MCP tools.
+  const agentToolAllowlist = input.agent.toolAllowlist ? new Set(input.agent.toolAllowlist) : undefined
   for (const [key, entry] of Object.entries(yield* mcp.tools())) {
-    const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
+    // Passes the resolved server and timeouts so the bridge bounds idle and execution
+    // (upstream opencode 2.2.5 packages/core/src/mcp/client.ts:369-436).
+    const item = McpCatalog.convertTool(entry.def, entry.client, entry.server, entry.timeouts, entry.live)
     const execute = item.execute
     if (!execute) continue
+    if (agentToolAllowlist && !agentToolAllowlist.has(key)) continue
 
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
@@ -477,6 +559,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         name: key,
         description: item.description ?? "",
         parameters: transformed as unknown as McpToolSearchEntry["parameters"],
+        server: McpCatalog.serverPrefix(entry.server),
       })
     }
     item.execute = (args, opts) =>
@@ -568,7 +651,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             yield* input.processor.completeToolCall(opts.toolCallId, output)
           }
           return output
-        }),
+        }).pipe(
+          // Tool completion touches this turn's own supervisor row (MiMo v0.1.12 session/projectors.ts:134-168).
+          Effect.ensuring(touchActivity(true)),
+        ),
       )
     deferredMcpTools.push({ key, item })
   }
@@ -576,28 +662,48 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   mcpCatalog.current = createMcpToolSearchCatalog(
     mcpSearchEntries.toSorted((a, b) => a.name.localeCompare(b.name)),
   )
-  // FORK_DELTA: mode/env handling ported from MiMo v0.1.16 session/prompt.ts:1798-1820
-  // and tool/mcp-tool-search.ts:279-324. Read at resolve time so tests and env
+  // Mode/env handling is Hordecode own design; MiMo v0.1.12
+  // tool/gpt.ts:1-9 gates GPT models into search mode. Read at resolve time so tests and env
   // changes between turns take effect.
   const configuredMode = parseMcpToolSearchMode(
     process.env["HORDECODE_MCP_TOOL_SEARCH"] ?? process.env["OPENCODE_MCP_TOOL_SEARCH"],
   )
-  // FORK_DELTA: ported from MiMo v0.1.16 tool/gpt.ts:12-32; GPT models always
-  // use the search tool, gpt-oss and non-GPT models keep the configured mode.
+  // MiMo v0.1.12 tool/gpt.ts:1-9; GPT models always use the
+  // search tool, gpt-oss and non-GPT models keep the configured mode.
   const mode = isGptModel(input.model.api.id) ? ({ type: "always" } as const) : configuredMode
-  const deferredEarlier = hasMcpToolSearchPart(input.messages) || deferredMcpSessions.has(input.session.id)
+  const rootID = yield* sessionTreeRoot({ id: input.session.id, parentID: input.session.parentID })
+  const treeState = mcpDeferralByRoot.get(rootID)
+  const deferredEarlier = hasMcpToolSearchPart(input.messages) || treeState?.deferred === true
   const deferMcpTools = shouldDeferMcpTools(
     mode,
     mcpCatalog.current.entries,
     input.model.limit?.context ?? 0,
     deferredEarlier,
   )
-  if (deferMcpTools) deferredMcpSessions.add(input.session.id)
+  const ownLoadedMcpTools = matchedMcpToolNames(input.messages)
+  // A root keeps the original history-scoped exposure: its model prefix is the
+  // one children mirror, so it must not gain tools a child loaded. A child adds
+  // the root's accumulated set to its own, which is what the parent prefix had.
+  const isTreeRoot = rootID === input.session.id
+  const loadedMcpTools = isTreeRoot
+    ? ownLoadedMcpTools
+    : new Set([...(treeState?.loaded ?? []), ...ownLoadedMcpTools])
+  if (deferMcpTools) {
+    mcpDeferralByRoot.set(rootID, {
+      deferred: true,
+      loaded: new Set([...(treeState?.loaded ?? []), ...ownLoadedMcpTools]),
+    })
+  }
   // Search exposure follows the defer decision: MiMo gates the search tool on
   // searchExposed = deferMcpTools, so an exposed tool that would flip the list
   // must not survive a non-deferred resolve.
   if (!deferMcpTools) delete tools[MCP_TOOL_SEARCH_ID]
-  const loadedMcpTools = matchedMcpToolNames(input.messages)
+  const searchTool = tools[MCP_TOOL_SEARCH_ID]
+  if (searchTool)
+    tools[MCP_TOOL_SEARCH_ID] = {
+      ...searchTool,
+      description: mcpToolSearchDescription(mcpCatalog.current.entries, input.model.limit?.context ?? 0),
+    }
   for (const { key, item } of deferredMcpTools) {
     if (!deferMcpTools || loadedMcpTools.has(key)) tools[key] = item
   }
@@ -605,7 +711,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   return applyCheckpointWriterContract(applyToolWhitelist(tools, input.toolWhitelist), input.agent.name)
 })
 
-// FORK_DELTA: MiMo v0.1.16 session/prompt.ts:2305-2317 treats any search/use
+// MiMo v0.1.12 session/prompt.ts:1685-1709 treats any search/use
 // part as evidence that deferral already happened; the decision is sticky.
 function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
   return messages.some((message) =>
@@ -613,11 +719,36 @@ function hasMcpToolSearchPart(messages: SessionV1.WithParts[]) {
   )
 }
 
-export function resetMcpToolSearchDeferral() {
-  deferredMcpSessions.clear()
+// Walk parentID to the top of the session tree. The store is looked
+// up optionally so unit callers without Session.Service keep their own id as
+// the root; production call sites always provide it.
+function sessionTreeRoot(input: { id: SessionID; parentID?: SessionID }) {
+  return Effect.gen(function* () {
+    if (!input.parentID) return input.id
+    const sessions = Option.getOrUndefined(yield* Effect.serviceOption(Session.Service))
+    if (!sessions) return input.id
+    const seen = new Set<string>()
+    let root = input.id
+    let parent: SessionID | undefined = input.parentID
+    while (parent && !seen.has(parent)) {
+      seen.add(parent)
+      root = parent
+      parent = (yield* sessions.get(parent).pipe(Effect.orElseSucceed(() => undefined)))?.parentID
+    }
+    return root
+  })
 }
 
-// FORK_DELTA: MiMo v0.1.16 tool/mcp-tool-search.ts:626 stores matched names in
+export function resetMcpToolSearchDeferral() {
+  mcpDeferralByRoot.clear()
+}
+
+/** Test seam: number of session-tree roots holding deferral state. */
+export function mcpToolSearchDeferralSize() {
+  return mcpDeferralByRoot.size
+}
+
+// MiMo v0.1.12 tool/mcp-tool-search.ts:236-255 stores matched names in
 // the completed part metadata; this reads them back for the next resolve.
 function matchedMcpToolNames(messages: SessionV1.WithParts[]) {
   const names = new Set<string>()

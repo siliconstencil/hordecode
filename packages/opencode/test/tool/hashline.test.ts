@@ -9,6 +9,7 @@ import { HashlineEditTool, HashlineReadTool } from "../../src/tool/hashline"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { Format } from "../../src/format"
 import { Agent } from "../../src/agent/agent"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -35,7 +36,7 @@ afterEach(async () => {
 })
 
 const layer = AppNodeBuilder.build(
-  LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node]),
+  LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node, EffectFlock.node]),
 )
 
 const it = testEffect(layer)
@@ -124,6 +125,24 @@ describe("tool.hashline", () => {
         expect(output).not.toContain("1:l1")
         expect(output).not.toContain("4:l4")
         expect(output).toContain("(2 more lines, use offset=4)")
+      }),
+    )
+
+    it.instance("says when the file's bytes are not valid UTF-8, and stays quiet for valid UTF-8", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const latin = path.join(test.directory, "latin1.txt")
+        yield* Effect.promise(() => fs.writeFile(latin, Buffer.from("caf\xe9\n", "latin1")))
+        const invalid = yield* read({ filePath: latin })
+        expect(invalid).toContain("\uFFFD")
+        expect(invalid).toContain("not valid UTF-8")
+        expect(invalid).toContain("Windows-1254 or Latin-1")
+
+        const marked = path.join(test.directory, "valid-replacement.txt")
+        yield* put(marked, "real \uFFFD text\n")
+        const valid = yield* read({ filePath: marked })
+        expect(valid).toContain("real \uFFFD text")
+        expect(valid).not.toContain("not valid UTF-8")
       }),
     )
 
@@ -316,4 +335,17 @@ describe("tool.hashline", () => {
       }),
     )
   })
+
+  it.instance("refuses to edit a file that is not valid UTF-8", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "legacy.txt")
+      const original = Buffer.from([0x68, 0x69, 0x20, 0xfe, 0xf0, 0x0a])
+      yield* Effect.promise(() => fs.writeFile(file, original))
+      const tag = fileTag("hi \uFFFD\uFFFD\n")
+      const exit = yield* edit({ filePath: file, tag, ops: [{ op: "replace", start: 1, lines: ["x"] }] }).pipe(Effect.exit)
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("not valid UTF-8")
+      expect(yield* Effect.promise(() => fs.readFile(file))).toEqual(original)
+    }),
+  )
 })

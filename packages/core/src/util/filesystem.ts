@@ -1,10 +1,12 @@
-import { chmod, mkdir, readFile, stat as statFile, writeFile } from "fs/promises"
-import { createWriteStream, existsSync, statSync } from "fs"
+import { access, chmod, lstat, mkdir, readFile, realpath, rename, rm, stat as statFile, writeFile } from "fs/promises"
+import { constants, createWriteStream, existsSync, statSync } from "fs"
 import { realpathSync } from "fs"
-import { dirname, isAbsolute, join, relative, resolve as pathResolve, win32 } from "path"
+import { basename, dirname, isAbsolute, join, resolve as pathResolve, win32 } from "path"
 import { Readable } from "stream"
 import { pipeline } from "stream/promises"
-import { Glob } from "@opencode-ai/core/util/glob"
+import { Glob } from "./glob"
+import { FSUtil } from "../fs-util"
+import { fileURLToPath } from "url"
 
 // Fast sync version for metadata checks
 export async function exists(p: string): Promise<boolean> {
@@ -47,33 +49,34 @@ export async function readBytes(p: string): Promise<Buffer> {
   return readFile(p)
 }
 
-export async function readArrayBuffer(p: string): Promise<ArrayBuffer> {
-  const buf = await readFile(p)
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer
-}
-
 function isEnoent(e: unknown): e is { code: "ENOENT" } {
   return typeof e === "object" && e !== null && "code" in e && (e as { code: string }).code === "ENOENT"
 }
 
+// The file is put in place in one step (temporary file, then rename), as FSUtil.writeWithDirs does: opencode 1.19.6
+// util/filesystem.ts writes in place, so a full disk or a stop in the middle emptied the settings file being changed.
 export async function write(p: string, content: string | Buffer | Uint8Array, mode?: number): Promise<void> {
+  const put = (target: string, bits = mode) => writeFile(target, content, bits ? { mode: bits } : undefined)
+  const existing = await statFile(p).catch(() => undefined)
+  // A rename would cut other hard links off, and only a plain file can be replaced.
+  if (existing && (!existing.isFile() || existing.nlink > 1)) return put(p)
+  if (existing) await access(p, constants.W_OK)
+  else await mkdir(dirname(p), { recursive: true })
+  // A link is written through, also one whose target is still missing.
+  const destination = existing ? await realpath(p) : p
+  if (!existing && (await lstat(p).catch(() => undefined))) return put(p)
+  const temporary = join(dirname(destination), `.${basename(destination)}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`)
+  const bits = existing ? existing.mode & 0o777 : mode
   try {
-    if (mode) {
-      await writeFile(p, content, { mode })
-    } else {
-      await writeFile(p, content)
-    }
-  } catch (e) {
-    if (isEnoent(e)) {
-      await mkdir(dirname(p), { recursive: true })
-      if (mode) {
-        await writeFile(p, content, { mode })
-      } else {
-        await writeFile(p, content)
-      }
-      return
-    }
-    throw e
+    await put(temporary, bits)
+    // The mode given at creation passes through the umask; an existing file keeps its own.
+    if (existing && bits) await chmod(temporary, bits)
+    await rename(temporary, destination)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {})
+    // A folder that takes no new file, or a file another program holds open on Windows.
+    if (!["EPERM", "EACCES", "EBUSY", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+    await put(p)
   }
 }
 
@@ -142,6 +145,12 @@ export function resolve(p: string): string {
   }
 }
 
+export function resolveFilePath(root: string, file: string): string {
+  const raw = file.startsWith("file://") ? fileURLToPath(file) : file
+  if (isAbsolute(raw)) return raw
+  return pathResolve(root, raw)
+}
+
 export function windowsPath(p: string): string {
   if (process.platform !== "win32") return p
   return (
@@ -155,22 +164,12 @@ export function windowsPath(p: string): string {
       .replace(/^\/mnt\/([a-zA-Z])(?:\/|$)/, (_, drive) => `${drive.toUpperCase()}:/`)
   )
 }
-// Hordecode: MiMo 8e1df4ab (core/src/util/filesystem.ts:164) -- a Windows
-// cross-drive/cross-share relative() result is absolute; treat it as outside.
-// Hordecode: r7b -- only an exact leading ".." segment is outside; "..foo" is a name.
-export function isContainedRelative(rel: string): boolean {
-  if (rel === "") return true
-  if (isAbsolute(rel) || win32.isAbsolute(rel)) return false
-  if (rel === "..") return false
-  return !rel.startsWith("../") && !rel.startsWith("..\\")
-}
-
 export function overlaps(a: string, b: string) {
-  return contains(a, b) || contains(b, a)
+  return FSUtil.overlaps(a, b)
 }
 
 export function contains(parent: string, child: string) {
-  return isContainedRelative(relative(parent, child))
+  return FSUtil.contains(parent, child)
 }
 
 export async function findUp(

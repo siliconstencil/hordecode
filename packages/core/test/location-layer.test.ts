@@ -17,6 +17,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionRunnerModel } from "@opencode-ai/core/session/runner/model"
+import { markTrusted } from "@opencode-ai/project/workspace-trust"
 import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { toolDefinitions } from "./lib/tool"
@@ -76,6 +77,7 @@ describe("LocationServiceMap", () => {
               execute: () => Effect.succeed({ ok: true }),
             }),
           })
+          yield* Effect.promise(() => markTrusted(blocked.path))
           yield* Effect.promise(() =>
             fs.writeFile(
               path.join(blocked.path, "opencode.json"),
@@ -110,7 +112,6 @@ describe("LocationServiceMap", () => {
             "edit",
             "glob",
             "grep",
-            "memory",
             "question",
             "read",
             "skill",
@@ -128,7 +129,6 @@ describe("LocationServiceMap", () => {
             "edit",
             "glob",
             "grep",
-            "memory",
             "question",
             "read",
             "skill",

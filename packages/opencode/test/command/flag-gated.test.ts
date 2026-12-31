@@ -46,12 +46,11 @@ describe("flag-gated commands disabled", () => {
     restore("HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL", savedWorkflow)
   })
 
-  it.effect("deep-research has source=skill when HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL is disabled", () =>
+  it.effect("deep-research is not offered when HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL is disabled", () =>
     Effect.gen(function* () {
       const registry = yield* Command.Service
       const cmd = yield* registry.get("deep-research")
-      expect(cmd).toBeDefined()
-      expect(cmd!.source).toBe("skill")
+      expect(cmd).toBeUndefined()
     }),
   )
 

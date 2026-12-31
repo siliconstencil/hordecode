@@ -1,6 +1,7 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { createMemo, For, Show, createSignal } from "solid-js"
+import { cronLabel, cronStatus, type CronSidebarItem } from "./cron-status"
 
 const id = "internal:sidebar-cron"
 
@@ -9,7 +10,7 @@ function View(props: { api: TuiPluginApi }) {
   const theme = () => props.api.theme.current
   const cronList = createMemo(() => {
     // TuiSidebarCronItem from plugin/src/tui.ts lacks name field but code accesses item.name
-    const fn = props.api.state.cron as () => readonly ({ id: string; name?: string; cron: string; prompt: string; kind?: string })[]
+    const fn = props.api.state.cron as () => readonly CronSidebarItem[]
     return fn ? fn() : []
   })
   const cronCount = createMemo(() => cronList().filter((t) => (t.kind ?? "cron") !== "loop").length)
@@ -43,14 +44,29 @@ function View(props: { api: TuiPluginApi }) {
         <For each={cronList()}>
           {(item) => (
             <box flexDirection="row" gap={1}>
-              <text flexShrink={0} fg={item.kind === "loop" ? theme().warning : theme().primary}>
+              <text flexShrink={0} fg={item.kind === "loop" ? theme().warning : (theme().primaryText ?? theme().primary)}>
                 •
               </text>
               <text fg={theme().text} wrapMode="word">
                 {item.name ?? item.id}{" "}
                 <span style={{ fg: theme().textMuted }}>
-                  {item.kind === "loop" ? `loop ${item.cron}` : item.cron} -- {item.prompt.slice(0, 40)}
+                  {cronLabel(item)} -- {item.prompt.slice(0, 40)}
                 </span>
+                <Show when={cronStatus(item).text}>
+                  {" "}
+                  <span
+                    style={{
+                      fg:
+                        cronStatus(item).level === "error"
+                          ? theme().error
+                          : cronStatus(item).level === "warning"
+                            ? theme().warning
+                            : theme().textMuted,
+                    }}
+                  >
+                    ({cronStatus(item).text})
+                  </span>
+                </Show>
               </text>
             </box>
           )}

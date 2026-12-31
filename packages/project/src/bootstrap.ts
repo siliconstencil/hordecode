@@ -1,7 +1,6 @@
 import { Effect } from "effect"
 
-// Worktree boot runs through the empty BootstrapRuntime in
-// core/src/effect/bootstrap-runtime.ts. Full InstanceBootstrap with all
+// Worktree boot runs through an empty BootstrapRuntime. Full InstanceBootstrap with all
 // service layers lives in opencode/src/project/bootstrap.ts where those
 // dependencies are available. This limited-mode stub logs an explicit warning
 // (extra signal -- does not replace worktree.ready) so operators and TUI

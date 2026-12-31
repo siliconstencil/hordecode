@@ -107,7 +107,7 @@ Both drive the same spec→ship lifecycle, but choose by task shape:
 
 - **Failed `agent()` resolves to `null`, never throws** — check for null; a hung agent is cancelled and also yields `null` so it can't stall a `parallel`/`pipeline` barrier.
 - **Failed child `workflow()` resolves to `null`** for runtime failures, but **structural faults throw** and propagate up the whole tree: cycle detected (a saved name calling itself), nesting past `maxDepth`, or an unknown workflow name.
-- **Concurrency** is one process-wide semaphore sized by `workflow.maxConcurrentAgents`; a per-run value can only narrow it. Excess `agent()` calls queue automatically.
+- **Concurrency** is one process-wide semaphore sized by `workflow.maxConcurrentAgents`; a per-run value can only narrow it. Inside one session tree at most `supervisor.max_subagents` (default 8, max 16) steps run at once. Excess `agent()` calls queue automatically.
 - **Communicate between workflows by dataflow** — return a value from a child and pass it as `args` to the next, or write a shared file with `writeFile` and read it later. Workflows don't message each other directly.
 
 ## Watching a run (TUI)

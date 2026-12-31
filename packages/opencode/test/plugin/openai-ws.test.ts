@@ -195,11 +195,13 @@ describe("plugin.openai.ws-pool", () => {
 
   test("falls back to HTTP after websocket setup retries are exhausted", async () => {
     const attempts: string[] = []
+    const notices: { reason: string; streamFailures: number; streamRetries: number }[] = []
     await using server = await createRejectingWebSocketServer(() => attempts.push("websocket"))
     const fetch = OpenAIWebSocketPool.createWebSocketFetch({
       url: server.url,
       connectTimeout: 100,
       streamRetries: 1,
+      onFallback: (notice) => notices.push(notice),
     })
 
     const first = await fetch(server.url, streamRequest({ [TITLE_HEADER]: "false" }))
@@ -210,6 +212,7 @@ describe("plugin.openai.ws-pool", () => {
     expect(await second.text()).toBe("http")
     expect(await third.text()).toBe("http")
     expect(attempts).toEqual(["websocket", "websocket"])
+    expect(notices).toEqual([{ reason: "stream-failures", streamFailures: 2, streamRetries: 1 }])
     expect(server.httpRequests).toHaveLength(2)
     expect(server.httpRequests[0]?.headers[TITLE_HEADER]).toBeUndefined()
     expect(server.httpRequests[1]?.headers[TITLE_HEADER]).toBeUndefined()
@@ -239,12 +242,14 @@ describe("plugin.openai.ws-pool", () => {
 
   test("falls back immediately to HTTP when a websocket request is too large", async () => {
     let connections = 0
+    const notices: { reason: string; streamFailures: number; streamRetries: number }[] = []
     await using server = await createWebSocketServer((socket) => {
       connections += 1
       socket.once("message", () => socket.close(1009, "payload too large"))
     })
     const fetch = OpenAIWebSocketPool.createWebSocketFetch({
       url: server.url,
+      onFallback: (notice) => notices.push(notice),
     })
 
     const first = await fetch(server.url, streamRequest())
@@ -253,6 +258,7 @@ describe("plugin.openai.ws-pool", () => {
     expect(await first.text()).toBe("http")
     expect(await second.text()).toBe("http")
     expect(connections).toBe(1)
+    expect(notices).toEqual([{ reason: "message-too-large", streamFailures: 0, streamRetries: 5 }])
     expect(server.httpRequests).toHaveLength(2)
     fetch.close()
   })

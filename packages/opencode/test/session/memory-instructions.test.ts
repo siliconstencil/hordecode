@@ -29,11 +29,12 @@ describe("memory instructions", () => {
     expect(text).not.toContain('"# Global memory"')
   })
 
-  test("writable text carries the direct-edit, notes, and recall sections", () => {
+  test("writable text carries the direct-edit, notes, and what-not-to-do sections", () => {
     expect(text).toContain("## When to edit MEMORY.md directly")
     expect(text).toContain("## Notes scratchpad")
     expect(text).toContain("## What NOT to do")
-    expect(text).toContain("## Active recall protocol")
+    expect(text).not.toContain("## Active recall protocol")
+    expect(text).not.toContain("After a checkpoint rebuild")
     expect(text).toContain("`memory` tool")
     expect(text).toContain("You may edit MEMORY.md when")
     expect(text).toContain("maintained by the checkpoint-writer subagent; do not edit it")
@@ -45,7 +46,8 @@ describe("memory instructions", () => {
   test("read-only text keeps the four file entries with neutral wording", () => {
     const ro = buildMemoryInstructions({ memoryRoot: root, writable: false })
     expect(ro).toContain("Four core files")
-    expect(ro).toContain(`${root}/projects/<project_id>/MEMORY.md`)
+    expect(ro).not.toContain(`${root}/projects/<project_id>/MEMORY.md`)
+    expect(ro).toContain("Project memory (MEMORY.md)")
     expect(ro).toContain(`${root}/sessions/<session_id>/checkpoint.md`)
     expect(ro).toContain(`${root}/sessions/<session_id>/tasks/<id>/progress.md`)
     expect(ro).toContain(`${root}/global/MEMORY.md`)

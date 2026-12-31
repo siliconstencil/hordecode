@@ -55,3 +55,12 @@ export async function resetDatabase() {
     // A fresh/missing file is fine — the next open recreates the schema.
   }
 }
+
+// Apply every migration to the shared per-process test file. Peer code reads peer_exchange and other
+// tables through the storage world (core/src/storage/db.ts), which never migrates; only the Effect
+// Database layer does. A test file that gives its Effect layer ":memory:" or no Database layer at all
+// must call this first, or the storage world sees an empty file ("no such table").
+export async function migrateTestDatabase() {
+  const { Effect, Layer } = await import("effect")
+  await Effect.runPromise(Effect.scoped(Layer.build(Database.layerFromPath(Database.path()))))
+}

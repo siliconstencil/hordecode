@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup, onMount, createMemo } from "solid-js"
 import { RGBA, StyledText, type BoxRenderable, type TextChunk, type TextRenderable } from "@opentui/core"
+import { useKeyboard, useRenderer } from "@opentui/solid"
 import { useTheme, tint } from "../context/theme"
 
 const STAR_CHARS_DARK = ["✦", "✧", "✦", "✧", "✦", "✧", "✦", " "]
@@ -14,6 +15,10 @@ const METEOR_ANGLE = 0.36
 const METEOR_TAIL = 32
 const METEOR_FRAME_INTERVAL = 50
 const METEOR_STEP = 0.15
+// The field keeps drawing but stops moving after this long without a
+// key press, or while the terminal is unfocused; a key press or focus brings the motion back.
+// Upstream opencode 1.19.6 has no animated background; MiMo v0.1.11 animates it forever.
+export const IDLE_PAUSE_MS = 60_000
 
 type StarField = {
   grid: string[][]
@@ -66,7 +71,9 @@ function brailleBit(col: number, row: number): number {
   return row === 3 ? 7 : 3 + row
 }
 
-export function StarryBackground(props: { animated?: () => boolean; meteor?: () => boolean } = {}) {
+export function StarryBackground(
+  props: { animated?: () => boolean; meteor?: () => boolean; idleMs?: number } = {},
+) {
   const { theme } = useTheme()
   const [field, setField] = createSignal<StarField>({ grid: [], brightness: [] })
   const [size, setSize] = createSignal({ w: 80, h: 24 })
@@ -78,6 +85,20 @@ export function StarryBackground(props: { animated?: () => boolean; meteor?: () 
   let box: BoxRenderable | undefined
   let text: TextRenderable | undefined
   const [mounted, setMounted] = createSignal(false)
+  const [awake, setAwake] = createSignal(true)
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const wake = () => {
+    setAwake(true)
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => setAwake(false), props.idleMs ?? IDLE_PAUSE_MS)
+  }
+  const sleep = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = undefined
+    setAwake(false)
+  }
+  const renderer = useRenderer()
+  useKeyboard(() => wake())
 
   const sync = () => {
     if (!box) return
@@ -158,7 +179,7 @@ export function StarryBackground(props: { animated?: () => boolean; meteor?: () 
   }
 
   createEffect(() => {
-    if (!mounted() || (props.animated && !props.animated())) {
+    if (!mounted() || !awake() || (props.animated && !props.animated())) {
       stopMotion()
       return
     }
@@ -168,12 +189,18 @@ export function StarryBackground(props: { animated?: () => boolean; meteor?: () 
   onMount(() => {
     sync()
     box?.on("resize", sync)
+    renderer.on("focus", wake)
+    renderer.on("blur", sleep)
+    wake()
     setMounted(true)
   })
 
   onCleanup(() => {
     setMounted(false)
     box?.off("resize", sync)
+    renderer.off("focus", wake)
+    renderer.off("blur", sleep)
+    if (idleTimer) clearTimeout(idleTimer)
     stopMotion()
   })
 

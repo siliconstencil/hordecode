@@ -3,12 +3,25 @@ export * as ConfigMCP from "./mcp"
 import { Schema } from "effect"
 import { PositiveInt } from "../schema"
 
+// Upstream opencode 2.5.0 packages/schema/src/mcp.ts:7-17 defines
+// startup/catalog/execution; Hordecode adds idle (matching packages/core/src/v1/config/mcp.ts:8-27)
+// and accepts deprecated request as an alias for execution.
 export class Timeout extends Schema.Class<Timeout>("ConfigV2.MCP.Timeout")({
   startup: PositiveInt.pipe(Schema.optional).annotate({
     description: "Maximum time in milliseconds to establish and initialize the MCP server.",
   }),
+  catalog: PositiveInt.pipe(Schema.optional).annotate({
+    description: "Maximum time in milliseconds to wait for MCP discovery requests such as tools/list and prompts/list.",
+  }),
+  idle: PositiveInt.pipe(Schema.optional).annotate({
+    description: "Maximum idle time in milliseconds between progress notifications for an MCP tool call.",
+  }),
+  execution: PositiveInt.pipe(Schema.optional).annotate({
+    description: "Maximum total time in milliseconds to wait for MCP tool and prompt execution.",
+  }),
+  // Deprecated v2 alias for execution.
   request: PositiveInt.pipe(Schema.optional).annotate({
-    description: "Maximum time in milliseconds to wait for each MCP request after initialization.",
+    description: "Deprecated alias for execution.",
   }),
 }) {}
 
@@ -61,6 +74,27 @@ import { isRecord } from "@opencode-ai/core/util/record"
 const remoteTypes = new Set(["http", "streamable-http", "remote"])
 const localTypes = new Set(["stdio", "local"])
 
+// The schema accepts positive whole milliseconds only; another value would reject the whole config load.
+function milliseconds(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+function timeoutFromInput(input: unknown): Timeout | undefined {
+  // Claude Code's per-server timeout caps the whole call, even with progress.
+  if (!isRecord(input)) {
+    const execution = milliseconds(input)
+    return execution === undefined ? undefined : { execution }
+  }
+  // `request` is the deprecated alias of execution; execution wins, as in the v2 schema.
+  const fields = { ...input, execution: input.execution ?? input.request }
+  const timeout: { startup?: number; catalog?: number; idle?: number; execution?: number } = {}
+  for (const key of ["startup", "catalog", "idle", "execution"] as const) {
+    const value = milliseconds(fields[key as keyof typeof fields])
+    if (value !== undefined) timeout[key] = value
+  }
+  return Object.keys(timeout).length ? timeout : undefined
+}
+
 export function fromClaude(name: string, input: unknown): { config: Local | Remote } | { warning: string } {
   if (!isRecord(input)) return { warning: `skipped Claude Code MCP server "${name}"; server config is not an object.` }
 
@@ -78,10 +112,23 @@ export function fromClaude(name: string, input: unknown): { config: Local | Remo
   }
 
   const enabled = input.disabled === true ? false : input.enabled === false ? false : true
-  const environment = isRecord(input) && typeof input.environment === "object" && input.environment !== null
-    ? Object.fromEntries(Object.entries(input.environment).filter((e): e is [string, string] => typeof e[1] === "string"))
+  // Follows MiMo 0.1.12 packages/opencode/src/config/mcp.ts:124; Claude Code writes env, not environment.
+  // Hordecode-own: with both present every name is kept (environment wins), and a number or boolean value
+  // becomes text instead of being dropped without a word.
+  const envInput =
+    isRecord(input.environment) || isRecord(input.env)
+      ? { ...(isRecord(input.env) ? input.env : {}), ...(isRecord(input.environment) ? input.environment : {}) }
+      : undefined
+  const environment = envInput
+    ? Object.fromEntries(
+        Object.entries(envInput).flatMap(([key, value]) =>
+          ["string", "number", "boolean"].includes(typeof value) ? [[key, String(value)]] : [],
+        ),
+      )
     : undefined
-  const timeout = typeof input.timeout === "number" ? input.timeout : undefined
+  // Claude Code's bare timeout caps the whole call, so it maps to
+  // execution; an object maps field by field into the v2 timeout shape.
+  const timeout = timeoutFromInput(input.timeout)
   const type = typeof input.type === "string" ? input.type : undefined
 
   if (typeof input.command === "string" && (!type || localTypes.has(type))) {
@@ -91,7 +138,7 @@ export function fromClaude(name: string, input: unknown): { config: Local | Remo
         command: [input.command, ...args],
         ...(environment && { environment }),
         disabled: !enabled,
-        ...(timeout !== undefined && { timeout: { startup: timeout, request: timeout } }),
+        ...(timeout !== undefined && { timeout }),
       },
     }
   }
@@ -110,7 +157,7 @@ export function fromClaude(name: string, input: unknown): { config: Local | Remo
         url: input.url,
         disabled: !enabled,
         ...(headers && { headers }),
-        ...(timeout !== undefined && { timeout: { startup: timeout, request: timeout } }),
+        ...(timeout !== undefined && { timeout }),
       },
     }
   }

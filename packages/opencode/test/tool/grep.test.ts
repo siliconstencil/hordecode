@@ -115,6 +115,24 @@ describe("tool.grep", () => {
     }),
   )
 
+  // R11: env file content found by grep goes through the read rule.
+  it.instance("asks read for matched env files", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "prod.env"), "R11_DUMMY=needle\n"))
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "plain.txt"), "needle\n"))
+      const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+      const asking = { ...ctx, ask: (req: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">) => Effect.sync(() => void requests.push(req)) }
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      yield* grep.execute({ pattern: "needle", path: test.directory }, asking as Tool.Context)
+      const read = requests.find((r) => r.permission === "read")
+      expect(read).toBeDefined()
+      expect(read!.patterns.length).toBe(1)
+      expect(read!.patterns[0].endsWith("prod.env")).toBe(true)
+    }),
+  )
+
   it.instance("finds matches in tmp instance", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

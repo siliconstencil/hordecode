@@ -33,6 +33,7 @@ const layer = Layer.effect(
       readonly sessionID: SessionSchema.ID
       readonly todos: ReadonlyArray<Info>
     }) {
+      // Upstream opencode v1.19.6 packages/core/src/session/todo.ts:37 has no transaction label.
       yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
@@ -51,6 +52,7 @@ const layer = Layer.effect(
               )
               .run()
           }),
+          { label: "session.todo" },
         )
         .pipe(Effect.orDie)
       yield* events.publish(Event.Updated, input)

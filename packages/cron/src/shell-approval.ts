@@ -9,3 +9,18 @@ export const approveShell = (command: string) => {
 }
 
 export const isShellApproved = (command: string) => approved.has(command)
+
+const told = new Set<string>()
+
+/**
+ * What to do with a due job whose command is not approved: "tell" the session the first time, "skip" after that.
+ * An approval lives in this process only, so after a restart every fire of such a job woke the model for one more
+ * "not executed", without end.
+ */
+export const shellFire = (taskID: string, command: string): "run" | "tell" | "skip" => {
+  if (isShellApproved(command)) return "run"
+  const key = `${taskID}\u0000${command}`
+  if (told.has(key)) return "skip"
+  told.add(key)
+  return "tell"
+}

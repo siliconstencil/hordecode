@@ -202,6 +202,6 @@ When M4 Reflexion is implemented:
 ## Integration with Memory Lifecycle
 
 When Memory Lifecycle Rules are implemented:
-- Eval results older than 90 days: archive to Aurelius
+- Eval results older than 90 days: archive to long-term memory
 - Patterns resolved 3+ times: promote to project knowledge
 - Recurring failures: escalate to user for manual review

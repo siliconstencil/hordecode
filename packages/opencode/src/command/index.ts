@@ -60,7 +60,8 @@ export const Default = {
 
 export interface Interface {
   readonly get: (name: string) => Effect.Effect<Info | undefined>
-  readonly list: () => Effect.Effect<Info[]>
+  // `wait: false` leaves out the prompts of MCP servers that are still starting.
+  readonly list: (input?: { wait?: boolean }) => Effect.Effect<Info[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Command") {}
@@ -72,9 +73,47 @@ const layer = Layer.effect(
     const mcp = yield* MCP.Service
     const skill = yield* Skill.Service
 
+    // Hordecode: MCP prompts are read on each request, not once at the start (opencode 1.19.6 command/index.ts:232). The
+    // first slash menu waited for the slowest MCP server, and a server that connected later never got its commands.
+    const fromMcp = Effect.fnUntraced(function* (wait: boolean) {
+      const bridge = yield* EffectBridge.make()
+      const result: Record<string, Info> = {}
+      for (const [name, prompt] of Object.entries(yield* mcp.prompts({ wait }))) {
+        result[name] = {
+          name,
+          source: "mcp",
+          description: prompt.description,
+          get template() {
+            const text = bridge.promise(
+              mcp
+                .getPrompt(
+                  prompt.client,
+                  prompt.name,
+                  prompt.arguments
+                    ? Object.fromEntries(prompt.arguments.map((argument, i) => [argument.name, `$${i + 1}`]))
+                    : {},
+                )
+                .pipe(
+                  Effect.map(
+                    (template) =>
+                      template.messages
+                        .map((message) => (message.content.type === "text" ? message.content.text : ""))
+                        .join("\n") || "",
+                  ),
+                ),
+            )
+            // Listing commands reads this getter without awaiting it; only the command run handles the error.
+            text.catch(() => {})
+            return text
+          },
+          hints: prompt.arguments?.map((_, i) => `$${i + 1}`) ?? [],
+        }
+      }
+      return result
+    })
+
     const init = Effect.fn("Command.state")(function* (ctx: InstanceContext) {
       const cfg = yield* config.get()
-      const bridge = yield* EffectBridge.make()
       const commands: Record<string, Info> = {}
 
       commands[Default.INIT] = {
@@ -114,7 +153,7 @@ const layer = Layer.effect(
 
       commands[Default.DREAM] = {
         name: Default.DREAM,
-        description: "manually consolidate project memory from memory files and session checkpoints",
+        description: "manually consolidate project memory from memory files and raw trajectory",
         agent: "dream",
         source: "command",
         subtask: false,
@@ -125,8 +164,8 @@ const layer = Layer.effect(
             "User focus or constraints:",
             "$ARGUMENTS",
             "",
-            "Use the memory files as the working index and the task's Scope block as the evidence.",
-            "Use the memory tool plus read, glob and grep. Shell commands are not available.",
+            "Use the memory files as the working index and the raw hordecode trajectory database as the source of truth.",
+            "Use bash for read-only SQLite and filesystem inspection. Do not modify the database.",
             "Consolidate only durable, verified information into project memory.",
           ].join("\n")
         },
@@ -146,9 +185,9 @@ const layer = Layer.effect(
             "$ARGUMENTS",
             "",
             "Look back over recent work and identify repeated manual workflows worth packaging.",
-            "Use the memory files and the task's Scope block to spot cross-session patterns.",
+            "Use the raw hordecode trajectory database as the source of truth and memory files to spot cross-session patterns.",
             "Inventory existing skills, agents, and commands first so you reuse or extend instead of duplicating.",
-            "Use the memory tool plus read, glob and grep. Shell commands are not available.",
+            "Use bash for read-only SQLite and filesystem inspection. Do not modify the database.",
             "Produce a compact shortlist, then create only the high-confidence missing assets.",
           ].join("\n")
         },
@@ -192,12 +231,12 @@ const layer = Layer.effect(
       if (Flag.HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL) {
         commands[Default.DEEP_RESEARCH] = {
           name: Default.DEEP_RESEARCH,
-          description: "deep multi-source, fact-checked research report (runs the deep-research workflow)",
+          description: "deep multi-source, cited research report (runs the deep-research workflow)",
           source: "command",
           subtask: false,
           get template() {
             return [
-              "The user wants a deep, multi-source, fact-checked research report.",
+              "The user wants a deep, multi-source, cited research report.",
               "",
               "Research request:",
               "$ARGUMENTS",
@@ -209,7 +248,7 @@ const layer = Layer.effect(
               'workflow({ operation: "run", name: "deep-research", args: "<the refined research question>" })',
               "",
               "Pass the full refined question as `args`. The workflow fans out web searches, fetches sources,",
-              "adversarially verifies claims, and returns a cited report; relay its result to the user.",
+              "writes a cited report and has it reviewed once. Relay its result to the user, including reviewStatus.",
             ].join("\n")
           },
           hints: ["$ARGUMENTS"],
@@ -229,36 +268,9 @@ const layer = Layer.effect(
         }
       }
 
-      for (const [name, prompt] of Object.entries(yield* mcp.prompts())) {
-        commands[name] = {
-          name,
-          source: "mcp",
-          description: prompt.description,
-          get template() {
-            return bridge.promise(
-              mcp
-                .getPrompt(
-                  prompt.client,
-                  prompt.name,
-                  prompt.arguments
-                    ? Object.fromEntries(prompt.arguments.map((argument, i) => [argument.name, `$${i + 1}`]))
-                    : {},
-                )
-                .pipe(
-                  Effect.map(
-                    (template) =>
-                      template?.messages
-                        .map((message) => (message.content.type === "text" ? message.content.text : ""))
-                        .join("\n") || "",
-                  ),
-                ),
-            )
-          },
-          hints: prompt.arguments?.map((_, i) => `$${i + 1}`) ?? [],
-        }
-      }
-
       for (const item of yield* skill.all()) {
+        // Hordecode-own (MiMo 0.1.12 command/index.ts keeps it): this skill only starts the workflow, which is switched off.
+        if (item.name === Default.DEEP_RESEARCH && !Flag.HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL) continue
         if (commands[item.name]) continue
         const dir = item.location === "<built-in>" ? undefined : path.dirname(item.location)
         commands[item.name] = {
@@ -287,12 +299,12 @@ const layer = Layer.effect(
 
     const get = Effect.fn("Command.get")(function* (name: string) {
       const s = yield* InstanceState.get(state)
-      return s.commands[name]
+      return s.commands[name] ?? (yield* fromMcp(true))[name]
     })
 
-    const list = Effect.fn("Command.list")(function* () {
+    const list = Effect.fn("Command.list")(function* (input?: { wait?: boolean }) {
       const s = yield* InstanceState.get(state)
-      return Object.values(s.commands)
+      return Object.values({ ...(yield* fromMcp(input?.wait !== false)), ...s.commands })
     })
 
     return Service.of({ get, list })

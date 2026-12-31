@@ -12,11 +12,15 @@ import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { Worktree } from "@/worktree"
 import { PeerMessage } from "@/peer/message"
+import { Scheduler } from "@opencode-ai/cron/scheduler"
+import { readCronTasks } from "@opencode-ai/cron/cron-task"
 import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import { ConsoleSwitchPayload, SessionListQuery, ToolListQuery, WorktreeApiError } from "../groups/experimental"
+
+const CRON_LIST_LIMIT = 200
 
 function mapWorktreeError<A, R>(self: Effect.Effect<A, Worktree.Error, R>) {
   return self.pipe(
@@ -56,6 +60,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
     const flags = yield* RuntimeFlags.Service
+    const scheduler = yield* Scheduler
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
       return { backgroundSubagents: flags.experimentalBackgroundSubagents }
@@ -158,7 +163,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
 
     const session = Effect.fn("ExperimentalHttpApi.session")(function* (ctx: { query: typeof SessionListQuery.Type }) {
       const limit = ctx.query.limit ?? 100
-      // SX1: the global session list is scoped to the instance directory, following
+      // The global session list is scoped to the instance directory, following
       // mimocode-v0.1.11 packages/opencode/src/session/session.ts:868-871 (exact
       // directory). Upstream opencode 9209c04370 (#24849) made this list project-wide.
       const directory = yield* InstanceState.directory
@@ -199,6 +204,17 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       return yield* mcp.resources()
     })
 
+    const cron = Effect.fn("ExperimentalHttpApi.cron")(function* () {
+      // The scheduler knows session jobs and next run times; the instance's own durable file is read too, so saved
+      // jobs show even before this directory's scheduler has started (or while it runs for another directory).
+      const directory = yield* InstanceState.directory
+      const live = yield* scheduler.list({}).pipe(Effect.orElseSucceed(() => []))
+      const saved = yield* readCronTasks(directory).pipe(Effect.orElseSucceed(() => []))
+      const byID = new Map<string, unknown>(saved.map((t) => [t.id, { ...t, durable: true }]))
+      for (const t of live) byID.set(t.id, t)
+      return [...byID.values()].slice(0, CRON_LIST_LIMIT)
+    })
+
     const peerInstances = Effect.fn("ExperimentalHttpApi.peerInstances")(function* () {
       return yield* peerSvc.listPeers()
     })
@@ -218,5 +234,6 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("sessionBackground", sessionBackground)
       .handle("resource", resource)
       .handle("peerInstances", peerInstances)
+      .handle("cron", cron)
   }),
 )

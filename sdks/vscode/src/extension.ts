@@ -2,8 +2,19 @@
 export function deactivate() {}
 
 import * as vscode from "vscode"
+import { randomBytes } from "node:crypto"
 
 const TERMINAL_NAME = "opencode"
+
+// Fork delta: the extension starts its server with a password of its own and sends it
+// on every call; upstream 1.19.6 sdks/vscode/src/extension.ts:47-65 starts it without one.
+const USERNAME = "hordecode"
+const passwords = new Map<number, string>()
+
+function authorization(port: number) {
+  const password = passwords.get(port)
+  return password ? { Authorization: `Basic ${Buffer.from(`${USERNAME}:${password}`).toString("base64")}` } : {}
+}
 
 export function activate(context: vscode.ExtensionContext) {
   const openNewTerminalDisposable = vscode.commands.registerCommand("opencode.openNewTerminal", async () => {
@@ -45,6 +56,8 @@ export function activate(context: vscode.ExtensionContext) {
   async function openTerminal() {
     // Create a new terminal in split screen
     const port = Math.floor(Math.random() * (65535 - 16384 + 1)) + 16384
+    const password = randomBytes(32).toString("base64url")
+    passwords.set(port, password)
     const terminal = vscode.window.createTerminal({
       name: TERMINAL_NAME,
       iconPath: {
@@ -58,6 +71,10 @@ export function activate(context: vscode.ExtensionContext) {
       env: {
         _EXTENSION_OPENCODE_PORT: port.toString(),
         OPENCODE_CALLER: "vscode",
+        HORDECODE_SERVER_USERNAME: USERNAME,
+        HORDECODE_SERVER_PASSWORD: password,
+        OPENCODE_SERVER_USERNAME: USERNAME,
+        OPENCODE_SERVER_PASSWORD: password,
       },
     })
 
@@ -75,7 +92,7 @@ export function activate(context: vscode.ExtensionContext) {
     do {
       await new Promise((resolve) => setTimeout(resolve, 200))
       try {
-        await fetch(`http://localhost:${port}/app`)
+        await fetch(`http://localhost:${port}/app`, { headers: authorization(port) })
         connected = true
         break
       } catch {}
@@ -95,6 +112,7 @@ export function activate(context: vscode.ExtensionContext) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...authorization(port),
       },
       body: JSON.stringify({ text }),
     })

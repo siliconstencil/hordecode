@@ -12,6 +12,8 @@ export async function createOpencode(options?: ServerOptions) {
 
   const client = createOpencodeClient({
     baseUrl: server.url,
+    // Fork delta: authenticate with the spawned server's password.
+    headers: server.headers,
   })
 
   return {

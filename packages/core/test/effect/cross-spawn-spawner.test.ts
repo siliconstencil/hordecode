@@ -277,6 +277,24 @@ describe("cross-spawn spawner", () => {
     )
 
     fx.effect(
+      "kills tracked detached process groups when the worker shuts down",
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const pid = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* js("setInterval(() => {}, 10_000)")
+            const id = Number(handle.pid)
+            expect(alive(id)).toBe(true)
+            yield* Effect.promise(() => CrossSpawnSpawner.killTrackedProcessGroups())
+            return id
+          }),
+        )
+        const done = yield* Effect.promise(() => gone(pid))
+        expect(done).toBe(true)
+      }),
+    )
+
+    fx.effect(
       "isRunning reflects process state",
       Effect.gen(function* () {
         const handle = yield* js('process.stdout.write("done")')

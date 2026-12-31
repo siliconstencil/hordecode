@@ -1,3 +1,4 @@
+import { hideFromChildren } from "@opencode-ai/core/util/credential-env"
 import { Effect, Option } from "effect"
 import { pathToFileURL } from "url"
 import { define } from "../internal"
@@ -17,7 +18,10 @@ export const SapAICorePlugin = define({
         const serviceKey =
           process.env.AICORE_SERVICE_KEY ??
           (typeof evt.options.serviceKey === "string" ? evt.options.serviceKey : undefined)
-        if (serviceKey && !process.env.AICORE_SERVICE_KEY) process.env.AICORE_SERVICE_KEY = serviceKey
+        if (serviceKey && !process.env.AICORE_SERVICE_KEY) {
+          process.env.AICORE_SERVICE_KEY = serviceKey
+          hideFromChildren("AICORE_SERVICE_KEY")
+        }
 
         const installedPath = evt.package.startsWith("file://")
           ? evt.package

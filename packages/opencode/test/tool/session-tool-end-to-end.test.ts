@@ -43,8 +43,8 @@ const FLAT_SHAPES_REPAIRED_BY_NORMALIZE: ReadonlyArray<{ name: string; input: un
 
 // Shapes normalizeToolInput does NOT currently repair (these fall through to
 // the schema decode failure, but recoverSessionArgs DOES handle them via the
-// shell.recover path -- which is wired but is dead-code in fork
-// because tool/shell-wrap.ts has never been ported). These are listed so
+// shell.recover path -- which is wired through the live tool/shell-wrap.ts
+// registry wrapper when a tool runs in shell mode). These are listed so
 // future audits know which shapes are still on the shell-recover-only path.
 const FLAT_SHAPES_RECOVERED_BY_RECOVER_SESSION_ARGS_ONLY: ReadonlyArray<{ name: string; input: unknown }> = [
   // Bare {task} without action/operation -- synthesize-create.
@@ -114,11 +114,10 @@ describe("normalizeToolInput end-to-end repair path", () => {
   test("shell.recover path covers the remaining  shapes (recoverSessionArgs still handles them)", async () => {
     // Out-of-scope for the live-dispatch normalizeToolInput path: the
     // remaining  shapes go through recoverSessionArgs which is
-    // hoisted via the shell.recover hook wired in this same dispatch.
-    // shell-wrap.ts consumer has not been ported to fork yet, so the
-    // hook is currently dead code -- but the function-level contract
-    // is intact and the hook is now wired for the day shell-wrap.ts
-    // lands.
+    // hoisted via the shell.recover hook on the session Tool.Def. The
+    // shell-wrap wrapper is live in src/tool/shell-wrap.ts and wired in
+    // src/tool/registry.ts, so the hook is reachable when the session
+    // tool is configured with invocation_style=shell.
     const { recoverSessionArgs } = await import("../../src/tool/session")
     for (const { name, input } of FLAT_SHAPES_RECOVERED_BY_RECOVER_SESSION_ARGS_ONLY) {
       const recovered = recoverSessionArgs(input)

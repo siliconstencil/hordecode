@@ -9,7 +9,7 @@ import { requireSession } from "./session-access"
 export const workflowHandlers = HttpApiBuilder.group(InstanceHttpApi, "workflow", (handlers) =>
   Effect.gen(function* () {
     const list = Effect.fn("WorkflowHttpApi.list")(function* (ctx: { query: { sessionID: string } }) {
-      // SX1b: a workflow list names a session, so it takes the same by-id guard.
+      // A workflow list names a session, so it takes the same by-id guard.
       yield* requireSession(ctx.query.sessionID as SessionID)
       const runtime = workflowRef.current
       if (!runtime) return [] as Array<unknown>

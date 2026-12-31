@@ -14,6 +14,7 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
+import { logWriteHold, transactionControl, WRITE_HOLD_THRESHOLD_MS, WriteLabel } from "./write-hold"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -52,13 +53,26 @@ const make = (options: Config) =>
     const transformRows = options.transformResultNames
       ? Statement.defaultTransforms(options.transformResultNames).array
       : undefined
+    // Measure write transaction hold time from BEGIN to COMMIT/ROLLBACK.
+    let holdStartedAt = 0
+    let holdLabel = "unnamed"
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const statement = native.prepare(query)
+        const control = transactionControl(query)
         statement.setReadBigInts(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed(statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>)
+          const rows = statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>
+          if (control === "begin") {
+            holdStartedAt = performance.now()
+            holdLabel = Context.getReferenceUnsafe(fiber.context, WriteLabel)
+          } else if (control === "finish" && holdStartedAt !== 0) {
+            const durationMs = performance.now() - holdStartedAt
+            holdStartedAt = 0
+            if (durationMs > WRITE_HOLD_THRESHOLD_MS) logWriteHold(holdLabel, durationMs)
+          }
+          return Effect.succeed(rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -71,12 +85,20 @@ const make = (options: Config) =>
     const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
         const statement = native.prepare(query)
+        const control = transactionControl(query)
         statement.setReadBigInts(Context.get(fiber.context, Client.SafeIntegers))
         statement.setReturnArrays(true)
         try {
-          return Effect.succeed(
-            statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>,
-          )
+          const rows = statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>
+          if (control === "begin") {
+            holdStartedAt = performance.now()
+            holdLabel = Context.getReferenceUnsafe(fiber.context, WriteLabel)
+          } else if (control === "finish" && holdStartedAt !== 0) {
+            const durationMs = performance.now() - holdStartedAt
+            holdStartedAt = 0
+            if (durationMs > WRITE_HOLD_THRESHOLD_MS) logWriteHold(holdLabel, durationMs)
+          }
+          return Effect.succeed(rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -156,9 +178,15 @@ const nativeLayer = (config: Config) =>
         open: true,
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      // A new empty file is created INCREMENTAL (before journal_mode writes the header).
+      // Upstream opencode v1.19.6 database/sqlite.node.ts never sets auto_vacuum.
+      try {
+        if (config.readonly !== true && (native.prepare("PRAGMA page_count").get() as { page_count: number } | undefined)?.page_count === 0)
+          native.exec("PRAGMA auto_vacuum = INCREMENTAL")
+      } catch {}
       if (config.disableWAL !== true && config.readonly !== true) {
-        // MRACE: fail fast instead of blocking the event loop; tolerate a
-        // concurrent first starter, a later open switches the file (2026-12-02).
+        // Fail fast instead of blocking the event loop; tolerate a
+        // concurrent first starter, a later open switches the file.
         // The configured timeout is left untouched.
         try {
           native.exec("PRAGMA journal_mode = WAL;")

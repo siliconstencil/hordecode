@@ -121,6 +121,8 @@ type RuntimeState = {
 }
 
 const DISPOSE_TIMEOUT_MS = 5000
+// Total host teardown budget; the TUI outer guard is 3000 ms (opencode 2.2.5 packages/cli/src/shutdown-deadline.ts).
+const DISPOSE_DEADLINE_MS = 2500
 const KV_KEY = "plugin_enabled"
 const EMPTY_TUI: TuiPluginModule = {
   tui: async () => {},
@@ -1034,19 +1036,42 @@ export async function installPlugin(spec: string, options?: { global?: boolean }
   return installPluginBySpec(runtime, spec, options?.global)
 }
 
-export async function dispose() {
+// Bound the whole teardown so one stuck plugin cannot hold the TUI
+// open; a plugin that spends the budget is named in the log (opencode 2.2.5
+// packages/cli/src/shutdown-deadline.ts bounds shutdown with a hard deadline).
+export async function dispose(timeoutMs = DISPOSE_DEADLINE_MS) {
+  const deadline = Date.now() + timeoutMs
+  const remaining = () => Math.max(0, deadline - Date.now())
   const task = loaded
   loaded = undefined
   dir = ""
-  if (task) await task.catch((error) => fail("failed to finish loading tui plugins during disposal", { error }))
+  if (task) {
+    const finished = await settleWithin(
+      task.catch((error) => fail("failed to finish loading tui plugins during disposal", { error })),
+      remaining(),
+    )
+    if (!finished) fail("timed out loading tui plugins during disposal", { timeout: timeoutMs })
+  }
   const state = runtime
   runtime = undefined
   if (!state) return
   const queue = [...state.plugins].reverse()
   for (const plugin of queue) {
-    await deactivatePluginEntry(state, plugin, false).catch((error) =>
-      fail("failed to dispose tui plugin", { id: plugin.id, error }),
+    const left = remaining()
+    if (left <= 0) {
+      fail("timed out disposing tui plugin", { id: plugin.id, timeout: timeoutMs })
+      break
+    }
+    const finished = await settleWithin(
+      deactivatePluginEntry(state, plugin, false).catch((error) =>
+        fail("failed to dispose tui plugin", { id: plugin.id, error }),
+      ),
+      left,
     )
+    if (!finished) {
+      fail("timed out disposing tui plugin", { id: plugin.id, timeout: timeoutMs })
+      break
+    }
   }
   try {
     state.dispose?.()
@@ -1054,6 +1079,16 @@ export async function dispose() {
     state.slots.dispose()
     state.view.clear()
   }
+}
+
+async function settleWithin(task: Promise<unknown>, timeoutMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs)
+  })
+  const result = await Promise.race([task.then(() => true as const), timeout])
+  if (timer) clearTimeout(timer)
+  return result
 }
 
 async function load(input: {

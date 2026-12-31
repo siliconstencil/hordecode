@@ -11,6 +11,9 @@ export const Tokens = Schema.Struct({
   refreshToken: Schema.mutableKey(Schema.optional(Schema.String)),
   expiresAt: Schema.mutableKey(Schema.optional(Schema.Number)),
   scope: Schema.mutableKey(Schema.optional(Schema.String)),
+  // Hordecode-own: the authorization server that issued these (MCP SDK 1.32 client/auth.d.ts). Without it the SDK
+  // cannot refuse to present them to another one. Departs from opencode 1.19.6 mcp/auth.ts, which drops it.
+  issuer: Schema.mutableKey(Schema.optional(Schema.String)),
 })
 export type Tokens = Schema.Schema.Type<typeof Tokens>
 
@@ -19,6 +22,7 @@ export const ClientInfo = Schema.Struct({
   clientSecret: Schema.mutableKey(Schema.optional(Schema.String)),
   clientIdIssuedAt: Schema.mutableKey(Schema.optional(Schema.Number)),
   clientSecretExpiresAt: Schema.mutableKey(Schema.optional(Schema.Number)),
+  issuer: Schema.mutableKey(Schema.optional(Schema.String)),
 })
 export type ClientInfo = Schema.Schema.Type<typeof ClientInfo>
 

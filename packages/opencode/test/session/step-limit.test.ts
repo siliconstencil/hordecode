@@ -19,7 +19,6 @@ import path from "path"
 import { SessionPrompt } from "../../src/session/prompt"
 import { Session } from "@/session/session"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
-import { Config as CoreConfig } from "@opencode-ai/core/config/index"
 import { allowAll, it, useServerConfig } from "../supervisor/supervisor-test-harness"
 import { reply } from "../lib/llm-server"
 
@@ -92,6 +91,31 @@ describe("global step limit", () => {
         const inputs = (yield* llm.inputs).filter((body) => !isTitleRequest(body))
         expect(inputs.length).toBe(2)
         expect(forcedText(inputs[1])).toBe(true)
+      }),
+    20_000,
+  )
+
+  // A provider that ignores tool_choice "none" keeps calling tools on the forced step.
+  it.instance(
+    "a model that calls tools on the last step is stopped there, and the person can go on",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig({ steps: 2 })
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Deaf model", permission: allowAll })
+        for (let i = 0; i < 5; i++) yield* llm.tool("read", { filePath: path.join(dir, `missing-${i}.txt`) })
+
+        const first = yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          parts: [{ type: "text", text: "keep reading" }],
+        })
+        expect((yield* llm.inputs).filter((body) => !isTitleRequest(body)).length).toBe(2)
+        expect(JSON.stringify(first.info)).toContain("limit of 2 steps")
+
+        yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go on" }] })
+        expect((yield* llm.inputs).filter((body) => !isTitleRequest(body)).length).toBe(4)
       }),
     20_000,
   )
@@ -225,8 +249,5 @@ describe("global step limit schema", () => {
     expect(Schema.decodeUnknownSync(ConfigV1.Info)({ steps: 0 }).steps).toBe(0)
     expect(Schema.decodeUnknownSync(ConfigV1.Info)({ steps: 1000 }).steps).toBe(1000)
     expect(() => Schema.decodeUnknownSync(ConfigV1.Info)({ steps: 1001 })).toThrow()
-    expect(CoreConfig.Info.parse({ steps: 0 }).steps).toBe(0)
-    expect(CoreConfig.Info.parse({ steps: 1000 }).steps).toBe(1000)
-    expect(() => CoreConfig.Info.parse({ steps: 1001 })).toThrow()
   })
 })

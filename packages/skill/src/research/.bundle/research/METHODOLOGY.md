@@ -53,7 +53,7 @@ implementation does not start without Phase 5.
 Mechanical check: `bash scripts/research-gate.sh --check-methodology research/<topic> [--final]`
 (path relative to this skill's base directory, run from the project root). It requires Phases 1,
 2, 4 and 5 (Phase 2 can be exempted with `--allow-missing-industry-equivalents`). A DRAFT series
-with missing phases only warns; FINAL promotion through `scripts/research-index.sh` is blocked.
+with missing phases only warns; FINAL promotion is blocked until the mandatory phases exist.
 
 ---
 
@@ -234,13 +234,12 @@ does not count as Phase 5. The research gate's `validation` phase checks this on
 |------|-------------|-------------|
 | Sources | min 5 per report (Phase 1 exempt) | Check before FINAL |
 | Confidence | every claim has a source or an UNCORROBORATED flag | Check before FINAL |
-| Freshness | web sources 2026 Q2/Q3 preferred | Flag STALE if older |
+| Freshness | web sources from the last 6 months (counted from today) preferred | Flag STALE if older |
 | No fabrication | if a source is not found, say so | Never approximate |
-| Status | DRAFT -> FINAL after user approval | INDEX.md update |
+| Status | DRAFT -> FINAL after user approval | Project index update, when the project keeps one |
 
 ### Known limits of phase scores
 
-<!-- # HC-22: score keywords are structural, not a quality judgment. -->
 `research-score.sh` checks section names, table shapes and keywords such as `traced` and
 `recommend`. Those checks show that the expected structure is present; they do not prove that the
 evidence is true or that the report is good. Quality judgment belongs to the auditor stage
@@ -255,7 +254,7 @@ means the expected structure is missing.
 1. Check `INDEX.md` to avoid duplicates
 2. Create the directory: `research/<topic>/`
 3. Write the reports in sequence (1 -> 2 -> 3 -> 4 -> 5 -> [6])
-4. Add entries to `INDEX.md` with status `DRAFT` (`scripts/research-index.sh`)
+4. Add entries to `INDEX.md` with status `DRAFT` when the project keeps an index
 5. After user approval, update the status to `FINAL`
 
 ---

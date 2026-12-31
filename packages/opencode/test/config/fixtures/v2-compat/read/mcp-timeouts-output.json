@@ -4,22 +4,31 @@
       "type": "local",
       "command": ["safe-mcp"],
       "enabled": true,
-      "timeout": 3000
+      "timeout": { "catalog": 3000, "execution": 3000 }
     },
     "unsafe": {
       "type": "local",
       "command": ["unsafe-mcp"],
-      "enabled": true
+      "enabled": true,
+      "timeout": { "catalog": 2000, "execution": 4000 }
     },
     "partial": {
       "type": "local",
       "command": ["partial-mcp"],
-      "enabled": true
+      "enabled": true,
+      "timeout": { "execution": 5000 }
     },
     "startup": {
       "type": "local",
       "command": ["startup-mcp"],
-      "enabled": true
+      "enabled": true,
+      "timeout": { "startup": 1000, "catalog": 3000, "execution": 3000 }
+    },
+    "interactive": {
+      "type": "remote",
+      "url": "https://example.com/mcp",
+      "enabled": true,
+      "timeout": { "catalog": 5000, "idle": 6000, "execution": 7000 }
     }
   },
   "experimental": {

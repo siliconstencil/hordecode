@@ -11,7 +11,7 @@ import type { SessionID } from "@opencode-ai/core/session/schema"
 import type { Interface as SupervisorRegistryInterface } from "@opencode-ai/supervisor/registry"
 
 const { AppLayer } = await import("@/effect/app-runtime")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { SessionPrompt } = await import("@/session/prompt")
 const { SupervisorRegistryService } = await import("@opencode-ai/supervisor/registry")
 const { ProjectID } = await import("@opencode-ai/project/schema")

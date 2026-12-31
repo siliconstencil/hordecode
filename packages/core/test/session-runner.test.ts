@@ -2563,6 +2563,7 @@ describe("SessionRunnerLLM", () => {
         "X-Session-Id": sessionID,
         "x-parent-session-id": parentID,
       })
+      expect(requests[0]?.providerOptions?.openai?.promptCacheKey).toBe(parentID)
     }),
   )
 
@@ -3097,7 +3098,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests).toHaveLength(2)
       expect(requests[0]?.toolChoice).toBeUndefined()
       expect(requests[1]?.toolChoice).toMatchObject({ type: "none" })
-      expect(requests[1]?.tools).toEqual([])
+      expect(requests[1]?.tools).not.toEqual([])
       expect(requests[1]?.messages.at(-1)).toMatchObject({
         role: "assistant",
         content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],

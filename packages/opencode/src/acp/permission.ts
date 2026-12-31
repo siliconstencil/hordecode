@@ -10,8 +10,8 @@ import type { Event, OpencodeClient } from "@opencode-ai/sdk/v2"
 import { applyPatch } from "diff"
 import { exists, readText } from "@/util/filesystem"
 import type { ACPSession } from "./session"
+import type { ACPSubagent } from "./subagent"
 import { pendingToolCall, toLocations, type ToolInput } from "./tool"
-import { Effect } from "effect"
 
 type PermissionEvent = Extract<Event, { type: "permission.asked" }>
 type Reply = "once" | "always" | "reject"
@@ -31,6 +31,7 @@ export class Handler {
       sdk: OpencodeClient
       connection: Connection
       session: ACPSession.Interface
+      subagents: ACPSubagent.Resolver
     },
   ) {}
 
@@ -50,11 +51,15 @@ export class Handler {
 
   private async process(event: PermissionEvent) {
     const permission = event.properties
-    const session = await Effect.runPromise(this.input.session.tryGet(permission.sessionID))
-    if (!session) return
+    // fork: a subagent ask carries the child session id; route it to the ACP root
+    // session so the client sees it and its reply resolves the child's pending ask
+    // (opencode 1.19.6 packages/opencode/src/acp/permission.ts:53 drops child ids).
+    const resolved = await this.input.subagents.resolve(permission.sessionID)
+    if (!resolved) return
+    const session = resolved.session
 
     if (!this.input.connection.requestPermission) {
-      await this.reply(permission.id, "reject", session.cwd)
+      await this.reply(permission.id, "reject", resolved.directory)
       return
     }
 
@@ -65,7 +70,7 @@ export class Handler {
         : permissionOptions
     const result = await this.input.connection
       .requestPermission({
-        sessionId: permission.sessionID,
+        sessionId: session.id,
         toolCall: await permissionToolCall({
           toolCallId: permission.tool?.callID ?? permission.id,
           toolName: permission.permission,
@@ -74,7 +79,7 @@ export class Handler {
         options,
       })
       .catch(async () => {
-        await this.reply(permission.id, "reject", session.cwd)
+        await this.reply(permission.id, "reject", resolved.directory)
         return undefined
       })
 
@@ -82,7 +87,7 @@ export class Handler {
 
     const reply = selectedReply(result)
     if (reply !== "once" && reply !== "always") {
-      await this.reply(permission.id, "reject", session.cwd)
+      await this.reply(permission.id, "reject", resolved.directory)
       return
     }
 
@@ -90,7 +95,7 @@ export class Handler {
       await this.writeProposedEdit(session.id, permission.metadata).catch(() => {})
     }
 
-    await this.reply(permission.id, reply, session.cwd)
+    await this.reply(permission.id, reply, resolved.directory)
   }
 
   private async reply(requestID: string, reply: Reply, directory: string) {

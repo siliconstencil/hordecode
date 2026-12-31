@@ -253,7 +253,7 @@ console.log(
 )
 
 // Report-only: every tool outside the code-owned set in all dream/distill sessions in this DB,
-// regardless of the window. The owner decides whether each name is a product or lab tool.
+// regardless of the window. Decide whether each name is a product or lab tool.
 const outside = db
   .query(
     `SELECT

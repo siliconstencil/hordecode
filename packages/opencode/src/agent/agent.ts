@@ -4,6 +4,8 @@ import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Provider } from "@/provider/provider"
+import { SessionID } from "@/session/schema"
+import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import PROMPT_DREAM from "@opencode-ai/agent/prompt/dream.txt"
 import PROMPT_DISTILL from "@opencode-ai/agent/prompt/distill.txt"
@@ -17,8 +19,25 @@ import { ProviderTransform } from "@/provider/transform"
 
 import PROMPT_GENERATE from "./generate.txt"
 import { DREAM_DISTILL_TOOLS } from "./dream-distill-tools"
-// FORK_DELTA: general.txt and explore.txt are ported from MiMo 0.1.16
-// packages/cli/src/agent/prompt/general.txt and packages/cli/src/agent/prompt/explore.txt.
+
+// MiMo 0.1.12 packages/opencode/src/agent/agent.ts:400-411,439-450 toolAllowlist ceiling.
+const DREAM_DISTILL_ALLOWLIST = [
+  "read",
+  "write",
+  "edit",
+  "apply_patch",
+  "view_image",
+  "glob",
+  "grep",
+  "memory",
+  "bash",
+  "exec",
+]
+// general.txt and explore.txt mirror MiMo 0.1.12
+// packages/opencode/src/agent/prompt/{general,explore}.txt; general.txt keeps
+// the MiMo 0.1.11 delegation line and the Hordecode product name.
+// compaction.txt mirrors MiMo 0.1.12 compaction.txt with the runtime
+// <prior-summary> tag (core/src/session/compaction.ts:322).
 import PROMPT_GENERAL from "./prompt/general.txt"
 import PROMPT_GENERATE_GPT from "./prompt/generate-gpt.txt"
 import PROMPT_COMPACTION from "./prompt/compaction.txt"
@@ -75,6 +94,9 @@ export const Info = Schema.Struct({
   completionGate: Schema.optional(Schema.Boolean),
   options: Schema.Record(Schema.String, Schema.Unknown),
   steps: Schema.optional(Schema.Finite),
+  // MiMo 0.1.12 agent/agent.ts:61. When set, only these tool ids reach the agent
+  // (tool/registry.ts and session/tools.ts filter on it).
+  toolAllowlist: Schema.optional(Schema.Array(Schema.String)),
   // Mode-specific skill pipeline namespace. When set, the session prompt
   // injection loads skills from this pipeline's bundle (e.g. "harness" loads
   // harness:*, "research" loads research:*).
@@ -190,7 +212,7 @@ const layer = Layer.effect(
 
         const user = Permission.fromConfig(cfg.permission ?? {})
 
-        // DST1: the read-only roots /distill needs to inventory the assets the
+        // The read-only roots /distill needs to inventory the assets the
         // product already loads. Derived from the loaders themselves
         // (Skill.dirs + Config.directories), not a hand-maintained list. MiMo
         // v0.1.16 packages/cli/src/agent/agent.ts:462-479 re-allows the skill
@@ -247,7 +269,7 @@ const layer = Layer.effect(
           },
         ]
 
-        // DST1: distill reads the load directories; dream keeps the narrower
+        // Distill reads the load directories; dream keeps the narrower
         // memory-only ruleset because its prompt sends packaging to /distill.
         const distillRules: PermissionV1.Ruleset = [
           ...dreamDistillRules,
@@ -270,6 +292,8 @@ const layer = Layer.effect(
               }),
               user,
             ),
+            // Optional role colour (hordecode theme key): build writes and runs code = green.
+            color: "agentBuild",
             mode: "primary",
             native: true,
           },
@@ -309,8 +333,11 @@ const layer = Layer.effect(
                 [path.join(".hordecode", "plans", "*.md")]: "allow",
                 [path.join(".opencode", "plans", "*.md")]: "allow",
                 [path.relative(ctx.worktree, path.join(Global.Path.data, path.join("plans", "*.md")))]: "allow",
+                [path.relative(ctx.directory, path.join(Global.Path.data, path.join("plans", "*.md")))]: "allow",
               },
             }),
+            // plan thinks first, read-only = amber (optional hordecode theme key).
+            color: "agentPlan",
             mode: "primary",
             native: true,
           },
@@ -327,7 +354,8 @@ const layer = Layer.effect(
               user,
             ),
             skillPipeline: "harness",
-            color: "#a7a3d8",
+            // Theme key, not MiMo v0.1.11 agent.ts:213 hex: follows the active theme (hordecode: brand red).
+            color: "primary",
             mode: "primary",
             native: true,
           },
@@ -344,7 +372,8 @@ const layer = Layer.effect(
               user,
             ),
             skillPipeline: "research",
-            color: "#7fb3d5",
+            // Optional role colour (hordecode theme key): research finds and reads sources = blue.
+            color: "agentResearch",
             mode: "primary",
             native: true,
           },
@@ -361,6 +390,7 @@ const layer = Layer.effect(
           },
           explore: {
             name: "explore",
+            // Note promises memory to explore; MiMo 0.1.12 packages/opencode/src/agent/agent.ts:266-337 lacks it.
             permission: Permission.merge(
               defaults,
               Permission.fromConfig({
@@ -372,6 +402,7 @@ const layer = Layer.effect(
                 webfetch: "allow",
                 websearch: "allow",
                 read: "allow",
+                memory: "allow",
                 external_directory: readonlyExternalDirectory,
               }),
               user,
@@ -395,6 +426,8 @@ const layer = Layer.effect(
               }),
               user,
             ),
+            // MiMo 0.1.12 packages/opencode/src/agent/agent.ts:342 empty toolAllowlist ceiling.
+            toolAllowlist: [],
             options: {},
           },
           title: {
@@ -411,6 +444,8 @@ const layer = Layer.effect(
               }),
               user,
             ),
+            // MiMo 0.1.12 packages/opencode/src/agent/agent.ts:310 empty toolAllowlist ceiling.
+            toolAllowlist: [],
             prompt: PROMPT_TITLE,
           },
           // Max mode is experimental and opt-in: only registered when
@@ -424,6 +459,8 @@ const layer = Layer.effect(
                   mode: "primary" as const,
                   native: true,
                   hidden: false,
+                  // Experimental and risky: optional hordecode role key (orange-red, hotter than harness).
+                  color: "agentMax",
                   options: {},
                   permission: Permission.merge(
                     defaults,
@@ -448,6 +485,8 @@ const layer = Layer.effect(
               }),
               user,
             ),
+            // MiMo 0.1.12 packages/opencode/src/agent/agent.ts:326 empty toolAllowlist ceiling.
+            toolAllowlist: [],
             prompt: PROMPT_SUMMARY,
           },
           // Personas built inline, not via agent-package factory functions,
@@ -461,6 +500,8 @@ const layer = Layer.effect(
             options: {},
             native: true,
             hidden: true,
+            // MiMo 0.1.12 packages/opencode/src/agent/agent.ts:400-411 ceiling; keeps bash allowed.
+            toolAllowlist: DREAM_DISTILL_ALLOWLIST,
             prompt: PROMPT_DREAM,
             permission: Permission.merge(defaults, dreamDistillRules, user),
           },
@@ -470,6 +511,8 @@ const layer = Layer.effect(
             options: {},
             native: true,
             hidden: true,
+            // MiMo 0.1.12 packages/opencode/src/agent/agent.ts:439-450 ceiling; keeps bash allowed.
+            toolAllowlist: DREAM_DISTILL_ALLOWLIST,
             prompt: PROMPT_DISTILL,
             permission: Permission.merge(defaults, distillRules, user),
           },
@@ -498,7 +541,7 @@ const layer = Layer.effect(
             ? {
                 orchestrator: {
                   name: "orchestrator",
-                  color: "#7fb3d5",
+                  color: "secondary",
                   description:
                     "Orchestrator mode. A general-purpose coordinator that accomplishes goals by delegating work to child sessions; use the `session` tool to create/switch/list/cancel children running in their own mode and model.",
                   prompt: PROMPT_ORCHESTRATOR,
@@ -553,9 +596,15 @@ const layer = Layer.effect(
           item.hidden = value.hidden ?? item.hidden
           item.name = value.name ?? item.name
           item.steps = value.steps ?? item.steps
+          // MiMo 0.1.12 agent/agent.ts:482.
+          item.toolAllowlist = value.tool_allowlist ?? item.toolAllowlist
           item.options = mergeDeep(item.options, value.options ?? {})
           item.permission = Permission.merge(item.permission, Permission.fromConfig(value.permission ?? {}))
         }
+
+        // Hordecode-own: deny and ask rules of an untrusted project, on top of everything the user allows.
+        for (const [name, agent] of Object.entries(agents))
+          agent.permission = Permission.merge(agent.permission, Permission.floorRules(cfg.permission_floors ?? [], name))
 
         // Ensure Truncate.GLOB is allowed unless explicitly configured
         for (const name in agents) {
@@ -650,6 +699,7 @@ const layer = Layer.effect(
         const authInfo = yield* auth.get(model.providerID).pipe(Effect.orDie)
         const isOpenaiOauth = model.providerID === "openai" && authInfo?.type === "oauth"
 
+        const routingID = SessionID.descending()
         const params = {
           experimental_telemetry: {
             isEnabled: cfg.experimental?.openTelemetry,
@@ -662,6 +712,15 @@ const layer = Layer.effect(
             },
           },
           temperature: 0.3,
+          // Our own system messages; unset, ai 6.0.259 (index.mjs:2242) warns on the console.
+          allowSystemInMessages: true,
+          // As a chat request sends them (session/llm/request.ts): OpenCode Go refuses a request without a session, and
+          // this one has none, so the call gets an id of its own.
+          headers: {
+            "x-opencode-session-id": routingID,
+            "x-opencode-session": routingID,
+            "User-Agent": `hordecode/${InstallationVersion}`,
+          },
           messages: [
             ...(isOpenaiOauth
               ? []

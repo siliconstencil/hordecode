@@ -46,3 +46,34 @@ Three probes cover SWEEPFIX-A/B: `g10_child_cwd_inherit` (a spawned child reads 
 parent's changed directory), `g11_tree_always_reply` (an `always` reply clears a pending child
 bash ask and the child executes), and `g12_child_task_route_root` (GET /session/<child>/task
 returns the root board). The set now has 45 probes.
+
+## Session-tree probes (`probes_session_tree.py`)
+
+Six probes (ports 21001-21061, registered via `PROBES.update(EXTRA_PROBES)`):
+
+- `h1_mcptree`: a child inherits the tree's deferral state and the parent-loaded MCP tool.
+- `h2_d5revert`: reverting the parent undoes a child's edit and the revert response diff names it.
+- `h3_d6fork`: a fork clones the child and remaps references.
+- `h4_d8move`: moving a parent moves its children.
+- `h5_u6read`: not reachable through the public API (only the read-only ask path creates a
+  context "full" child), so it is kept out of the verdict.
+- `h6_u1u5`: a peer child is not auto-archived after idle; a latched child is not woken by a
+  grandchild completion report but is woken by a parent agent `supervisor` send.
+
+Run a single probe with `python3 run_probes.py h1_mcptree`; `mcp_stdio.py` reads `MCP_TOOL_COUNT`
+(default 1) to expose a larger catalog for the deferral check.
+
+## Runtime probes (`probes_runtime_fixes.py`)
+
+Six probes, each run alone and never in `all`:
+
+- `h7_shellexit`: the bash result states a non-zero exit code.
+- `h8_wfstatus`: a finished workflow reports its real status and a finished child's notification
+  carries no `Status: unknown`.
+- `h9_cost`: the session route exposes the parent and child costs the sidebar and footer sum.
+- `h10_memx2f`: `scope=sessions` defaults to the current project and tolerates a trailing slash.
+- `h11_memx3`: a child's `memory_session` roots at its root session and episodic search stays
+  project-scoped.
+- `h12_acp`: a subagent permission ask reaches the ACP root session.
+
+The mock's `done(body_text=None)` accepts the text argument that the supervisor scenarios pass.

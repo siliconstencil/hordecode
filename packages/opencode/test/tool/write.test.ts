@@ -1,12 +1,17 @@
 import { afterEach, describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
+import { Global } from "@opencode-ai/core/global"
+import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { InstanceState } from "@/effect/instance-state"
+import { ReadLedger } from "@/tool/read-ledger"
 import path from "path"
 import fs from "fs/promises"
 import { WriteTool } from "../../src/tool/write"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Format } from "../../src/format"
 import { Truncate } from "@/tool/truncate"
@@ -29,14 +34,17 @@ const ctx = {
 }
 
 afterEach(async () => {
+  ReadLedger.clear(ctx.sessionID)
   await disposeAllInstances()
 })
 
+// Memory lock deps
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
       LSP.node,
       FSUtil.node,
+      EffectFlock.node,
       EventV2Bridge.node,
       Format.node,
       CrossSpawnSpawner.node,
@@ -58,6 +66,9 @@ const run = Effect.fn("WriteToolTest.run")(function* (
   const tool = yield* init()
   return yield* tool.execute(args, next)
 })
+
+const markRead = (filePath: string, context: Tool.Context = ctx) =>
+  ReadLedger.note({ sessionID: context.sessionID, tool: "read", args: { filePath } })
 
 describe("tool.write", () => {
   describe("new file creation", () => {
@@ -103,6 +114,7 @@ describe("tool.write", () => {
         const test = yield* TestInstance
         const filepath = path.join(test.directory, "existing.txt")
         yield* Effect.promise(() => fs.writeFile(filepath, "old content", "utf-8"))
+        markRead(filepath)
         const result = yield* run({ filePath: filepath, content: "new content" })
 
         expect(result.output).toContain("Wrote file successfully")
@@ -119,6 +131,7 @@ describe("tool.write", () => {
         const filepath = path.join(test.directory, "existing.cs")
         const bom = String.fromCharCode(0xfeff)
         yield* Effect.promise(() => fs.writeFile(filepath, `${bom}using System;\n`, "utf-8"))
+        markRead(filepath)
 
         yield* run({ filePath: filepath, content: "using Up;\n" })
 
@@ -136,6 +149,7 @@ describe("tool.write", () => {
           const filepath = path.join(test.directory, "formatted.cs")
           const bom = String.fromCharCode(0xfeff)
           yield* Effect.promise(() => fs.writeFile(filepath, `${bom}using System;\n`, "utf-8"))
+          markRead(filepath)
 
           yield* run({ filePath: filepath, content: "using Up;\n" })
 
@@ -165,6 +179,7 @@ describe("tool.write", () => {
         const test = yield* TestInstance
         const filepath = path.join(test.directory, "file.txt")
         yield* Effect.promise(() => fs.writeFile(filepath, "old", "utf-8"))
+        markRead(filepath)
         const result = yield* run({ filePath: filepath, content: "new" })
 
         expect(result.metadata).toHaveProperty("filepath", filepath)
@@ -250,6 +265,50 @@ describe("tool.write", () => {
         expect(buf.toString()).toBe(content)
       }),
     )
+
+    it.instance("keeps CRLF when the existing file uses only CRLF and the new text has no CR", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "existing-crlf.txt")
+        yield* Effect.promise(() => fs.writeFile(filepath, "one\r\ntwo\r\n"))
+        markRead(filepath)
+        yield* run({ filePath: filepath, content: "three\nfour\n" })
+        expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("three\r\nfour\r\n")
+      }),
+    )
+
+    it.instance("leaves mixed line endings as given", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "mixed.txt")
+        yield* Effect.promise(() => fs.writeFile(filepath, "one\r\ntwo\n"))
+        markRead(filepath)
+        yield* run({ filePath: filepath, content: "three\nfour\n" })
+        expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("three\nfour\n")
+      }),
+    )
+
+    it.instance("keeps LF on an LF file", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "existing-lf.txt")
+        yield* Effect.promise(() => fs.writeFile(filepath, "one\ntwo\n"))
+        markRead(filepath)
+        yield* run({ filePath: filepath, content: "three\nfour\n" })
+        expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("three\nfour\n")
+      }),
+    )
+
+    it.instance("does not double CR when the content brings its own CRLF", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "own-crlf.txt")
+        yield* Effect.promise(() => fs.writeFile(filepath, "one\r\ntwo\r\n"))
+        markRead(filepath)
+        yield* run({ filePath: filepath, content: "three\r\nfour\r\n" })
+        expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("three\r\nfour\r\n")
+      }),
+    )
   })
 
   describe("error handling", () => {
@@ -259,6 +318,7 @@ describe("tool.write", () => {
         const readonlyPath = path.join(test.directory, "readonly.txt")
         yield* Effect.promise(() => fs.writeFile(readonlyPath, "test", "utf-8"))
         yield* Effect.promise(() => fs.chmod(readonlyPath, 0o444))
+        markRead(readonlyPath)
         const exit = yield* run({ filePath: readonlyPath, content: "new content" }).pipe(Effect.exit)
         expect(exit._tag).toBe("Failure")
       }),
@@ -277,4 +337,116 @@ describe("tool.write", () => {
       }),
     )
   })
+})
+
+// A write that replaces an existing file under the memory root must
+// rest on a current read, like edit. In real use over 30 days: 9 MEMORY.md
+// writes overwrote another session's change made after the writer's last read,
+// and 3 replaced an existing MEMORY.md never read in that session.
+describe("tool.write memory read guard", () => {
+  const memCtx = (id: string): Tool.Context => ({ ...ctx, sessionID: SessionID.make(id) })
+  const memFile = Effect.fn("WriteToolTest.memFile")(function* (name: string) {
+    const ins = yield* InstanceState.context
+    const key = projectMemoryKey({ projectID: ins.project.id, directory: ins.directory })
+    const dir = path.join(Global.Path.memory, "projects", key)
+    yield* Effect.promise(() => fs.mkdir(dir, { recursive: true }))
+    return path.join(dir, name)
+  })
+
+  it.instance(
+    "refuses to replace an existing memory file the session never read",
+    () =>
+      Effect.gen(function* () {
+        const file = yield* memFile("MEMORY.md")
+        yield* Effect.promise(() => fs.writeFile(file, "# Memory\n- kept fact\n"))
+        const exit = yield* Effect.exit(run({ filePath: file, content: "# Memory\n" }, memCtx("ses_memwrite_blind")))
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toMatch(/has not been read/)
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("# Memory\n- kept fact\n")
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "refuses to overwrite a change another session made after this session's read",
+    () =>
+      Effect.gen(function* () {
+        const file = yield* memFile("MEMORY.md")
+        const sid = "ses_memwrite_stale"
+        yield* Effect.promise(() => fs.writeFile(file, "# Memory\n"))
+        ReadLedger.note({ sessionID: sid, tool: "read", args: { filePath: file } })
+        yield* Effect.promise(() => fs.writeFile(file, "# Memory\n- other session fact\n"))
+        const exit = yield* Effect.exit(run({ filePath: file, content: "# Memory\n- mine\n" }, memCtx(sid)))
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toMatch(/changed on disk/)
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toContain("other session fact")
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "allows read then write then write in one session",
+    () =>
+      Effect.gen(function* () {
+        const file = yield* memFile("MEMORY.md")
+        const sid = "ses_memwrite_ok"
+        yield* Effect.promise(() => fs.writeFile(file, "# Memory\n"))
+        ReadLedger.note({ sessionID: sid, tool: "read", args: { filePath: file } })
+        yield* run({ filePath: file, content: "# Memory\n- one\n" }, memCtx(sid))
+        // The session tool wrapper notes every finished write (session/tools.ts).
+        ReadLedger.note({ sessionID: sid, tool: "write", args: { filePath: file } })
+        yield* run({ filePath: file, content: "# Memory\n- one\n- two\n" }, memCtx(sid))
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("# Memory\n- one\n- two\n")
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "creates a new memory topic file without a read",
+    () =>
+      Effect.gen(function* () {
+        const file = yield* memFile("MEMORY-topic.md")
+        yield* run({ filePath: file, content: "# Topic\n" }, memCtx("ses_memwrite_new"))
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("# Topic\n")
+      }),
+    { git: true },
+  )
+
+  it.instance("guards existing files outside the memory root too", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "plain.txt")
+      yield* Effect.promise(() => fs.writeFile(file, "old"))
+      const context = memCtx("ses_memwrite_plain")
+      const exit = yield* run({ filePath: file, content: "new" }, context).pipe(Effect.exit)
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("has not been read in this conversation")
+      expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("old")
+      markRead(file, context)
+      yield* run({ filePath: file, content: "new" }, context)
+      expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("new")
+    }),
+  )
+
+  it.instance("allows an empty existing file without a read", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "empty-existing.txt")
+      yield* Effect.promise(() => fs.writeFile(file, ""))
+      yield* run({ filePath: file, content: "new" }, memCtx("ses_write_empty"))
+      expect(yield* Effect.promise(() => fs.readFile(file, "utf-8"))).toBe("new")
+    }),
+  )
+
+  it.instance("refuses to replace a file that is not valid UTF-8", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "legacy.txt")
+      const original = Buffer.from([0x68, 0x69, 0x20, 0xfe, 0xf0, 0x0a]) // Windows-1254
+      yield* Effect.promise(() => fs.writeFile(file, original))
+      markRead(file)
+      const exit = yield* run({ filePath: file, content: "hi \uFFFD\uFFFD!\n" }).pipe(Effect.exit)
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("not valid UTF-8")
+      expect(yield* Effect.promise(() => fs.readFile(file))).toEqual(original)
+    }),
+  )
 })

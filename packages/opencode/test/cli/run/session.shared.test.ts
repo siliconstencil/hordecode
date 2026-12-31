@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import {
   createSession,
+  resolveSession,
   sessionHistory,
   sessionVariant,
   type RunSession,
   type SessionMessages,
 } from "@/cli/cmd/run/session.shared"
+import type { RunInput } from "@/cli/cmd/run/types"
 
 type Message = SessionMessages[number]
 type Part = Message["parts"][number]
@@ -243,5 +245,28 @@ describe("run session shared", () => {
     })
 
     expect(sessionVariant(session, model)).toBe("minimal")
+  })
+
+  test("resolveSession reads every agent slice", async () => {
+    const calls: unknown[] = []
+    const main = userMessage("msg-main", [textPart("txt-main", "msg-main", "main prompt")])
+    const supBase = userMessage("msg-supervisor", [textPart("txt-supervisor", "msg-supervisor", "supervisor prompt")])
+    const supervisor = {
+      ...supBase,
+      info: { ...supBase.info, agentID: "general-1" },
+    } as unknown as Message
+    const sdk = {
+      session: {
+        messages: async (input: { sessionID: string; limit?: number; agent_id?: string }) => {
+          calls.push(input)
+          return { data: input.agent_id === "*" ? [main, supervisor] : [main] }
+        },
+      },
+    } as unknown as RunInput["sdk"]
+
+    const out = await resolveSession(sdk, "session-1", 50)
+
+    expect(calls).toEqual([{ sessionID: "session-1", limit: 50, agent_id: "*" }])
+    expect(out.turns.map((turn) => turn.prompt.text)).toEqual(["main prompt", "supervisor prompt"])
   })
 })

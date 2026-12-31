@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import { join } from "path"
 import { mkdir, readFile, rename, writeFile } from "fs/promises"
+import { SharedMap } from "./shared-map"
 
 export type LoopState = {
   /** Owner session of the loop. Optional only for legacy prompt-keyed entries
@@ -18,11 +19,18 @@ export type LoopState = {
 // Keyed by (session, prompt). A loop prompt is only unique inside one session:
 // two sessions may arm the same prompt, and sharing one state let the second
 // arm inherit the first session's age/strikes (and delete its state).
-const STATE = new Map<string, LoopState>()
 
 const loopKey = (sessionId: string | undefined, prompt: string) => `${sessionId ?? ""}\u0000${prompt}`
 
 const stateOf = (s: LoopState) => s.createdBySessionId || undefined
+
+const store = SharedMap.make<LoopState>({
+  key: (s) => loopKey(stateOf(s), s.prompt),
+  read: (dir) => readLoopStates(dir),
+  write: (states, dir) => writeLoopStates(states, dir),
+  file: (dir) => getLoopStateFilePath(dir),
+})
+const STATE = store.items
 
 export const getLoopState = (
   sessionId: string | undefined,
@@ -40,8 +48,8 @@ export const getLoopState = (
   if (!sessionId) return legacy
   if (!claimLegacy) return null
   const migrated = { ...legacy, createdBySessionId: sessionId }
-  STATE.delete(loopKey(undefined, prompt))
-  STATE.set(loopKey(sessionId, prompt), migrated)
+  store.remove(loopKey(undefined, prompt))
+  store.set(migrated)
   return migrated
 }
 
@@ -49,38 +57,21 @@ export const setLoopState = (s: LoopState): void => {
   const k = loopKey(stateOf(s), s.prompt)
   if (!STATE.has(k) && STATE.size >= 500) {
     const oldest = STATE.keys().next().value as string | undefined
-    if (oldest) STATE.delete(oldest)
+    if (oldest) store.remove(oldest)
   }
-  STATE.set(k, s)
+  store.set(s)
 }
 
 export const deleteLoopState = (sessionId: string | undefined, prompt: string): void => {
-  STATE.delete(loopKey(sessionId, prompt))
-  if (!sessionId) STATE.delete(loopKey(undefined, prompt))
+  store.remove(loopKey(sessionId, prompt))
+  if (!sessionId) store.remove(loopKey(undefined, prompt))
 }
 
 export const listLoopStates = (): LoopState[] => [...STATE.values()]
 
 export const clearAllLoopStates = (): void => {
-  STATE.clear()
+  store.clear()
 }
-
-export const resetStrikes = (sessionId: string | undefined, prompt: string): void => {
-  const s = getLoopState(sessionId, prompt)
-  if (!s) return
-  STATE.set(loopKey(sessionId, prompt), { ...s, keepaliveStrikes: 0 })
-}
-
-export const incrementStrikes = (sessionId: string | undefined, prompt: string): number => {
-  const s = getLoopState(sessionId, prompt)
-  if (!s) return 0
-  const next = { ...s, keepaliveStrikes: s.keepaliveStrikes + 1 }
-  STATE.set(loopKey(sessionId, prompt), next)
-  return next.keepaliveStrikes
-}
-
-export const getStrikes = (sessionId: string | undefined, prompt: string): number =>
-  getLoopState(sessionId, prompt)?.keepaliveStrikes ?? 0
 
 // --- durable bridge for loop keepalive state ---
 // Loops are session-scoped tasks (kind: loop) plus this auxiliary map.
@@ -127,22 +118,5 @@ export const writeLoopStates = (states: LoopState[], dir?: string) =>
     catch: (e) => new Error(`writeLoopStates: ${e}`),
   })
 
-export const hydrateLoopState = (dir?: string) =>
-  Effect.gen(function* () {
-    const persisted = yield* readLoopStates(dir)
-    for (const s of persisted) setLoopState(s)
-  })
-
-export const persistLoopState = (dir?: string) =>
-  Effect.gen(function* () {
-    const states = [...STATE.values()]
-    yield* writeLoopStates(states, dir)
-  })
-
-export const syncLoopStateFromFile = (dir?: string) =>
-  Effect.gen(function* () {
-    const persisted = yield* readLoopStates(dir)
-    const after = new Map(persisted.map((s) => [loopKey(s.createdBySessionId, s.prompt), s]))
-    for (const k of [...STATE.keys()]) if (!after.has(k)) STATE.delete(k)
-    for (const [k, s] of after) STATE.set(k, s)
-  })
+export const persistLoopState = store.persist
+export const syncLoopStateFromFile = store.sync

@@ -17,6 +17,8 @@ import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
 import { DatabaseHealth } from "./health"
+import { RETRY_BUDGET_MS, RETRY_DELAYS_MS, retryLog } from "./busy-retry"
+import { logWriteHold, transactionControl, WRITE_HOLD_THRESHOLD_MS, WriteLabel } from "./write-hold"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -55,9 +57,14 @@ const make = (options: Config) =>
     const transformRows = options.transformResultNames
       ? Statement.defaultTransforms(options.transformResultNames).array
       : undefined
+    // Keep the default equal to configureConnection's 100 ms busy_timeout
+    // (see database.ts); 5000 ms blocked the JS thread for the whole wait.
+    let connectionBusyTimeout = 100
+    // Measure write transaction hold time from BEGIN to COMMIT/ROLLBACK.
+    let holdStartedAt = 0
+    let holdLabel = "unnamed"
 
     // DBX (PARITY deviation): bounded statement retry, BUSY/LOCKED only.
-    const RETRY_DELAYS = [0, 250, 500, 1000, 2000]
     const busy = (cause: unknown) => {
       let current: any = cause
       for (let depth = 0; current && depth < 6; depth++) {
@@ -69,37 +76,65 @@ const make = (options: Config) =>
       }
       return false
     }
-    const ambiguous = (query: string) => /^\s*(COMMIT|END)\b/i.test(query)
-    const retry = <A>(query: string, once: Effect.Effect<A, SqlError>) =>
+    // A statement inside a transaction cannot recover from a stale
+    // snapshot; the same statement retried against the same snapshot fails
+    // again. Transaction control and in-transaction statements are therefore
+    // left to the whole-transaction retry at the Database service boundary.
+    const boundary = (query: string) => /^\s*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(query)
+    // The busy retry names the waiting call site.
+    const retryStatement = <A>(query: string, once: Effect.Effect<A, SqlError>, label: string) =>
       Effect.gen(function* () {
         // DBX: the test harness shares one pid-scoped file across isolated module
         // registries and keeps its fast-fail behavior; the product retries.
-        const started = Date.now()
+        const deadline = Date.now() + RETRY_BUDGET_MS
         for (let attempt = 0; ; attempt++) {
           const exit = yield* Effect.exit(once)
           if (Exit.isSuccess(exit)) return exit.value
           const error = Cause.squash(exit.cause)
           // PARITY deviation: count BUSY/LOCKED observations for `db status`.
           if (busy(error)) DatabaseHealth.recordBusy()
+          // Cap the 2 s delay and retry until the deadline with a 100 ms native wait.
+          const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]
           if (
-            ambiguous(query) ||
+            boundary(query) ||
+            connectionBusyTimeout === 0 ||
             !busy(error) ||
-            attempt >= RETRY_DELAYS.length - 1 ||
-            Date.now() - started > 20000
+            Date.now() + delay > deadline
           )
             return yield* Effect.fail(error as SqlError)
-          yield* Effect.sleep(RETRY_DELAYS[attempt + 1]!)
+          if (attempt === 0) retryLog.warn("database busy; retrying statement", { label, delayMs: delay, budgetMs: RETRY_BUDGET_MS })
+          yield* Effect.sleep(delay)
         }
       })
+    const retry = <A>(query: string, once: Effect.Effect<A, SqlError>): Effect.Effect<A, SqlError> =>
+      Effect.withFiber((fiber) =>
+        Context.getOption(fiber.context, client.transactionService)._tag === "Some"
+          ? once
+          : retryStatement(query, once, Context.getReferenceUnsafe(fiber.context, WriteLabel)),
+      )
     // DBX: tests keep the exact pre-retry execution path; the product wraps it.
-    const attempt = <A>(query: string, once: Effect.Effect<A, SqlError>) => retry(query, once)
+    const attempt = <A>(query: string, once: Effect.Effect<A, SqlError>) => {
+      const timeout = /\bPRAGMA\s+busy_timeout\s*=\s*(\d+)\b/i.exec(query)
+      if (timeout) connectionBusyTimeout = Number(timeout[1])
+      return retry(query, once)
+    }
     const runOnce = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const statement = native.query(query)
+        const control = transactionControl(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>)
+          const rows = (statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>
+          if (control === "begin") {
+            holdStartedAt = performance.now()
+            holdLabel = Context.getReferenceUnsafe(fiber.context, WriteLabel)
+          } else if (control === "finish" && holdStartedAt !== 0) {
+            const durationMs = performance.now() - holdStartedAt
+            holdStartedAt = 0
+            if (durationMs > WRITE_HOLD_THRESHOLD_MS) logWriteHold(holdLabel, durationMs)
+          }
+          return Effect.succeed(rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -112,10 +147,20 @@ const make = (options: Config) =>
     const runValuesOnce = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
         const statement = native.query(query)
+        const control = transactionControl(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.values(...(params as any)) ?? []) as Array<unknown[]>)
+          const rows = (statement.values(...(params as any)) ?? []) as Array<unknown[]>
+          if (control === "begin") {
+            holdStartedAt = performance.now()
+            holdLabel = Context.getReferenceUnsafe(fiber.context, WriteLabel)
+          } else if (control === "finish" && holdStartedAt !== 0) {
+            const durationMs = performance.now() - holdStartedAt
+            holdStartedAt = 0
+            if (durationMs > WRITE_HOLD_THRESHOLD_MS) logWriteHold(holdLabel, durationMs)
+          }
+          return Effect.succeed(rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -201,10 +246,17 @@ const nativeLayer = (config: Config) =>
         create: config.create ?? true,
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      // A new empty file is created INCREMENTAL (before journal_mode writes the header).
+      // Upstream opencode v1.19.6 database/sqlite.bun.ts never sets auto_vacuum.
+      // The probe can hit SQLITE_BUSY while a concurrent first starter writes the header; then skip it.
+      try {
+        if (config.readonly !== true && (native.query("PRAGMA page_count").get() as { page_count: number } | null)?.page_count === 0)
+          native.run("PRAGMA auto_vacuum = INCREMENTAL")
+      } catch {}
       if (config.disableWAL !== true) {
-        // MRACE: fail fast instead of blocking the event loop. journal_mode can
+        // Fail fast instead of blocking the event loop. journal_mode can
         // return SQLITE_BUSY at once while another first starter holds the lock;
-        // tolerate it, a later open switches the file (2026-12-02). The default
+        // tolerate it, a later open switches the file. The default
         // busy timeout is 0, so no pragma is needed here.
         try {
           native.run("PRAGMA journal_mode = WAL;")

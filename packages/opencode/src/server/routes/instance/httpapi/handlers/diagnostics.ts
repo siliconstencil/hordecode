@@ -1,4 +1,5 @@
 import { Config } from "@/config/config"
+import { loadProblemsReady } from "@/config/load-problems"
 import { listUnknownConfigKeys } from "@/config/unknown-keys"
 import { AdvisorRuntime } from "@/session/advisor/runtime"
 import { Otlp } from "@opencode-ai/core/observability/otlp"
@@ -39,6 +40,7 @@ export const diagnosticsHandlers = HttpApiBuilder.group(InstanceHttpApi, "diagno
     const get = Effect.fn("DiagnosticsHttpApi.get")(function* () {
       // Loading config is what fills the unknown-key registry, so read it before listing.
       yield* configSvc.get()
+      loadProblemsReady()
       return {
         unknownConfigKeys: listUnknownConfigKeys(),
         otel: otelSummary((signal) => Otlp.signalUrl(signal)),

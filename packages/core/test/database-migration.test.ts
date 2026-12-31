@@ -804,6 +804,22 @@ describe("DatabaseMigration", () => {
         expect(
           yield* db.get(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts_idx'`),
         ).not.toBeUndefined()
+        // Schema contract: the columns and keys the memory and supervisor code rely on,
+        // after a fresh bootstrap + full migration chain. Drift here came back twice.
+        const memoryCols = (yield* db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts')`)).map(
+          (c) => c.name,
+        )
+        for (const col of ["body_idx", "embedding", "embedding_stale", "embedding_model", "hit_count", "last_hit_at"])
+          expect(memoryCols).toContain(col)
+        const idx = yield* db.get<{ sql: string }>(sql`SELECT sql FROM sqlite_master WHERE name = 'memory_fts_idx'`)
+        expect(idx?.sql).toContain("body_idx")
+        const fks = yield* db.all<{ table: string }>(sql`SELECT "table" FROM pragma_foreign_key_list('supervisor_registry')`)
+        expect(fks.map((f) => f.table)).toContain("session")
+        const registryIndexes = (yield* db.all<{ name: string }>(
+          sql`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'supervisor_registry' AND sql IS NOT NULL`,
+        )).map((i) => i.name)
+        for (const name of ["session_agent", "session_parent", "status", "status_last_turn"])
+          expect(registryIndexes).toContain(`supervisor_registry_${name}_idx`)
         for (const trigger of ["history_fts_ai", "history_fts_ad", "history_fts_au"]) {
           expect(
             yield* db.get(
@@ -816,7 +832,7 @@ describe("DatabaseMigration", () => {
   })
 })
 
-describe("permission_saved directory migration (SX2-A)", () => {
+describe("permission_saved directory migration", () => {
   test("adds a nullable directory without rewriting existing rows", async () => {
     await run(
       Effect.gen(function* () {
@@ -856,6 +872,40 @@ describe("permission_saved directory migration (SX2-A)", () => {
               (i.sql ?? "").includes("IS NOT NULL"),
           ),
         ).toBe(true)
+      }),
+    )
+  })
+
+  test("upgrade gives an old supervisor_registry its session key and drops orphans", async () => {
+    const { default: fkMigration } = await import("@opencode-ai/core/database/migration/20261228080000_supervisor_registry_fk")
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE session (id text PRIMARY KEY)`)
+        yield* db.run(sql`INSERT INTO session (id) VALUES ('ses_live')`)
+        yield* db.run(sql`CREATE TABLE supervisor_registry (
+          session_id text NOT NULL, supervisor_id text NOT NULL, mode text NOT NULL, parent_supervisor_id text,
+          status text NOT NULL, last_outcome text, lifecycle text NOT NULL, agent text NOT NULL, description text NOT NULL,
+          context_mode text NOT NULL, context_watermark text, background integer NOT NULL, tools text,
+          last_turn_time integer NOT NULL, turn_count integer DEFAULT 0 NOT NULL, last_activity_time integer, last_error text,
+          instance_id text NOT NULL DEFAULT '', time_completed integer, time_created integer NOT NULL, time_updated integer NOT NULL,
+          PRIMARY KEY(session_id, supervisor_id))`)
+        for (const ses of ["ses_live", "ses_gone"])
+          yield* db.run(sql`INSERT INTO supervisor_registry (session_id, supervisor_id, mode, status, lifecycle, agent, description,
+            context_mode, background, last_turn_time, time_created, time_updated)
+            VALUES (${ses}, 'sup_1', 'm', 's', 'l', 'a', 'd', 'c', 0, 1, 1, 1)`)
+        const { default: indexMigration } = yield* Effect.promise(
+          () => import("@opencode-ai/core/database/migration/20261228120000_supervisor_registry_indexes"),
+        )
+        yield* DatabaseMigration.applyOnly(db, [fkMigration, indexMigration])
+        const fks = yield* db.all<{ table: string }>(sql`SELECT "table" FROM pragma_foreign_key_list('supervisor_registry')`)
+        expect(fks.map((f) => f.table)).toContain("session")
+        expect(yield* db.all(sql`SELECT session_id FROM supervisor_registry`)).toEqual([{ session_id: "ses_live" }])
+        const registryIndexes = (yield* db.all<{ name: string }>(
+          sql`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'supervisor_registry' AND sql IS NOT NULL`,
+        )).map((i) => i.name)
+        for (const name of ["session_agent", "session_parent", "status", "status_last_turn"])
+          expect(registryIndexes).toContain(`supervisor_registry_${name}_idx`)
       }),
     )
   })

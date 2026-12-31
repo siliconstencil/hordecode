@@ -53,11 +53,24 @@ export function authorized(credentials: DecodedCredentials, config: Info) {
   )
 }
 
+// Fork delta: credentials of this process's own TCP listener (Server.listen), so
+// in-process clients (plugin client, acp) authenticate when the password was generated.
+// opencode 1.19.6 server/auth.ts header() reads only the Flag snapshot.
+let active: Credentials | undefined
+
+export function setActive(credentials: Credentials | undefined) {
+  active = credentials
+}
+
 export function header(credentials?: Credentials) {
-  const password = credentials?.password ?? Flag.HORDECODE_SERVER_PASSWORD
+  const password = credentials?.password ?? (Flag.HORDECODE_SERVER_PASSWORD || active?.password)
   if (!password) return undefined
 
-  const username = credentials?.username ?? Flag.HORDECODE_SERVER_USERNAME ?? "hordecode"
+  const username =
+    credentials?.username ??
+    (Flag.HORDECODE_SERVER_PASSWORD ? Flag.HORDECODE_SERVER_USERNAME : active?.username) ??
+    Flag.HORDECODE_SERVER_USERNAME ??
+    "hordecode"
   return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
 }
 

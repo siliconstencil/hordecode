@@ -300,7 +300,7 @@ describe("plugin.xai", () => {
       expect(tokenRequests).toBe(3)
     })
 
-    test("handles refresh response variants and persistence failure", async () => {
+    test("surfaces auth.set persistence failure instead of continuing with an unpersisted refresh", async () => {
       const { input, setCalls } = makeInput({ failSet: true })
       const captured: Headers[] = []
       using server = makeServer((request, url) => {
@@ -312,9 +312,10 @@ describe("plugin.xai", () => {
         await XaiAuthPlugin(input, serverOptions(server))
       ).auth!.loader!(async () => ({ type: "oauth", access: "old", refresh: "rt-old", expires: 0 }), {} as any)
 
-      const resp = await opts.fetch!(new URL("/chat/completions", server.url), { headers: {} })
-      expect(resp.status).toBe(200)
-      expect(captured[0].get("authorization")).toBe("Bearer new-access")
+      await expect(opts.fetch!(new URL("/chat/completions", server.url), { headers: {} })).rejects.toThrow(
+        /auth\.set boom/,
+      )
+      expect(captured).toHaveLength(0)
       expect((setCalls[0].body as any).refresh).toBe("rt-old")
     })
 
@@ -563,6 +564,21 @@ describe("plugin.xai", () => {
       }
     })
 
+    test("pollDeviceCodeToken defaults to a 5 minute expiry when expires_in is omitted", async () => {
+      using server = makeServer(() => Response.json({ access_token: "AT", refresh_token: "RT", expires_in: 3600 }))
+      let nowCalls = 0
+      await expect(
+        pollDeviceCodeToken(
+          { device_code: "DC", user_code: "UC", verification_uri: "https://x.ai/device" },
+          {
+            sleep: async () => {},
+            now: () => (nowCalls++ === 0 ? 0 : 5 * 60 * 1000 + 1),
+            tokenUrl: new URL("/oauth2/token", server.url).toString(),
+          },
+        ),
+      ).rejects.toThrow(/device authorization timed out/)
+    })
+
     test("device-code authorize callback returns failed when polling errors", async () => {
       using server = makeServer((_, url) => {
         if (url.pathname === "/oauth2/device/code") {
@@ -579,7 +595,27 @@ describe("plugin.xai", () => {
       const headless = (await XaiAuthPlugin({} as any, serverOptions(server))).auth!.methods.find(
         (m): m is Extract<typeof m, { type: "oauth" }> => m.type === "oauth" && m.label === "SuperGrok Subscription",
       )!
-      expect(await ((await headless.authorize!()) as any).callback()).toEqual({ type: "failed" })
+      expect(await ((await headless.authorize!()) as any).callback()).toEqual({
+        type: "failed",
+        message: "xAI device authorization was denied",
+      })
+    })
+
+    test("registered refresh times out within the configured bound and names xAI", async () => {
+      const { input } = makeInput()
+      using server = makeServer((request) => {
+        return new Promise<Response>((_, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason))
+        })
+      })
+      const started = Date.now()
+      const opts = await (
+        await XaiAuthPlugin(input, { ...serverOptions(server), timeoutMs: 50 })
+      ).auth!.loader!(async () => ({ type: "oauth", access: "old", refresh: "rt-old", expires: 0 }), {} as any)
+      await expect(opts.fetch!(new URL("/chat/completions", server.url), { headers: {} })).rejects.toThrow(
+        /xAI sign-in refresh timed out\. Run \/connect xai/,
+      )
+      expect(Date.now() - started).toBeLessThan(2000)
     })
   })
 })

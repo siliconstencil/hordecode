@@ -1,3 +1,4 @@
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -233,8 +234,9 @@ const layer = Layer.effect(
               if (!value) s.broken.add(key)
               return value
             })
-            .catch(() => {
+            .catch((error) => {
               s.broken.add(key)
+              reportLoadProblem(`LSP server ${server.id} did not start in ${root}: ${reason(error)}`)
               return undefined
             })
 
@@ -245,8 +247,9 @@ const layer = Layer.effect(
             root,
             directory: ctx.directory,
             instance: ctx,
-          }).catch(async () => {
+          }).catch(async (error) => {
             s.broken.add(key)
+            reportLoadProblem(`LSP server ${server.id} did not start in ${root}: ${reason(error)}`)
             await Process.stop(handle.process)
             return undefined
           })

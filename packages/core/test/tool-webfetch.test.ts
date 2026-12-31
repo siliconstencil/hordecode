@@ -9,7 +9,7 @@ import { PermissionV2 } from "@opencode-ai/core/permission"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { ToolRegistry } from "@opencode-ai/core/tool/registry"
 import { WebFetchTool } from "@opencode-ai/core/tool/webfetch"
-import { resolver } from "@opencode-ai/core/util/ssrf"
+import { policy, resolver } from "@opencode-ai/core/util/ssrf"
 import { ToolOutputStore } from "@opencode-ai/core/tool-output-store"
 import { testEffect } from "./lib/effect"
 import { toolIdentity, executeTool, settleTool, toolDefinitions } from "./lib/tool"
@@ -19,10 +19,14 @@ const sessionID = SessionV2.ID.make("ses_webfetch_test")
 // The SSRF check resolves hostnames and fails closed when DNS is unreachable; resolve to a public address so the
 // ordinary-hostname tests do not need network access (fork delta, upstream v1.19.5 has no SSRF resolver).
 const realLookup = resolver.lookup
+// R10: these tests serve on loopback, so they run with the local opt-in on.
+const realAllowLocal = policy.allowLocal
 beforeAll(() => {
+  policy.allowLocal = true
   resolver.lookup = (async () => ({ address: "93.184.216.34", family: 4 })) as unknown as typeof resolver.lookup
 })
 afterAll(() => {
+  policy.allowLocal = realAllowLocal
   resolver.lookup = realLookup
 })
 const requests: Array<{ readonly url: string; readonly headers: Record<string, string> }> = []
@@ -125,6 +129,23 @@ describe("WebFetchTool registration", () => {
     }),
   )
 
+  it.effect("asks for a local address before requesting it", () =>
+    Effect.gen(function* () {
+      reset()
+      policy.allowLocal = false
+      const registry = yield* ToolRegistry.Service
+      const url = "http://127.0.0.1:3000/private"
+      yield* executeTool(registry, call({ url, format: "text" })).pipe(
+        Effect.ensuring(Effect.sync(() => void (policy.allowLocal = true))),
+      )
+      expect(assertions.map((item) => [item.action, item.resources])).toEqual([
+        ["webfetch", [url]],
+        ["webfetch_local", ["127.0.0.1:3000"]],
+      ])
+      expect(requests.map((request) => request.url)).toEqual([url])
+    }),
+  )
+
   live.effect("follows redirects while approving only the requested URL", () =>
     Effect.acquireUseRelease(
       Effect.sync(() =>
@@ -149,6 +170,31 @@ describe("WebFetchTool registration", () => {
           expect(assertions).toMatchObject([
             { sessionID, action: "webfetch", resources: [url], save: ["*"], metadata: { url, format: "text" } },
           ])
+        }),
+      (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
+  // R10: a redirect hop to a blocked address is refused before it is requested.
+  live.effect("checks a redirect hop before requesting it", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: () => new Response("", { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } }),
+        }),
+      ),
+      (server) =>
+        Effect.gen(function* () {
+          reset()
+          const registry = yield* ToolRegistry.Service
+          const url = new URL("/redirect", server.url).toString()
+          const started = Date.now()
+          expect(yield* executeTool(registry, call({ url, format: "text", timeout: 5 }))).toEqual({
+            type: "error",
+            value: `Unable to fetch ${url}`,
+          })
+          expect(Date.now() - started).toBeLessThan(3000)
         }),
       (server) => Effect.promise(() => server.stop(true)),
     ),

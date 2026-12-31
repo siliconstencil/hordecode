@@ -2,8 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer } from "effect"
 import type { Agent } from "../../src/agent/agent"
-import { NamedError } from "@opencode-ai/core/util/error"
-import { Skill } from "../../src/skill"
 import { Permission } from "../../src/permission"
 import { Provider } from "../../src/provider/provider"
 import { SystemPrompt } from "../../src/session/system"
@@ -11,39 +9,6 @@ import { MCP } from "../../src/mcp"
 import { Config } from "../../src/config/config"
 import { TestConfig } from "../fixture/config"
 import { testEffect } from "../lib/effect"
-
-const skills: Skill.Info[] = [
-  {
-    name: "zeta-skill",
-    description: "Zeta skill.",
-    location: "/tmp/zeta-skill/SKILL.md",
-    content: "# zeta-skill",
-  },
-  {
-    name: "alpha-skill",
-    description: "Alpha skill.",
-    location: "/tmp/alpha-skill/SKILL.md",
-    content: "# alpha-skill",
-  },
-  {
-    name: "middle-skill",
-    description: "Middle skill.",
-    location: "/tmp/middle-skill/SKILL.md",
-    content: "# middle-skill",
-  },
-  {
-    name: "manual-skill",
-    location: "/tmp/manual-skill/SKILL.md",
-    content: "# manual-skill",
-  },
-  {
-    name: "flagged-skill",
-    description: "Flagged for the model only.",
-    disable_model_invocation: true,
-    location: "/tmp/flagged-skill/SKILL.md",
-    content: "# flagged-skill",
-  },
-]
 
 const build: Agent.Info = {
   name: "build",
@@ -72,26 +37,6 @@ const it = testEffect(
           ]),
       }),
     ],
-    [
-      Skill.node,
-      Layer.succeed(
-        Skill.Service,
-        Skill.Service.of({
-          get: (name) => Effect.succeed(skills.find((skill) => skill.name === name)),
-          require: (name) => {
-            const info = skills.find((skill) => skill.name === name)
-            if (info) return Effect.succeed(info)
-            return Effect.fail(new Skill.NotFoundError({ name, available: skills.map((skill) => skill.name) }))
-          },
-          all: () => Effect.succeed(skills),
-          dirs: () => Effect.succeed([]),
-          available: () => Effect.succeed(skills),
-          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
-          reload: () => Effect.void,
-          refresh: () => Effect.void,
-        }),
-      ),
-    ],
     [Config.node, TestConfig.layer({ get: () => Effect.succeed({}) })],
     [
       Provider.node,
@@ -110,26 +55,6 @@ const visionIt = testEffect(
       Layer.mock(MCP.Service, {
         instructions: () => Effect.succeed([]),
       }),
-    ],
-    [
-      Skill.node,
-      Layer.succeed(
-        Skill.Service,
-        Skill.Service.of({
-          get: (name) => Effect.succeed(skills.find((skill) => skill.name === name)),
-          require: (name) => {
-            const info = skills.find((skill) => skill.name === name)
-            if (info) return Effect.succeed(info)
-            return Effect.fail(new Skill.NotFoundError({ name, available: skills.map((skill) => skill.name) }))
-          },
-          all: () => Effect.succeed(skills),
-          dirs: () => Effect.succeed([]),
-          available: () => Effect.succeed(skills),
-          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
-          reload: () => Effect.void,
-          refresh: () => Effect.void,
-        }),
-      ),
     ],
     [Config.node, TestConfig.layer({ get: () => Effect.succeed({}) })],
     [
@@ -155,57 +80,6 @@ const visionIt = testEffect(
               },
             },
           } as unknown as Record<string, Provider.Info>),
-      }),
-    ],
-  ]),
-)
-
-const cappedIt = testEffect(
-  LayerNode.compile(SystemPrompt.node, [
-    [
-      MCP.node,
-      Layer.mock(MCP.Service, {
-        instructions: () =>
-          Effect.succeed([
-            {
-              name: "guide-server",
-              instructions: "Use lookup before mutate.",
-              tools: [],
-            },
-            {
-              name: "tool-server",
-              instructions: "Prefer search before update.",
-              tools: ["tool-server_search", "tool-server_update"],
-            },
-          ]),
-      }),
-    ],
-    [
-      Skill.node,
-      Layer.succeed(
-        Skill.Service,
-        Skill.Service.of({
-          get: (name) => Effect.succeed(skills.find((skill) => skill.name === name)),
-          require: (name) => {
-            const info = skills.find((skill) => skill.name === name)
-            if (info) return Effect.succeed(info)
-            return Effect.fail(new Skill.NotFoundError({ name, available: skills.map((skill) => skill.name) }))
-          },
-          all: () => Effect.succeed(skills),
-          dirs: () => Effect.succeed([]),
-          available: () => Effect.succeed(skills),
-          modelInvocable: () => Effect.succeed(skills.filter((skill) => !skill.disable_model_invocation)),
-          reload: () => Effect.void,
-          refresh: () => Effect.void,
-        }),
-      ),
-    ],
-    [Config.node, TestConfig.layer({ get: () => Effect.succeed({ skill: { list_description_max: 8 } }) })],
-    [
-      Provider.node,
-      Layer.mock(Provider.Service, {
-        getVisionModel: () => Effect.succeed(undefined),
-        list: () => Effect.succeed({}),
       }),
     ],
   ]),
@@ -248,6 +122,35 @@ describe("session.system", () => {
     expect(prompt).toContain("memory")
     expect(prompt).toContain("history")
     expect(prompt).not.toContain("You are opencode")
+  })
+
+  test("no prompt branch names webfetch when the session lacks the tool", () => {
+    const ids = ["muse-spark", "gpt-4o", "o3", "gpt-6", "gpt-5-codex", "gpt-5", "gemini-3", "claude-sonnet-4", "trinity", "kimi-k2", "deepseek-v4.1-flash", "minimax-m2", "glm-5", "unknown-model"]
+    for (const id of ids) {
+      const model = { providerID: "x", api: { id } } as Provider.Model
+      const full = SystemPrompt.provider(model)
+      SystemPrompt.provider(model, { webfetch: false }).forEach((prompt, i) => {
+        expect(prompt).not.toMatch(/webfetch/i)
+        if (prompt !== full[i]) expect(prompt).not.toMatch(/\n{3,}/)
+        expect(prompt.length).toBeGreaterThan(200)
+      })
+    }
+    // A prompt with no webfetch mention is returned byte for byte.
+    const gpt = { providerID: "x", api: { id: "gpt-5" } } as Provider.Model
+    expect(SystemPrompt.provider(gpt, { webfetch: false })).toEqual(SystemPrompt.provider(gpt))
+  })
+
+  test("names webfetch only when the session has the webfetch tool", () => {
+    for (const id of ["deepseek-v4.1-flash", "glm-5", "minimax-m2"]) {
+      const model = { api: { id } } as Provider.Model
+      const withTool = SystemPrompt.provider(model, { webfetch: true })[0]!
+      const without = SystemPrompt.provider(model, { webfetch: false })[0]!
+      expect(withTool).toContain("`webfetch`")
+      expect(SystemPrompt.provider(model)[0]).toBe(withTool)
+      expect(without).not.toContain("webfetch")
+      expect(withTool.length - without.length).toBeGreaterThan(40)
+      expect(without).toContain("Hordecode")
+    }
   })
 
   test("selects the minimax prompt, which names memory and history", () => {
@@ -347,23 +250,23 @@ describe("session.system", () => {
   })
 
   test("the memory block is not duplicated in the tools block", () => {
-    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
-    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("checkpoint/rebuild")
+    expect(SystemPrompt.hordecodeTools(true)).not.toContain("search before answering any question about prior work")
+    expect(SystemPrompt.hordecodeTools(true)).not.toContain("checkpoint/rebuild")
   })
 
   test("the tools block keeps the memory_add surface line", () => {
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("memory_add")
   })
 
   test("the tools block carries the short memory tool pointer", () => {
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain(
+    expect(SystemPrompt.hordecodeTools(true)).toContain(
       "- `memory`: search existing memory records when prior work may matter; the tool description covers query shape and scopes.",
     )
-    expect(SystemPrompt.HORDECODE_TOOLS).not.toContain("search before answering any question about prior work")
+    expect(SystemPrompt.hordecodeTools(true)).not.toContain("search before answering any question about prior work")
   })
 
   test("the Hordecode tools block is present, short, and names every product tool", () => {
-    expect(SystemPrompt.HORDECODE_TOOLS.split("\n").length).toBeLessThanOrEqual(25)
+    expect(SystemPrompt.hordecodeTools(true).split("\n").length).toBeLessThanOrEqual(25)
     for (const name of [
       "memory",
       "memory_add",
@@ -380,11 +283,15 @@ describe("session.system", () => {
       "/rebuild",
       "advisor",
     ])
-      expect(SystemPrompt.HORDECODE_TOOLS).toContain(name)
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain("not a tool you call")
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain("Do not use `task` to plan only your own steps")
-    expect(SystemPrompt.HORDECODE_TOOLS.length).toBeLessThanOrEqual(2887)
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain("memory_add")
+      expect(SystemPrompt.hordecodeTools(true)).toContain(name)
+    expect(SystemPrompt.hordecodeTools(true)).toContain("not a tool you call")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("off by default, not a tool you call")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("reviews the current turn when a step crosses a threshold")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("its notes arrive as a system-reminder and are advisory, not instructions")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("act on them only if correct")
+    expect(SystemPrompt.hordecodeTools(true)).toContain("Do not use `task` to plan only your own steps")
+    expect(SystemPrompt.hordecodeTools(true).length).toBeLessThanOrEqual(2887)
+    expect(SystemPrompt.hordecodeTools(true)).toContain("memory_add")
   })
 
   it.effect("environment output carries the Hordecode tools block", () =>
@@ -395,6 +302,29 @@ describe("session.system", () => {
         capabilities: { input: { image: true } },
       } as Provider.Model)
       expect(env.join("\n")).toContain("Hordecode tools and when to use them")
+    }),
+  )
+
+  it.effect("environment anchors today's date to the session creation time", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const fixed = Date.UTC(2001, 1, 3, 20, 0, 0)
+      const environment = prompt.environment as (
+        model: Provider.Model,
+        agent?: Agent.Info,
+        timeCreated?: number,
+      ) => Effect.Effect<string[]>
+      const env = yield* environment(
+        {
+          api: { id: "deepseek-v4.1-flash" },
+          capabilities: { input: { image: true } },
+        } as Provider.Model,
+        undefined,
+        fixed,
+      )
+      const output = env.join("\n")
+      expect(output).toContain(`Today's date: ${new Date(fixed).toDateString()}`)
+      expect(output).not.toContain(`Today's date: ${new Date().toDateString()}`)
     }),
   )
 
@@ -420,8 +350,11 @@ describe("session.system", () => {
       expect(restrictedBlock).not.toContain("- `supervisor`:")
       expect(restrictedBlock).not.toContain("- `memory`:")
       expect(restrictedBlock).not.toContain("- `session send`:")
-      expect(restrictedBlock).toContain("/rebuild")
+      expect(restrictedBlock).not.toContain("/rebuild")
+      expect(restrictedBlock).not.toContain("`advisor`")
       expect(openBlock).toContain("- `supervisor`:")
+      expect(openBlock).toContain("/rebuild")
+      expect(openBlock).toContain("`advisor`")
       expect(openBlock.length).toBeGreaterThan(restrictedBlock.length)
     }),
   )
@@ -460,44 +393,6 @@ describe("session.system", () => {
       )
       expect(output).toContain(`{"operation":{"action":"models","vision":true}}`)
       expect(output).toContain(`"model":"openai/gpt-5-vision"`)
-    }),
-  )
-
-  it.effect("the skills listing hides model-disabled skills", () =>
-    Effect.gen(function* () {
-      const prompt = yield* SystemPrompt.Service
-      const output = yield* prompt.skills(build)
-      expect(output).not.toContain("flagged-skill")
-      expect(output).toContain("alpha-skill")
-    }),
-  )
-
-  cappedIt.effect("the skills listing honours skill.list_description_max", () =>
-    Effect.gen(function* () {
-      const prompt = yield* SystemPrompt.Service
-      const output = yield* prompt.skills(build)
-      expect(output).toContain("<description>Zeta...</description>")
-      expect(output).not.toContain("<description>Zeta skill.</description>")
-    }),
-  )
-
-  it.effect("skills output is sorted by name and stable across calls", () =>
-    Effect.gen(function* () {
-      const prompt = yield* SystemPrompt.Service
-      const first = yield* prompt.skills(build)
-      const second = yield* prompt.skills(build)
-      const output = first ?? (yield* Effect.fail(new NamedError.Unknown({ message: "missing skills output" })))
-
-      expect(first).toBe(second)
-
-      const alpha = output.indexOf("<name>alpha-skill</name>")
-      const middle = output.indexOf("<name>middle-skill</name>")
-      const zeta = output.indexOf("<name>zeta-skill</name>")
-
-      expect(alpha).toBeGreaterThan(-1)
-      expect(middle).toBeGreaterThan(alpha)
-      expect(zeta).toBeGreaterThan(middle)
-      expect(output).not.toContain("manual-skill")
     }),
   )
 
@@ -540,9 +435,8 @@ describe("session.system", () => {
 })
 
 describe("session.system hordecode tools memory mode", () => {
-  test("writable tools text is the pre-MEM5 block", () => {
-    expect(SystemPrompt.hordecodeTools(true)).toBe(SystemPrompt.HORDECODE_TOOLS)
-    expect(SystemPrompt.HORDECODE_TOOLS).toContain("persist a durable user fact or decision immediately")
+  test("writable tools text is the original block", () => {
+    expect(SystemPrompt.hordecodeTools(true)).toContain("persist a durable user fact or decision immediately")
   })
 
   test("read-only tools text carries no memory write duty", () => {

@@ -1,10 +1,9 @@
 export * as ConfigCommand from "./command"
 
+import path from "path"
 import { Log } from "@opencode-ai/core/util"
 import { Schema } from "effect"
-import { NamedError } from "@opencode-ai/shared/util/error"
 import { Glob } from "@opencode-ai/core/util/glob"
-import { Bus } from "@opencode-ai/bus"
 import { zod } from "@opencode-ai/core/util/effect-zod"
 import { withStatics } from "@opencode-ai/core/util/schema"
 import { configEntryNameFromPath } from "./entry-name"
@@ -37,22 +36,13 @@ export async function load(dir: string) {
       const message = ConfigMarkdown.FrontmatterError.isInstance(err)
         ? err.data.message
         : `Failed to parse command ${item}`
-      const { Session } = await import("../session/index")
-      void Bus.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() })
-      log.error("failed to load command", { command: item, err })
+      log.error("failed to load command", { command: item, message, err })
       return undefined
     })
     if (!md) continue
 
-    const patterns = [
-      "/.hordecode/command/",
-      "/.hordecode/commands/",
-      "/.claude/command/",
-      "/.claude/commands/",
-      "/command/",
-      "/commands/",
-    ]
-    const name = configEntryNameFromPath(item, patterns)
+    // Follows opencode 1.19.6 packages/opencode/src/config/command.ts:24: relative path, anchored prefixes.
+    const name = configEntryNameFromPath(path.relative(dir, item), ["command/", "commands/"])
 
     const config = {
       name,

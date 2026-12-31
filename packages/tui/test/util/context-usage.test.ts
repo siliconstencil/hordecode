@@ -93,3 +93,17 @@ describe("pressureColor", () => {
     expect(pressureColor(theme, 3)).toBe(theme.error)
   })
 })
+
+// G2: a configured compaction window below the model window is reported as `cap`.
+describe("contextUsage configured cap", () => {
+  test("cap is the configured window when below the model window", () => {
+    const result = contextUsage({ tokens: tokens(62_000), model: makeModel(1_000_000), config: makeConfig(100_000) })
+    expect(result.cap).toBe(100_000)
+    expect(result.percent).toBe(6)
+  })
+
+  test("cap is null without a configured window or when it is not below the model window", () => {
+    expect(contextUsage({ tokens: tokens(1), model: makeModel(1_000_000), config: makeConfig(undefined) }).cap).toBeNull()
+    expect(contextUsage({ tokens: tokens(1), model: makeModel(100_000), config: makeConfig(200_000) }).cap).toBeNull()
+  })
+})

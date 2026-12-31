@@ -8,6 +8,7 @@ import { usePluginRuntime } from "../../plugin/runtime"
 
 import { getScrollAcceleration } from "../../util/scroll"
 import { WorkspaceLabel } from "../../component/workspace-label"
+import { sessionHeaderLocation } from "../../util/session-location"
 
 export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
   const pluginRuntime = usePluginRuntime()
@@ -22,6 +23,18 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
     return project.workspace.get(workspaceID)
   }
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
+  const headerLocation = createMemo(() => {
+    const current = session()
+    if (!current) return
+    return sessionHeaderLocation({
+      directory: current.directory,
+      path: current.path,
+      home: project.data.instance.path.home,
+      instanceDirectory: project.data.instance.path.directory,
+      branch: sync.data.vcs?.branch,
+      worktree: project.data.project.worktree,
+    })
+  })
 
   return (
     <Show when={session()}>
@@ -58,10 +71,15 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
                 <text fg={theme.text} wrapMode="char">
                   <b>{session()!.title}</b>
                 </text>
+                <Show when={headerLocation()}>
+                  <text fg={theme.textMuted} wrapMode="char">
+                    {headerLocation()}
+                  </text>
+                </Show>
                 <Show when={InstallationChannel !== "latest"}>
                   <text fg={theme.textMuted}>{props.sessionID}</text>
                 </Show>
-                <Show when={session()!.workspaceID}>
+                <Show when={session()?.workspaceID}>
                   <text fg={theme.textMuted}>
                     <Show
                       when={workspace()}
@@ -88,11 +106,11 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
           <pluginRuntime.Slot name="sidebar_footer" mode="single_winner" session_id={props.sessionID}>
             <text fg={theme.textMuted}>
               <span style={{ fg: theme.success }}>•</span>{" "}
-              <span style={{ fg: theme.primary }}>H</span>
-              <span style={{ fg: theme.primary }}>o</span>
-              <span style={{ fg: theme.primary }}>r</span>
-              <span style={{ fg: theme.primary }}>d</span>
-              <span style={{ fg: theme.primary }}>e</span>
+              <span style={{ fg: theme.primaryText }}>H</span>
+              <span style={{ fg: theme.primaryText }}>o</span>
+              <span style={{ fg: theme.primaryText }}>r</span>
+              <span style={{ fg: theme.primaryText }}>d</span>
+              <span style={{ fg: theme.primaryText }}>e</span>
               <span style={{ fg: theme.text }}>c</span>
               <span style={{ fg: theme.text }}>o</span>
               <span style={{ fg: theme.text }}>d</span>

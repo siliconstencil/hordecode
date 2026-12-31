@@ -53,7 +53,7 @@ gates:
   VERIFY: research-cite.sh exit 0
   FILTER: token budget under cap
   SYNTHESIZE: report.md citation table complete
-  DECIDE: decision.md + QUEUE/ADR row
+  DECIDE: decision.md + project decision log row (optional)
   EVAL: research-score.sh scores recorded
 ```
 

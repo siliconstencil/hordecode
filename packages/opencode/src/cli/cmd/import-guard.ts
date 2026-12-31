@@ -9,7 +9,7 @@ import { Effect, Option } from "effect"
 import { fail } from "../effect-cmd"
 import { ImportCommand } from "./import"
 
-// SX3: opencode 1.19.6 packages/opencode/src/cli/cmd/import.ts:72-77 upserts on
+// opencode 1.19.6 packages/opencode/src/cli/cmd/import.ts:72-77 upserts on
 // the global id and rewrites project/directory/path, so importing a file whose
 // id already lives elsewhere moved that session. Keep one directory: refuse the
 // move, change no row.
@@ -55,7 +55,7 @@ export const checkImportTarget = (file: string) =>
     return yield* fail(`Session ${id} already exists in another directory; refusing to import`)
   })
 
-// SX3: cli/cmd/import.ts is PARITY, so the guard is a preflight wrapper
+// cli/cmd/import.ts is PARITY, so the guard is a preflight wrapper
 // registered from the FORK_DELTA index.ts. The original handler runs unchanged
 // after the check, so same-directory imports keep today's behavior.
 export const ImportIsolatedCommand = {

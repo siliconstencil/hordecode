@@ -2,14 +2,23 @@ import { describe, expect, test } from "bun:test"
 import { PROGRESS_RETENTION_KEEP, selectRetentionVictims } from "./retention"
 
 describe("retention", () => {
-  test("keeps newest per semantic group", () => {
+  test("distinct notes that only start alike are both kept (no 4-word grouping)", () => {
     const rows = [
       { id: 1, path: "sessions/a/progress.md", body: "Initial progress: init project", last_indexed_at: 100 },
       { id: 2, path: "sessions/b/progress.md", body: "Initial progress: init project -- updated", last_indexed_at: 200 },
       { id: 3, path: "sessions/c/progress.md", body: "Totally different notes about embedding", last_indexed_at: 150 },
     ]
     const victims = selectRetentionVictims(rows)
-    expect(victims).toEqual([1])
+    expect(victims).toEqual([])
+  })
+
+  test("of exact duplicates the most recalled copy is kept", () => {
+    const rows = [
+      { id: 41, path: "s/b/progress.md", body: "same", last_indexed_at: 100, hit_count: 5, last_hit_at: null },
+      { id: 42, path: "s/c/progress.md", body: "same", last_indexed_at: 100, hit_count: 0, last_hit_at: null },
+      { id: 43, path: "s/d/progress.md", body: "same", last_indexed_at: 900, hit_count: 0, last_hit_at: null },
+    ]
+    expect(selectRetentionVictims(rows).sort()).toEqual([42, 43])
   })
 
   test("exact duplicates still handled -- keep newest", () => {

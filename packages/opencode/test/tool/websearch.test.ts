@@ -97,4 +97,15 @@ describe("websearch MCP response parser", () => {
       expect(result).toBe("search results")
     }),
   )
+  it.effect("surfaces a JSON-RPC error body with the server message", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "Rate limit exceeded" } })
+      const plain = yield* parseResponse(body).pipe(Effect.flip)
+      expect(String(plain)).toContain("Rate limit exceeded")
+      expect(String(plain)).not.toContain("Missing key")
+      const sse = yield* parseResponse(`event: message\ndata: ${body}\n\n`).pipe(Effect.flip)
+      expect(String(sse)).toContain("-32000")
+    }),
+  )
 })
+

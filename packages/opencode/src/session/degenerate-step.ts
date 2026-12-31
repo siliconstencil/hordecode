@@ -9,7 +9,7 @@ export const DOMINANCE = 0.5
 
 const FRAGMENT = /^\s*(?:<\/?[a-zA-Z][^<>]{0,80}>?)+\s*$/
 
-export type DegenerateKind = "fragment" | "repetition" | "empty" | "think-only"
+export type DegenerateKind = "fragment" | "repetition" | "empty" | "think-only" | "lost-call"
 
 export type DegenerateInput = {
   finish?: string
@@ -64,7 +64,7 @@ export function reasoningTailRepeats(text: string): boolean {
 
 // F4b: the same dominance rule over a rolling stream window. MiMo v0.1.11 buffers the stream
 // and tokenizes the buffer (session/prompt/text-ngram-detection.ts:54-86; window 500 / n 4 /
-// threshold 20 in flag/flag.ts:98-104); this port keeps F4's trigram-dominance rule and buffers
+// threshold 20 in flag/flag.ts:98-104); this port keeps the trigram-dominance rule and buffers
 // characters so a delta boundary cannot split an n-gram (4000 chars is roughly the 600-token window).
 export function createRepetitionMonitor(windowChars = 4000) {
   let buffer = ""
@@ -80,8 +80,15 @@ export function createRepetitionMonitor(windowChars = 4000) {
   }
 }
 
+export function isLostCall(input: Pick<DegenerateInput, "finish" | "parts">): boolean {
+  return input.finish === "tool-calls" && !input.parts.some((part) => part.type === "tool")
+}
+
 export function degenerateStep(input: DegenerateInput): Degenerate | undefined {
-  if (input.finish !== "stop") return undefined
+  // Hordecode: a finish-less stream (undefined) or unknown finish is retryable like stop.
+  // So is a tool-calls finish that came without any call; the loop would otherwise ask again without limit.
+  const lostCall = isLostCall(input)
+  if (input.finish !== "stop" && input.finish !== "unknown" && input.finish !== undefined && !lostCall) return undefined
   if (input.error) return undefined
   if (input.parts.some((part) => part.type === "tool")) return undefined
 
@@ -110,5 +117,18 @@ export function degenerateStep(input: DegenerateInput): Degenerate | undefined {
     .trim()
   if (usableText.length === 0 && trimmedReasoning.length === 0) return { kind: "empty", text: "" }
   if (usableText.length === 0) return { kind: "think-only", text: "" }
+  if (lostCall) return { kind: "lost-call", text: usableText }
   return undefined
+}
+
+// Hordecode-own: runaway guard for one tool call's streamed input. A model streamed a
+// `compress` call for 9+ min (5 MB); bytes kept coming, so the chunk timeout never fired. Limits sit far above any
+// real edit or write payload. The field maximum is 90 KB (13,940 tool calls), which a slow model needs well over 5 min
+// for, so size is the main cap and time only bounds a trickle (was 5 min). Returns the user-facing stop message, or undefined while the input is in bounds.
+export const TOOL_INPUT_MAX_BYTES = 1024 * 1024
+export const TOOL_INPUT_MAX_MS = 30 * 60_000
+export function toolInputRunaway(seen: { bytes: number; start: number }, now: number) {
+  const elapsed = now - seen.start
+  if (seen.bytes <= TOOL_INPUT_MAX_BYTES && elapsed <= TOOL_INPUT_MAX_MS) return undefined
+  return `Stopped: the model kept writing the input of one tool call (${Math.round(seen.bytes / 1024)} KB in ${Math.round(elapsed / 1000)} s), usually a generation loop. Send your message again or switch model.`
 }

@@ -65,7 +65,9 @@ export function minimumLogLevel() {
 }
 
 export function loggers() {
-  return process.env.OPENCODE_PRINT_LOGS === "1" ? [fileLogger(), stderrLogger] : [fileLogger()]
+  // HORDECODE_ first per docs/NETWORK.md:6
+  const print = process.env.HORDECODE_PRINT_LOGS ?? process.env.OPENCODE_PRINT_LOGS
+  return print === "1" ? [fileLogger(), stderrLogger] : [fileLogger()]
 }
 
 export * as Logging from "./logging"

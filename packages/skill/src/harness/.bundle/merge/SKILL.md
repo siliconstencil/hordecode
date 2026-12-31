@@ -17,6 +17,8 @@ Guide completion of development work by presenting clear options and handling ch
 
 ### Step 0: Verify Eval Actually Ran (do not skip, do not assume)
 
+Interactive chain only: when your step instructions say the `harness` workflow passes no run id, skip this step and both gate calls.
+
 This pipeline has skipped harness:eval and harness:merge itself, repeatedly, across many prior
 runs — a recurring pattern, not a one-off. harness:report's own prose ("MANDATORY, do not skip")
 did not stop that. This step is the mechanical backstop: merge refuses to proceed on trust alone.
@@ -50,6 +52,12 @@ bash <harness:eval>/scripts/harness-gate.sh <run-id> merge
   harness:report step 9). STOP. Escalate to the user through harness:ask with the eval evidence,
   record the answer in merge.evidence as `ESCALATED: <failure_type> x<N>, user decision: <decision>`,
   then re-run this gate. Do not execute any merge option until it passes.
+
+If the merge decision triggers `harness:deliberate` (alternatives >= 3, confidence < 0.9, or conflict > 0.3), invoke it before writing merge.evidence and ensure `<harness-evidence>/<run-id>/seqthink-evidence.md` contains the trigger values, hypotheses, `Branch:`/`Revision:`, and reversal test; otherwise write `SKIPPED: <reason>` to that artifact.
+
+The workflow merge gate is authoritative: if the pipeline ended with `readyToMerge` false,
+critical findings, or a failed latest verification, do not commit, push, open a PR, or merge.
+Report `NOT MERGED` with the reason and leave the work on its branch (use Keep as-is below).
 
 ### Step 1: Verify Tests
 
@@ -117,7 +125,7 @@ If no user is available, use the detected base branch and proceed.
   - label: `Keep as-is`, description: `Leave the branch — I'll handle it later`
   - label: `Discard`, description: `Delete branch and all commits`
 
-If no user is available, merge locally and proceed.
+If no user is available, choose Keep as-is and proceed. Never auto-merge without an explicit choice or a passed workflow merge gate.
 
 **Detached HEAD — use `harness:ask`:**
 - header: `Complete Work`
@@ -127,7 +135,7 @@ If no user is available, merge locally and proceed.
   - label: `Keep as-is`, description: `Leave as-is — I'll handle it later`
   - label: `Discard`, description: `Delete this work permanently`
 
-If no user is available, create a PR and proceed.
+If no user is available, choose Keep as-is and proceed. Never push or open a PR without an explicit choice.
 
 ### Step 5: Execute Choice
 

@@ -1,10 +1,13 @@
+import { PathCase } from "@opencode-ai/core/util/path-case"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { checkTrust, listTrustedSync, markTrusted } from "@opencode-ai/project/workspace-trust"
+import { checkTrust, markTrusted } from "@opencode-ai/project/workspace-trust"
 import { Filesystem } from "@/util/filesystem"
 import { Log } from "@opencode-ai/core/util"
+import { _resetTrustedRoots, gatedItems, trustedRoots } from "@opencode-ai/core/config/gated"
 import { GlobalBus } from "@/bus/global"
 import { TuiEvent } from "@/server/tui-event"
+import { safeGitArgs } from "@opencode-ai/core/git-safe"
 
 // K2: upstream opencode 1.19.5 has no project trust gate
 // (packages/opencode/src/project/bootstrap.ts:62-63 loads project code before any
@@ -50,7 +53,7 @@ function warn(message: string, extra: Record<string, unknown>): void {
     })
     return
   }
-  // Non-TUI CLI: this line is the visible warning (K3).
+  // Non-TUI CLI: this line is the visible warning.
   process.stderr.write(`warning: ${message}\n`)
 }
 
@@ -90,7 +93,7 @@ export function trustKey(project: ProjectRef): string {
 // Ruling 3: these directories are user-owned. Everything else that the config
 // walk reaches is project content (ruling 8), including ancestors outside the worktree.
 // K3: a path the user names through HORDECODE_CONFIG(_DIR) / OPENCODE_CONFIG(_DIR)
-// is user-selected too (it fixes K2 Minor 3: those sources were classified local and
+// is user-selected too (those sources were classified local and
 // their code stopped loading). A project file that happens to sit inside the worktree
 // is still never written while the project is untrusted; config.ts gates the write.
 export function userOwnedDirs(): string[] {
@@ -125,12 +128,13 @@ export function isUserOwned(target: string): boolean {
   const resolved = realPath(target)
   for (const file of userNamedConfigFiles()) {
     const named = realPath(file)
-    if (named === resolved) return true
-    if (Filesystem.stat(named)?.isDirectory() === true && resolved.startsWith(named + path.sep)) return true
+    // Case folds on Windows and macOS (core util/path-case.ts).
+    if (PathCase.equal(named, resolved)) return true
+    if (Filesystem.stat(named)?.isDirectory() === true && PathCase.within(named, resolved)) return true
   }
   return userOwnedDirs().some((dir) => {
     const owned = realPath(dir)
-    return resolved === owned || resolved.startsWith(owned + path.sep)
+    return PathCase.within(owned, resolved)
   })
 }
 
@@ -146,6 +150,7 @@ const mayRun = new Map<string, { readonly value: boolean; readonly at: number }>
 
 export function _resetMayRunCache(): void {
   mayRun.clear()
+  _resetTrustedRoots()
 }
 
 function sourceDir(source: string): string {
@@ -162,7 +167,7 @@ function lexicalDir(source: string): string {
 }
 
 function within(root: string, target: string): boolean {
-  return target === root || target.startsWith(root + path.sep)
+  return PathCase.within(root, target)
 }
 
 export function mayRunFrom(source: string | undefined): boolean {
@@ -175,7 +180,7 @@ export function mayRunFrom(source: string | undefined): boolean {
   const now = Date.now()
   const hit = mayRun.get(dir)
   if (hit !== undefined && now - hit.at < MAY_RUN_TTL_MS) return hit.value
-  const value = isUserOwned(dir) || listTrustedSync().some((root) => within(realPath(root), dir))
+  const value = isUserOwned(dir) || trustedRoots().some((root) => within(realPath(root), dir))
   mayRun.set(dir, { value, at: now })
   return value
 }
@@ -187,7 +192,7 @@ export function mayRunFrom(source: string | undefined): boolean {
 // resolution is unchanged.
 function mayRunLexical(source: string): boolean {
   const dir = lexicalDir(source)
-  return isUserOwned(dir) || listTrustedSync().some((root) => within(realPath(root), dir))
+  return isUserOwned(dir) || trustedRoots().some((root) => within(realPath(root), dir))
 }
 
 // K6: a binary resolved from the project (node_modules/.bin, vendor/bin, .venv) is
@@ -242,7 +247,7 @@ export function mayRunCommand(cwd: string, command: string | undefined, projectR
 // Boot decision, keyed by trust key. The product creates every instance through
 // InstanceStore.boot, which calls remember() before the config loader and before
 // plugin.init(). An instance that never booted (the unit-test harness replaces the
-// bootstrap with a no-op) has no decision and is denied project code (K3).
+// bootstrap with a no-op) has no decision and is denied project code.
 const decisions = new Map<string, Level>()
 
 export function remember(project: ProjectRef, level: Level): void {
@@ -264,7 +269,12 @@ export async function level(project: ProjectRef): Promise<Level> {
   if (isUserOwned(key) || isUserOwned(project.directory)) return "exempt"
   const stored = await checkTrust(key)
   // checkTrust answers "dangerous" for a home directory or "/"; both fail closed.
-  return stored === "trusted" ? "trusted" : "untrusted"
+  if (stored !== "trusted") return "untrusted"
+  if (trustedRoots().some((root) => within(realPath(root), key))) return "trusted"
+  warn(`project ${key} changed its settings since you trusted it; they are ignored. Review them and run \`horde trust\`.`, {
+    trust: key,
+  })
+  return "untrusted"
 }
 
 // K3: the TUI plugin host runs in its own thread and never boots an instance, so the
@@ -301,7 +311,10 @@ export type TrustOutcome =
 export async function trust(worktree: string): Promise<TrustOutcome> {
   // K4: record and report the real path, the same key markTrusted writes (ruling 6).
   const resolved = realPath(worktree)
-  const result = await markTrusted(resolved)
+  const result = await markTrusted(
+    resolved,
+    gatedItems(resolved).map((item) => item.fingerprint),
+  )
   if (result.status === "refused") return { status: "refused", worktree: resolved, reason: result.reason }
   decisions.delete(resolved)
   // K5: a new root can make an origin runnable; drop every cached boundary answer.
@@ -319,6 +332,10 @@ export function _warnOnceMessages(): readonly string[] {
 export function warnOnce(project: ProjectRef): void {
   const key = trustKey(project)
   if (warned.has(key)) return
+  // O2: nothing is skipped in a directory whose files set nothing gated (no project config, or only plain
+  // settings), so there is nothing to warn about.
+  const directory = realPath(project.directory)
+  if (gatedItems(key, ...(directory === key ? [] : [directory])).length === 0) return
   warned.add(key)
   // TG1b: the TUI owns the terminal; stderr text paints over the screen. Before
   // Log.init the default sink is stderr, so only write once a real sink exists.
@@ -352,13 +369,25 @@ export function warnDenied(source: string): void {
   warn(message, { source: key })
 }
 
+// Hordecode-own: config keys dropped from an untrusted source.
+export function warnSkippedKeys(source: string, keys: readonly string[]): void {
+  const key = realPath(source)
+  const id = `${key}\n${keys.join()}`
+  if (deniedWarned.has(id)) return
+  deniedWarned.add(id)
+  const message = `${key} is outside every trusted root; ignoring ${keys.join(", ")} (only your user config or a trusted project can enable these). Set it in your user config, or run with --trust in that project.`
+  deniedMessages.push(message)
+  if (deniedMessages.length > 200) deniedMessages.shift()
+  warn(message, { source: key, keys })
+}
+
 // Resolve the project root the way the product does for a git checkout, without
 // booting an instance (the CLI flag must record trust before store.load).
 // K4: the result is filesystem-real so it matches the trust key and store entry
 // (ruling 6); git reports the literal path for a symlinked checkout.
 export function resolveWorktree(directory: string): string {
   const resolved = realPath(directory)
-  const result = Bun.spawnSync(["git", "-C", resolved, "rev-parse", "--show-toplevel"], {
+  const result = Bun.spawnSync(["git", ...safeGitArgs([]), "-C", resolved, "rev-parse", "--show-toplevel"], {
     stdout: "pipe",
     stderr: "ignore",
     stdin: "ignore",
@@ -370,13 +399,15 @@ export function resolveWorktree(directory: string): string {
 
 // The one non-interactive opt-in (ruling 4). run/serve/attach call this before the
 // instance boots, so it records the same store entry the TUI prompt writes. Only the
-// resolved worktree root of the current directory is trusted (K3); the printed line
+// resolved worktree root of the current directory is trusted; the printed line
 // reflects the real outcome, and a refusal exits the caller non-zero.
 export async function trustDirectory(directory: string): Promise<TrustOutcome> {
   const worktree = resolveWorktree(directory)
   const outcome = await trust(worktree)
-  if (outcome.status === "written") console.log(`trusted project ${worktree}`)
-  else if (outcome.status === "already") console.log(`project already trusted ${worktree}`)
+  // Hordecode-own: status lines go to stderr like UI.println (cli/ui.ts:42-45); stdout of
+  // `run --format json` carries only events (opencode 1.19.6 cli/cmd/run.ts has no trust line).
+  if (outcome.status === "written") console.error(`trusted project ${worktree}`)
+  else if (outcome.status === "already") console.error(`project already trusted ${worktree}`)
   else console.error(`refused to trust ${worktree}: ${outcome.reason}`)
   return outcome
 }

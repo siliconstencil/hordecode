@@ -5,10 +5,12 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import fs from "fs/promises"
 import path from "path"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { Effect } from "effect"
+import { Deferred, Effect, Exit, Fiber } from "effect"
 import { Session } from "@/session/session"
+import { Storage } from "@/storage/storage"
 
 import { SessionRevert } from "../../src/session/revert"
+import { SessionRunState } from "../../src/session/run-state"
 import { MessageV2 } from "../../src/session/message-v2"
 import { Snapshot } from "../../src/snapshot"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -19,7 +21,15 @@ import { ModelV2 } from "@opencode-ai/core/model"
 
 const it = testEffect(
   LayerNode.compile(
-    LayerNode.group([Session.node, SessionRevert.node, Snapshot.node, SessionProjector.node, CrossSpawnSpawner.node]),
+    LayerNode.group([
+      Session.node,
+      SessionRevert.node,
+      SessionRunState.node,
+      Snapshot.node,
+      Storage.node,
+      SessionProjector.node,
+      CrossSpawnSpawner.node,
+    ]),
   ),
 )
 
@@ -55,6 +65,45 @@ const assistant = Effect.fn("test.assistant")(function* (sessionID: SessionID, p
     sessionID,
     mode: "default",
     agent: "default",
+    path: { cwd: dir, root: dir },
+    cost: 0,
+    tokens: { output: 0, input: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    modelID: ModelV2.ID.make("gpt-4"),
+    providerID: ProviderV2.ID.make("openai"),
+    parentID,
+    time: { created: Date.now() },
+    finish: "end_turn",
+  })
+})
+
+const userSlice = Effect.fn("test.userSlice")(function* (sessionID: SessionID, agent: string, agentID: string) {
+  const session = yield* Session.Service
+  return yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "user" as const,
+    sessionID,
+    agent,
+    agentID,
+    model: { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-4") },
+    time: { created: Date.now() },
+  })
+})
+
+const assistantSlice = Effect.fn("test.assistantSlice")(function* (
+  sessionID: SessionID,
+  parentID: MessageID,
+  dir: string,
+  agent: string,
+  agentID: string,
+) {
+  const session = yield* Session.Service
+  return yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "assistant" as const,
+    sessionID,
+    mode: "default",
+    agent,
+    agentID,
     path: { cwd: dir, root: dir },
     cost: 0,
     tokens: { output: 0, input: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -676,6 +725,569 @@ describe("revert + compact workflow", () => {
           })
           expect((yield* session.get(sid)).revert).toBeUndefined()
           expect(yield* read(path.join(dir, "a.txt"))).toBe("a3")
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "reverts a child session's file changes with its parent turn",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          yield* write(path.join(dir, "b.txt"), "b0")
+
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "spawn a subagent and edit b")
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* user(child.id)
+          yield* text(child.id, cu.id, "edit a")
+          const ca = yield* assistant(child.id, cu.id, dir)
+          const beforeA = yield* snapshot.track()
+          if (!beforeA) throw new Error("expected snapshot")
+          yield* write(path.join(dir, "a.txt"), "a1")
+          const patchA = yield* snapshot.patch(beforeA)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "patch",
+            hash: patchA.hash,
+            files: patchA.files,
+          })
+
+          const pa = yield* assistant(sid, u.id, dir)
+          const beforeB = yield* snapshot.track()
+          if (!beforeB) throw new Error("expected snapshot")
+          yield* write(path.join(dir, "b.txt"), "b1")
+          const patchB = yield* snapshot.patch(beforeB)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "patch",
+            hash: patchB.hash,
+            files: patchB.files,
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a0")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b0")
+
+          yield* revert.unrevert({ sessionID: sid })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a1")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b1")
+
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "leaves a child created before the revert point untouched",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          yield* write(path.join(dir, "b.txt"), "b0")
+
+          const info = yield* session.create({})
+          const sid = info.id
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* user(child.id)
+          yield* text(child.id, cu.id, "edit a")
+          const ca = yield* assistant(child.id, cu.id, dir)
+          const beforeA = yield* snapshot.track()
+          if (!beforeA) throw new Error("expected snapshot")
+          yield* write(path.join(dir, "a.txt"), "a1")
+          const patchA = yield* snapshot.patch(beforeA)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "patch",
+            hash: patchA.hash,
+            files: patchA.files,
+          })
+
+          const u = yield* userAt(sid, "msg_before_child_revert_point", child.time.created + 1)
+          yield* text(sid, u.id, "edit b")
+          const pa = yield* assistant(sid, u.id, dir)
+          const beforeB = yield* snapshot.track()
+          if (!beforeB) throw new Error("expected snapshot")
+          yield* write(path.join(dir, "b.txt"), "b1")
+          const patchB = yield* snapshot.patch(beforeB)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "patch",
+            hash: patchB.hash,
+            files: patchB.files,
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a1")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b0")
+
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "lists a child session's files in the revert diff",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          yield* write(path.join(dir, "b.txt"), "b0")
+
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "spawn a subagent and edit b")
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* user(child.id)
+          yield* text(child.id, cu.id, "edit a")
+          const ca = yield* assistant(child.id, cu.id, dir)
+          const beforeA = yield* snapshot.track()
+          if (!beforeA) throw new Error("expected snapshot")
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-start",
+            snapshot: beforeA,
+          })
+          yield* write(path.join(dir, "a.txt"), "a1")
+          const afterA = yield* snapshot.track()
+          if (!afterA) throw new Error("expected snapshot")
+          const patchA = yield* snapshot.patch(beforeA)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterA,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "patch",
+            hash: patchA.hash,
+            files: patchA.files,
+          })
+
+          const pa = yield* assistant(sid, u.id, dir)
+          const beforeB = yield* snapshot.track()
+          if (!beforeB) throw new Error("expected snapshot")
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "step-start",
+            snapshot: beforeB,
+          })
+          yield* write(path.join(dir, "b.txt"), "b1")
+          const afterB = yield* snapshot.track()
+          if (!afterB) throw new Error("expected snapshot")
+          const patchB = yield* snapshot.patch(beforeB)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterB,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "patch",
+            hash: patchB.hash,
+            files: patchB.files,
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a0")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b0")
+
+          const storage = yield* Storage.Service
+          const diffs = yield* storage.read<Snapshot.FileDiff[]>(["session_diff", sid])
+          const files = diffs.map((item) => item.file)
+          expect(files).toContain("a.txt")
+          expect(files).toContain("b.txt")
+
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "includes a background child that finishes after the parent turn in the revert diff",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          yield* write(path.join(dir, "b.txt"), "b0")
+          const base = Date.now()
+          const before = yield* snapshot.track()
+          if (!before) throw new Error("expected snapshot")
+
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* userAt(sid, "msg_bg_parent", base)
+          yield* text(sid, u.id, "spawn a background subagent and edit b")
+
+          // The child session is created inside the reverted range, but its
+          // assistant message is created before the parent's last message.
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* userAt(child.id, "msg_bg_child_user", base + 5)
+          yield* text(child.id, cu.id, "edit a")
+          const ca = yield* assistant(child.id, cu.id, dir)
+          yield* session.updateMessage({ ...ca, time: { created: base + 10, completed: base + 40 } })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-start",
+            snapshot: before,
+          })
+
+          const pa = yield* assistant(sid, u.id, dir)
+          yield* session.updateMessage({ ...pa, time: { created: base + 20, completed: base + 30 } })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "step-start",
+            snapshot: before,
+          })
+          yield* write(path.join(dir, "b.txt"), "b1")
+          const afterB = yield* snapshot.track()
+          if (!afterB) throw new Error("expected snapshot")
+          const patchB = yield* snapshot.patch(before)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterB,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: pa.id,
+            sessionID: sid,
+            type: "patch",
+            hash: patchB.hash,
+            files: patchB.files,
+          })
+
+          // The child edits after the parent turn has already finished.
+          yield* write(path.join(dir, "a.txt"), "a1")
+          const afterA = yield* snapshot.track()
+          if (!afterA) throw new Error("expected snapshot")
+          const patchA = yield* snapshot.patch(before)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterA,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "patch",
+            hash: patchA.hash,
+            files: patchA.files,
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a0")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b0")
+
+          const storage = yield* Storage.Service
+          const diffs = yield* storage.read<Snapshot.FileDiff[]>(["session_diff", sid])
+          const files = diffs.map((item) => item.file)
+          expect(files).toContain("a.txt")
+          expect(files).toContain("b.txt")
+
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "rejects revert while a descendant turn inside the range is still running",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const run = yield* SessionRunState.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "spawn a child that edits a")
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* user(child.id)
+          yield* text(child.id, cu.id, "edit a")
+
+          // A descendant turn created inside the reverted range is still
+          // running: its patch part does not exist, so restoring now would
+          // leave its edit in the working tree. Revert must reject busy.
+          const childMessages = yield* session.messages({ sessionID: child.id })
+          const started = yield* Deferred.make<void>()
+          const gate = yield* Deferred.make<void>()
+          const fiber = yield* run
+            .ensureRunning(
+              child.id,
+              "main",
+              Effect.never,
+              Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(gate)
+                return childMessages[0]
+              }),
+            )
+            .pipe(Effect.forkChild)
+          yield* Deferred.await(started)
+
+          const exit = yield* Effect.exit(revert.revert({ sessionID: sid, messageID: u.id }))
+          expect(Exit.isFailure(exit)).toBe(true)
+
+          yield* Deferred.succeed(gate, undefined)
+          yield* Fiber.join(fiber)
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "rejects unrevert while a descendant turn inside the reverted range is still running",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const run = yield* SessionRunState.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "spawn a child that edits a")
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* user(child.id)
+          yield* text(child.id, cu.id, "edit a")
+
+          // Establish the reverted state first, while the child is idle.
+          const reverted = yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(reverted.revert).toBeDefined()
+
+          // A descendant turn inside the reverted range is still running: its
+          // patch part does not exist yet, so unreverting now would restore the
+          // snapshot underneath a live write. Unrevert must reject busy.
+          const childMessages = yield* session.messages({ sessionID: child.id })
+          const started = yield* Deferred.make<void>()
+          const gate = yield* Deferred.make<void>()
+          const fiber = yield* run
+            .ensureRunning(
+              child.id,
+              "main",
+              Effect.never,
+              Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(gate)
+                return childMessages[0]
+              }),
+            )
+            .pipe(Effect.forkChild)
+          yield* Deferred.await(started)
+
+          const exit = yield* Effect.exit(revert.unrevert({ sessionID: sid }))
+          expect(Exit.isFailure(exit)).toBe(true)
+
+          yield* Deferred.succeed(gate, undefined)
+          yield* Fiber.join(fiber)
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "reverts and unreverts patches from every agent slice",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+
+          yield* write(path.join(dir, "a.txt"), "a0")
+          yield* write(path.join(dir, "b.txt"), "b0")
+          const before = yield* snapshot.track()
+          if (!before) throw new Error("expected snapshot")
+
+          const info = yield* session.create({})
+          const sid = info.id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "main turn")
+          const a = yield* assistant(sid, u.id, dir)
+          yield* write(path.join(dir, "a.txt"), "a1")
+          const afterA = yield* snapshot.track()
+          if (!afterA) throw new Error("expected snapshot")
+          const patchA = yield* snapshot.patch(before)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: a.id,
+            sessionID: sid,
+            type: "step-start",
+            snapshot: before,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: a.id,
+            sessionID: sid,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterA,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: a.id,
+            sessionID: sid,
+            type: "patch",
+            hash: patchA.hash,
+            files: patchA.files,
+          })
+
+          const child = yield* session.create({ parentID: sid })
+          const cu = yield* userSlice(child.id, "general", "general-1")
+          yield* text(child.id, cu.id, "supervisor turn")
+          const ca = yield* assistantSlice(child.id, cu.id, dir, "general", "general-1")
+          yield* write(path.join(dir, "b.txt"), "b1")
+          const afterB = yield* snapshot.track()
+          if (!afterB) throw new Error("expected snapshot")
+          const patchB = yield* snapshot.patch(before)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-start",
+            snapshot: before,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "step-finish",
+            reason: "stop",
+            snapshot: afterB,
+            cost: 0,
+            tokens,
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ca.id,
+            sessionID: child.id,
+            type: "patch",
+            hash: patchB.hash,
+            files: patchB.files,
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: u.id })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a0")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b0")
+
+          yield* revert.unrevert({ sessionID: sid })
+          expect(yield* read(path.join(dir, "a.txt"))).toBe("a1")
+          expect(yield* read(path.join(dir, "b.txt"))).toBe("b1")
+          yield* session.remove(sid)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "cleanup removes supervisor-slice messages after the revert point",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const info = yield* session.create({})
+          const sid = info.id
+          const main = yield* user(sid)
+          yield* text(sid, main.id, "main")
+          const sup = yield* userSlice(sid, "general", "general-1")
+          yield* text(sid, sup.id, "supervisor")
+          const supAssistant = yield* assistantSlice(sid, sup.id, "/", "general", "general-1")
+          yield* text(sid, supAssistant.id, "supervisor reply")
+
+          yield* session.setRevert({
+            sessionID: sid,
+            revert: { messageID: sup.id },
+            summary: { additions: 0, deletions: 0, files: 0 },
+          })
+          const state = yield* session.get(sid)
+          yield* revert.cleanup(state)
+
+          const ids = (yield* session.messages({ sessionID: sid, agentID: "*" })).map((m) => m.info.id)
+          expect(ids).toContain(main.id)
+          expect(ids).not.toContain(sup.id)
+          expect(ids).not.toContain(supAssistant.id)
+          expect((yield* session.get(sid)).revert).toBeUndefined()
         }),
       { git: true },
     ),

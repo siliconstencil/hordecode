@@ -7,6 +7,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { Hash } from "@opencode-ai/core/util/hash"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
@@ -53,6 +54,29 @@ describe("ProjectV2.resolve", () => {
       expect(path.resolve(result.directory)).toBe(path.parse(tmp.path).root)
       expect(result.previous).toBeUndefined()
       expect(result.vcs).toBeUndefined()
+    }),
+  )
+
+  it.live("HORDECODE_DISABLE_GIT resolves the global project with no vcs", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(tmp.path, { commit: true }))
+      const project = yield* ProjectV2.Service
+      const original = Flag.HORDECODE_DISABLE_GIT
+      Flag.HORDECODE_DISABLE_GIT = true
+      try {
+        const result = yield* project.resolve(abs(tmp.path))
+
+        expect(result.id).toBe(ProjectV2.ID.make("global"))
+        expect(result.directory).toBe(abs(tmp.path))
+        expect(result.previous).toBeUndefined()
+        expect(result.vcs).toBeUndefined()
+      } finally {
+        Flag.HORDECODE_DISABLE_GIT = original
+      }
     }),
   )
 

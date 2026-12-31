@@ -27,6 +27,7 @@ import * as InterruptLatch from "@opencode-ai/inbox/interrupt-latch"
 import { SupervisorRegistryTable } from "../src/supervisor.sql"
 import { layer as registryLayer } from "../src/registry"
 import * as Supervisor from "../src/spawn"
+import { FailureClassifier } from "../src/failure-classifier"
 import { attachWith } from "@opencode-ai/core/effect/run-service"
 import type { InstanceContext } from "@opencode-ai/project/instance"
 import type { SessionID } from "@opencode-ai/core/session/schema"
@@ -60,7 +61,12 @@ function makeRuntime(scope: Scope.Scope) {
   const registry = Layer.provide(registryLayer, deps)
   const inbox = Layer.provide(Inbox.layer, Layer.merge(deps, registry))
   return ManagedRuntime.make(
-    Supervisor.layer.pipe(Layer.provideMerge(registry), Layer.provideMerge(inbox), Layer.provideMerge(deps)),
+    Supervisor.layer.pipe(
+      Layer.provideMerge(registry),
+      Layer.provideMerge(inbox),
+      Layer.provideMerge(deps),
+      Layer.provide(Layer.succeed(FailureClassifier.Service, FailureClassifier.Service.of({ retryable: () => false }))),
+    ),
   )
 }
 
@@ -101,6 +107,8 @@ function seedBase(sessionID: SessionID, parentID: SessionID | null, supervisorID
 
 function seedStuck(childID: SessionID, parentID: SessionID) {
   const old = Date.now() - 10 * 60_000
+  // supervisor_registry.session_id references session (2270564670): the session rows come first.
+  seedBase(childID, parentID)
   Database.use((db: any) => {
     db.insert(SupervisorRegistryTable)
       .values({
@@ -126,7 +134,6 @@ function seedStuck(childID: SessionID, parentID: SessionID) {
       .onConflictDoNothing()
       .run()
   })
-  seedBase(childID, parentID)
   seedBase(parentID, null, "main")
 }
 

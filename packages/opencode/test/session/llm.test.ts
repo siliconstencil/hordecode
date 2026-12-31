@@ -1231,6 +1231,90 @@ describe("session.llm.stream", () => {
     },
   )
 
+  // ai 6.0.231 stopped parsing repaired calls against tools outside activeTools; the model then got
+  // "unavailable tool 'invalid'" instead of what was wrong with its call.
+  for (const broken of [
+    { title: "cut JSON", name: "lookup", arguments: '{"q": ' },
+    { title: "an unknown tool", name: "no_such_tool", arguments: "{}" },
+  ])
+    it.instance(
+      `answers a call with ${broken.title} through the invalid tool`,
+      () =>
+        Effect.gen(function* () {
+          const fixture = loadFixture(alibabaQwenFixture.providerID, alibabaQwenFixture.modelID)
+          const chunk = (delta: unknown, finish_reason: string | null = null) => ({
+            id: "chatcmpl-1",
+            object: "chat.completion.chunk",
+            choices: [{ index: 0, delta, finish_reason }],
+          })
+          const request = waitRequest(
+            "/chat/completions",
+            new Response(
+              createEventStream(
+                [
+                  chunk({
+                    role: "assistant",
+                    tool_calls: [
+                      { index: 0, id: "call_1", type: "function", function: { name: broken.name, arguments: broken.arguments } },
+                    ],
+                  }),
+                  chunk({}, "tool_calls"),
+                ],
+                true,
+              ),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            ),
+          )
+          const resolved = yield* Provider.use.getModel(
+            ProviderV2.ID.make(alibabaQwenFixture.providerID),
+            ModelV2.ID.make(fixture.model.id),
+          )
+          const sessionID = SessionID.make("session-test-invalid")
+          const agent = { name: "test", mode: "primary", options: {}, permission: [] } satisfies Agent.Info
+          const seen: Array<{ tool: string; error: string }> = []
+          yield* drain({
+            user: {
+              id: MessageID.make("msg_user-invalid"),
+              sessionID,
+              role: "user",
+              time: { created: Date.now() },
+              agent: agent.name,
+              model: { providerID: ProviderV2.ID.make(alibabaQwenFixture.providerID), modelID: resolved.id },
+            } satisfies SessionV1.User,
+            sessionID,
+            model: resolved,
+            agent,
+            system: ["You are a helpful assistant."],
+            messages: [{ role: "user", content: "Hello" }],
+            tools: {
+              lookup: tool({ description: "Look up", inputSchema: z.object({ q: z.string() }), execute: async () => ({ output: "" }) }),
+              invalid: tool({
+                description: "Do not use",
+                inputSchema: z.object({ tool: z.string(), error: z.string() }),
+                execute: async (args) => {
+                  seen.push(args)
+                  return { output: "" }
+                },
+              }),
+            },
+          })
+          const body = (yield* Effect.promise(() => request)).body
+          expect((body.tools as Array<{ function: { name: string } }>).map((item) => item.function.name)).toEqual(["lookup"])
+          expect(seen.map((item) => item.tool)).toEqual([broken.name])
+          expect(seen[0].error.length).toBeGreaterThan(10)
+        }),
+      {
+        config: () => ({
+          enabled_providers: [alibabaQwenFixture.providerID],
+          provider: {
+            [alibabaQwenFixture.providerID]: {
+              options: { apiKey: "test-key", baseURL: `${state.server!.url.origin}/v1` },
+            },
+          },
+        }),
+      },
+    )
+
   it.instance(
     "keeps tools enabled by prompt permissions",
     () =>

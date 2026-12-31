@@ -1,6 +1,7 @@
 import { NodeHttpServer, NodeServices } from "@effect/platform-node"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { describe, expect } from "bun:test"
+import { ColdStorage } from "@opencode-ai/core/database/cold"
 import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
 import { Effect, Layer } from "effect"
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/unstable/http"
@@ -50,6 +51,35 @@ describe("HttpApi error middleware", () => {
       expect(response.status).toBe(500)
       expectUnknownErrorBody(body)
       expect(JSON.stringify(body)).not.toContain("secret named marker")
+    }),
+  )
+
+  it.live("tells the user that the disk is full", () =>
+    Effect.gen(function* () {
+      const error = new Error("Failed query: insert into part", { cause: new Error("database or disk is full") })
+      yield* HttpRouter.add("GET", "/full", Effect.die(error)).pipe(Layer.provide(errorLayer), HttpRouter.serve, Layer.build)
+      const body = JSON.stringify(yield* (yield* HttpClientRequest.get("/full").pipe(HttpClient.execute)).json)
+      expect(body).toContain("The disk is full")
+      expect(body).not.toContain("insert into part")
+    }),
+  )
+
+  it.live("tells the user which archive file keeps a session closed", () =>
+    Effect.gen(function* () {
+      yield* HttpRouter.add(
+        "GET",
+        "/cold",
+        Effect.die(new ColdStorage.ColdRestoreError("ses_a", "the archive file /data/2026-11.db cannot be used (file missing)")),
+      ).pipe(Layer.provide(errorLayer), HttpRouter.serve, Layer.build)
+
+      const response = yield* HttpClientRequest.get("/cold").pipe(HttpClient.execute)
+      const body = (yield* response.json) as { name: string; data: { message: string; ref: string } }
+
+      expect(response.status).toBe(500)
+      expect(body.name).toBe("UnknownError")
+      expect(body.data.message).toContain("Session ses_a is in cold storage and could not be restored")
+      expect(body.data.message).toContain("/data/2026-11.db cannot be used (file missing)")
+      expect(body.data.ref).toMatch(/^err_/)
     }),
   )
 

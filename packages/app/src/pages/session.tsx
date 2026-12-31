@@ -14,6 +14,7 @@ import {
   createEffect,
   createComputed,
   createSignal,
+  createResource,
   on,
   onMount,
   type ParentProps,
@@ -103,6 +104,7 @@ import { legacySessionHref, requireServerKey, sessionHref } from "@/utils/sessio
 import { useUsageExceededDialogs } from "./session/usage-exceeded-dialogs"
 import { createSessionOwnership } from "./session/session-ownership"
 import { createSessionLineage } from "./session/session-lineage"
+import { guardTargetSession } from "@/utils/session-visibility"
 
 type FollowupItem = FollowupDraft & { id: string }
 type FollowupEdit = Pick<FollowupItem, "id" | "prompt" | "context">
@@ -247,6 +249,7 @@ function ResolvedTargetSessionRoute() {
   const params = useParams<{ serverKey: string; id: string }>()
   const tabs = useTabs()
   const sync = useServerSync()
+  const serverSDK = useServerSDK()
   const serverKey = createMemo(() => requireServerKey(params.serverKey))
   const current = createSessionLineage(
     () => params.id,
@@ -254,6 +257,18 @@ function ResolvedTargetSessionRoute() {
   )
   const directory = createMemo(() => current()?.session.directory)
   const targetDirectory = () => directory()!
+  // HORDECODE: deep-link gate; runtime-spawned host children are refused on direct URLs too.
+  const [visibility] = createResource(
+    () => current()?.session,
+    async (session) => {
+      await guardTargetSession(session, (id) =>
+        serverSDK()
+          .client.session.supervisor({ sessionID: id }, { throwOnError: true })
+          .then((result) => (result.data ?? []).map((row) => ({ mode: row.mode ?? "", agent: row.agent ?? "" }))),
+      )
+      return true
+    },
+  )
 
   createEffect(() => {
     const session = current()
@@ -269,7 +284,7 @@ function ResolvedTargetSessionRoute() {
     // lineage mid-resolution), which tears down the workspace subtree including
     // the terminal. Same-workspace tab switches keep it open because warm
     // targets resolve synchronously from the sync cache.
-    <Show when={directory()}>
+    <Show when={directory() && visibility()}>
       <SDKProvider directory={targetDirectory}>
         <DirectoryDataProvider directory={targetDirectory} server={serverKey}>
           <TargetSessionPage />

@@ -131,10 +131,10 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
           backgroundColor={store.active === "thinking" ? theme.backgroundElement : undefined}
           onMouseUp={() => setStore("active", "thinking")}
         >
-          <text fg={store.active === "thinking" ? theme.primary : theme.textMuted}>
+          <text fg={store.active === "thinking" ? theme.primaryText : theme.textMuted}>
             {store.thinking ? "[x]" : "[ ]"}
           </text>
-          <text fg={store.active === "thinking" ? theme.primary : theme.text}>
+          <text fg={store.active === "thinking" ? theme.primaryText : theme.text}>
             {t("tui.dialog.export.include_thinking")}
           </text>
         </box>
@@ -145,10 +145,10 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
           backgroundColor={store.active === "toolDetails" ? theme.backgroundElement : undefined}
           onMouseUp={() => setStore("active", "toolDetails")}
         >
-          <text fg={store.active === "toolDetails" ? theme.primary : theme.textMuted}>
+          <text fg={store.active === "toolDetails" ? theme.primaryText : theme.textMuted}>
             {store.toolDetails ? "[x]" : "[ ]"}
           </text>
-          <text fg={store.active === "toolDetails" ? theme.primary : theme.text}>
+          <text fg={store.active === "toolDetails" ? theme.primaryText : theme.text}>
             {t("tui.dialog.export.include_tool_details")}
           </text>
         </box>
@@ -159,10 +159,10 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
           backgroundColor={store.active === "assistantMetadata" ? theme.backgroundElement : undefined}
           onMouseUp={() => setStore("active", "assistantMetadata")}
         >
-          <text fg={store.active === "assistantMetadata" ? theme.primary : theme.textMuted}>
+          <text fg={store.active === "assistantMetadata" ? theme.primaryText : theme.textMuted}>
             {store.assistantMetadata ? "[x]" : "[ ]"}
           </text>
-          <text fg={store.active === "assistantMetadata" ? theme.primary : theme.text}>
+          <text fg={store.active === "assistantMetadata" ? theme.primaryText : theme.text}>
             {t("tui.dialog.export.include_assistant_metadata")}
           </text>
         </box>
@@ -173,10 +173,10 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
           backgroundColor={store.active === "openWithoutSaving" ? theme.backgroundElement : undefined}
           onMouseUp={() => setStore("active", "openWithoutSaving")}
         >
-          <text fg={store.active === "openWithoutSaving" ? theme.primary : theme.textMuted}>
+          <text fg={store.active === "openWithoutSaving" ? theme.primaryText : theme.textMuted}>
             {store.openWithoutSaving ? "[x]" : "[ ]"}
           </text>
-          <text fg={store.active === "openWithoutSaving" ? theme.primary : theme.text}>
+          <text fg={store.active === "openWithoutSaving" ? theme.primaryText : theme.text}>
             {t("tui.dialog.export.open_without_saving")}
           </text>
         </box>

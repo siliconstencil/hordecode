@@ -9,6 +9,7 @@ import { randomUUID } from "crypto"
 import { sql } from "drizzle-orm"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { forgetMemory } from "./forget"
 import { reconcileMemory } from "./reconcile"
 import { Database } from "@opencode-ai/core/database/database"
@@ -42,6 +43,7 @@ async function withMemoryService<A>(
   const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
     Layer.provide(dbLayer),
     Layer.provide(configLayer),
+    Layer.provide(memoryLockDeps),
   )
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {
@@ -75,7 +77,7 @@ async function withVectorStack<A>(fn: (ctx: Record<string, any>) => Effect.Effec
   const store = createTestStore()
   const dbLayer = Database.layerFromPath(":memory:")
   const deps = Layer.mergeAll(dbLayer, makeConfigLayer({ memory: { embedding: true } }), emb.layer, Layer.succeed(VectorStoreService, store))
-  const all = Layer.merge(memoryLayer.pipe(Layer.provide(deps)), deps)
+  const all = Layer.merge(memoryLayer.pipe(Layer.provide(Layer.mergeAll(deps, memoryLockDeps))), deps)
   const program = Effect.gen(function* () {
     const mem = yield* MemoryService
     const database = yield* Database.Service

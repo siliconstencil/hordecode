@@ -17,8 +17,9 @@ describe("CAT1 own-tool catalog truth", () => {
     expect(txt).not.toContain("<scope>/<scope_id>/<key>.md")
     expect(ts).not.toContain("BM25 over markdown bodies")
     expect(ts).toContain("hybrid: BM25 plus semantic/RRF")
-    expect(ts).not.toContain("BM25-ranked")
+    expect(ts).toContain("BM25-ranked, best first")
     expect(ts).toContain("hybrid-ranked")
+    expect(ts).toContain("modeLabel(found.mode)")
   })
 
   test("memory family descriptions match the write and search paths", () => {
@@ -54,7 +55,11 @@ describe("CAT1 own-tool catalog truth", () => {
     expect(txt).toContain("transitions are not enforced")
     expect(txt).toContain("refuses start")
     expect(txt).toContain("excluded (archived)")
+    expect(txt).toContain("Tasks are stored per session in the SQLite database and survive app restarts.")
     expect(own("todowrite.txt")).toContain("not validated")
+    expect(own("todowrite.txt")).toContain(
+      "The list is stored per session in the database and survives restarts; it is not re-injected into context on resume.",
+    )
   })
 
   test("session text matches the registry gate, list output, verbs and relay verb", () => {
@@ -77,6 +82,10 @@ describe("CAT1 own-tool catalog truth", () => {
     expect(txt).toContain("one_shot: true")
     expect(txt).not.toContain("job dies with the session")
     expect(txt).toContain("persist on disk and re-attach")
+    expect(txt).toContain("Jobs fire only while a Hordecode process for this project is running and the session is idle")
+    expect(txt).toContain("durable jobs are project-wide and a missed one-shot fires once on reopen")
+    expect(txt).toContain("session jobs fire only while their creating session is active")
+    expect(txt).not.toContain("Jobs fire only while the REPL is idle")
   })
 
   test("workflow text states async, rejecting parallel thunks and the realpath check", () => {
@@ -100,5 +109,9 @@ describe("CAT1 own-tool catalog truth", () => {
     expect(ts).not.toContain("`todo` is your own plan for this session")
     expect(ts).toContain("high-confidence match auto-loads")
     expect(ts).toContain("peer_send")
+    expect(ts).toContain("off by default, not a tool you call")
+    expect(ts).toContain("reviews the current turn when a step crosses a threshold")
+    expect(ts).toContain("its notes arrive as a system-reminder and are advisory, not instructions")
+    expect(ts).toContain("act on them only if correct")
   })
 })

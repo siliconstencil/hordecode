@@ -4,6 +4,7 @@ import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { MCP } from "@/mcp"
+import { DEFAULT_TIMEOUTS } from "@/mcp/timeout"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Session } from "@/session/session"
@@ -34,6 +35,8 @@ function mcpTool(
     client: {
       callTool: async (params: { arguments?: Record<string, unknown> }) => handler(params.arguments ?? {}),
     } as unknown as MCP.McpTool["client"],
+    server: "fixture",
+    timeouts: DEFAULT_TIMEOUTS,
   }
 }
 
@@ -205,6 +208,8 @@ describe("code mode execute", () => {
           inputSchema: { type: "object", properties: { value: { type: "string" }, count: { type: "number" } } },
         } as MCPToolDef,
         client: { callTool: async () => ({ content: [] }) } as unknown as MCP.McpTool["client"],
+        server: "alpha",
+        timeouts: DEFAULT_TIMEOUTS,
       }
     }
     tools["zeta_only_tool"] = mcpTool("only_tool", () => "", {

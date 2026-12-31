@@ -1,5 +1,6 @@
 export * as DatabaseMigration from "./migration"
 
+import { statements as SupervisorRegistryIndexes } from "./migration/20261228120000_supervisor_registry_indexes"
 import { sql } from "drizzle-orm"
 import { Effect, Semaphore } from "effect"
 import { Flock } from "@opencode-ai/shared/util/flock"
@@ -7,21 +8,22 @@ import type { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import type { SqlClient } from "effect/unstable/sql/SqlClient"
 import { migrations } from "./migration.gen"
 import schema from "./schema.gen"
+import { STATEMENTS as ArchiveCatalogFts } from "./migration/20261224235900_archive_catalog_fts"
 
 type Database = EffectDrizzleSqlite.EffectSQLiteDatabase
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 const lock = Semaphore.makeUnsafe(1)
 
-// MRACE: the longest migration step is the supervisor hard-cutover backup
-// (VACUUM INTO). Measured 62 s on the 4.4 GB live DB (2026-12-01) = ~14 s/GB, so
+// The longest migration step is the supervisor hard-cutover backup
+// (VACUUM INTO). Measured 62 s on a 4.4 GB database = ~14 s/GB, so
 // a 25 GB database would take ~350 s. With ownerLiveness a live owner is never
 // treated as stale, so staleMs is only a backstop for unknown owners; timeoutMs
 // lets a contender wait for a live holder past that size.
 const MIGRATION_LOCK = { staleMs: 10 * 60_000, timeoutMs: 20 * 60_000, ownerLiveness: true }
 
-// MRACE: cross-process serialization for schema bootstrap and migration. Two
+// Cross-process serialization for schema bootstrap and migration. Two
 // processes starting on one fresh DB raced: one failed at journal_mode, others
-// at non-idempotent migration DDL (measured 2026-12-01). The body keeps the
+// at non-idempotent migration DDL. The body keeps the
 // autocommit design below; the file lock only ensures one process runs it at a
 // time and the next one re-reads completed work. :memory: has no file and needs
 // no cross-process lock.
@@ -39,7 +41,7 @@ function serialized<A, E, R>(db: Database, body: Effect.Effect<A, E, R>) {
   })
 }
 
-// FTS1: the memory FTS bootstrap runs after DatabaseMigration.apply, so without
+// The memory FTS bootstrap runs after DatabaseMigration.apply, so without
 // this guard a process could rebuild the FTS index while another process's
 // migration/bootstrap changes the same schema. Sharing the migration key makes
 // the two cross-process sections mutually exclusive; the sqlite DDL themselves
@@ -100,6 +102,8 @@ export function apply(db: Database) {
       // (SQLITE_BUSY at busy_timeout). Autocommit means no lock is ever held
       // between statements, so a killed bootstrap can never wedge the database.
       yield* schema.up(db as unknown as Transaction)
+      // Fork addition: the archive catalogue's FTS5 index (not expressible in drizzle).
+      for (const statement of ArchiveCatalogFts) yield* db.run(statement)
       yield* db.run(
         sql`CREATE TABLE IF NOT EXISTS "runtime_schema_version" (id INTEGER PRIMARY KEY CHECK (id = 1), minimum_version INTEGER NOT NULL)`,
       )
@@ -120,6 +124,10 @@ export function apply(db: Database) {
       // schema.up(). They are only created when the index is present so that
       // bootstrap-less scenarios (and any database without the FTS index) are
       // unaffected. IF NOT EXISTS keeps this idempotent across upgrades.
+      // Same split for supervisor_registry: the storage bootstrap creates the table, its indexes are added here
+      // (a fresh database had none).
+      if (yield* db.get(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'supervisor_registry'`))
+        for (const statement of SupervisorRegistryIndexes) yield* db.run(statement)
       const hasFtsIndex = yield* db.get<{ name: string }>(
         sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'history_fts_idx'`,
       )
@@ -146,10 +154,11 @@ export function apply(db: Database) {
   )
 }
 
-const SUPPORTED_RUNTIME_SCHEMA_VERSION = 3
+// 4: archive tiers (cold sessions present); see database/cold.ts GUARD_VERSION.
+const SUPPORTED_RUNTIME_SCHEMA_VERSION = 4
 
 export function applyOnly(db: Database, input: Migration[]) {
-  // MRACE FIX2: the Flock serializes processes only; same-process acquires are now
+  // The Flock serializes processes only; same-process acquires are now
   // re-entrant, so the Semaphore must cover both entry points to keep in-process
   // migrations serialized.
   return lock.withPermit(serialized(db, applyOnlyUnlocked(db, input)))
@@ -172,7 +181,7 @@ function applyOnlyUnlocked(db: Database, input: Migration[]) {
         )
       : null
     const effective = Math.max(uv?.user_version ?? 0, rv?.minimum_version ?? 0)
-    if (effective > SUPPORTED_RUNTIME_SCHEMA_VERSION) return yield* Effect.die("upgrade-required: downgrade_guard - database minimum_runtime_schema_version=2 requires newer binary")
+    if (effective > SUPPORTED_RUNTIME_SCHEMA_VERSION) return yield* Effect.die("upgrade-required: downgrade_guard - database minimum_runtime_schema_version=" + effective + " requires newer binary; with a newer binary run `horde db restore all` to downgrade")
 
     let completed = yield* readCompletedWithoutWrites(db)
 
@@ -234,6 +243,7 @@ function applyOnlyUnlocked(db: Database, input: Migration[]) {
         yield* migration.before(db)
       }
       // Only after before succeeds, start transaction for up + journal insert
+      // Upstream opencode v1.19.6 packages/core/src/database/migration.ts:237 has no transaction label.
       yield* db.transaction((tx) =>
         Effect.gen(function* () {
           yield* migration.up(tx)
@@ -241,6 +251,7 @@ function applyOnlyUnlocked(db: Database, input: Migration[]) {
             sql`INSERT INTO ${sql.identifier("migration")} (id, time_completed) VALUES (${migration.id}, ${Date.now()})`,
           )
         }),
+        { label: "migration.apply" } as never,
       )
     }
   })

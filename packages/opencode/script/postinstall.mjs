@@ -28,7 +28,8 @@ const base = `hordecode-${platform}-${arch}`
 const sourceBinary = platform === "windows" ? "hordecode.exe" : "hordecode"
 const legacySourceBinary = platform === "windows" ? "opencode.exe" : "opencode"
 // The published package.json maps both commands to bin/<name>.exe on every platform
-// (upstream postinstall.mjs:29 does the same), so the npm bin links resolve to the real binary.
+// (upstream postinstall.mjs:29 does the same). They hold the node launcher until this script puts the
+// real binary there; without this script the launcher keeps working.
 const targetBinary = path.join(__dirname, "bin", "horde.exe")
 const hordecodeTargetBinary = path.join(__dirname, "bin", "hordecode.exe")
 
@@ -204,6 +205,9 @@ function verifyBinary() {
 }
 
 function main() {
+  // npm links the Windows commands before this script and writes "node <file>" for the launcher, so the
+  // file must stay a script there; the launcher starts the platform binary.
+  if (platform === "windows") return
   for (const name of packageNames()) {
     try {
       const src = resolveBinary(name)

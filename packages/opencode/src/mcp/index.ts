@@ -13,6 +13,8 @@ import {
   type LoggingMessageNotification,
   LoggingMessageNotificationSchema,
   type Tool as MCPToolDef,
+  ErrorCode,
+  McpError,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import { Config } from "@/config/config"
@@ -26,18 +28,23 @@ import { McpOAuthPendingProvider, McpOAuthProvider, OAUTH_CALLBACK_PATH } from "
 import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
+// MCP background notices.
+import { Notice } from "@opencode-ai/core/notice"
+import { NoticeNode } from "@/effect/notice-node"
 import { TuiEvent } from "@/server/tui-event"
-import { Cause, Effect, Exit, Layer, Context, Schema, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Context, Schema, Stream } from "effect"
 import { EffectBridge } from "@/effect/bridge"
+import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { InstanceState } from "@/effect/instance-state"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { withoutCredentials } from "@opencode-ai/core/util/credential-env"
 import { McpCatalog } from "./catalog"
+import { McpTimeout, type Timeouts } from "./timeout"
+import { McpReconnect } from "./reconnect"
 import { McpEvent } from "@opencode-ai/schema/mcp-event"
 import { McpBrowser } from "./browser"
 
-const DEFAULT_TIMEOUT = 30_000
 const CLIENT_OPTIONS = {
   capabilities: {
     // https://github.com/anomalyco/opencode/issues/11948
@@ -61,6 +68,7 @@ export const Resource = Schema.Struct({
 export type Resource = Schema.Schema.Type<typeof Resource>
 
 export const ToolsChanged = McpEvent.ToolsChanged
+export const StatusChanged = McpEvent.StatusChanged
 
 export const BrowserOpenFailed = McpEvent.BrowserOpenFailed
 
@@ -70,6 +78,13 @@ export const Failed = NamedError.create("MCPFailed", {
 
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("MCP.NotFoundError", {
   name: Schema.String,
+}) {}
+
+// Hordecode-own: a prompt or resource request the server refused, with the server's own text. Upstream opencode
+// 1.19.6 packages/opencode/src/mcp/index.ts withClient logs it and returns undefined.
+export class RequestError extends Schema.TaggedErrorClass<RequestError>()("MCP.RequestError", {
+  server: Schema.String,
+  message: Schema.String,
 }) {}
 
 type MCPClient = Client
@@ -87,6 +102,14 @@ function createClient(directory: string) {
 const StatusConnected = Schema.Struct({ status: Schema.Literal("connected") }).annotate({
   identifier: "MCPStatusConnected",
 })
+const REMOTE_CHECK_MS = 30_000
+const REMOTE_CHECK_TIMEOUT_MS = 10_000
+const LOST_RETRY_MS = 60_000
+
+// Hordecode-own: what a status request sees while a server is still starting; it no longer waits for the slowest one.
+const StatusPending = Schema.Struct({ status: Schema.Literal("pending") }).annotate({
+  identifier: "MCPStatusPending",
+})
 const StatusDisabled = Schema.Struct({ status: Schema.Literal("disabled") }).annotate({
   identifier: "MCPStatusDisabled",
 })
@@ -103,6 +126,7 @@ const StatusNeedsClientRegistration = Schema.Struct({
 
 export const Status = Schema.Union([
   StatusConnected,
+  StatusPending,
   StatusDisabled,
   StatusFailed,
   StatusNeedsAuth,
@@ -153,6 +177,20 @@ interface State {
   // trusted root. Kept so the later entrances (connect/enable, auth) ask the same
   // question instead of re-resolving the static config and spawning the command.
   denied: Record<string, true>
+  // Servers whose connection ended on its own. Their tools and instructions stay listed until reconnecting is given up:
+  // taking them out and back would change the prompt prefix twice and lose the provider cache.
+  dropped: Record<string, Dropped>
+  /** Per server: background attempts used since it was last stable, and when the current connection began. */
+  health: Record<string, { attempts: number; since: number }>
+  /** Per remote server: when it was last checked for a status request. */
+  checked: Record<string, number>
+  /** Done when every configured server has answered or failed. */
+  ready: Deferred.Deferred<void>
+  disposed: boolean
+}
+
+interface Dropped {
+  readonly client: MCPClient
 }
 
 export interface ServerInstructions {
@@ -166,15 +204,19 @@ export interface McpTool {
   /** Shared cached definition; consumers must copy rather than mutate it. */
   readonly def: MCPToolDef
   readonly client: MCPClient
-  readonly timeout?: number
+  readonly server: string
+  readonly timeouts: Timeouts
+  /** The client to call now: `client` may have dropped and been replaced since the tools were listed. */
+  readonly live?: () => Promise<MCPClient>
 }
 
 export interface Interface {
-  readonly status: () => Effect.Effect<Record<string, Status>>
+  /** Waits until every configured server has answered or failed, unless `wait` is false. */
+  readonly status: (input?: { wait?: boolean }) => Effect.Effect<Record<string, Status>>
   readonly clients: () => Effect.Effect<Record<string, MCPClient>>
   readonly instructions: () => Effect.Effect<ServerInstructions[]>
   readonly tools: () => Effect.Effect<Record<string, McpTool>>
-  readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
+  readonly prompts: (input?: { wait?: boolean }) => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: (clientName?: string) => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
   readonly resourceTemplates: (
     clientName?: string,
@@ -186,11 +228,11 @@ export interface Interface {
     clientName: string,
     name: string,
     args?: Record<string, string>,
-  ) => Effect.Effect<Awaited<ReturnType<MCPClient["getPrompt"]>> | undefined>
+  ) => Effect.Effect<Awaited<ReturnType<MCPClient["getPrompt"]>>, RequestError>
   readonly readResource: (
     clientName: string,
     resourceUri: string,
-  ) => Effect.Effect<Awaited<ReturnType<MCPClient["readResource"]>> | undefined>
+  ) => Effect.Effect<Awaited<ReturnType<MCPClient["readResource"]>>, RequestError>
   readonly startAuth: (
     mcpName: string,
   ) => Effect.Effect<{ authorizationUrl: string; oauthState: string }, NotFoundError>
@@ -216,6 +258,27 @@ const layer = Layer.effect(
     const auth = yield* McpAuth.Service
     const events = yield* EventV2Bridge.Service
     const browser = yield* McpBrowser.Service
+    // MCP unavailable/closed/recovered notes.
+    const cfgSvc = yield* Config.Service
+    const notice = yield* Notice.Service
+    const noticesEnabled = cfgSvc.get().pipe(
+      Effect.map((cfg) => cfg.notices !== false),
+      Effect.catchCause(() => Effect.succeed(true)),
+    )
+    const noteUnavailable = (key: string, message: string) =>
+      noticesEnabled.pipe(Effect.flatMap((enabled) => notice.note(`mcp:${key}`, { enabled, message })))
+    const noteRecovered = (key: string) =>
+      noticesEnabled.pipe(
+        Effect.flatMap((enabled) =>
+          Effect.all(
+            [
+              notice.recovered(`mcp:${key}`, { enabled, message: `MCP server ${key} reconnected` }),
+              notice.recovered(`mcp:${key}:closed`, { enabled, message: `MCP server ${key} reconnected` }),
+            ],
+            { discard: true },
+          ),
+        ),
+      )
 
     type Transport = ObservingStdioTransport | StreamableHTTPClientTransport | SSEClientTransport
 
@@ -223,7 +286,11 @@ const layer = Layer.effect(
      * Connect a client via the given transport with resource safety:
      * on failure the transport is closed; on success the caller owns it.
      */
-    const connectTransport = Effect.fn("MCP.connectTransport")(function* (transport: Transport, timeout: number) {
+    const connectTransport = Effect.fn("MCP.connectTransport")(function* (
+      transport: Transport,
+      timeout: number,
+      label?: string,
+    ) {
       const directory = yield* InstanceState.directory
       return yield* Effect.acquireUseRelease(
         Effect.succeed(transport),
@@ -231,7 +298,7 @@ const layer = Layer.effect(
           Effect.tryPromise({
             try: () => {
               const client = createClient(directory)
-              return withTimeout(client.connect(t), timeout).then(() => client)
+              return withTimeout(client.connect(t), timeout, label).then(() => client)
             },
             catch: (e) => (e instanceof Error ? e : new Error(String(e))),
           }),
@@ -244,6 +311,7 @@ const layer = Layer.effect(
     const connectRemote = Effect.fn("MCP.connectRemote")(function* (
       key: string,
       mcp: ConfigMCPV1.Info & { type: "remote" },
+      timeouts: Timeouts,
     ) {
       const oauthDisabled = mcp.oauth === false
       const oauthConfig = typeof mcp.oauth === "object" ? mcp.oauth : undefined
@@ -291,11 +359,15 @@ const layer = Layer.effect(
         },
       ]
 
-      const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
+      const connectTimeout = timeouts.startup
       let lastStatus: Status | undefined
 
       for (const { name, transport } of transports) {
-        const result = yield* connectTransport(transport, connectTimeout).pipe(
+        const result = yield* connectTransport(
+          transport,
+          connectTimeout,
+          McpTimeout.serverTimeout(key, "startup", timeouts.startup).message,
+        ).pipe(
           Effect.map((client) => ({ client, transportName: name })),
           Effect.catch((error) => {
             const lastError = error instanceof Error ? error : new Error(String(error))
@@ -322,7 +394,7 @@ const layer = Layer.effect(
                 return events
                   .publish(TuiEvent.ToastShow, {
                     title: "MCP Authentication Required",
-                    message: `Server "${key}" requires authentication. Run: opencode mcp auth ${key}`,
+                    message: `Server "${key}" requires authentication. Run: hordecode mcp auth ${key}`,
                     variant: "warning",
                     duration: 8000,
                   })
@@ -348,6 +420,7 @@ const layer = Layer.effect(
     const connectLocal = Effect.fn("MCP.connectLocal")(function* (
       key: string,
       mcp: ConfigMCPV1.Info & { type: "local" },
+      timeouts: Timeouts,
     ) {
       const [cmd, ...args] = mcp.command
       const baseDir = yield* InstanceState.directory
@@ -373,8 +446,12 @@ const layer = Layer.effect(
         },
       })
 
-      const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
-      return yield* connectTransport(transport, connectTimeout).pipe(
+      const connectTimeout = timeouts.startup
+      return yield* connectTransport(
+        transport,
+        connectTimeout,
+        McpTimeout.serverTimeout(key, "startup", timeouts.startup).message,
+      ).pipe(
         Effect.map((client): { client: MCPClient | undefined; status: Status } => ({
           client,
           status: { status: "connected" },
@@ -391,25 +468,33 @@ const layer = Layer.effect(
     })
 
     const create = Effect.fn("MCP.create")(
-      function* (key: string, mcp: ConfigMCPV1.Info) {
+      function* (key: string, mcp: ConfigMCPV1.Info, legacy?: number) {
         if (mcp.enabled === false) {
           return DISABLED_RESULT
         }
 
+        const timeouts = timeoutsFor(mcp, legacy)
         const { client: mcpClient, status } =
           mcp.type === "remote"
-            ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" })
-            : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" })
+            ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" }, timeouts)
+            : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" }, timeouts)
 
         if (!mcpClient) {
           if (status.status !== "connected" && status.status !== "disabled") {
             yield* Effect.logWarning("server unavailable", { key, type: mcp.type, status: status.status })
+            // Note unavailable server.
+            yield* noteUnavailable(
+              key,
+              `MCP server ${key} unavailable: ${"error" in status ? status.error : status.status}`,
+            )
           }
           return { status } satisfies CreateResult
         }
 
         return yield* Effect.gen(function* () {
-          const listed = mcpClient.getServerCapabilities()?.tools ? yield* McpCatalog.defs(mcpClient, mcp.timeout) : []
+          const listed = mcpClient.getServerCapabilities()?.tools
+            ? yield* McpCatalog.defs(mcpClient, timeouts.catalog)
+            : []
           if (!listed) {
             return yield* Effect.fail(new Error("Failed to get tools"))
           }
@@ -423,18 +508,26 @@ const layer = Layer.effect(
           Effect.catchCause((cause) =>
             Effect.tryPromise(() => mcpClient.close()).pipe(Effect.ignore, Effect.andThen(Effect.failCause(cause))),
           ),
+          // Note failed connection and keep failed result.
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+            const error = Cause.squash(cause)
+            const message = error instanceof Error ? error.message : String(error)
+            return noteUnavailable(key, `MCP server ${key} unavailable: ${message}`).pipe(
+              Effect.as<CreateResult>({ status: { status: "failed", error: message } }),
+            )
+          }),
         )
       },
       Effect.map((result): CreateResult => result),
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
-        const error = Cause.squash(cause)
-        return Effect.succeed<CreateResult>({
-          status: { status: "failed", error: error instanceof Error ? error.message : String(error) },
-        })
-      }),
     )
-    const cfgSvc = yield* Config.Service
+
+    // per-server timeout object from upstream opencode 2.2.5 packages/schema/src/mcp.ts:7-17;
+    // legacy experimental.mcp_timeout maps to catalog and execution (-R 4.1).
+    function timeoutsFor(configured: McpEntry | undefined, legacy?: number): Timeouts {
+      const value = configured && isMcpConfigured(configured) ? configured.timeout : undefined
+      return McpTimeout.resolve(value, legacy)
+    }
 
     const descendants = Effect.fnUntraced(
       function* (pid: number) {
@@ -460,16 +553,73 @@ const layer = Layer.effect(
       Effect.catch(() => Effect.succeed([] as number[])),
     )
 
-    function watch(s: State, name: string, client: MCPClient, bridge: EffectBridge.Shape, timeout?: number) {
+    const announce = (name: string) => events.publish(StatusChanged, { server: name }).pipe(Effect.ignore)
+
+    // A stdio server that ends closes its pipe; a remote one that dies says nothing, so it stayed "connected" until a
+    // call hit it. Asking for the status asks the server too, at most every 30 s. No answer goes the way of a closed
+    // connection: reconnect, then failed.
+    const checkRemotes = Effect.fnUntraced(function* (s: State) {
+      const now = Date.now()
+      const cfg = yield* cfgSvc.get()
+      const due = Object.entries(s.clients).filter(([name]) => {
+        const configured = s.config[name] ?? cfg.mcp?.[name]
+        if (!configured || !isMcpConfigured(configured) || configured.type !== "remote") return false
+        return now - Math.max(s.checked[name] ?? 0, s.health[name]?.since ?? 0) >= REMOTE_CHECK_MS
+      })
+      yield* Effect.forEach(
+        due,
+        ([name, client]) => {
+          s.checked[name] = now
+          return Effect.tryPromise({
+          try: () => client.ping({ timeout: REMOTE_CHECK_TIMEOUT_MS }),
+          catch: (error) => error,
+        }).pipe(
+          Effect.catch((error) => {
+            // An error the server sent (a server without ping) is an answer.
+            if (error instanceof McpError && error.code !== ErrorCode.RequestTimeout && error.code !== ErrorCode.ConnectionClosed)
+              return Effect.void
+            if (s.clients[name] !== client) return Effect.void
+            return Effect.logWarning("MCP server does not answer", { server: name }).pipe(
+              Effect.andThen(Effect.tryPromise(() => client.close())),
+              Effect.ignore,
+            )
+          }),
+          Effect.forkDetach,
+          // A refused connection is known at once: the first answer already shows it.
+          Effect.flatMap((fiber) => Fiber.join(fiber).pipe(Effect.timeoutOption(1_000))),
+        )
+        },
+        { concurrency: "unbounded", discard: true },
+      )
+    })
+
+    function watch(s: State, name: string, client: MCPClient, bridge: EffectBridge.Shape, timeouts: Timeouts) {
       client.onclose = () => {
         if (s.clients[name] !== client) return
         delete s.clients[name]
-        delete s.defs[name]
-        delete s.instructions[name]
-        s.status[name] = { status: "failed", error: "Connection closed" }
+        const dropped: Dropped = { client }
+        s.dropped[name] = dropped
+        const health = s.health[name]
+        s.health[name] = {
+          attempts: health ? McpReconnect.attemptsAfterDrop(health.attempts, Date.now() - health.since) : 0,
+          since: Date.now(),
+        }
+        s.status[name] = { status: "failed", error: "Connection closed; reconnecting" }
         bridge.fork(
           Effect.logWarning("MCP connection closed", { server: name }).pipe(
-            Effect.andThen(events.publish(ToolsChanged, { server: name })),
+            Effect.andThen(announce(name)),
+            // Note closed connection.
+            Effect.andThen(
+              noticesEnabled.pipe(
+                Effect.flatMap((enabled) =>
+                  notice.note(`mcp:${name}:closed`, {
+                    enabled,
+                    message: `MCP server ${name} connection closed`,
+                  }),
+                ),
+              ),
+            ),
+            Effect.andThen(reconnect(s, name, dropped)),
             Effect.ignore,
           ),
         )
@@ -483,7 +633,7 @@ const layer = Layer.effect(
       client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
         if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
 
-        const listed = await bridge.promise(McpCatalog.defs(client, timeout))
+        const listed = await bridge.promise(McpCatalog.defs(client, timeouts.catalog))
         if (!listed) return
         if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
 
@@ -491,6 +641,114 @@ const layer = Layer.effect(
         await bridge.promise(events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
       })
     }
+
+    const connecting = KeyedMutex.makeUnsafe<string>()
+
+    // One attempt to bring a dropped server back. Callers queue per server, so the first one connects and the others
+    // get its client.
+    const revive = (s: State, name: string, dropped: Dropped): Effect.Effect<MCPClient, RequestError> =>
+      connecting.withLock(name)(
+        Effect.gen(function* () {
+          const current = s.clients[name]
+          if (current) return current
+          const unavailable = (message: string) =>
+            new RequestError({ server: name, message: `MCP server "${name}" is not connected: ${message}` })
+          const mcp = yield* getMcpConfig(name)
+          if (s.dropped[name] !== dropped || s.disposed || !mcp) return yield* unavailable("it was disconnected")
+          const legacy = (yield* cfgSvc.get()).experimental?.mcp_timeout
+          const result = yield* create(name, { ...mcp, enabled: true }, legacy)
+          if (s.dropped[name] !== dropped || s.disposed) {
+            const late = result.mcpClient
+            if (late) yield* Effect.tryPromise(() => late.close()).pipe(Effect.ignore)
+            return yield* unavailable("it was disconnected")
+          }
+          if (!result.mcpClient) {
+            if (result.status.status !== "failed") yield* giveUp(s, name, result.status)
+            return yield* unavailable("error" in result.status ? result.status.error : result.status.status)
+          }
+          const changed = JSON.stringify(s.defs[name]) !== JSON.stringify(result.defs)
+          yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, timeoutsFor(mcp, legacy))
+          yield* Effect.logInfo("MCP server reconnected", { server: name })
+          if (changed) yield* events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore)
+          return result.mcpClient
+        }),
+      )
+
+    const giveUp = Effect.fnUntraced(function* (s: State, name: string, status: Status) {
+      delete s.dropped[name]
+      delete s.defs[name]
+      delete s.instructions[name]
+      s.status[name] = status
+      yield* Effect.logWarning("MCP server stays disconnected", { server: name, status: status.status })
+      yield* announce(name)
+      yield* events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore)
+    })
+
+    const reconnect = Effect.fnUntraced(function* (s: State, name: string, dropped: Dropped) {
+      let error = "Connection closed"
+      while (s.dropped[name] === dropped && !s.disposed) {
+        const delay = McpReconnect.DELAYS_MS[s.health[name].attempts]
+        if (delay === undefined)
+          return yield* giveUp(s, name, {
+            status: "failed",
+            error: `${error} (stopped after ${McpReconnect.DELAYS_MS.length} reconnect attempts)`,
+          })
+        yield* Effect.sleep(delay)
+        if (s.dropped[name] !== dropped) return
+        s.health[name].attempts++
+        const exit = yield* Effect.exit(revive(s, name, dropped))
+        if (Exit.isSuccess(exit)) return
+        const cause = Cause.squash(exit.cause)
+        error = cause instanceof Error ? cause.message : String(cause)
+      }
+    })
+
+    // A remote server that is failed for good (down at the start, or longer than the reconnect attempts) may be up again:
+    // one quiet attempt a minute, and only while somebody asks for the status or the tools. A local server is not
+    // started again, its process ended for a reason.
+    const retryLost = Effect.fnUntraced(function* (s: State) {
+      const now = Date.now()
+      const cfg = yield* cfgSvc.get()
+      for (const [name, status] of Object.entries(s.status)) {
+        const lost = () => s.status[name]?.status === "failed" && !s.clients[name] && !s.dropped[name] && !s.disposed
+        const mcp = s.config[name] ?? cfg.mcp?.[name]
+        if (status.status !== "failed" || !lost() || !mcp || !isMcpConfigured(mcp) || mcp.type !== "remote") continue
+        if (now - (s.checked[name] ?? 0) < LOST_RETRY_MS) continue
+        const first = s.checked[name] === undefined
+        s.checked[name] = now
+        // The failure at the start is seconds old; the minute counts from the first look.
+        if (first) continue
+        yield* connecting
+          .withLock(name)(
+            Effect.gen(function* () {
+              if (!lost()) return
+              const legacy = cfg.experimental?.mcp_timeout
+              const result = yield* create(name, { ...mcp, enabled: true }, legacy)
+              const client = result.mcpClient
+              if (!client) return
+              if (!lost()) return yield* Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
+              yield* storeClient(s, name, client, result.defs!, result.instructions, timeoutsFor(mcp, legacy))
+              yield* Effect.logInfo("MCP server is back", { server: name })
+              yield* events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore)
+            }),
+          )
+          .pipe(Effect.ignore, Effect.forkDetach)
+      }
+    })
+
+    // The client for a request made now. A request to a dropped server reconnects it at once instead of waiting for the
+    // next background attempt.
+    const liveClient = Effect.fnUntraced(function* (s: State, name: string) {
+      const client = s.clients[name]
+      if (client) return client
+      const dropped = s.dropped[name]
+      if (dropped) return yield* revive(s, name, dropped)
+      const status = s.status[name]
+      return yield* new RequestError({
+        server: name,
+        message: `MCP server "${name}" is not connected${status && "error" in status ? `: ${status.error}` : ""}`,
+      })
+    })
 
     function serverLog(name: string, params: LoggingMessageNotification["params"]) {
       const fields = { server: name, logger: params.logger, level: params.level, data: params.data }
@@ -522,47 +780,18 @@ const layer = Layer.effect(
           defs: {},
           instructions: {},
           denied: {},
+          dropped: {},
+          health: {},
+          checked: {},
+          ready: yield* Deferred.make<void>(),
+          disposed: false,
         }
-
-        yield* Effect.forEach(
-          Object.entries(config),
-          ([key, mcp]) =>
-            Effect.gen(function* () {
-              if (!isMcpConfigured(mcp)) {
-                yield* Effect.logError("Ignoring MCP config entry without type", { key })
-                return
-              }
-
-              // K5: the one boundary rule, per entry: a command whose source config
-              // file is outside every trusted root does not connect.
-              const denied = Config.codeDeniedSources(cfg.code_origins, "mcp", key)
-              if (denied.length) {
-                for (const source of denied) TrustGate.warnDenied(source)
-                s.status[key] = { status: "disabled" }
-                s.denied[key] = true
-                return
-              }
-
-              if (mcp.enabled === false) {
-                s.status[key] = { status: "disabled" }
-                return
-              }
-
-              const result = yield* create(key, mcp)
-              s.status[key] = result.status
-              if (result.mcpClient) {
-                s.clients[key] = result.mcpClient
-                s.defs[key] = result.defs!
-                if (result.instructions) s.instructions[key] = result.instructions
-                watch(s, key, result.mcpClient, bridge, mcp.timeout)
-              }
-            }),
-          { concurrency: "unbounded" },
-        )
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
             const clients = Object.values(s.clients)
+            s.disposed = true
+            s.dropped = {}
             s.clients = {}
             s.defs = {}
             s.instructions = {}
@@ -587,12 +816,65 @@ const layer = Layer.effect(
           }),
         )
 
+        for (const [key, mcp] of Object.entries(config)) {
+          if (!isMcpConfigured(mcp)) continue
+          // K5: the one boundary rule, per entry: a command whose source config
+          // file is outside every trusted root does not connect. Decided before anything can ask for the state.
+          const denied = Config.codeDeniedSources(cfg.code_origins, "mcp", key)
+          if (denied.length) {
+            for (const source of denied) TrustGate.warnDenied(source)
+            s.status[key] = { status: "disabled" }
+            s.denied[key] = true
+            continue
+          }
+          if (mcp.enabled !== false) s.status[key] = { status: "pending" }
+        }
+        // In the scope of the state: a disposal stops what is still connecting, before the clients are closed above.
+        yield* Effect.forEach(
+          Object.entries(config),
+          ([key, mcp]) =>
+            Effect.gen(function* () {
+              if (!isMcpConfigured(mcp)) {
+                yield* Effect.logError("Ignoring MCP config entry without type", { key })
+                return
+              }
+
+              if (s.denied[key]) return
+
+              if (mcp.enabled === false) {
+                s.status[key] = { status: "disabled" }
+                return
+              }
+
+              const legacy = cfg.experimental?.mcp_timeout
+              const result = yield* create(key, mcp, legacy)
+              s.status[key] = result.status
+              yield* announce(key)
+              if (result.mcpClient) {
+                s.clients[key] = result.mcpClient
+                s.defs[key] = result.defs!
+                if (result.instructions) s.instructions[key] = result.instructions
+                s.health[key] = { attempts: 0, since: Date.now() }
+                watch(s, key, result.mcpClient, bridge, timeoutsFor(mcp, legacy))
+              }
+            }),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.ensuring(Deferred.succeed(s.ready, undefined)), Effect.forkScoped({ startImmediately: true }))
+
         return s
       }),
     )
+    // Switching one server on or off waits for that server only, not for the others.
+    const settledFor = (name: string) =>
+      InstanceState.get(state).pipe(
+        Effect.tap((s) => (s.status[name]?.status === "pending" ? Deferred.await(s.ready) : Effect.void)),
+      )
+    // Everything but a status request without waiting needs the servers' final answer.
+    const settled = InstanceState.get(state).pipe(Effect.tap((s) => Deferred.await(s.ready)))
 
     function closeClient(s: State, name: string) {
       const client = s.clients[name]
+      delete s.dropped[name]
       delete s.clients[name]
       delete s.defs[name]
       delete s.instructions[name]
@@ -606,22 +888,29 @@ const layer = Layer.effect(
       client: MCPClient,
       listed: MCPToolDef[],
       instructions: string | undefined,
-      timeout?: number,
+      timeouts: Timeouts,
     ) {
       const bridge = yield* EffectBridge.make()
       const previous = s.clients[name]
       s.status[name] = { status: "connected" }
+      yield* announce(name)
+      delete s.dropped[name]
+      s.health[name] = { attempts: s.health[name]?.attempts ?? 0, since: Date.now() }
       s.clients[name] = client
       s.defs[name] = listed
       if (instructions) s.instructions[name] = instructions
       else delete s.instructions[name]
-      watch(s, name, client, bridge, timeout)
+      watch(s, name, client, bridge, timeouts)
+      // Note recovery on connect.
+      yield* noteRecovered(name)
       if (previous) yield* Effect.tryPromise(() => previous.close()).pipe(Effect.ignore)
       return s.status[name]
     })
 
-    const status = Effect.fn("MCP.status")(function* () {
-      const s = yield* InstanceState.get(state)
+    const status = Effect.fn("MCP.status")(function* (input?: { wait?: boolean }) {
+      const s = input?.wait === false ? yield* InstanceState.get(state) : yield* settled
+      yield* checkRemotes(s)
+      yield* retryLost(s)
 
       const cfg = yield* cfgSvc.get()
       const config = cfg.mcp ?? {}
@@ -640,14 +929,14 @@ const layer = Layer.effect(
     })
 
     const clients = Effect.fn("MCP.clients")(function* () {
-      const s = yield* InstanceState.get(state)
-      return s.clients
+      const s = yield* settled
+      return { ...Object.fromEntries(Object.entries(s.dropped).map(([name, item]) => [name, item.client])), ...s.clients }
     })
 
     const instructions = Effect.fn("MCP.instructions")(function* () {
-      const s = yield* InstanceState.get(state)
+      const s = yield* settled
       return Object.entries(s.instructions)
-        .filter(([name]) => s.status[name]?.status === "connected")
+        .filter(([name]) => s.status[name]?.status === "connected" || s.dropped[name])
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([name, item]) => ({
           name,
@@ -657,21 +946,34 @@ const layer = Layer.effect(
     })
 
     const createAndStore = Effect.fn("MCP.createAndStore")(function* (name: string, mcp: ConfigMCPV1.Info) {
-      const s = yield* InstanceState.get(state)
-      const result = yield* create(name, mcp)
+      const s = yield* settledFor(name)
+      const cfg = yield* cfgSvc.get()
+      const legacy = cfg.experimental?.mcp_timeout
+      // The user or a config change asks for this connection: it replaces a running reconnect and starts fresh.
+      delete s.dropped[name]
+      delete s.health[name]
+      const result = yield* create(name, mcp, legacy)
 
       s.status[name] = result.status
       if (!result.mcpClient) {
+        yield* announce(name)
         yield* closeClient(s, name)
         delete s.clients[name]
         return result.status
       }
 
-      return yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, mcp.timeout)
+      return yield* storeClient(
+        s,
+        name,
+        result.mcpClient,
+        result.defs!,
+        result.instructions,
+        timeoutsFor(mcp, legacy),
+      )
     })
 
     const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* settledFor(name)
       s.config[name] = mcp
       yield* createAndStore(name, mcp)
       return { status: s.status }
@@ -684,36 +986,40 @@ const layer = Layer.effect(
 
     const disconnect = Effect.fn("MCP.disconnect")(function* (name: string) {
       yield* requireMcpConfig(name)
-      const s = yield* InstanceState.get(state)
+      const s = yield* settledFor(name)
       yield* closeClient(s, name)
       delete s.clients[name]
       s.status[name] = { status: "disabled" }
+      yield* announce(name)
     })
-
-    function requestTimeout(s: State, name: string, configured: McpEntry | undefined, fallback?: number) {
-      const staticTimeout = configured && isMcpConfigured(configured) ? configured.timeout : undefined
-      return s.config[name]?.timeout ?? staticTimeout ?? fallback
-    }
 
     const tools = Effect.fn("MCP.tools")(function* () {
       const result: Record<string, McpTool> = {}
-      const s = yield* InstanceState.get(state)
+      const s = yield* settled
+      yield* retryLost(s)
 
       const cfg = yield* cfgSvc.get()
       const config = cfg.mcp ?? {}
       const defaultTimeout = cfg.experimental?.mcp_timeout
+      const bridge = yield* EffectBridge.make()
 
-      for (const [clientName, client] of Object.entries(s.clients)) {
-        if (s.status[clientName]?.status !== "connected") continue
-        const mcpConfig = config[clientName]
+      for (const [clientName, client] of Object.entries(yield* clients())) {
+        if (s.status[clientName]?.status !== "connected" && !s.dropped[clientName]) continue
+        const mcpConfig = s.config[clientName] ?? config[clientName]
         const listed = s.defs[clientName]
         if (!listed) {
           yield* Effect.logWarning("missing cached tools for connected server", { clientName })
           continue
         }
-        const timeout = requestTimeout(s, clientName, mcpConfig, defaultTimeout)
+        const timeouts = timeoutsFor(mcpConfig, defaultTimeout)
         for (const def of listed) {
-          result[McpCatalog.toolName(clientName, def.name)] = { def, client, timeout }
+          result[McpCatalog.toolName(clientName, def.name)] = {
+            def,
+            client,
+            server: clientName,
+            timeouts,
+            live: () => bridge.promise(liveClient(s, clientName)),
+          }
         }
       }
       return result
@@ -736,7 +1042,11 @@ const layer = Layer.effect(
             McpCatalog.fetch(
               clientName,
               client,
-              (c) => listFn(c, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
+              (c) =>
+                listFn(
+                  c,
+                  timeoutsFor(s.config[clientName] ?? cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout).catalog,
+                ),
               label,
               key,
             ).pipe(Effect.map((items) => Object.entries(items ?? {}))),
@@ -745,13 +1055,14 @@ const layer = Layer.effect(
       })
     }
 
-    const prompts = Effect.fn("MCP.prompts")(function* () {
-      return yield* collectFromConnected(yield* InstanceState.get(state), McpCatalog.prompts, "prompts")
+    const prompts = Effect.fn("MCP.prompts")(function* (input?: { wait?: boolean }) {
+      const s = input?.wait === false ? yield* InstanceState.get(state) : yield* settled
+      return yield* collectFromConnected(s, McpCatalog.prompts, "prompts")
     })
 
     const resources = Effect.fn("MCP.resources")(function* (clientName?: string) {
       return yield* collectFromConnected(
-        yield* InstanceState.get(state),
+        yield* settled,
         McpCatalog.resources,
         "resources",
         (resource) => resource.uri,
@@ -761,7 +1072,7 @@ const layer = Layer.effect(
 
     const resourceTemplates = Effect.fn("MCP.resourceTemplates")(function* (clientName?: string) {
       return yield* collectFromConnected(
-        yield* InstanceState.get(state),
+        yield* settled,
         McpCatalog.resourceTemplates,
         "resource templates",
         (template) => template.uriTemplate,
@@ -771,29 +1082,22 @@ const layer = Layer.effect(
 
     const withClient = Effect.fnUntraced(function* <A>(
       clientName: string,
-      fn: (client: MCPClient, timeout?: number) => Promise<A>,
+      fn: (client: MCPClient, timeouts: Timeouts) => Promise<A>,
       label: string,
       meta?: Record<string, unknown>,
     ) {
-      const s = yield* InstanceState.get(state)
-      const client = s.clients[clientName]
-      if (!client) {
-        yield* Effect.logWarning(`client not found for ${label}`, { clientName })
-        return undefined
-      }
+      const s = yield* settled
+      const client = yield* liveClient(s, clientName).pipe(
+        Effect.tapError(() => Effect.logWarning(`client not found for ${label}`, { clientName })),
+      )
       const cfg = yield* cfgSvc.get()
       return yield* Effect.tryPromise({
-        try: () => fn(client, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
-        catch: (error) => error,
+        try: () =>
+          fn(client, timeoutsFor(s.config[clientName] ?? cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
+        catch: (error) =>
+          new RequestError({ server: clientName, message: error instanceof Error ? error.message : String(error) }),
       }).pipe(
-        Effect.tapError((error) =>
-          Effect.logError(`failed to ${label}`, {
-            clientName,
-            ...meta,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        ),
-        Effect.orElseSucceed(() => undefined),
+        Effect.tapError((error) => Effect.logError(`failed to ${label}`, { clientName, ...meta, error: error.message })),
       )
     })
 
@@ -804,7 +1108,7 @@ const layer = Layer.effect(
     ) {
       return yield* withClient(
         clientName,
-        (client, timeout) => client.getPrompt({ name, arguments: args }, { timeout }),
+        (client, timeouts) => client.getPrompt({ name, arguments: args }, { timeout: timeouts.execution }),
         "getPrompt",
         { promptName: name },
       )
@@ -813,7 +1117,7 @@ const layer = Layer.effect(
     const readResource = Effect.fn("MCP.readResource")(function* (clientName: string, resourceUri: string) {
       return yield* withClient(
         clientName,
-        (client, timeout) => client.readResource({ uri: resourceUri }, { timeout }),
+        (client, timeouts) => client.readResource({ uri: resourceUri }, { timeout: timeouts.execution }),
         "readResource",
         { resourceUri },
       )
@@ -884,11 +1188,18 @@ const layer = Layer.effect(
         requestInit: mcpConfig.headers ? { headers: mcpConfig.headers } : undefined,
       })
       const directory = yield* InstanceState.directory
+      const cfg = yield* cfgSvc.get()
+      // Bounds the OAuth connect wait with the startup limit (-R 4.3).
+      const timeouts = timeoutsFor(mcpConfig, cfg.experimental?.mcp_timeout)
 
       return yield* Effect.tryPromise({
         try: () => {
           const client = createClient(directory)
-          return client.connect(transport).then(async () => {
+          return withTimeout(
+            client.connect(transport),
+            timeouts.startup,
+            McpTimeout.serverTimeout(mcpName, "startup", timeouts.startup).message,
+          ).then(async () => {
             await authProvider.commit()
             return { authorizationUrl: "", oauthState, client } satisfies AuthResult
           })
@@ -900,7 +1211,7 @@ const layer = Layer.effect(
             pendingOAuthTransports.set(mcpName, { transport, provider: authProvider })
             return Effect.succeed({ authorizationUrl: capturedUrl.toString(), oauthState } satisfies AuthResult)
           }
-          return Effect.die(error)
+          return Effect.tryPromise(() => transport.close()).pipe(Effect.ignore, Effect.andThen(Effect.die(error)))
         }),
       )
     })
@@ -916,9 +1227,11 @@ const layer = Layer.effect(
           Effect.tapError(() => Effect.tryPromise(() => client?.close() ?? Promise.resolve()).pipe(Effect.ignore)),
         )
 
+        const cfg = yield* cfgSvc.get()
+        const timeouts = timeoutsFor(mcpConfig, cfg.experimental?.mcp_timeout)
         const listed = client
           ? client.getServerCapabilities()?.tools
-            ? yield* McpCatalog.defs(client, mcpConfig.timeout)
+            ? yield* McpCatalog.defs(client, timeouts.catalog)
             : []
           : undefined
         if (!client || !listed) {
@@ -926,9 +1239,9 @@ const layer = Layer.effect(
           return { status: "failed", error: "Failed to get tools" } satisfies Status
         }
 
-        const s = yield* InstanceState.get(state)
+        const s = yield* settled
         yield* auth.clearOAuthState(mcpName)
-        return yield* storeClient(s, mcpName, client, listed, client.getInstructions()?.trim(), mcpConfig.timeout)
+        return yield* storeClient(s, mcpName, client, listed, client.getInstructions()?.trim(), timeouts)
       }
 
       const callbackPromise = McpOAuthCallback.waitForCallback(result.oauthState, mcpName)
@@ -952,12 +1265,20 @@ const layer = Layer.effect(
     })
 
     const finishAuth = Effect.fn("MCP.finishAuth")(function* (mcpName: string, authorizationCode: string) {
-      yield* requireMcpConfig(mcpName)
+      const mcpConfig = yield* requireMcpConfig(mcpName)
+      const cfg = yield* cfgSvc.get()
+      // Bounds the finishAuth token exchange with the startup limit (-R 4.3).
+      const timeouts = timeoutsFor(mcpConfig, cfg.experimental?.mcp_timeout)
       const pending = pendingOAuthTransports.get(mcpName)
       if (!pending) throw new Error(`No pending OAuth flow for MCP server: ${mcpName}`)
 
       const error = yield* Effect.tryPromise({
-        try: () => pending.transport.finishAuth(authorizationCode),
+        try: () =>
+          withTimeout(
+            pending.transport.finishAuth(authorizationCode),
+            timeouts.startup,
+            McpTimeout.serverTimeout(mcpName, "startup", timeouts.startup).message,
+          ),
         catch: (error) => error,
       }).pipe(
         Effect.match({
@@ -966,13 +1287,15 @@ const layer = Layer.effect(
         }),
       )
 
-      if (error) return { status: "failed", error: `OAuth completion failed: ${error}` } satisfies Status
+      if (error) {
+        pendingOAuthTransports.delete(mcpName)
+        yield* Effect.tryPromise(() => pending.transport.close()).pipe(Effect.ignore)
+        return { status: "failed", error: `OAuth completion failed: ${error}` } satisfies Status
+      }
 
       yield* Effect.promise(() => pending.provider?.commit() ?? Promise.resolve())
       yield* auth.clearCodeVerifier(mcpName)
       pendingOAuthTransports.delete(mcpName)
-
-      const mcpConfig = yield* requireMcpConfig(mcpName)
 
       return yield* createAndStore(mcpName, { ...mcpConfig, enabled: true })
     })
@@ -1034,7 +1357,8 @@ export type AuthStatus = "authenticated" | "expired" | "not_authenticated"
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [CrossSpawnSpawner.node, McpAuth.node, EventV2Bridge.node, Config.node, McpBrowser.node],
+  // NoticeNode dependency.
+  deps: [CrossSpawnSpawner.node, McpAuth.node, EventV2Bridge.node, Config.node, McpBrowser.node, NoticeNode],
 })
 
 export namespace Test {

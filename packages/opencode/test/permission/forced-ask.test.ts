@@ -277,3 +277,35 @@ it.instance(
     }),
   { git: true },
 )
+
+it.instance(
+  "forced-ask bash_host_state asks under a blanket allow and does not persist always",
+  () =>
+    Effect.gen(function* () {
+      const first = yield* ask({
+        sessionID: SessionID.make("session_test"),
+        permission: "bash_host_state",
+        patterns: ["systemctl --user enable probe.timer"],
+        metadata: {},
+        always: ["systemctl --user enable probe.timer"],
+        ruleset: [{ permission: "*", pattern: "*", action: "allow" }],
+      }).pipe(Effect.forkScoped)
+      const pending = yield* waitForPending(1)
+      expect(pending[0].forced).toBe(true)
+      yield* (yield* Permission.Service).reply({ requestID: pending[0].id, reply: "always" })
+      yield* Fiber.await(first)
+
+      const second = yield* ask({
+        sessionID: SessionID.make("session_test"),
+        permission: "bash_host_state",
+        patterns: ["systemctl --user enable probe.timer"],
+        metadata: {},
+        always: [],
+        ruleset: [{ permission: "*", pattern: "*", action: "allow" }],
+      }).pipe(Effect.forkScoped)
+      expect(yield* waitForPending(1)).toHaveLength(1)
+      yield* rejectAll()
+      yield* Fiber.await(second)
+    }),
+  { git: true },
+)

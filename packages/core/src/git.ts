@@ -312,7 +312,10 @@ const layer = Layer.effect(
       yield* operation("reset", repository.worktree, ["reset", "--hard", revision])
     })
 
+    // Hordecode R6: no repo-configured fsmonitor on internal calls; departs from opencode core/src/git.ts.
     const repositoryArgs = (repository: Repository, args: string[]) => [
+      "-c",
+      "core.fsmonitor=false",
       "--git-dir",
       repository.gitDirectory,
       "--work-tree",
@@ -792,7 +795,7 @@ const layer = Layer.effect(
     }) {
       const result = yield* proc
         .run(
-          ChildProcess.make("git", ["apply", "-"], {
+          ChildProcess.make("git", ["-c", "core.fsmonitor=false", "apply", "-"], {
             cwd: input.path,
             extendEnv: true,
             stdin: Stream.make(new TextEncoder().encode(input.changes)),
@@ -859,7 +862,7 @@ const layer = Layer.effect(
       cwd = repository.worktree,
     ) {
       const result = yield* proc
-        .run(ChildProcess.make("git", args, { cwd, extendEnv: true, stdin: "ignore" }))
+        .run(ChildProcess.make("git", ["-c", "core.fsmonitor=false", ...args], { cwd, extendEnv: true, stdin: "ignore" }))
         .pipe(
           Effect.mapError(
             (cause) => new WorktreeError({ operation, directory: worktreeDirectory, message: cause.message, cause }),
@@ -970,7 +973,7 @@ function execute(cwd: string, proc: AppProcess.Interface) {
   return (args: string[]) =>
     proc
       .run(
-        ChildProcess.make("git", args, {
+        ChildProcess.make("git", ["-c", "core.fsmonitor=false", ...args], {
           cwd,
           extendEnv: true,
           stdin: "ignore",

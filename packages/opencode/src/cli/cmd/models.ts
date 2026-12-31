@@ -48,7 +48,17 @@ export const ModelsCommand = effectCmd({
 
     if (args.provider) {
       const providerID = ProviderV2.ID.make(args.provider)
-      if (!providers[providerID]) return yield* fail(`Provider not found: ${args.provider}`)
+      if (!providers[providerID]) {
+        const { Config } = yield* Effect.promise(() => import("@/config/config"))
+        const configSvc = yield* Config.Service
+        const notice = Config.providerFilterNotice(yield* configSvc.get(), args.provider)
+        if (notice) {
+          UI.println(notice)
+          process.exitCode = 1
+          return
+        }
+        return yield* fail(`Provider not found: ${args.provider}`)
+      }
       print(providerID, args.verbose)
       return
     }

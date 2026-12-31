@@ -16,14 +16,47 @@ export type WriteScope = (typeof WRITE_SCOPES)[number]
 // so an agent-written row and the injected project memory never split. The
 // session row is the source: a child spawned with its own directory, or a row
 // from another cwd, can differ from the live instance directory.
-export const currentProjectKey = Effect.fn("Memory.currentProjectKey")(function* (
+export const currentProjectScope = Effect.fn("Memory.currentProjectScope")(function* (
   sessionID: Session.Info["id"],
   sessions: Session.Interface,
 ) {
   const info = yield* sessions.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
-  if (info) return projectMemoryKey({ projectID: info.projectID, directory: info.directory })
+  if (info)
+    return {
+      projectID: info.projectID,
+      directory: info.directory,
+      key: projectMemoryKey({ projectID: info.projectID, directory: info.directory }),
+    }
   const ctx = yield* InstanceState.context
-  return projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
+  return {
+    projectID: ctx.project.id,
+    directory: ctx.directory,
+    key: projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory }),
+  }
+})
+
+export const currentProjectKey = Effect.fn("Memory.currentProjectKey")(function* (
+  sessionID: Session.Info["id"],
+  sessions: Session.Interface,
+) {
+  return (yield* currentProjectScope(sessionID, sessions)).key
+})
+
+// The caller's session and its ancestors, nearest first. The root is the last
+// element. memory_add, memory_forget and memory_session share this walk.
+export const sessionChain = Effect.fn("Memory.sessionChain")(function* (
+  sessionID: Session.Info["id"],
+  sessions: Session.Interface,
+) {
+  const ids = new Set<string>([sessionID])
+  let cursor = sessionID
+  for (let i = 0; i < 32; i++) {
+    const info = yield* sessions.get(cursor).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    if (!info?.parentID || ids.has(info.parentID)) break
+    ids.add(info.parentID)
+    cursor = info.parentID
+  }
+  return [...ids]
 })
 
 // A dream or distill run owns one memory scope. The path guard (DRY) owns

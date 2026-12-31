@@ -1,4 +1,4 @@
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
 import { TaskRegistry } from "./registry"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 
@@ -17,14 +17,25 @@ export const MAX_TASK_GATE_SUBAGENT_REACT = 2
  * no judge model -- only DB state -- so we can't disambiguate "model is still
  * working" from "model is stalling".
  */
-export const MAX_TASK_GATE_MAIN_REACT = 3
+// Hordecode-own (departs from MiMo 0.1.12 task/gate.ts, cap 3): one nudge per user turn. Field
+// With the user saying "create them, do not do them" the cap of 3 gave three
+// no-op turns. The caller also skips a board it already nudged over (TaskGateState.acknowledge).
+export const MAX_TASK_GATE_MAIN_REACT = 1
+
+/** Stable key of an unfinished board (id and status of each task), for TaskGateState.acknowledge. */
+export const boardKey = (tasks: readonly { id: string; status: string }[]): string =>
+  tasks
+    .map((t) => `${t.id}:${t.status}`)
+    .sort()
+    .join(",")
 
 export type GateMode = "subagent" | "main"
 
 export type Decision =
   | { needReentry: false; capExceeded: false; incompleteTasks: [] }
-  | { needReentry: true; reentryText: string; incompleteTasks: string[]; capExceeded: false }
-  | { needReentry: false; capExceeded: true; incompleteTasks: string[] }
+  | { needReentry: true; reentryText: string; incompleteTasks: string[]; capExceeded: false; board: string }
+  | { needReentry: false; capExceeded: true; incompleteTasks: string[]; board: string }
+  | { needReentry: false; capExceeded: false; incompleteTasks: []; error: string }
 
 export interface DecideInput {
   session_id: SessionID
@@ -63,6 +74,11 @@ const buildReentryText = (
     headline,
     ...incomplete.map((t) => `- ${t.id} (${t.status}): ${t.summary}`),
     "For EACH: complete the work then `task done <id> <summary>`, or `task abandon <id> <reason>` if it is genuinely not needed.",
+    ...(mode === "main"
+      ? [
+          "If the user asked to leave these tasks open, do not work on them: say they stay open and stop. This reminder is not repeated for the same tasks.",
+        ]
+      : []),
     closingLine,
     "</system-reminder>",
   ].join("\n")
@@ -73,19 +89,35 @@ const buildReentryText = (
  * one of three branches (empty / nudge-text / cap-exceeded). Caller owns
  * synthetic-message injection and cap-state management.
  *
- * orElseSucceed on registry failure: a transient DB error must NEVER trap
- * the agent in the gate -- fail open by reporting empty so the caller stops
- * cleanly. Mirrors supervisor/spawn.ts:412 today.
+ * Registry failures fail closed: a DB error must never look like an empty
+ * board and let the caller stop cleanly.
  */
 export const decide = Effect.fn("TaskGate.decide")(function* (input: DecideInput) {
   const reg = yield* TaskRegistry.Service
-  const tasks = yield* reg
+  const listed = yield* reg
     .list({
       session_id: input.session_id,
       owner: input.owner,
       include_terminal: false,
     })
-    .pipe(Effect.orElseSucceed(() => []))
+    .pipe(
+      Effect.map((tasks) => ({ ok: true as const, tasks })),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+        const squashed = Cause.squash(cause)
+        const reason = squashed instanceof Error ? squashed.message : String(squashed)
+        return Effect.succeed({ ok: false as const, error: reason })
+      }),
+    )
+  if (!listed.ok) {
+    return {
+      needReentry: false,
+      capExceeded: false,
+      incompleteTasks: [],
+      error: listed.error,
+    } satisfies Decision
+  }
+  const tasks = listed.tasks
 
   // include_terminal:false keeps `blocked` (it's non-terminal). Drop it here:
   // a blocked task is one the supervisor genuinely can't proceed on, so nudging
@@ -102,6 +134,7 @@ export const decide = Effect.fn("TaskGate.decide")(function* (input: DecideInput
       needReentry: false,
       capExceeded: true,
       incompleteTasks: actionable.map((t) => t.id),
+      board: boardKey(actionable),
     } satisfies Decision
   }
 
@@ -110,6 +143,7 @@ export const decide = Effect.fn("TaskGate.decide")(function* (input: DecideInput
     capExceeded: false,
     reentryText: buildReentryText(actionable, input.mode),
     incompleteTasks: actionable.map((t) => t.id),
+    board: boardKey(actionable),
   } satisfies Decision
 })
 

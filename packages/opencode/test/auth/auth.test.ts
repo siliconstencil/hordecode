@@ -72,4 +72,24 @@ describe("Auth", () => {
       expect(after["anthropic"]).toBeUndefined()
     }),
   )
+
+  it.instance("a broken HORDECODE_AUTH_CONTENT leaves the stored logins in use", () =>
+    Effect.gen(function* () {
+      const auth = yield* Auth.Service
+      yield* auth.set("kept-provider", { type: "api", key: "abc" })
+      const before = process.env.HORDECODE_AUTH_CONTENT
+      process.env.HORDECODE_AUTH_CONTENT = "{broken"
+      const data = yield* auth.all().pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (before === undefined) delete process.env.HORDECODE_AUTH_CONTENT
+            else process.env.HORDECODE_AUTH_CONTENT = before
+          }),
+        ),
+      )
+      expect(data["kept-provider"]).toBeDefined()
+      // Later files of the suite share this store.
+      yield* auth.remove("kept-provider")
+    }),
+  )
 })

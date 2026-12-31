@@ -25,7 +25,11 @@ const cli = yargs(hideBin(process.argv))
     type: "boolean",
   })
   .middleware((opts) => {
-    if (opts.printLogs) process.env.OPENCODE_PRINT_LOGS = "1"
+    // HORDECODE_ first per docs/NETWORK.md:6
+    if (opts.printLogs) {
+      process.env.HORDECODE_PRINT_LOGS = "1"
+      process.env.OPENCODE_PRINT_LOGS = "1"
+    }
     if (opts.logLevel) {
       process.env.HORDECODE_LOG_LEVEL = opts.logLevel
       process.env.OPENCODE_LOG_LEVEL = opts.logLevel

@@ -3,12 +3,18 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer } from "effect"
 import path from "path"
 import { Skill } from "../../src/skill"
+import { RuntimeFlags } from "../../src/effect/runtime-flags"
+import type { Agent } from "../../src/agent/agent"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideTmpdirInstance, testInstanceStoreLayer } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(
-  Layer.mergeAll(LayerNode.compile(Skill.node), LayerNode.compile(CrossSpawnSpawner.node), testInstanceStoreLayer),
+  Layer.mergeAll(
+    LayerNode.compile(Skill.node, [[RuntimeFlags.node, RuntimeFlags.layer({ disableExternalSkills: false })]]),
+    LayerNode.compile(CrossSpawnSpawner.node),
+    testInstanceStoreLayer,
+  ),
 )
 
 const writeSkill = (dir: string, name: string, frontmatter: string, body = `# ${name}`) =>
@@ -39,6 +45,43 @@ describe("skill model invocation", () => {
         expect(refused._tag).toBe("Failure")
         const ok = yield* skill.require("free-skill")
         expect(ok.name).toBe("free-skill")
+      }),
+    ),
+  )
+
+  it.live("system-spawned agents get no model-visible skill catalog", () =>
+    provideTmpdirInstance((dir) =>
+      Effect.gen(function* () {
+        yield* writeSkill(dir, "free-skill", "name: free-skill\ndescription: Free skill.")
+        const skill = yield* Skill.Service
+        yield* skill.reload()
+
+        const writer = yield* skill.modelInvocable({
+          name: "checkpoint-writer",
+          mode: "subagent",
+          permission: [],
+        } as unknown as Agent.Info)
+        const build = yield* skill.modelInvocable({
+          name: "build",
+          mode: "primary",
+          permission: [],
+        } as unknown as Agent.Info)
+
+        const dream = yield* skill.modelInvocable({
+          name: "dream",
+          mode: "subagent",
+          permission: [],
+        } as unknown as Agent.Info)
+        const distill = yield* skill.modelInvocable({
+          name: "distill",
+          mode: "subagent",
+          permission: [],
+        } as unknown as Agent.Info)
+
+        expect(writer.map((item) => item.name)).not.toContain("free-skill")
+        expect(dream.map((item) => item.name)).not.toContain("free-skill")
+        expect(distill.map((item) => item.name)).toContain("free-skill")
+        expect(build.map((item) => item.name)).toContain("free-skill")
       }),
     ),
   )

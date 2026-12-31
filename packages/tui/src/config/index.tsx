@@ -58,6 +58,12 @@ export const Prompt = Schema.Struct({
   }),
 }).annotate({ description: "Prompt size settings" })
 
+export const Recap = Schema.Struct({
+  enabled: Schema.optional(Schema.Boolean).annotate({
+    description: "Write a short recap note into the session when you return after a gap of 15 minutes or more; one small-model call per return (default: true). Set in the TUI config file (tui.json), not in hordecode.json.",
+  }),
+}).annotate({ description: "Return recap settings" })
+
 export const Info = Schema.Struct({
   $schema: Schema.optional(Schema.String),
   theme: Schema.optional(Schema.String),
@@ -67,6 +73,8 @@ export const Info = Schema.Struct({
   leader_timeout: Schema.optional(LeaderTimeout),
   attention: Schema.optional(Attention),
   prompt: Schema.optional(Prompt),
+  // Recap opt-out for the local return recap (upstream opencode 1.19.6 packages/tui/src/config/index.tsx:61-75 has no recap key).
+  recap: Schema.optional(Recap),
   scroll_speed: Schema.optional(ScrollSpeed).annotate({ description: "TUI scroll speed" }),
   scroll_acceleration: Schema.optional(ScrollAcceleration),
   diff_style: Schema.optional(DiffStyle),
@@ -75,7 +83,11 @@ export const Info = Schema.Struct({
 })
 export type Info = Schema.Schema.Type<typeof Info>
 
-export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor"> & {
+export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor" | "recap"> & {
+  // Resolved recap default enabled (upstream opencode 1.19.6 packages/tui/src/config/index.tsx:78-94).
+  recap: {
+    enabled: boolean
+  }
   attention: {
     enabled: boolean
     notifications: boolean
@@ -91,6 +103,8 @@ export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | 
     style: "block" | "underline" | "line" | "default"
     blinking: boolean
   }
+  // Hordecode-own: what was wrong in the tui.json files, one line each (opencode config/tui.ts).
+  problems?: string[]
 }
 
 export const ResolveOptions = Schema.Struct({
@@ -124,6 +138,8 @@ export function resolve(input: Info, options: ResolveOptions): Resolved {
       commandMap: TuiKeybind.CommandMap,
       bindingDefaults: TuiKeybind.bindingDefaults(),
     }),
+    // Recap defaults on unless tui config sets recap.enabled false (upstream opencode 1.19.6 packages/tui/src/config/index.tsx:127-135).
+    recap: { enabled: input.recap?.enabled ?? true },
     leader_timeout: input.leader_timeout ?? LeaderTimeoutDefault,
     mouse: input.mouse ?? true,
     cursor: input.cursor

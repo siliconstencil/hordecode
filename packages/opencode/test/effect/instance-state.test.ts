@@ -390,3 +390,42 @@ it.live("InstanceState survives deferred resume outside ALS when InstanceRef is 
     }).pipe(Effect.provide(Test.layer))
   }),
 )
+
+it.live("a caller that gives up while the state is built does not break it for the others", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const started = yield* Deferred.make<void>()
+    const gate = yield* Deferred.make<void>()
+    let n = 0
+    const state = yield* InstanceState.make(() =>
+      Effect.gen(function* () {
+        n++
+        yield* Deferred.succeed(started, undefined)
+        yield* Deferred.await(gate)
+        return "ready"
+      }),
+    )
+
+    const first = yield* access(state, dir).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    const waiting = yield* access(state, dir).pipe(Effect.forkScoped)
+    yield* Effect.sleep(Duration.millis(20))
+    yield* Fiber.interrupt(first)
+    yield* Deferred.succeed(gate, undefined)
+
+    const exit = yield* Fiber.await(waiting)
+    expect(Exit.isSuccess(exit) && exit.value).toBe("ready")
+    expect(yield* access(state, dir)).toBe("ready")
+    expect(n).toBe(1)
+  }),
+)
+
+it.live("a build that was interrupted from inside is tried again", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    let n = 0
+    const state = yield* InstanceState.make(() => Effect.suspend(() => (++n === 1 ? Effect.interrupt : Effect.succeed(n))))
+    expect(Exit.isFailure(yield* access(state, dir).pipe(Effect.exit))).toBe(true)
+    expect(yield* access(state, dir)).toBe(2)
+  }),
+)

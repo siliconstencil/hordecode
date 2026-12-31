@@ -107,7 +107,7 @@ const TRAVERSAL_RUN_ID = "wf_../../../etc/passwd"
 describe("Workflow HttpApi", () => {
   it.live("lists workflow runs for a valid sessionID, empty when runtime is down", withProject(({ sdk }) =>
     Effect.gen(function* () {
-      // SX1b: list takes the by-id guard, so the session must exist in this directory.
+      // List takes the by-id guard, so the session must exist in this directory.
       const created = yield* capture(() => sdk.session.create({ title: "workflow list" }))
       const sessionID = (created.data as { id: string }).id
       const result = yield* capture(() => sdk.workflow.list({ sessionID }))

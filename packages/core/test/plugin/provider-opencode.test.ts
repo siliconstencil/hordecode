@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Duration, Effect } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Credential } from "@opencode-ai/core/credential"
@@ -475,6 +476,105 @@ describe("OpencodePlugin", () => {
       const selected = yield* catalog.model.small(providerID)
 
       expect(selected?.id).toBe(ModelV2.ID.make("gpt-5-nano"))
+    }),
+  )
+
+  it.effect("stops device polling at expiry and reports the provider", () =>
+    Effect.gen(function* () {
+      let polls = 0
+      const http = HttpClient.make((request) => {
+        if (request.url.includes("/auth/device/code")) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                device_code: "device",
+                user_code: "user",
+                verification_uri_complete: "/console/device?user_code=user",
+                expires_in: 2,
+                interval: 1,
+              }),
+            ),
+          )
+        }
+        polls++
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ error: "authorization_pending" })))
+      })
+      yield* addPlugin(http)
+      const integration = yield* Integration.Service
+      const attempt = yield* integration.connection.oauth({
+        integrationID: Integration.ID.make("opencode"),
+        methodID: Integration.MethodID.make("device"),
+        inputs: {},
+      })
+      yield* TestClock.adjust(Duration.seconds(1))
+      yield* Effect.yieldNow
+      expect(polls).toBe(1)
+      yield* TestClock.adjust(Duration.seconds(2))
+      yield* Effect.yieldNow
+      const status = yield* eventually(integration.attempt.status(attempt.attemptID), (value) => value.status === "failed")
+      expect(status.status).toBe("failed")
+      if (status.status === "failed") expect(status.message).toContain("OpenCode device authorization expired")
+      expect(polls).toBe(1)
+    }),
+  )
+
+  it.effect("grows the device poll interval after slow_down", () =>
+    Effect.gen(function* () {
+      let polls = 0
+      const http = HttpClient.make((request) => {
+        if (request.url.includes("/auth/device/code")) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                device_code: "device",
+                user_code: "user",
+                verification_uri_complete: "/console/device?user_code=user",
+                expires_in: 60,
+                interval: 1,
+              }),
+            ),
+          )
+        }
+        if (request.url.includes("/auth/device/token")) {
+          polls++
+          if (polls === 1) {
+            return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ error: "slow_down" })))
+          }
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ access_token: "access", refresh_token: "refresh", expires_in: 60 }),
+            ),
+          )
+        }
+        if (request.url.endsWith("/api/user")) {
+          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ id: "u", email: "u@example.com" })))
+        }
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json([])))
+      })
+      yield* addPlugin(http)
+      const integration = yield* Integration.Service
+      const attempt = yield* integration.connection.oauth({
+        integrationID: Integration.ID.make("opencode"),
+        methodID: Integration.MethodID.make("device"),
+        inputs: {},
+      })
+      yield* TestClock.adjust(Duration.seconds(1))
+      yield* Effect.yieldNow
+      expect(polls).toBe(1)
+      yield* TestClock.adjust(Duration.seconds(2))
+      yield* Effect.yieldNow
+      expect(polls).toBe(1)
+      yield* TestClock.adjust(Duration.seconds(5))
+      yield* Effect.yieldNow
+      const status = yield* eventually(
+        integration.attempt.status(attempt.attemptID),
+        (value) => value.status === "complete",
+      )
+      expect(status.status).toBe("complete")
+      expect(polls).toBe(2)
     }),
   )
 })

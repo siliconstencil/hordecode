@@ -1,7 +1,13 @@
+import { abortReason } from "./stop-reason"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { lastTypedAt, recapTimeoutLine, timedOutAfter } from "./ask-timeout-note"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import path from "path"
+import fs from "fs/promises"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+// MiMo 0.1.12 packages/opencode/src/session/prompt.ts:56-57 (n-gram recovery texts).
+import { TEXT_NGRAM_MAX_RECOVERY } from "@opencode-ai/core/session/prompt/text-ngram-detection"
+import { ngramRecoveryText } from "./text-ngram-recovery"
 import os from "os"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -13,13 +19,20 @@ import { Provider } from "@/provider/provider"
 
 import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
-import { SessionCompaction } from "./compaction"
+import { SessionCompaction, workLeftOpen } from "./compaction"
 import * as ModelValue from "./model-value"
 import * as Advisor from "./advisor/hook"
 import * as AdvisorRun from "./advisor/run"
 import * as LoopGuard from "./loop-guard"
 // F4: detector for a stop that ended without the tool call it was making.
-import { FRAGMENT_MAX, degenerateStep, isToolMarkupFragment, type DegenerateKind } from "./degenerate-step"
+import {
+  FRAGMENT_MAX,
+  degenerateStep,
+  isLostCall,
+  isToolMarkupFragment,
+  type DegenerateKind,
+} from "./degenerate-step"
+import { createTurnProgress, NO_PROGRESS_LIMIT } from "./turn-progress"
 import { CompactionGuard } from "./compaction-guard"
 import { SystemPrompt } from "./system"
 import { Instruction } from "./instruction"
@@ -29,6 +42,7 @@ import { resolveStepLimit, STEP_LIMIT_CEILING } from "@opencode-ai/core/session/
 import { resolveInvalidOutputPolicy } from "@opencode-ai/agent/config"
 import { applyHarnessInjection } from "@opencode-ai/core/session/harness-injection"
 import * as MaxMode from "./max-mode"
+import { judgeGoal } from "./goal-judge"
 import { ToolRegistry } from "@/tool/registry"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
@@ -42,27 +56,48 @@ import { Config } from "@/config/config"
 // K6: prompt shell paths use the same trust rule as tool/shell.ts.
 import { TrustGate } from "@/project/trust-gate"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
-import { memoryPath, metaDir, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
+import { memoryPath, metaDir, projectMemoryKey, checkpointPath } from "@opencode-ai/core/session/checkpoint-paths"
 import { Global } from "@opencode-ai/core/global"
 import { memoryInstructions } from "./memory-instructions"
+import { memoryTurnReminder, mergeMemoryCues, renderMemoryReminder } from "./memory-teaching"
+import { SYSTEM_SPAWNED_AGENT_TYPES } from "../agent/config"
+import { resolveInvocationStyle } from "@/tool/invocation-style"
+import {
+  memoryEnforceFlags,
+  subagentPackText,
+  SUBAGENT_PACK_MARKER,
+  memoryGate,
+  projectMemoryDigest,
+  recallReminderText,
+  shouldInjectStartMemory,
+  pinnedRulesText,
+  PIN_MARKER,
+  windowTarget,
+} from "./memory-enforce"
+import { observeTraces, recordTraces } from "./memory-traces"
 import { buildDreamScope } from "@opencode-ai/core/session/dream-scope"
 import { Memory } from "@opencode-ai/memory"
-import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
-import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
 import { TaskRegistry } from "@opencode-ai/task/registry"
 import { TaskGate, MAX_TASK_GATE_MAIN_REACT } from "@opencode-ai/task/gate"
 import { TaskGateState } from "@opencode-ai/task/gate-state"
+import { TaskContract, ContractUpdated } from "@opencode-ai/task"
 // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:27-35 (import block)
 import * as ContractGate from "./contract/gate"
 import * as ContractCommand from "./contract/command"
+import * as Budget from "./budget"
+import { spendCapRef } from "@opencode-ai/core/session/spend-cap-state"
+import { Question } from "../question"
 import { ConfigMarkdown } from "@/config/markdown"
 import { SessionSummary } from "./summary"
-import { NamedError } from "@opencode-ai/core/util/error"
+import { NamedError, errorMessage } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
+import { sweepOrphanAssistants, sweepOrphanToolParts } from "./orphan-sweep"
+import { wrapSteeredUserMessages } from "./steer-wrap"
 import { LLM } from "./llm"
+import { buildLLMRequestPrefix } from "./llm-request-prefix"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -77,14 +112,15 @@ import { SupervisorTool } from "@/tool/supervisor"
 import { SessionRunState } from "./run-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { EventV2 } from "@opencode-ai/core/event"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
-import { outputLengthAction } from "./output-length"
+import { NON_INTERACTIVE_ENV } from "@/tool/shell/noninteractive"
+import { withoutCredentials } from "@opencode-ai/core/util/credential-env"
+import { outputLengthAction, outputLengthReminder } from "./output-length"
 import { structuredOutputAction } from "./structured-output-repair"
 import {
   buildHintText,
@@ -101,7 +137,6 @@ import {
 import { OutputLengthError } from "./message-error"
 import {
   loopStreakReminder,
-  OUTPUT_LENGTH_REMINDER,
   STRUCTURED_OUTPUT_REPAIR_REMINDER,
 } from "@opencode-ai/core/session/prompt/reminder-texts"
 import { SessionTools } from "./tools"
@@ -110,7 +145,11 @@ import { LLMEvent } from "@opencode-ai/llm"
 import { Goal } from "@opencode-ai/core/session/goal"
 import { SessionCheckpoint, migrateProjectMemoryBestEffort } from "@opencode-ai/core/session/checkpoint"
 import { SessionPrune } from "@opencode-ai/core/session/prune"
-import { contextTokens as overflowContextTokens, usable as overflowUsable } from "@opencode-ai/core/session/overflow"
+import {
+  contextTokens as overflowContextTokens,
+  contextWindow as overflowContextWindow,
+  usable as overflowUsable,
+} from "@opencode-ai/core/session/overflow"
 import { RebuildFreshness } from "./rebuild-freshness"
 import { Token } from "@opencode-ai/core/util"
 import { computeLastMessageInfo } from "@opencode-ai/core/session/last-message-info"
@@ -123,14 +162,108 @@ import {
   DISTILL_TASK,
   AUTO_DREAM_TITLE,
   AUTO_DISTILL_TITLE,
+  AUTO_DREAM_RUNNING_TITLE,
+  AUTO_DISTILL_RUNNING_TITLE,
+  AUTO_DREAM_FAILED_TITLE,
+  AUTO_DISTILL_FAILED_TITLE,
+  isSystemSession,
 } from "@opencode-ai/core/session/auto-dream"
 
 const DREAM_TOKEN_CAP_DEFAULT = 200_000
 const DREAM_WALL_MS_DEFAULT = 900_000
 const DISTILL_TOKEN_CAP_DEFAULT = 200_000
 const DISTILL_WALL_MS_DEFAULT = 900_000
+
+export const TITLE_TIMEOUT_MS = 20_000
+let titleTimeoutMs = TITLE_TIMEOUT_MS
+export function __setTitleTimeoutMsForTest(ms: number) {
+  titleTimeoutMs = ms
+}
+const titleInFlight = new Set<string>()
+// Prompt suggestions ported from MiMo 0.1.18 packages/cli/src/session/prompt.ts:1384-1444 (predict).
+export const PREDICT_TIMEOUT_MS = 20_000
+let predictTimeoutMs = PREDICT_TIMEOUT_MS
+export function __setPredictTimeoutMsForTest(ms: number) {
+  predictTimeoutMs = ms
+}
+const PREDICT_INPUT_MAX_BYTES = 4 * 1024
+const predictInFlight = new Set<string>()
+export const PREDICT_SYSTEM = `You predict the next message the user is likely to send in this conversation after the assistant's last reply. Suggest a specific natural follow-up that fits this conversation and reply, written the way the user writes in the same language as the user. Never suggest irreversible or outward actions such as push, publish, release, deploy, delete, force, reset --hard, or sending messages. If there is no clear next step, output an empty string. Otherwise output only the suggested message with no preamble, no quotes, no explanation, and no markdown, under 100 characters.`
+// Word-start match only, so "enforce", "kesilmis" or "sendika" are not dropped.
+const BLOCKED_PREDICTION = /(?<![\p{L}\p{N}])(?:push|publish|release|deploy|delete|rm\s+-rf|force|reset\s+--hard|send|yay[\u0131i]nla|sil|g[o\u00f6]nder)/iu
+const PREDICT_USER_MAX_CHARS = 300
+const isTypedText = (part: SessionV1.Part): part is SessionV1.TextPart =>
+  part.type === "text" && !part.synthetic && !part.ignored && part.text.trim().length > 0
+function capPromptSuggestionContext(text: string) {
+  const bytes = Buffer.from(text, "utf8")
+  if (bytes.length <= PREDICT_INPUT_MAX_BYTES) return text
+  return bytes.subarray(bytes.length - PREDICT_INPUT_MAX_BYTES).toString("utf8").replace(/^\uFFFD+/u, "")
+}
+
+// Local return recap generation helpers (no upstream equivalent in opencode 1.19.6 or MiMo 0.1.11/0.1.12).
+export const RECAP_INPUT_MAX_BYTES = PREDICT_INPUT_MAX_BYTES
+const recapInFlight = new Set<string>()
+// Recap timeout scan bounds: tree depth (supervisor cap), sessions read, and rows walked.
+const RECAP_MAX_DEPTH = 8
+const RECAP_DESCENDANT_LIMIT = 50
+const RECAP_SCAN_CAP = 2000
+const predictCache = new Map<string, { lastActivity: number; prediction: string }>()
+const recapCache = new Map<string, { lastActivity: number; recap: string }>()
+export const RECAP_SYSTEM = `Summarize a coding session for a user returning after a gap. Write 1-3 short sentences covering the goal, what is done, and the next step. Use the same language as the last assistant message. Do not quote user prompts or instructions, do not mention file paths, do not use markdown, and do not start with "recap:". The saved state can be older than the recent messages: when they disagree, the recent messages win. Keep product, feature and tool names (peer, supervisor, checkpoint, task, workflow) untranslated. Output only the summary.`
+
+// Checkpoint and last assistant reply are the only recap inputs; user instructions never enter the prompt.
+export function recapPromptText(checkpoint: string | undefined, reply: string) {
+  const kept: string[] = []
+  let skip = false
+  for (const raw of (checkpoint ?? "").split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line.startsWith("### ")) {
+      skip = line === "### Execution context"
+      if (!skip) kept.push(line)
+      continue
+    }
+    if (skip || !line) continue
+    if (line.startsWith(">")) continue
+    if (line === "(none yet)" || line === "(none)") continue
+    if (line.startsWith("_") && line.endsWith("_")) continue
+    kept.push(line)
+  }
+  const sections = kept.join("\n").trim()
+  // Hordecode: a stale checkpoint outweighed the last reply; label both so the newer wins.
+  const combined = [
+    sections ? `Saved state (may be outdated):\n${sections}` : "",
+    reply.trim() ? `Most recent assistant messages (newest last; these win over the saved state):\n${reply.trim()}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+  return capPromptSuggestionContext(combined)
+}
+
+function cleanRecap(text: string) {
+  const stripped = text
+    .replace(/<think>[\s\S]*?<\/think>/g, "")
+    .replace(/^[\s\S]*?<\/think>/, "")
+    .trim()
+  const line = stripped
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/^recap:\s*/i, "")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .trim()
+  if (!line) return ""
+  return line.length > 800 ? line.slice(0, 797) + "..." : line
+}
+
+function stripRecapPrefix(text: string) {
+  return text.replace(/^recap:\s*/i, "")
+}
 import { Bus } from "@opencode-ai/bus"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
+import { BusNode, SupervisorRegistryNode, TaskRegistryNode, GoalNode, SessionCheckpointNode, SessionPruneNode } from "@/effect/shared-nodes"
+// Settle the main supervisor row at primary turn end; MiMo 0.1.12 packages/opencode/src/session/prompt.ts:4422-4430 leaves it pending.
+import { runTurn } from "@opencode-ai/supervisor/turn"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { sessionPromptRef, inboxServiceRef, defaultModelRef } from "@opencode-ai/inbox/inbox-ref"
 import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
@@ -218,6 +351,10 @@ export interface Interface {
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
+  readonly predict: (input: { sessionID: SessionID }) => Effect.Effect<string>
+  /** Publish the stored goal again for a client that just opened the session. */
+  readonly announceGoal: (sessionID: SessionID) => Effect.Effect<void>
+  readonly recap: (input: { sessionID: SessionID }) => Effect.Effect<string>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPrompt") {}
@@ -244,7 +381,15 @@ export interface RebuildInput {
   writerWaitMs: number
   contextTokens: number
   usableLimit: number
+  // Why this rebuild started the writer. Overflow is the default because the
+  // automatic branches are the common case; manual /rebuild tags itself.
+  trigger?: "overflow" | "rebuild"
   onWaitingForWriter?: Effect.Effect<void>
+  // Insert from the on-disk checkpoint without waiting for a writer that is
+  // still running later slices (set only by the overflow early exit).
+  skipWriterWait?: boolean
+  // Poll interval of the overflow early exit; tests shorten it.
+  boundaryPollMs?: number
 }
 
 export interface RebuildDeps {
@@ -257,6 +402,10 @@ export interface RebuildDeps {
 // The live rebuild-vs-compaction decision. The layer binds the real services;
 // the guard test drives this same function so the shipped fallback is what is
 // asserted, not a test-local copy of it.
+// Poll interval of the overflow early exit: one session-row read
+// per tick; the fit check runs only when the boundary moved.
+const BOUNDARY_POLL_MS = 2_000
+
 export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsuringCheckpoint")(function* (
   input: RebuildInput,
   deps: RebuildDeps,
@@ -288,6 +437,17 @@ export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsurin
     })
   const rebuild = (msgs: SessionV1.WithParts[] = input.msgs) =>
     deps.rebuild({ ...input, msgs }).pipe(Effect.catch(() => Effect.succeed(false)))
+  const currentMsgs = () =>
+    MessageV2.filterCompactedEffect(input.sessionID, { agentID: input.agentID ?? "main" }).pipe(
+      Effect.provideService(Database.Service, deps.database),
+      Effect.catch(() => Effect.succeed(input.msgs)),
+    )
+
+  // Step 1 input: the existing checkpoint boundary, if any.
+  const hasCP = yield* deps.checkpoint.hasCheckpoint(input.sessionID).pipe(Effect.catch(() => Effect.succeed(false)))
+  const existing = hasCP
+    ? yield* deps.checkpoint.lastBoundary(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    : undefined
 
   // Start a writer if none is running, wait for it inside the existing bound,
   // then report the freshest boundary it left behind (undefined if none).
@@ -302,21 +462,55 @@ export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsurin
           model: { providerID: input.model.providerID, modelID: input.model.id },
           promptOps: {} as never,
           level: input.contextTokens,
+          trigger: input.trigger ?? "overflow",
         })
         .pipe(Effect.catch(() => Effect.succeed("skipped")))
     }
     if (input.onWaitingForWriter) yield* input.onWaitingForWriter
-    yield* deps.checkpoint
-      .waitForWriter(input.sessionID)
-      .pipe(Effect.timeout(input.writerWaitMs), Effect.catch(() => Effect.succeed("failure")))
-    return yield* deps.checkpoint.lastBoundary(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    // Hordecode-own (MiMo v0.1.11 prompt.ts:418-419 awaits the
+    // whole writer run): on the automatic path every settled slice advances
+    // the boundary, so the wait ends as soon as a boundary that fits exists.
+    // The writer keeps running its later slices detached. writerWaitMs stays
+    // the maximum. Manual /rebuild keeps waiting for the whole run.
+    const early =
+      input.trigger === "rebuild"
+        ? Effect.never
+        : Effect.gen(function* () {
+            let checked = existing
+            while (true) {
+              yield* Effect.sleep(input.boundaryPollMs ?? BOUNDARY_POLL_MS)
+              const boundary = yield* deps.checkpoint
+                .lastBoundary(input.sessionID)
+                .pipe(Effect.catch(() => Effect.succeed(undefined)))
+              if (!boundary || boundary === checked) continue
+              checked = boundary
+              const current = yield* currentMsgs()
+              if (yield* fits(boundary, current)) return { boundary, msgs: current }
+            }
+          })
+    const waitStarted = Date.now()
+    const raced = yield* Effect.race(
+      deps.checkpoint.waitForWriter(input.sessionID).pipe(
+        Effect.as(undefined),
+        Effect.catch(() => Effect.succeed(undefined)),
+      ),
+      early,
+    ).pipe(Effect.timeout(input.writerWaitMs), Effect.catch(() => Effect.succeed(undefined)))
+    if (raced) {
+      yield* Effect.logInfo("overflow wait ended early: a settled writer slice left a boundary that fits", {
+        "session.id": input.sessionID,
+        waitedMs: Date.now() - waitStarted,
+        boundary: raced.boundary,
+      })
+      return raced
+    }
+    const boundary = yield* deps.checkpoint
+      .lastBoundary(input.sessionID)
+      .pipe(Effect.catch(() => Effect.succeed(undefined)))
+    return boundary ? { boundary, msgs: undefined } : undefined
   })
 
   // Step 1: an existing checkpoint that can bound the turn.
-  const hasCP = yield* deps.checkpoint.hasCheckpoint(input.sessionID).pipe(Effect.catch(() => Effect.succeed(false)))
-  const existing = hasCP
-    ? yield* deps.checkpoint.lastBoundary(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
-    : undefined
   if (existing && (yield* fits(existing, input.msgs))) {
     if (yield* rebuild()) return "rebuilt" as const
     return "insert-failed" as const
@@ -325,16 +519,22 @@ export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsurin
   // Step 2: the existing checkpoint (if any) cannot bound the turn. Start or
   // wait for a writer within the existing wait: a fresher boundary may cover
   // more history and fit. If it still cannot, fall back to plain compaction.
-  const fresh = yield* ensureFreshBoundary()
-  if (!fresh) return "writer-failed" as const
+  const freshResult = yield* ensureFreshBoundary()
+  if (!freshResult) return "writer-failed" as const
+  if (freshResult.msgs) {
+    // Early exit: fit was checked on this window; insert without waiting for
+    // the writer's remaining slices.
+    if (yield* deps.rebuild({ ...input, msgs: freshResult.msgs, skipWriterWait: true }).pipe(
+      Effect.catch(() => Effect.succeed(false)),
+    ))
+      return "rebuilt" as const
+    return "insert-failed" as const
+  }
+  const fresh = freshResult.boundary
   if (fresh !== existing) {
-    const current = yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
-      Effect.provideService(Database.Service, deps.database),
-      Effect.catch(() => Effect.succeed(input.msgs)),
-    )
+    const current = yield* currentMsgs()
     if (yield* fits(fresh, current)) {
-      // J ruling [4] = I2-D6, reports/0.1.6/i2-b1-rebuild-boundary.md:219:
-      // fit and insert from the same window; the caller's slice may predate
+      // Fit and insert from the same window; the caller's slice may predate
       // the fresh boundary, so rebuildFromCheckpoint would miss its time.
       if (yield* rebuild(current)) return "rebuilt" as const
       return "insert-failed" as const
@@ -344,8 +544,8 @@ export const rebuildEnsuringCheckpoint = Effect.fn("SessionPrompt.rebuildEnsurin
 })
 
 // Manual /rebuild outcome. Ported from MiMo v0.1.16
-// packages/cli/src/session/prompt.ts:6546-6688, with the coordinator decision
-// (RB1 D1) that a failed writer does NOT compact: the context is left unchanged
+// packages/cli/src/session/prompt.ts:6546-6688, with one
+// departure: a failed writer does NOT compact: the context is left unchanged
 // and the cause is reported.
 export type ManualRebuildOutcome = RebuildAttempt | "writer-running"
 
@@ -378,6 +578,21 @@ const layer = Layer.effect(
     const status = yield* SessionStatus.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
+    // The distill prompt globbed hardcoded config roots (24 refused globs
+    // in 30 days); the Scope block now lists exactly the asset dirs its permission
+    // ruleset allows (agent.ts), so prompt and gate share one source.
+    const distillAssetDirs = Effect.fnUntraced(function* () {
+      const distill = yield* agents.get("distill").pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const memoryRoot = path.join(Global.Path.data, "memory")
+      return [
+        ...new Set(
+          (distill?.permission ?? [])
+            .filter((rule) => rule.permission === "external_directory" && rule.action === "allow")
+            .map((rule) => rule.pattern)
+            .filter((pattern) => !pattern.endsWith("*") && pattern !== memoryRoot && !pattern.startsWith(memoryRoot + path.sep)),
+        ),
+      ]
+    })
     const provider = yield* Provider.Service
     const processor = yield* SessionProcessor.Service
     const compaction = yield* SessionCompaction.Service
@@ -408,10 +623,27 @@ const layer = Layer.effect(
     const taskGateState = yield* TaskGateState.Service
     const taskRegistry = yield* TaskRegistry.Service
     const bus = yield* Bus.Service
+    // Hordecode-own (UXEYE G12): publish the /contract state to the TUI sidebar when it changed (or on
+    // demand after /contract), like session.goal (core/src/session/goal.ts Event.Updated).
+    const publishContract = (sessionID: SessionID, force = false) =>
+      Effect.gen(function* () {
+        if (TaskContract.changedSince(sessionID) === undefined && !force) return
+        yield* bus
+          .publish(ContractUpdated, { sessionID, contract: TaskContract.summary(sessionID) })
+          .pipe(Effect.ignore)
+      })
+    // A goal outlives the process, but clients learn of it from events only: after a reopen it worked on unseen.
+    const announceGoal = Effect.fn("SessionPrompt.announceGoal")(function* (sessionID: SessionID) {
+      const active = yield* goal.get(sessionID)
+      if (!active) return
+      yield* bus.publish(Goal.Event.Updated, { sessionID, goal: { condition: active.condition } }).pipe(Effect.ignore)
+    })
     const supervisorRegistry = yield* SupervisorRegistryService.Service
     const checkpoint = yield* SessionCheckpoint.Service
     const prune = yield* SessionPrune.Service
     const instructionsNotified = new Set<SessionID>()
+    // Optional so the prompt layer keeps working where no question UI is attached.
+    const question = yield* Effect.serviceOption(Question.Service)
 
     // Late-bind prefix-capture helper for checkpoint writer so SessionCheckpoint can call
     // it without forming a layer cycle (ToolRegistry -> SessionCheckpoint -> ToolRegistry).
@@ -434,55 +666,43 @@ const layer = Layer.effect(
         if (!model) return empty
         const captureSession = yield* sessions.get(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
         if (!captureSession) return empty
-        // Build system array byte-equal to parent runLoop (lines 1889-1913):
-        // env, instructions (spread directly, already string[]), mcp, skills.
-        const [skills, env, instructions, mcpInstructions] = yield* Effect.all([
-          sys.skills(ag),
-              sys.environment(model, ag),
+        // Build the additions half of the system array; the shared prefix builder
+        // adds the agent prompt, memory block, plugin system transform and collapse.
+        const [env, instructions, mcpInstructions] = yield* Effect.all([
+          sys.environment(model, ag, captureSession.time.created),
           instruction.system().pipe(Effect.orDie),
           sys.mcp(ag, captureSession.permission),
         ]).pipe(
-          Effect.catchCause(() => Effect.succeed([undefined, [] as string[], [] as string[], undefined] as const)),
+          Effect.catchCause(() => Effect.succeed([[] as string[], [] as string[], undefined] as const)),
         )
-        const system = [
-          ...env,
-          ...instructions,
-          ...(mcpInstructions ? [mcpInstructions] : []),
-          ...(skills ? [skills] : []),
-        ]
-        // Build inherited messages (first part of LLM request prefix).
-        const inheritedMessages = yield* MessageV2.toModelMessagesEffect(input.msgs as SessionV1.WithParts[], model).pipe(
-          Effect.catchCause(() => Effect.succeed([] as ModelMessage[])),
-        )
-        // Build definition-only tools from registry (never dispatched by fork, per
-        // MiMo prompt.ts:3787-3788; schema parity is consequence of checkpoint-writer
-        // having no toolAllowlist). Capture covers registry tools only; MCP resources
-        // are not included (open decision).
-        const registryTools = yield* registry.tools({
-          modelID: ModelV2.ID.make(model.api.id),
-          providerID: model.providerID,
+        const additions = [...env, ...instructions, ...(mcpInstructions ? [mcpInstructions] : [])]
+        const frozenMsgs = structuredClone(input.msgs) as SessionV1.WithParts[]
+        yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: frozenMsgs })
+        const prefix = yield* buildLLMRequestPrefix({
+          sessionID: input.sessionID,
           agent: ag,
+          model,
+          msgs: frozenMsgs,
+          additions,
           permission: captureSession.permission,
-        }).pipe(
-          Effect.catchCause(() => Effect.succeed([] as Tool.Def[])),
-        )
-        const tools: Record<string, AITool> = {}
-        for (const item of registryTools) {
-          const schema = ProviderTransform.schema(model, ToolJsonSchema.fromTool(item))
-          tools[item.id] = tool({
-            description: item.description,
-            inputSchema: jsonSchema(schema),
-          })
-        }
-        // Convert agent permission from PermissionV1.Ruleset { permission, pattern, action }
-        // to V2 shape { action, resource, effect } expected by fork consumer mapping
-        // (prompt.ts:1762-1766). Pattern: core/src/permission/index.ts:160-161.
-        const parentPermission = (ag.permission ?? []).map((rule) => ({
+        }).pipe(Effect.provideService(LLM.Service, llm), Effect.provideService(ToolRegistry.Service, registry))
+        // Convert the parent's effective permission from PermissionV1.Ruleset
+        // { permission, pattern, action } to V2 shape { action, resource, effect }
+        // expected by fork consumer mapping (prompt.ts:1762-1766). Include the
+        // session permission so writer tool filtering matches the parent request.
+        const parentPermission = Permission.inheritable(
+          Agent.runtimePermission(ag, captureSession.permission),
+        ).map((rule) => ({
           action: rule.permission,
           resource: rule.pattern,
           effect: rule.action,
         }))
-        return { system, tools, inheritedMessages, parentPermission }
+        return {
+          system: prefix.system,
+          tools: prefix.tools,
+          inheritedMessages: prefix.inheritedMessages,
+          parentPermission,
+        }
       }).pipe(
         Effect.catchCause(() =>
           Effect.succeed({
@@ -493,6 +713,49 @@ const layer = Layer.effect(
           }),
         ),
       )
+    // Hordecode: the spend caps of a session's tree and of this installation. Read before every
+    // model call (runLoop spendCaps) and, through spendCapRef, before a checkpoint writer starts.
+    const spendCapsFor = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      capCfg: { limits?: { max_cost_usd?: number; daily_max_cost_usd?: number } },
+    ) {
+      const treeLimit = capCfg.limits?.max_cost_usd
+      const dailyLimit = capCfg.limits?.daily_max_cost_usd
+      if (treeLimit === undefined && dailyLimit === undefined) return undefined
+      const budget = yield* Budget.treeBudget(sessions, sessionID)
+      const dayStart = Budget.localDayStart(Date.now())
+      const caps: Budget.SpendCap[] = []
+      if (treeLimit !== undefined) {
+        caps.push({
+          kind: "tree",
+          key: budget.rootID,
+          limit: Budget.effectiveLimit(budget.rootID, treeLimit),
+          cost: budget.spend.cost,
+        })
+      }
+      if (dailyLimit !== undefined) {
+        caps.push({
+          kind: "daily",
+          key: `daily:${dayStart}`,
+          limit: Budget.effectiveLimit(`daily:${dayStart}`, dailyLimit),
+          cost: yield* Budget.dailyCost(database.db, dayStart),
+        })
+      }
+      const breached = Budget.stricterCap(caps.filter((cap) => Budget.atLeast(cap.cost, cap.limit)))
+      return { budget, caps, breached }
+    })
+    // Hordecode-own: checkpoint writers ask the live cap verdict (core spend-cap-state.ts).
+    const overSpendCap = (sessionID: string) =>
+      Effect.gen(function* () {
+        const caps = yield* spendCapsFor(sessionID as SessionID, yield* config.get())
+        return caps?.breached !== undefined
+      }).pipe(Effect.catch(() => Effect.succeed(false)))
+    spendCapRef.current = overSpendCap
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (spendCapRef.current === overSpendCap) spendCapRef.current = undefined
+      }),
+    )
     prefixCaptureRef.current = capture
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
@@ -539,6 +802,16 @@ const layer = Layer.effect(
                 (sup) => spawnRef.current?.cancel(child.id, sup.supervisorID, "graceful") ?? Effect.void,
                 { concurrency: "unbounded", discard: true },
               )
+              // A child still busy after its rows were cancelled runs a turn no row cancel
+              // reaches: a peer `session send` turn runs under the turn agent's runner key,
+              // not the row's supervisor key that cancelSupervisor interrupts. Stop it like
+              // the child view's own interrupt does: the full cancel, which also walks that
+              // child's descendants. Hordecode departure: measurement showed root-view
+              // Esc leaving such a turn running.
+              if (yield* state.isBusy(child.id)) {
+                yield* cancel(child.id)
+                return
+              }
               yield* cancelDescendants(child.id, depth + 1)
             }), { concurrency: "unbounded", discard: true })
         })
@@ -629,49 +902,318 @@ const layer = Layer.effect(
         yield* Effect.logWarning("title agent not found, skipping title generation")
         return
       }
-      const agModel = yield* agentModel(ag)
-      const sessionModel = agModel
-        ? undefined
-        : yield* provider.getModel(input.providerID, input.modelID).pipe(
-            Effect.catch(() => Effect.succeed(undefined)),
+      const agModel = yield* agentModel(ag).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+      const sessionModel = yield* provider.getModel(input.providerID, input.modelID).pipe(
+        Effect.catchCause(() => Effect.succeed(undefined)),
+      )
+      const configured = agModel
+        ? yield* provider.getModel(agModel.providerID, agModel.modelID).pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("title agent model unavailable; falling back to the session model", {
+                  providerID: agModel.providerID,
+                  modelID: agModel.modelID,
+                  error: Cause.squash(cause),
+                })
+                return undefined
+              }),
+            ),
           )
-      if (!agModel && !sessionModel) {
-        yield* Effect.logError(
+        : undefined
+      const mdl = configured ?? sessionModel
+      if (!mdl) {
+        yield* Effect.logWarning(
           "session's selected model unavailable for title generation; skipping (pick a different model to retry)",
           { providerID: input.providerID, modelID: input.modelID },
         )
         return
       }
-      const mdl = agModel
-        ? yield* provider.getModel(agModel.providerID, agModel.modelID)
-        : sessionModel!
-      const msgs = onlySubtasks
-        ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
-        : yield* MessageV2.toModelMessagesEffect(context, mdl)
+      if (titleInFlight.has(input.session.id)) return
+      titleInFlight.add(input.session.id)
+      yield* Effect.gen(function* () {
+        const msgs = onlySubtasks
+          ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
+          : yield* MessageV2.toModelMessagesEffect(context, mdl)
+        const text = yield* llm
+          .stream({
+            agent: ag,
+            user: firstInfo,
+            system: [],
+            small: true,
+            tools: {},
+            model: mdl,
+            sessionID: input.session.id,
+            messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+          })
+          .pipe(
+            Stream.filter(LLMEvent.is.textDelta),
+            Stream.map((e) => e.text),
+            Stream.mkString,
+            Effect.orDie,
+            Effect.timeout(titleTimeoutMs),
+          )
+        const cleaned = cleanSessionTitle(text)
+        if (!cleaned) return
+        const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
+        yield* sessions
+          .setTitle({ sessionID: input.session.id, title: t })
+          .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
+      }).pipe(Effect.ensuring(Effect.sync(() => titleInFlight.delete(input.session.id))))
+    })
+
+    // Prompt suggestions ported from MiMo 0.1.18 packages/cli/src/session/prompt.ts:1384-1444 (predict).
+    const predict = Effect.fn("SessionPrompt.predict")(function* (input: { sessionID: SessionID }) {
+      const cfg = yield* config.get()
+      if (cfg.experimental?.predict_next_prompt === false) return ""
+      const current = yield* sessions.get(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (!current || current.parentID) return ""
+      const history = yield* sessions
+        .messages({ sessionID: input.sessionID })
+        .pipe(Effect.catch(() => Effect.succeed([])))
+      const lastActivity = history.reduce((latest, message) => {
+        const info = message.info
+        return Math.max(latest, info.role === "assistant" ? (info.time.completed ?? info.time.created) : info.time.created)
+      }, current.time.updated)
+      const cached = predictCache.get(input.sessionID)
+      if (cached && cached.lastActivity === lastActivity) return cached.prediction
+      const assistant = history.findLast(
+        (message) => message.info.role === "assistant" && message.info.time.completed !== undefined,
+      )
+      if (!assistant || assistant.info.role !== "assistant") return ""
+      const lastUser = history.findLast((message) => message.info.role === "user")
+      if (!lastUser || lastUser.info.role !== "user") return ""
+      const reply = assistant.parts
+        .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic && !part.ignored)
+        .map((part) => part.text)
+        .join("\n")
+        .trim()
+      if (!reply) return ""
+      // The prompt asks for the user's language and way of writing; a reply in another language (measured:
+      // Korean) pulled the suggestion with it as long as the model saw the reply only.
+      const asked = history
+        .findLast((message) => message.info.role === "user" && message.parts.some(isTypedText))
+        ?.parts.filter(isTypedText)
+        .map((part) => part.text)
+        .join("\n")
+        .trim()
+        .slice(0, PREDICT_USER_MAX_CHARS)
+      const ag = yield* agents.get("title")
+      if (!ag) return ""
+      const assistantProviderID = assistant.info.providerID as ProviderV2.ID | undefined
+      const assistantModelID = assistant.info.modelID as ModelV2.ID | undefined
+      const configured = yield* agentModel(ag, assistantProviderID).pipe(
+        Effect.catchCause(() => Effect.succeed(undefined)),
+      )
+      const configuredModel = configured
+        ? yield* provider
+            .getModel(configured.providerID, configured.modelID)
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        : undefined
+      const smallModel = assistantProviderID
+        ? yield* provider
+            .getSmallModel(assistantProviderID)
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        : undefined
+      const sessionModel =
+        assistantProviderID && assistantModelID
+          ? yield* provider
+              .getModel(assistantProviderID, assistantModelID)
+              .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          : undefined
+      const mdl = configuredModel ?? smallModel ?? sessionModel
+      if (!mdl) return ""
+      if (predictInFlight.has(input.sessionID)) return ""
+      predictInFlight.add(input.sessionID)
       const text = yield* llm
         .stream({
           agent: ag,
-          user: firstInfo,
+          user: lastUser.info,
           system: [],
+          prebuiltSystem: [PREDICT_SYSTEM],
           small: true,
           tools: {},
           model: mdl,
-          sessionID: input.session.id,
-          retries: 2,
-          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+          sessionID: input.sessionID,
+          messages: [
+            {
+              role: "user",
+              content: asked
+                ? `The user's last message:\n${asked}\n\nThe assistant's last reply:\n${capPromptSuggestionContext(reply)}`
+                : capPromptSuggestionContext(reply),
+            },
+          ],
         })
         .pipe(
           Stream.filter(LLMEvent.is.textDelta),
-          Stream.map((e) => e.text),
+          Stream.map((event) => event.text),
           Stream.mkString,
-          Effect.orDie,
+          Effect.timeout(predictTimeoutMs),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("predict failed", { error: Cause.squash(cause) }).pipe(Effect.as("")),
+          ),
+          Effect.ensuring(Effect.sync(() => predictInFlight.delete(input.sessionID))),
         )
-      const cleaned = cleanSessionTitle(text)
-      if (!cleaned) return
-      const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
+      const cleaned = text ? cleanSessionTitle(text) : ""
+      const prediction = !cleaned ? "" : cleaned.length > 120 ? cleaned.substring(0, 117) + "..." : cleaned
+      // Own filter (MiMo 0.1.18 prompt.ts:1458-1465 has no such filter): a one-word
+      // fragment ("signed.") is never a usable next message, so it is dropped.
+      const tooShort = prediction.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length < 2
+      // A model echoed its own transcript ("assistant:thought: ..."); a role-tagged line is not a user message.
+      const roleTagged = /^\s*(assistant|user|system|tool)\s*[:>]/i.test(prediction)
+      const safe = tooShort || roleTagged || BLOCKED_PREDICTION.test(prediction) ? "" : prediction
+      predictCache.set(input.sessionID, { lastActivity, prediction: safe })
+      return safe
+    })
+
+    // Local return recap generation and per-activity note cache (no upstream equivalent in opencode 1.19.6 or MiMo 0.1.11/0.1.12).
+    const recap = Effect.fn("SessionPrompt.recap")(function* (input: { sessionID: SessionID }) {
+      const current = yield* sessions.get(input.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (!current || current.parentID) return ""
+      const history = yield* sessions
+        .messages({ sessionID: input.sessionID })
+        .pipe(Effect.catch(() => Effect.succeed([])))
+      const lastActivity = history.reduce((latest, message) => {
+        const info = message.info
+        return Math.max(latest, info.role === "assistant" ? (info.time.completed ?? info.time.created) : info.time.created)
+      }, current.time.updated)
+      const assistant = history.findLast(
+        (message) => message.info.role === "assistant" && message.info.time.completed !== undefined,
+      )
+      if (!assistant || assistant.info.role !== "assistant") return ""
+      const assistantInfo = assistant.info
+      const assistantProviderID = assistantInfo.providerID as ProviderV2.ID | undefined
+      const assistantModelID = assistantInfo.modelID as ModelV2.ID | undefined
+      // Hordecode: the last three completed replies, not only the last one (a one-line last reply carried too little
+      // to outweigh a stale checkpoint).
+      const textOf = (message: SessionV1.WithParts) =>
+        message.parts
+          .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic && !part.ignored)
+          .map((part) => part.text)
+          .join("\n")
+          .trim()
+      const reply = history
+        .filter((message) => message.info.role === "assistant" && message.info.time.completed !== undefined)
+        .slice(-3)
+        .map(textOf)
+        .filter(Boolean)
+        .join("\n---\n")
+      if (!textOf(assistant)) return ""
+      const stored = history
+        .flatMap((message) => message.parts)
+        .find(
+          (part): part is SessionV1.TextPart =>
+            part.type === "text" &&
+            part.ignored === true &&
+            part.synthetic === true &&
+            (part.metadata?.recap as { lastActivity?: number } | undefined)?.lastActivity === lastActivity,
+        )
+      if (stored) return stripRecapPrefix(stored.text)
+      const cached = recapCache.get(input.sessionID)
+      if (cached && cached.lastActivity === lastActivity) return cached.recap
+      const lastUser = history.findLast((message) => message.info.role === "user")
+      if (!lastUser || lastUser.info.role !== "user") return ""
+      const lastUserInfo = lastUser.info
+      if (recapInFlight.has(input.sessionID)) return ""
+      recapInFlight.add(input.sessionID)
+      // Hordecode: asks that timed out while the user was away (this session and its descendants, depth <= 8,
+      // newest RECAP_DESCENDANT_LIMIT touched since the last typed message) are named in a deterministic line,
+      // kept even when the model summary is empty.
+      const since = lastTypedAt(history)
+      const descendants: Session.Info[] = []
+      let frontier: SessionID[] = [input.sessionID]
+      for (let depth = 0; depth < RECAP_MAX_DEPTH && frontier.length > 0; depth++) {
+        const level = yield* Effect.forEach(frontier, (id) =>
+          sessions.children(id).pipe(Effect.catch(() => Effect.succeed([] as Session.Info[]))),
+        ).pipe(Effect.map((lists) => lists.flat()))
+        descendants.push(...level)
+        if (descendants.length > RECAP_SCAN_CAP) break
+        frontier = level.map((c) => c.id)
+      }
+      const scan = descendants
+        .filter((c) => c.time.updated > since)
+        .toSorted((a, b) => b.time.updated - a.time.updated)
+        .slice(0, RECAP_DESCENDANT_LIMIT)
+      const childTimeouts = yield* Effect.forEach(scan, (child) =>
+        sessions.messages({ sessionID: child.id }).pipe(
+          Effect.map((msgs) => timedOutAfter(msgs, since)),
+          Effect.catch(() => Effect.succeed([])),
+        ),
+      ).pipe(Effect.map((lists) => lists.flat()))
+      const timeoutLine = recapTimeoutLine([...timedOutAfter(history, since), ...childTimeouts])
+      const result = yield* Effect.gen(function* () {
+        const checkpoint = yield* Effect.promise(() => Bun.file(checkpointPath(current.id)).text()).pipe(
+          Effect.catchCause(() => Effect.succeed("")),
+        )
+        const ag = yield* agents.get("title")
+        if (!ag) return ""
+        const configured = yield* agentModel(ag, assistantProviderID).pipe(
+          Effect.catchCause(() => Effect.succeed(undefined)),
+        )
+        const configuredModel = configured
+          ? yield* provider
+              .getModel(configured.providerID, configured.modelID)
+              .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          : undefined
+        const smallModel = assistantProviderID
+          ? yield* provider
+              .getSmallModel(assistantProviderID)
+              .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          : undefined
+        const sessionModel =
+          assistantProviderID && assistantModelID
+            ? yield* provider
+                .getModel(assistantProviderID, assistantModelID)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+            : undefined
+        const mdl = configuredModel ?? smallModel ?? sessionModel
+        if (!mdl) return ""
+        const text = yield* llm
+          .stream({
+            agent: ag,
+            user: lastUserInfo,
+            system: [],
+            prebuiltSystem: [RECAP_SYSTEM],
+            small: true,
+            tools: {},
+            model: mdl,
+            sessionID: input.sessionID,
+            messages: [{ role: "user", content: recapPromptText(checkpoint, reply) }],
+          })
+          .pipe(
+            Stream.filter(LLMEvent.is.textDelta),
+            Stream.map((event) => event.text),
+            Stream.mkString,
+            Effect.timeout(predictTimeoutMs),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("recap failed", { error: Cause.squash(cause) }).pipe(Effect.as("")),
+            ),
+          )
+        return cleanRecap(text)
+      }).pipe(
+        Effect.catchCause(() => Effect.succeed("")),
+        Effect.map((summary) => [summary, timeoutLine].filter(Boolean).join(" ")),
+        // Cache before clearing the in-flight mark, so a request arriving in between hits the cache and
+        // never writes a second recap part for the same lastActivity (one recap per idle gap).
+        Effect.tap((value) => Effect.sync(() => recapCache.set(input.sessionID, { lastActivity, recap: value }))),
+        Effect.ensuring(Effect.sync(() => recapInFlight.delete(input.sessionID))),
+      )
+      if (!result) return ""
+      const full = result
+      const now = Date.now()
       yield* sessions
-        .setTitle({ sessionID: input.session.id, title: t })
-        .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
+        .updatePart({
+          id: PartID.ascending(),
+          messageID: assistantInfo.id,
+          sessionID: input.sessionID,
+          type: "text",
+          text: `recap: ${full}`,
+          synthetic: true,
+          ignored: true,
+          time: { start: now, end: now },
+          metadata: { recap: { lastActivity } },
+        })
+        .pipe(Effect.ignore)
+      return full
     })
 
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
@@ -681,8 +1223,9 @@ const layer = Layer.effect(
       sessionID: SessionID
       session: Session.Info
       msgs: SessionV1.WithParts[]
+      supervisorID: string
     }) {
-      const { task, model, lastUser, sessionID, session, msgs } = input
+      const { task, model, lastUser, sessionID, session, msgs, supervisorID } = input
       const ctx = yield* InstanceState.context
       const promptOps = yield* ops()
       const { supervisor: supervisorTool } = yield* registry.named()
@@ -753,7 +1296,7 @@ const layer = Layer.effect(
           sessionID,
           abort: taskAbort.signal,
           callID: part.callID,
-          extra: { bypassAgentCheck: true, promptOps, model: taskModel },
+          extra: { bypassAgentCheck: true, promptOps, model: taskModel, variant: task.model ? undefined : lastUser.model.variant },
           messages: msgs,
           metadata: (val: { title?: string; metadata?: Record<string, any> }) =>
             Effect.gen(function* () {
@@ -762,14 +1305,20 @@ const layer = Layer.effect(
                 type: "tool",
                 state: { ...part.state, ...val },
               } satisfies SessionV1.ToolPart)
+              // Refresh supervisor activity while the task tool is active.
+              yield* supervisorRegistry.touchActivity(sessionID, supervisorID).pipe(Effect.ignoreCause)
             }),
+          // Forward the task abort signal so a pending prompt closes when the task is aborted.
           ask: (req: any) =>
             permission
-              .ask({
-                ...req,
-                sessionID,
-                ruleset: Agent.runtimePermission(taskAgent, session.permission),
-              })
+              .ask(
+                {
+                  ...req,
+                  sessionID,
+                  ruleset: Agent.runtimePermission(taskAgent, session.permission),
+                },
+                taskAbort.signal,
+              )
               .pipe(Effect.orDie),
         })
         .pipe(
@@ -851,6 +1400,9 @@ const layer = Layer.effect(
           },
         } satisfies SessionV1.ToolPart)
       }
+
+      // Refresh supervisor activity when the task tool completes.
+      yield* supervisorRegistry.touchActivity(sessionID, supervisorID, { force: true }).pipe(Effect.ignoreCause)
 
       if (!task.command) return
 
@@ -973,6 +1525,8 @@ const layer = Layer.effect(
                 }
                 yield* sessions.updatePart(part)
               }
+              // Refresh supervisor activity when the shell tool finishes.
+              yield* supervisorRegistry.touchActivity(input.sessionID, "main", { force: true }).pipe(Effect.ignoreCause)
             }),
           )
 
@@ -985,8 +1539,10 @@ const layer = Layer.effect(
               )
               const cmd = ChildProcess.make(sh, args, {
                 cwd,
-                extendEnv: true,
-                env: { ...shellEnv.env, TERM: "dumb" },
+                // The parent environment minus credentials, as the shell tool passes it.
+                extendEnv: false,
+                // opencode 96f17ba0f (#72433): a user `!` command has no terminal either.
+                env: { ...withoutCredentials(process.env), ...NON_INTERACTIVE_ENV, ...shellEnv.env, TERM: "dumb" },
                 stdin: "ignore",
                 forceKillAfter: "3 seconds",
               })
@@ -997,6 +1553,8 @@ const layer = Layer.effect(
                   if (part.state.status === "running") {
                     part.state.metadata = { output }
                     yield* sessions.updatePart(part)
+                    // Refresh supervisor activity on shell output progress.
+                    yield* supervisorRegistry.touchActivity(input.sessionID, "main").pipe(Effect.ignoreCause)
                   }
                 }),
               )
@@ -1027,20 +1585,18 @@ const layer = Layer.effect(
       if (Exit.isSuccess(exit)) return exit.value
       const err = Cause.squash(exit.cause)
       if (Provider.ModelNotFoundError.isInstance(err)) {
-        const hint = err.suggestions?.length ? ` Did you mean: ${err.suggestions.join(", ")}?` : ""
         yield* events.publish(Session.Event.Error, {
           sessionID,
-          error: new NamedError.Unknown({
-            message: `Model not found: ${err.providerID}/${err.modelID}.${hint}`,
-          }).toObject(),
+          error: new NamedError.Unknown({ message: err.message }).toObject(),
         })
       }
       return yield* Effect.die(err)
     })
 
-    const currentModel = Effect.fnUntraced(function* (sessionID: SessionID) {
+    type CurrentModel = { providerID: ProviderV2.ID; modelID: ModelV2.ID; variant?: string }
+    const currentModel: (sessionID: SessionID) => Effect.Effect<CurrentModel> = Effect.fnUntraced(function* (sessionID) {
       const current = yield* db
-        .select({ model: SessionTable.model })
+        .select({ model: SessionTable.model, parentID: SessionTable.parent_id })
         .from(SessionTable)
         .where(eq(SessionTable.id, sessionID))
         .get()
@@ -1056,6 +1612,12 @@ const layer = Layer.effect(
         .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
         .pipe(Effect.orDie)
       if (Option.isSome(match) && match.value.info.role === "user") return match.value.info.model
+      // Hordecode-own (opencode 1.19.6 session/prompt.ts and MiMo 0.1.12 tool/workflow.ts:231 go to the
+      // provider default here): a child session nobody named a model for, such as a workflow step, runs on its parent's
+      // model. The default is the first of the provider's list, so steps ran on a paid model under a free one.
+      if (current?.parentID) {
+        return yield* currentModel(current.parentID)
+      }
       return yield* provider.defaultModel().pipe(Effect.orDie)
     })
 
@@ -1078,7 +1640,9 @@ const layer = Layer.effect(
       }
 
       const resolvedAgentModel = yield* agentModel(ag, input.model?.providerID)
-      const model = input.model ?? resolvedAgentModel ?? (yield* currentModel(input.sessionID))
+      const named = input.model ?? resolvedAgentModel
+      const sessionModel: CurrentModel | undefined = named ? undefined : yield* currentModel(input.sessionID)
+      const model = named ?? sessionModel!
       const same =
         resolvedAgentModel &&
         model.providerID === resolvedAgentModel.providerID &&
@@ -1089,7 +1653,10 @@ const layer = Layer.effect(
               .getModel(model.providerID, model.modelID)
               .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
           : undefined
-      const variant = input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
+      // Hordecode-own (opencode v1.19.6 session/prompt.ts drops it): a prompt that names no model, such as a scheduled one
+      // or a workflow step, keeps the reasoning level the person chose; it also reset the level of the session.
+      const variant =
+        input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined) ?? sessionModel?.variant
 
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
@@ -1153,7 +1720,6 @@ const layer = Layer.effect(
             const exit = yield* mcp.readResource(clientName, uri).pipe(Effect.exit)
             if (Exit.isSuccess(exit)) {
               const content = exit.value
-              if (!content) throw new Error(`Resource not found: ${clientName}/${uri}`)
               const items = Array.isArray(content.contents) ? content.contents : [content.contents]
               for (const c of items) {
                 if (!c || typeof c !== "object") continue
@@ -1506,6 +2072,33 @@ const layer = Layer.effect(
       // re-bind the scheduler.
       if (!internal) yield* sessions.activate(input.sessionID)
       if (!internal) yield* revert.cleanup(session)
+      // Ported from MiMo 0.1.12 packages/opencode/src/session/prompt.ts:2654-2668:
+      // settle assistant rows left without `time.completed` by a crash/interrupt.
+      // Sweep immediately only when the session is idle; a busy session keeps rows
+      // younger than ORPHAN_AGE_MS.
+      if (!internal) {
+        const current = yield* status.get(input.sessionID)
+        yield* sweepOrphanAssistants(
+          {
+            messages: (sessionID) => sessions.messages({ sessionID, agentID: "*" }),
+            isRunning: (agentID) => state.isRunning(input.sessionID, agentID),
+            updateMessage: (msg) => sessions.updateMessage(msg),
+          },
+          input.sessionID,
+          current.type === "idle",
+        ).pipe(Effect.orDie)
+        // Ported from MiMo 0.1.12 packages/opencode/src/session/prompt.ts:2621-2649:
+        // repair tool parts a killed process left running/pending, main slice only.
+        yield* sweepOrphanToolParts(
+          {
+            messages: (sessionID) => sessions.messages({ sessionID }),
+            isRunning: (agentID) => state.isRunning(input.sessionID, agentID),
+            updatePart: (part) => sessions.updatePart(part),
+          },
+          input.sessionID,
+          current.type === "idle",
+        ).pipe(Effect.orDie)
+      }
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
 
@@ -1536,10 +2129,18 @@ const layer = Layer.effect(
       })
     })
 
-    const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user").pipe(Effect.orDie)
+    const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID, agentID?: string) {
+      if (agentID !== undefined) {
+        const own = yield* sessions.messages({ sessionID, agentID }).pipe(Effect.orDie)
+        const lastAsst = own.findLast((m) => m.info.role === "assistant")
+        if (lastAsst) return lastAsst
+        if (own.length > 0) return own[own.length - 1]
+      }
+      const match = yield* sessions
+        .findMessage(sessionID, (m) => m.info.role !== "user", { agentID: "*" })
+        .pipe(Effect.orDie)
       if (Option.isSome(match)) return match.value
-      const msgs = yield* sessions.messages({ sessionID, limit: 1 }).pipe(Effect.orDie)
+      const msgs = yield* sessions.messages({ sessionID, limit: 1, agentID: "*" }).pipe(Effect.orDie)
       if (msgs.length > 0) return msgs[0]
       throw new Error("Impossible")
     })
@@ -1568,6 +2169,7 @@ const layer = Layer.effect(
           agent: input.agent,
           model: { providerID: input.model.providerID, modelID: input.model.id },
           boundaryCreatedAt: boundaryMsg?.info.time.created,
+          skipWriterWait: input.skipWriterWait,
         })
         .pipe(Effect.catch(() => Effect.succeed(false)))
       if (inserted) yield* prune.resetThresholds(input.sessionID)
@@ -1685,6 +2287,8 @@ const layer = Layer.effect(
         Effect.provideService(MCP.Service, mcp),
         Effect.provideService(Truncate.Service, truncate),
         Effect.provideService(RuntimeFlags.Service, flags),
+        // Carry the registry so tool progress/completion touches this turn's own row (MiMo v0.1.12 session/projectors.ts:134-168).
+        Effect.provideService(SupervisorRegistryService.Service, supervisorRegistry),
       )
       // All or nothing: a block naming a tool that is not resolved for this agent (unknown, or hidden by the
       // supervisor allowlist, which SessionTools.resolve applies) is not run. hasOwn: Object.prototype names
@@ -1730,10 +2334,33 @@ const layer = Layer.effect(
         let structuredRetries = 0
         let uncommittedHintInjected = false
         let textLoopRecoveryAttempts = 0
+        // MiMo 0.1.12 packages/opencode/src/session/prompt.ts:2860 (n-gram recovery counter).
+        let textNgramRecoveryAttempts = 0
+        // Bounded continuations after a transient/capacity failure that interrupted streamed output.
+        let midstreamRecoveries = 0
         let step = 0
+        const turnProgress = createTurnProgress()
         let textToolCallRetries = 0
-        // F4: at most one degenerate-end retry per user turn (each runLoop is one turn).
+        // Bounded retries for a degenerate end; fragment/repetition stay at one,
+        // empty/think-only use the invalid-output continuation limit.
+        // Follows MiMo v0.1.12 prompt.ts:3034-3056
+        // (MIMOCODE_INVALID_OUTPUT_CONTINUATION_LIMIT, flag.ts:104) and the core
+        // port at core/src/session/prompt.ts:1911-1960.
         let degenerateRetries = 0
+        // Bounded empty/think-only continuations, counted separately so a fragment
+        // retry does not consume the invalid-output budget.
+        let invalidOutputContinuations = 0
+        // Cues fired per user message in this loop call (sticky; see mergeMemoryCues).
+        const memoryReminderCues = new Map<string, string[]>()
+        // Bounded re-entry when work lands after this iteration's message read
+        // but before the finish gate breaks. Each re-entry
+        // consumes one arrival, so this cap is also the per-loop-call ceiling on
+        // chained arrivals.
+        const TAIL_RECHECK_CAP = 3
+        let tailRechecks = 0
+        const MIDSTREAM_RECOVERY_LIMIT = 3
+        // Hordecode: tracks whether this user turn already produced usable output.
+        let producedAnswerThisTurn = false
         // C4b: the degenerate retry below applies only to a step this loop call produced. A turn
         // that finished before runLoop was entered (an idle session woken by an inbox/supervisor
         // message) exits as before instead of starting a paid LLM retry on every wake.
@@ -1742,14 +2369,84 @@ const layer = Layer.effect(
         const dropReplay = new Map<string, DegenerateKind>()
         let skipOverflowCheck = false
         const compactionGuard = CompactionGuard.make()
+        // Bounded no-progress guard; departs from opencode 1.19.6 prompt.ts:1161-1167, opencode 2.5.0 core/src/session/runner/llm.ts:376-380 and MiMo 0.1.12 prompt.ts:3600-3612 (all unbounded when every step finishes).
+        const windowTooSmall = Effect.fn("SessionPrompt.windowTooSmall")(function* (
+          msgs: SessionV1.WithParts[],
+          stepID: string,
+          model?: unknown,
+        ) {
+          const stuck = CompactionGuard.overflowed(compactionGuard, msgs, stepID)
+          if (stuck <= CompactionGuard.MAX_STUCK) return false
+          // Hordecode D13: when the limit comes from compaction.max_context, name the key and value
+          // instead of blaming the model window (the guard itself follows no reference).
+          const window = model
+            ? yield* config.get().pipe(
+                Effect.map((cfg) => overflowContextWindow({ cfg: cfg as never, model: model as never })),
+                Effect.catch(() => Effect.succeed(undefined)),
+              )
+            : undefined
+          const error = new NamedError.Unknown({
+            message:
+              window?.source === "config"
+                ? `The configured context limit is too small for the current system prompt and tools: compaction.max_context is ${window.effective} tokens (model window ${window.hard}), and the context is still over the limit right after compaction. Raise or remove compaction.max_context in config, or disable some tools.`
+                : "The model's context window is too small for the current system prompt and tools: the context is still over the limit right after compaction. Use a model with a larger context window or disable some tools.",
+          })
+          yield* bus.publish(CompactionGuard.Failed, {
+            sessionID,
+            reason: "window",
+            attempts: stuck - 1,
+            message: error.data.message,
+          })
+          yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
+          yield* Effect.logWarning("rl:exit", { "session.id": sessionID, site: "overflow:window" })
+          return true
+        })
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+
+        // MiMo 0.1.12 packages/opencode/src/session/prompt.ts:3218-3254 (REMIND -> REPLAN escalation).
+        const handleTextRepeat = Effect.fn("SessionPrompt.handleTextRepeat")(function* (lastUser: SessionV1.User) {
+          const recoveryText = ngramRecoveryText(textNgramRecoveryAttempts)
+          if (recoveryText === undefined) {
+            const error = new NamedError.Unknown({
+              message: `Text repetition detected: repeated n-grams after ${TEXT_NGRAM_MAX_RECOVERY} recovery attempts. Session terminated.`,
+            }).toObject()
+            yield* Effect.logWarning("text-ngram:terminate", { sessionID, attempts: textNgramRecoveryAttempts })
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            return false
+          }
+          textNgramRecoveryAttempts++
+          const reentry = yield* sessions.updateMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID,
+            agent: lastUser.agent,
+            agentID: lastUser.agentID,
+            model: lastUser.model,
+            tools: lastUser.tools,
+            format: lastUser.format,
+            time: { created: Date.now() },
+          } satisfies SessionV1.User)
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            messageID: reentry.id,
+            sessionID,
+            type: "text",
+            synthetic: true,
+            text: recoveryText,
+          } satisfies SessionV1.TextPart)
+          yield* Effect.logInfo("text-ngram:recover", { sessionID, attempt: textNgramRecoveryAttempts - 1 })
+          return true
+        })
 
         // Task stop-condition gate (root session, main agent only): before honoring a stop, nudge
         // once per non-terminal task board with a synthetic user turn; after
-        // MAX_TASK_GATE_MAIN_REACT nudges warn and allow the stop.
+        // MAX_TASK_GATE_MAIN_REACT nudges (1) warn, allow the stop and stay quiet for that same board.
         // Mirrors core/src/session/prompt.ts:1822-1870 (TaskGate.decide :1834).
         const taskGate = Effect.fn("SessionPrompt.taskGate")(function* (lastUser: SessionV1.User) {
           if ((agentID ?? "main") !== "main" || session.parentID) return false
+          // Hordecode-own: a turn started by a peer message answers that message only;
+          // nudging the user's open tasks from it started an unasked extra turn.
+          if (String(lastUser.id).startsWith("msg_peer_")) return false
           const agent = yield* agents.get(lastUser.agent).pipe(Effect.orElseSucceed(() => undefined))
           if (agent && Permission.disabled(["task"], agent.permission).has("task")) return false
           if (lastUser.tools?.["task"] === false) return false
@@ -1761,15 +2458,32 @@ const layer = Layer.effect(
             maxReact: MAX_TASK_GATE_MAIN_REACT,
             mode: "main",
           }).pipe(Effect.provideService(TaskRegistry.Service, taskRegistry))
+          if ("error" in decision) {
+            const message = `Cannot verify task gate: ${decision.error}. Stop blocked; task board is unavailable.`
+            yield* Effect.logWarning(message, { "session.id": sessionID })
+            yield* events
+              .publish(Session.Event.Error, {
+                sessionID,
+                error: new NamedError.Unknown({ message }).toObject(),
+              })
+              .pipe(Effect.ignore)
+            yield* bus.publish(TuiEvent.ToastShow, { message, variant: "error" }).pipe(Effect.ignore)
+            return yield* Effect.die(new Error(message))
+          }
           if (!decision.needReentry) {
-            if (decision.capExceeded)
+            if (decision.capExceeded) {
               yield* Effect.logWarning("task gate hit cap; allowing stop", {
                 "session.id": sessionID,
                 incompleteTasks: decision.incompleteTasks,
               })
+              // Hordecode-own: the agent stopped again over the same board after a nudge (user may have
+              // asked to leave the tasks open); stay quiet for this exact set until it changes.
+              yield* taskGateState.acknowledge(sessionID, decision.board)
+            }
             yield* taskGateState.clear(sessionID)
             return false
           }
+          if ((yield* taskGateState.acknowledged(sessionID)) === decision.board) return false
           yield* taskGateState.bump(sessionID)
           const reentry = yield* sessions.updateMessage({
             id: MessageID.ascending(),
@@ -1790,6 +2504,104 @@ const layer = Layer.effect(
             synthetic: true,
           } satisfies SessionV1.TextPart)
           return true
+        })
+
+        // memory-enforce.ts: env switches over config `memory.*` over the defaults.
+        const enforce = memoryEnforceFlags((yield* config.get()).memory)
+        // Opt-in: re-enter once when a stated rule was not recorded.
+        const memoryStopGate = Effect.fn("SessionPrompt.memoryStopGate")(function* (lastUser: SessionV1.User) {
+          if (!enforce.gate || (agentID ?? "main") !== "main" || session.parentID) return false
+          if (lastUser.format?.type === "json_schema" || lastUser.tools?.["memory_add"] === false) return false
+          const agent = yield* agents.get(lastUser.agent).pipe(Effect.orElseSucceed(() => undefined))
+          if (agent && Permission.disabled(["memory_add"], agent.permission).has("memory_add")) return false
+          const current = yield* MessageV2.filterCompactedEffect(sessionID, { agentID: "main" }).pipe(
+            Effect.provideService(Database.Service, database),
+          )
+          const decision = memoryGate({
+            messages: current,
+            memoryRoot: Global.Path.memory,
+            writable: isMemoryWriteEnabled(yield* config.get()),
+          })
+          if (!decision) return false
+          const reentry = yield* sessions.updateMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID,
+            agent: lastUser.agent,
+            agentID: lastUser.agentID,
+            model: lastUser.model,
+            tools: lastUser.tools,
+            time: { created: Date.now() },
+          } satisfies SessionV1.User)
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            messageID: reentry.id,
+            sessionID,
+            type: "text",
+            text: decision.text,
+            synthetic: true,
+          } satisfies SessionV1.TextPart)
+          yield* Effect.logInfo("memory:gate", { "session.id": sessionID })
+          return true
+        })
+
+        // session.parentID is the top-level signal here, not the agent persona name.
+        const goalGate = Effect.fn("SessionPrompt.goalGate")(function* (lastUser: SessionV1.User) {
+          if ((agentID ?? "main") !== "main" || session.parentID) return false
+          if (!(yield* goal.get(sessionID))) return false
+          const current = yield* MessageV2.filterCompactedEffect(sessionID, { agentID: "main" }).pipe(
+            Effect.provideService(Database.Service, database),
+          )
+          const judged = current.findLast((m) => m.info.role === "assistant")
+          const judge = Effect.fn("SessionPrompt.goalJudge")(function* (condition: string) {
+            yield* status.set(sessionID, { type: "busy", message: "Checking the goal\u2026" })
+            const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+            const agent = yield* agents.get(lastUser.agent)
+            const result = yield* judgeGoal({ llm, model, user: lastUser, agent, sessionID, condition, messages: current })
+            if (judged?.info.role === "assistant") {
+              // Counted like the advisor's call: the usage rides on an ignored part of the judged message. The verdict
+              // is stored with it, so a reopened session still shows why the agent went on or stopped.
+              const usage = result.usage ? Session.getUsage({ model, usage: result.usage }) : undefined
+              const verdict =
+                "verdict" in result ? result.verdict : { ok: false, error: true, reason: result.failed }
+              const outcome = verdict.ok
+                ? "met"
+                : "error" in verdict
+                  ? "no answer"
+                  : verdict.impossible
+                    ? "impossible"
+                    : "not met"
+              const now = Date.now()
+              yield* sessions
+                .updatePart({
+                  id: PartID.ascending(),
+                  messageID: judged.info.id,
+                  sessionID,
+                  type: "text",
+                  text: `Goal check, ${outcome}: ${verdict.reason}`,
+                  synthetic: true,
+                  ignored: true,
+                  time: { start: now, end: now },
+                  metadata: { goalCheck: { usage, verdict: { ...verdict, attempt: ((yield* goal.get(sessionID))?.react ?? 0) + 1 } } },
+                } satisfies SessionV1.TextPart)
+                .pipe(Effect.ignore)
+              if (usage)
+                yield* sessions.updateMessage({ ...judged.info, cost: judged.info.cost + usage.cost }).pipe(Effect.ignore)
+            }
+            return result
+          })
+          return yield* Goal.runGate({
+            sessionID,
+            // opencode MessageV2.User vs core MessageV2.User (required retryCount)
+            lastUser: lastUser as unknown as Parameters<typeof Goal.runGate>[0]["lastUser"],
+            judgedMessageID: judged?.info.id,
+            judge,
+          }).pipe(
+            Effect.provideService(Goal.Service, goal),
+            Effect.provideService(Bus.Service, bus),
+            // opencode Session.Interface vs core Session.Interface
+            Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
+          )
         })
 
         // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1088 (before `while (true)` in runLoop)
@@ -1831,12 +2643,12 @@ const layer = Layer.effect(
           // yielding it here corrupts runLoop's Effect type (see note above).
           const inbox = inboxServiceRef.current
           if (inbox) yield* inbox.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
-          // XH slice 2: peer rows use the same synthetic-user path. The ref keeps
+          // Peer rows use the same synthetic-user path. The ref keeps
           // PeerMessage out of runLoop's Effect type; the poller wakes idle sessions.
           const peer = peerDrainRef.current
           if (peer) yield* peer.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
 
-          let msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          let msgs = yield* MessageV2.filterCompactedEffect(sessionID, { agentID: agentID ?? "main" }).pipe(
             Effect.provideService(Database.Service, database),
           )
           // F4: the retry request drops the degenerate step's reasoning and payload text; stored rows stay.
@@ -1881,7 +2693,7 @@ const layer = Layer.effect(
           // so the identity is stable across the loop.
           const agent = yield* agents.get(lastUser.agent)
           // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1178 (agent.steps ?? Infinity)
-          // No default cap (owner, 2026-11-07): the fallback is Infinity, matching upstream opencode
+          // No default cap: the fallback is Infinity, matching upstream opencode
           // and MiMo 0.1.11. The hard ceiling only backstops a configured limit: with Infinity,
           // Math.max(STEP_LIMIT_CEILING, Infinity) is Infinity, so neither the cap nor the forced
           // text-only step fires.
@@ -1897,7 +2709,9 @@ const layer = Layer.effect(
             break
           }
           // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1098 (after the lastUser check)
-          if (yield* contract.envelope()) break
+          const breached = yield* contract.envelope()
+          yield* publishContract(sessionID)
+          if (breached) break
 
           // SessionV1.Part has no "checkpoint" type (checkpoint parts live in core's V2
           // part system, invisible here) -- only compaction parts signal recovery.
@@ -1917,6 +2731,25 @@ const layer = Layer.effect(
             entryAssistantCaptured = true
           }
           const producedThisLoop = lastAssistantMsg !== undefined && lastAssistantMsg.info.id !== entryAssistantID
+          const person = msgs.findLast(
+            (msg) => msg.info.role === "user" && msg.parts.some((part) => part.type === "text" && !part.synthetic),
+          )
+          if (
+            turnProgress.exhausted({
+              turnID: person?.info.id,
+              message: producedThisLoop ? lastAssistantMsg : undefined,
+            }) &&
+            lastAssistant
+          ) {
+            const error = new NamedError.Unknown({
+              message: `The turn was stopped: the last ${NO_PROGRESS_LIMIT} model steps brought nothing new. Send a message to continue.`,
+            }).toObject()
+            lastAssistant.error = error
+            yield* sessions.updateMessage(lastAssistant)
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            yield* Effect.logWarning("rl:no-progress", { "session.id": sessionID, step })
+            break
+          }
           // Some providers return "stop" even when the assistant message contains
           // tool calls. Keep the loop running so tool results can be sent back to
           // the model, but ignore cleanup-marked interrupted orphans.
@@ -1924,12 +2757,55 @@ const layer = Layer.effect(
             lastAssistantMsg?.parts.some(
               (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
             ) ?? false
+          // Hordecode-own (opencode v1.19.6 and MiMo 0.1.12 only ask for text on the last step): a model or an endpoint
+          // that ignores tool_choice "none" went on to the ceiling of 200 steps, at the person's cost. A message that
+          // waits in the queue is still answered.
+          if (
+            lastAssistant &&
+            step >= maxSteps &&
+            hasToolCalls &&
+            producedThisLoop &&
+            lastAssistant.finish === "tool-calls" &&
+            !lastAssistant.error &&
+            lastAssistant.parentID === lastUser.id
+          ) {
+            const error = new NamedError.Unknown({
+              message: `The turn was stopped at its limit of ${maxSteps} steps (setting "steps"). Send a message to continue.`,
+            }).toObject()
+            lastAssistant.error = error
+            yield* sessions.updateMessage(lastAssistant)
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            yield* Effect.logInfo("rl:exit", { "session.id": sessionID, step, site: "steps:limit" })
+            break
+          }
+          // Hordecode: snapshot before this message, then fold this message's output in.
+          // A mid-stream close after the turn produced output must continue, not retry.
+          const priorAnswer = producedAnswerThisTurn
+          producedAnswerThisTurn =
+            producedAnswerThisTurn ||
+            hasToolCalls ||
+            (lastAssistantMsg?.parts.some(
+              (part) => part.type === "text" && !part.synthetic && !part.ignored && (part.text ?? "").trim().length > 0,
+            ) ??
+              false)
+          // Hordecode: a finish-less stream is retried only when the turn has no usable
+          // output yet; with output it continues the loop like an unknown finish always did.
+          const finishless = lastAssistant?.finish === undefined || lastAssistant?.finish === "unknown"
+          const lostCall =
+            lastAssistantMsg !== undefined &&
+            isLostCall({ finish: lastAssistant?.finish, parts: lastAssistantMsg.parts })
+          const degenerate = lastAssistant
+            ? degenerateStep({ finish: lastAssistant.finish, error: lastAssistant.error, parts: lastAssistantMsg?.parts ?? [] })
+            : undefined
 
           if (
-            lastAssistant?.finish &&
-            !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
+            // Hordecode: every non-tool-call terminal enters this block. Length drives the
+            // output-length continuation; a finish-less empty turn drives the one retry.
+            lastAssistant &&
+            (lastAssistant.finish !== "tool-calls" || lostCall) &&
             !hasToolCalls &&
-            lastAssistant.parentID === lastUser.id
+            lastAssistant.parentID === lastUser.id &&
+            (!finishless || !priorAnswer)
           ) {
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
@@ -1949,7 +2825,7 @@ const layer = Layer.effect(
             // marked UnknownError, because the v1 session error union has no TextToolCallError; on cap
             // exhaustion see the salvage/notice block below (HORDECODE_DSML_SALVAGE, HORDECODE_DSML_NOTICE).
             const dsmlToolCallStop =
-              lastAssistant.finish === "stop" &&
+              (lastAssistant.finish === "stop" || lostCall) &&
               !lastAssistant.error &&
               !lastAssistantMsg?.parts.some((part) => part.type === "tool") &&
               (lastAssistantMsg?.parts.some((part) => {
@@ -1962,17 +2838,23 @@ const layer = Layer.effect(
             // reasoning tail dominated by one repeated n-gram (session/degenerate-step.ts).
             // One retry per user turn, subagents included; the retry request drops this step's
             // reasoning and fragment (Addendum B), stored rows stay intact.
-            const degenerate = degenerateStep({
-              finish: lastAssistant.finish,
-              error: lastAssistant.error,
-              parts: lastAssistantMsg?.parts ?? [],
-            })
             const invalidOutputPolicy = resolveInvalidOutputPolicy({
               agentName: lastUser.agent,
               agentID: lastUser.agentID,
             })
-            if (degenerate && !dsmlToolCallStop && degenerateRetries === 0 && lastAssistantMsg && producedThisLoop) {
-              degenerateRetries++
+            if (
+              degenerate &&
+              !dsmlToolCallStop &&
+              (degenerate.kind === "empty" || degenerate.kind === "think-only"
+                ? invalidOutputContinuations < Flag.HORDECODE_INVALID_OUTPUT_CONTINUATION_LIMIT
+                : degenerateRetries === 0) &&
+              lastAssistantMsg &&
+              !lastAssistantMsg.parts.some((part) => part.type === "text" && part.metadata?.textNgramRepeat) &&
+              producedThisLoop &&
+              !(priorAnswer && (lastAssistant.finish === undefined || lastAssistant.finish === "unknown"))
+            ) {
+              if (degenerate.kind === "empty" || degenerate.kind === "think-only") invalidOutputContinuations++
+              else degenerateRetries++
               dropReplay.set(lastAssistantMsg.info.id, degenerate.kind)
               const now = Date.now()
               yield* sessions
@@ -1985,7 +2867,7 @@ const layer = Layer.effect(
                   text:
                     degenerate.kind === "repetition"
                       ? "The model repeated itself; the step was stopped and retried once."
-                      : degenerate.kind === "fragment"
+                      : degenerate.kind === "fragment" || degenerate.kind === "lost-call"
                         ? "The model ended the step without a tool call; retrying once."
                         : "The model returned no usable answer (reasoning only or empty); retrying once.",
                   synthetic: true,
@@ -2020,11 +2902,15 @@ const layer = Layer.effect(
                     ? "Your previous response ended with a stray tool-markup fragment and the tool call it was making was lost."
                     : degenerate.kind === "repetition"
                       ? "Your previous reasoning was repeating and the step was cut."
+                      : degenerate.kind === "lost-call"
+                      ? "Your previous response announced a tool call, but no call arrived."
                       : "Your previous response contained no usable answer (it had only reasoning, or was empty).",
                   degenerate.kind === "fragment"
                     ? "Re-issue it through the real tool channel; do not paste markup as text."
                     : degenerate.kind === "repetition"
                       ? "Continue the task from where it stopped; do not repeat the same reasoning."
+                      : degenerate.kind === "lost-call"
+                      ? "Make the call now, or finish the turn if the work is done; do not repeat the text you already wrote."
                       : invalidOutputPolicy === "checkpoint"
                         ? [
                             "Your checkpoint writer turn ended without a completion signal.",
@@ -2039,12 +2925,12 @@ const layer = Layer.effect(
             }
             if (
               degenerate &&
-              degenerateRetries > 0 &&
+              invalidOutputContinuations >= Flag.HORDECODE_INVALID_OUTPUT_CONTINUATION_LIMIT &&
               (degenerate.kind === "empty" || degenerate.kind === "think-only") &&
               lastAssistantMsg
             ) {
               const error = new NamedError.Unknown({
-                message: "Model returned no usable answer (reasoning only or empty) after one retry.",
+                message: `Model returned no usable answer (reasoning only or empty) after ${invalidOutputContinuations} retries.`,
               }).toObject()
               lastAssistant.error = error
               yield* sessions.updateMessage(lastAssistant)
@@ -2136,7 +3022,9 @@ const layer = Layer.effect(
               summary: lastAssistant.summary,
               hasClientTool:
                 lastAssistantMsg?.parts.some(
-                  (part) => part.type === "tool" && !part.metadata?.providerExecuted,
+                  // opencode 43a3de8ca (#74845): a discarded call is not a pending one, so the
+                  // cut-off reply still gets its continuation.
+                  (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
                 ) ?? false,
               continuations: outputLengthContinuations,
               limit: Flag.HORDECODE_OUTPUT_LENGTH_CONTINUATION_LIMIT,
@@ -2164,7 +3052,7 @@ const layer = Layer.effect(
                 sessionID,
                 type: "text",
                 synthetic: true,
-                text: OUTPUT_LENGTH_REMINDER,
+                text: outputLengthReminder(msgs),
               })
               continue
             }
@@ -2218,30 +3106,10 @@ const layer = Layer.effect(
               continue
             }
             if (lastUser && (yield* taskGate(lastUser))) continue
-            // Goal stop-condition gate (only for main agent, not subagents).
-            // Goal.runGate treats agentID "main" (its default) as the top-level
-            // thread and skips gating for anything else -- session.parentID is
-            // this codebase's actual top-level-vs-subagent signal (see the
-            // !session.parentID check above), not the agent *persona* name
-            // (e.g. "build"), which is never literally "main" and made this
-            // gate a permanent no-op.
-            if (lastUser) {
-              // Narrowed casts: opencode MessageV2 (SessionV1 shapes, optional retryCount) vs core MessageV2 (required retryCount) + dual-path Session tag
-              const shouldReenter = yield* Goal.runGate({
-                sessionID,
-                // opencode/src/session/prompt.ts:1399 (opencode MessageV2) vs core/src/session/goal.ts (core MessageV2)
-                lastUser: lastUser as unknown as Parameters<typeof Goal.runGate>[0]["lastUser"],
-                // opencode/src/session/prompt.ts:1400 (opencode MessageV2[]) vs core/src/session/goal.ts (core MessageV2[])
-                msgs: msgs as unknown as Parameters<typeof Goal.runGate>[0]["msgs"],
-                agentID: session.parentID ? lastUser.agent : undefined,
-              }).pipe(
-                Effect.provideService(Goal.Service, goal),
-                Effect.provideService(Bus.Service, bus),
-                // opencode/src/session/prompt.ts:1405 (opencode Session.Interface) vs core/src/session/goal.ts (CoreSessionInterface)
-                Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
-              )
-              if (shouldReenter) continue
-            }
+            if (lastUser && (yield* memoryStopGate(lastUser))) continue
+            // Goal stop-condition gate. This is the only site, as in MiMo 0.1.12 session/prompt.ts:2928: the loop
+            // reaches it when an answer finished on its own.
+            if (lastUser && (yield* goalGate(lastUser))) continue
             // FORK_DELTA: MiMo v0.1.16 session/prompt.ts:4332-4354 + session/prompt/uncommitted-hint.ts
             if (
               !uncommittedHintInjected &&
@@ -2291,18 +3159,14 @@ const layer = Layer.effect(
               }
             }
             // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1128 ("exiting loop" before `break`)
-            if (lastUser && (yield* contract.stop(lastUser))) continue
+            if (lastUser && (yield* contract.stop(lastUser).pipe(Effect.tap(() => publishContract(sessionID))))) continue
 
             // Auto-dream/distill at the end of a root session. The trigger is
             // per exact directory and requires N completed sessions since the
             // last run; the prompt carries the code-generated scope. Skip the
             // auto sessions themselves: they are roots too, and interval 0
             // would otherwise spawn an unbounded chain.
-            if (
-              !session.parentID &&
-              session.title !== AUTO_DREAM_TITLE &&
-              session.title !== AUTO_DISTILL_TITLE
-            ) {
+            if (!session.parentID && !isSystemSession(session)) {
               const cfg = yield* config.get()
               const dreamTrigger = yield* shouldAutoDream(cfg, { directory: ctx.directory }).pipe(
                 Effect.catch(() => Effect.succeed(false)),
@@ -2312,17 +3176,53 @@ const layer = Layer.effect(
               )
               if (dreamTrigger || distillTrigger) {
                 const dreamScope = dreamTrigger
-                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 7 })
+                  ? yield* buildDreamScope({
+                      directory: ctx.directory,
+                      projectID: ctx.project.id,
+                      windowDays: 7,
+                      mode: "auto",
+                    })
                   : undefined
                 const distillScope = distillTrigger
-                  ? yield* buildDreamScope({ directory: ctx.directory, projectID: ctx.project.id, windowDays: 30 })
+                  ? yield* buildDreamScope({
+                      directory: ctx.directory,
+                      projectID: ctx.project.id,
+                      windowDays: 30,
+                      mode: "auto",
+                      assetDirs: yield* distillAssetDirs(),
+                    })
                   : undefined
                 const dreamMemoryFile = memoryPath((dreamScope ?? distillScope)!.projectKey)
                 const mdl = { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID }
+                const reportAutoFailure = Effect.fnUntraced(function* (
+                  label: "dream" | "distill",
+                  runSessionID: SessionID | undefined,
+                  days: number,
+                  cause: Cause.Cause<unknown>,
+                ) {
+                  const squashed = Cause.squash(cause)
+                  const reason = squashed instanceof Error ? squashed.message : String(squashed)
+                  const failedTitle = label === "dream" ? AUTO_DREAM_FAILED_TITLE : AUTO_DISTILL_FAILED_TITLE
+                  const next = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+                  if (runSessionID) {
+                    yield* sessions.setTitle({ sessionID: runSessionID, title: failedTitle }).pipe(Effect.ignore)
+                  }
+                  yield* Effect.logError(`auto-${label} prompt failed`, { error: reason })
+                  yield* events
+                    .publish(Session.Event.Error, {
+                      sessionID,
+                      error: new NamedError.Unknown({
+                        message: `Auto ${label} failed: ${reason}. Next auto retry: ${next}.`,
+                      }).toObject(),
+                    })
+                    .pipe(Effect.ignore)
+                })
                 if (dreamTrigger) {
+                  let runID: SessionID | undefined
                   yield* Effect.gen(function* () {
-                    const s = yield* sessions.create({ title: AUTO_DREAM_TITLE })
-                    yield* prompt({
+                    const s = yield* sessions.create({ title: AUTO_DREAM_RUNNING_TITLE })
+                    runID = s.id
+                    const outcome = yield* prompt({
                       sessionID: s.id,
                       agent: "dream",
                       model: mdl,
@@ -2335,15 +3235,23 @@ const layer = Layer.effect(
                         },
                       ],
                     })
+                    if (outcome && outcome.info.role === "assistant" && outcome.info.error) {
+                      return yield* Effect.fail(new Error(JSON.stringify(outcome.info.error)))
+                    }
+                    yield* sessions.setTitle({ sessionID: s.id, title: AUTO_DREAM_TITLE }).pipe(Effect.ignore)
                   }).pipe(
-                    Effect.catch((err: unknown) => Effect.logError("auto-dream prompt failed", { error: String(err) })),
+                    Effect.catchCause((cause) =>
+                      reportAutoFailure("dream", runID, cfg.dream?.interval_days ?? 7, cause),
+                    ),
                     Effect.forkIn(scope),
                   )
                 }
                 if (distillTrigger) {
+                  let runID: SessionID | undefined
                   yield* Effect.gen(function* () {
-                    const s = yield* sessions.create({ title: AUTO_DISTILL_TITLE })
-                    yield* prompt({
+                    const s = yield* sessions.create({ title: AUTO_DISTILL_RUNNING_TITLE })
+                    runID = s.id
+                    const outcome = yield* prompt({
                       sessionID: s.id,
                       agent: "distill",
                       model: mdl,
@@ -2356,14 +3264,55 @@ const layer = Layer.effect(
                         },
                       ],
                     })
+                    if (outcome && outcome.info.role === "assistant" && outcome.info.error) {
+                      return yield* Effect.fail(new Error(JSON.stringify(outcome.info.error)))
+                    }
+                    yield* sessions.setTitle({ sessionID: s.id, title: AUTO_DISTILL_TITLE }).pipe(Effect.ignore)
                   }).pipe(
-                    Effect.catch((err: unknown) => Effect.logError("auto-distill prompt failed", { error: String(err) })),
+                    Effect.catchCause((cause) =>
+                      reportAutoFailure("distill", runID, cfg.distill?.interval_days ?? 30, cause),
+                    ),
                     Effect.forkIn(scope),
                   )
                 }
               }
             }
 
+            // A summarize, inbox or peer request that lands
+            // after this iteration's message read is invisible to the gate above and
+            // was dropped until the next prompt. Re-check after every terminal
+            // iteration so a chain of arrivals is drained, but cap the re-entries per
+            // loop call: a flooded session must not keep one run alive forever. At the
+            // cap the work stays pending for the next prompt, same as before.
+            {
+              const tailMsgs = yield* MessageV2.filterCompactedEffect(sessionID, { agentID: agentID ?? "main" }).pipe(
+                Effect.provideService(Database.Service, database),
+              )
+              const tail = MessageV2.latest(tailMsgs)
+              const tailInbox = inboxServiceRef.current
+                ? yield* inboxServiceRef.current
+                    .pending(sessionID, agentID ?? "main")
+                    .pipe(Effect.orElseSucceed(() => false))
+                : false
+              const tailUser = tail.user !== undefined && tail.user.id !== lastUser.id
+              const pending = tailInbox || tailUser || tail.tasks.length > 0
+              if (pending && tailRechecks >= TAIL_RECHECK_CAP) {
+                yield* Effect.logInfo("rl:tail-recheck-cap", {
+                  "session.id": sessionID,
+                  count: tailRechecks,
+                })
+              }
+              if (pending && tailRechecks < TAIL_RECHECK_CAP) {
+                tailRechecks++
+                yield* Effect.logInfo("rl:tail-recheck", {
+                  "session.id": sessionID,
+                  inbox: tailInbox,
+                  user: tailUser,
+                  tasks: tail.tasks.length,
+                })
+                continue
+              }
+            }
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             yield* Effect.logInfo("rl:exit", { "session.id": sessionID, step, site: "finish-gate" })
             break
@@ -2371,7 +3320,7 @@ const layer = Layer.effect(
 
           step++
           // Per-step turn heartbeat: only writer of turn_count; advances last_turn_time/time_updated so the orchestrator can tell progressing children from stalled ones. Safe 0-row no-op when no registry row exists.
-          yield* supervisorRegistry.updateTurn(sessionID, agentID ?? "main").pipe(Effect.ignore)
+          yield* supervisorRegistry.updateTurn(sessionID, agentID ?? "main").pipe(Effect.ignoreCause)
           // Title generation runs in its own fiber so the first model call is never
           // delayed by it (upstream 1.18.15 prompt.ts:1141-1147 forks it the same way).
           // Retried on steps 2-4 while the title is still the default, so a transient
@@ -2393,7 +3342,16 @@ const layer = Layer.effect(
                     error: Cause.squash(cause),
                     step,
                     "session.id": sessionID,
-                  }),
+                  }).pipe(
+                    Effect.andThen(
+                      bus
+                        .publish(TuiEvent.ToastShow, {
+                          message: "Title generation failed; continuing.",
+                          variant: "warning",
+                        })
+                        .pipe(Effect.ignore),
+                    ),
+                  ),
                 ),
                 Effect.forkIn(scope),
               )
@@ -2404,12 +3362,22 @@ const layer = Layer.effect(
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
+            yield* handleSubtask({
+              task,
+              model,
+              lastUser,
+              sessionID,
+              session,
+              msgs,
+              supervisorID: agentID ?? "main",
+            })
             continue
           }
 
+          // opencode 1.19.6 prompt.ts:1152 and MiMo 0.1.12 prompt.ts:3513 pass lastUser.id; the summary must bind to the message owning the compaction part.
           if (task?.type === "compaction") {
-            const attempts = CompactionGuard.advance(compactionGuard, msgs, lastUser.id)
+            const parentID = task.messageID
+            const attempts = CompactionGuard.advance(compactionGuard, msgs, parentID)
             if (attempts > CompactionGuard.MAX_CONSECUTIVE) {
               yield* bus.publish(CompactionGuard.Failed, { sessionID, reason: "limit", attempts: attempts - 1 })
               yield* Effect.logWarning("rl:exit", { "session.id": sessionID, step, site: "compaction:limit" })
@@ -2417,19 +3385,24 @@ const layer = Layer.effect(
             }
             const result = yield* compaction.process({
               messages: msgs,
-              parentID: lastUser.id,
+              parentID,
               sessionID,
-              auto: task.auto,
+              // step > 1: /compact arrived while this loop was working; on an idle session it only compacts
+              auto: task.auto || (step > 1 && workLeftOpen(msgs, parentID)),
               overflow: task.overflow,
             })
             if (result === "stop") {
               const failed = CompactionGuard.failure(
-                yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)),
+                yield* MessageV2.filterCompactedEffect(sessionID, { agentID: agentID ?? "main" }).pipe(Effect.provideService(Database.Service, database)),
               )
               if (failed) yield* bus.publish(CompactionGuard.Failed, { sessionID, reason: "error", attempts, ...failed })
               yield* Effect.logInfo("rl:exit", { "session.id": sessionID, step, site: "compaction:stop" })
               break
             }
+            // MiMo 0.1.11 prompt.ts:398 resets the checkpoint threshold ladder only for a rebuild;
+            // a compaction also replaces the history and shrinks the context, so re-arm it here
+            // for the main agent only (the same scope the threshold ladder serves).
+            if (!agentID || agentID === "main") yield* prune.resetThresholds(sessionID)
             continue
           }
 
@@ -2446,18 +3419,43 @@ const layer = Layer.effect(
           // (bounded-computation agents design).
           const isBoundedComputation = agent?.native === true && agent?.hidden === true
 
-          if (!skipOverflowCheck && !usageRecovered && !isBoundedComputation && lastFinished && lastFinished.tokens) {
+          const capCfg = yield* config.get()
+          // Hordecode: the spend caps of this tree and this installation, read before
+          // every model call. Shared by the main path and the fork-agent path so a
+          // background writer cannot spend past a cap the main turn already stops at.
+          const spendCaps = () => spendCapsFor(sessionID, capCfg)
+          // Hordecode: no checkpoint writer starts while a spend cap is over: it could only stop
+          // at the cap (fork path below) and a stopped writer counts as a failure that retries on
+          // the parent model and raises a notice (checkpoint.ts fallback).
+          const overCap = (yield* spendCaps())?.breached !== undefined
+          if (!overCap && !skipOverflowCheck && !usageRecovered && !isBoundedComputation && lastFinished && lastFinished.tokens) {
             const fireOps = yield* ops()
             yield* prune
               .fireCheckpoints({
                 sessionID,
-                // opencode/src/session/prompt.ts:1533 (Provider.Model V2) vs core/src/session/processor.ts (Provider.Model V1)
-                model: model as unknown as Parameters<typeof prune.fireCheckpoints>[0]["model"],
+                model,
                 tokens: lastFinished.tokens,
                 promptOps: fireOps,
                 agentID: lastUser.agentID,
               })
-              .pipe(Effect.ignore)
+              .pipe(
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+                  return Effect.logWarning("checkpoint check failed, continuing", {
+                    error: Cause.squash(cause),
+                    "session.id": sessionID,
+                  }).pipe(
+                    Effect.andThen(
+                      bus
+                        .publish(TuiEvent.ToastShow, {
+                          message: "Checkpoint check failed; continuing.",
+                          variant: "warning",
+                        })
+                        .pipe(Effect.ignore),
+                    ),
+                  )
+                }),
+              )
           }
 
           if (
@@ -2471,6 +3469,7 @@ const layer = Layer.effect(
               Effect.catch(() => Effect.succeed(false)),
             )
             if (overflowNow) {
+              if (yield* windowTooSmall(msgs, lastFinished.id, model)) break
               // Subagents don't have checkpoints (see checkpoint.ts:715 gate):
               // compact them directly, never attempt a checkpoint rebuild.
               if (lastUser.agentID && lastUser.agentID !== "main") {
@@ -2530,43 +3529,202 @@ const layer = Layer.effect(
           // config key, which wins over the default 100.
           // The effective limit was resolved at the top of this iteration, before the cap check.
           const isLastStep = step >= maxSteps
+          const skillAgent = { ...agent, permission: [...Agent.runtimePermission(agent, session.permission)] }
           msgs = yield* SessionReminders.apply({
             messages: msgs,
             agent,
             session,
             memoryPaths: yield* supervisorRegistry.servesCheckpoint(sessionID, effectiveAgentID),
-            skills: yield* skill.available(agent),
+            // Hordecode: with writes off the paths reminder must not name a file that will never exist.
+            memoryWritable: isMemoryWriteEnabled(yield* config.get()),
+            // Port of MiMo 0.1.12 session/prompt.ts:923-927: the catalog is filtered by the rules a skill call
+            // is checked against, so a namespace the session re-allows (pipeline steps) is listed.
+            skills: yield* skill.available(skillAgent),
+            skillCatalog: yield* skill.modelInvocable(skillAgent),
+            maxDescription: (yield* config.get()).skill?.list_description_max,
             plan: Session.plan(session, ctx),
+            model,
+            mcpStatus: mcp.status({ wait: false }),
           }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
           )
 
-          // FORK_DELTA: port of core/src/session/prompt.ts:2177-2205 (active recall
-          // reminder) after the user turn. In-memory only: msgs is re-read each step.
-          if (yield* checkpoint.hasMemoryOrTasks(sessionID).pipe(Effect.catch(() => Effect.succeed(false)))) {
+          // Default on (memory-enforce.ts): attach project memory to the first turn. Persisted, so the
+          // cached prefix stays stable across steps and the delivery can be counted.
+          const projectMemoryDir = path.join(
+            Global.Path.memory,
+            "projects",
+            projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory }),
+          )
+          // Opt-in (memory-traces.ts): the harness records this turn's failures, any session of the project.
+          // observe: record only, the digest does not show them.
+          if (enforce.record && !isBoundedComputation) {
+            const observed = observeTraces(msgs)
+            const written = yield* Effect.promise(() => recordTraces(projectMemoryDir, observed).catch(() => 0))
+            if (written > 0) yield* Effect.logInfo("memory:traces", { "session.id": sessionID, written })
+          }
+          if (enforce.start && !session.parentID && agent.mode !== "subagent" && !isBoundedComputation) {
+            const targetID = shouldInjectStartMemory(msgs, { reinject: enforce.reinject })
+            const target = targetID ? msgs.find((m) => m.info.id === targetID) : undefined
+            if (target) {
+              const query = target.parts
+                .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+                .join("\n")
+              const digest = yield* Effect.promise(() =>
+                projectMemoryDigest({
+                  dir: projectMemoryDir,
+                  rank: enforce.rank,
+                  query,
+                  traces: enforce.traces ? 5 : undefined,
+                  skipMain: target.parts.some((part) => part.type === "checkpoint"),
+                }),
+              )
+              if (digest) {
+                const part = yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: target.info.id,
+                  sessionID: target.info.sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: digest,
+                } satisfies SessionV1.TextPart)
+                target.parts.push(part)
+                yield* Effect.logInfo("memory:start", {
+                  "session.id": sessionID,
+                  chars: digest.length,
+                  boundary: target.parts.some((part) => part.type === "checkpoint" || part.type === "compaction"),
+                })
+              }
+            }
+          }
+
+          // Opt-in memory.subagent_pack / HORDECODE_SUBAGENT_MEMORY_PACK (memory-enforce.ts subagentPackText): a delegated subagent's
+          // first turn carries a <=300-token project pack and a read-only search cue. Persisted once.
+          if (
+            enforce.subagentPack &&
+            session.parentID &&
+            agent.mode === "subagent" &&
+            !SYSTEM_SPAWNED_AGENT_TYPES.has(agent.name) &&
+            !isBoundedComputation &&
+            !msgs.some((m) => m.info.role === "assistant") &&
+            !msgs.some((m) => m.parts.some((part) => part.type === "text" && part.text?.includes(SUBAGENT_PACK_MARKER)))
+          ) {
             const target = msgs.findLast((m) => m.info.role === "user")
-            const sessMemDir = metaDir(sessionID)
-            target?.parts.push({
-              id: PartID.ascending(),
-              messageID: target.info.id,
-              sessionID: target.info.sessionID,
-              type: "text",
-              synthetic: true,
-              text: [
-                "<system-reminder>",
-                `This session has memory at ${sessMemDir}/. Recall content`,
-                "not in your context with:",
-                `- memory({ operation: "search", query: "<keyword>" })`,
-                `- task({ operation: "list" })`,
-                `- supervisor({ operation: "status", supervisor_id: "<id>" })`,
-                `- Read(file_path="${sessMemDir}/...")`,
-                "",
-                "Don't ask the user about something memory may already record.",
-                "</system-reminder>",
-              ].join("\n"),
-            })
+            if (target) {
+              const brief = target.parts
+                .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+                .join("\n")
+              const text = yield* Effect.promise(() => subagentPackText({ dir: projectMemoryDir, brief }))
+              const part = yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: target.info.id,
+                sessionID: target.info.sessionID,
+                type: "text",
+                synthetic: true,
+                text,
+              } satisfies SessionV1.TextPart)
+              target.parts.push(part)
+              yield* Effect.logInfo("memory:subagent-pack", { "session.id": sessionID, chars: text.length })
+            }
+          }
+
+          // Opt-in (memory-enforce.ts): user rule sentences and MEMORY.md rules pinned on the latest
+          // compaction or rebuild boundary, once per boundary, persisted.
+          if (enforce.pin && !session.parentID && agent.mode !== "subagent" && !isBoundedComputation) {
+            const boundary = msgs.findLast((m) =>
+              m.parts.some((part) => part.type === "checkpoint" || part.type === "compaction"),
+            )
+            const targetID = boundary ? windowTarget(msgs, PIN_MARKER) : undefined
+            if (boundary && targetID === boundary.info.id) {
+              const all = yield* sessions.messages({ sessionID }).pipe(Effect.orElseSucceed(() => []))
+              const userTexts = all
+                .filter((m) => m.info.role === "user")
+                .flatMap((m) => m.parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : [])))
+              const memory = yield* Effect.promise(() =>
+                fs.readFile(path.join(projectMemoryDir, "MEMORY.md"), "utf8").catch(() => ""),
+              )
+              const text = pinnedRulesText({ userTexts, memory })
+              if (text) {
+                const part = yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: boundary.info.id,
+                  sessionID: boundary.info.sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text,
+                } satisfies SessionV1.TextPart)
+                boundary.parts.push(part)
+                yield* Effect.logInfo("memory:pin", { "session.id": sessionID, chars: text.length })
+              }
+            }
+          }
+
+          // Opt-in (memory-enforce.ts): the MiMo 0.1.12 recall reminder, any agent. In memory only:
+          // msgs is re-read each step. remind=window persists it once per context window instead.
+          if (enforce.remind) {
+            const target = enforce.remindWindow
+              ? msgs.find((m) => m.info.id === windowTarget(msgs, "This session has memory at"))
+              : msgs.findLast((m) => m.info.role === "user")
+            if (
+              target &&
+              (yield* checkpoint.hasMemoryOrTasks(sessionID).pipe(Effect.catch(() => Effect.succeed(false))))
+            ) {
+              const style = (yield* config.get()).tool
+              const reminder = {
+                id: PartID.ascending(),
+                messageID: target.info.id,
+                sessionID: target.info.sessionID,
+                type: "text" as const,
+                synthetic: true,
+                text: recallReminderText({
+                  dir: path.join(Global.Path.memory, "sessions", sessionID),
+                  supervisor: !Permission.disabled(["supervisor"], agent.permission).has("supervisor"),
+                  taskShell: resolveInvocationStyle(style, "task") === "shell",
+                  supervisorShell: resolveInvocationStyle(style, "supervisor") === "shell",
+                }),
+              }
+              target.parts.push(
+                enforce.remindWindow ? yield* sessions.updatePart(reminder satisfies SessionV1.TextPart) : reminder,
+              )
+              yield* Effect.logInfo("memory:remind", { "session.id": sessionID, step })
+            }
+          }
+
+          // Ephemeral, never persisted, root primary only.
+          if (!session.parentID && agent.mode !== "subagent" && !isBoundedComputation) {
+            const target = msgs.findLast((m) => m.info.role === "user")
+            const memoryReminder = target
+              ? memoryTurnReminder({
+                  messages: msgs,
+                  user: target,
+                  writable: isMemoryWriteEnabled(yield* config.get()),
+                })
+              : undefined
+            if (memoryReminder && target) {
+              // A cue already shown on another message of this loop call (e.g. the turn's own
+              // message before a child-return notification) is not repeated.
+              const shown = new Set(
+                [...memoryReminderCues].flatMap(([id, cues]) => (id === target.info.id ? [] : cues)),
+              )
+              const fresh = memoryReminder.cues.filter((cue) => !shown.has(cue))
+              if (fresh.length > 0)
+                memoryReminderCues.set(target.info.id, mergeMemoryCues(memoryReminderCues.get(target.info.id), fresh))
+            }
+            // msgs is re-read every step: re-inject every reminder fired in this loop call.
+            for (const message of msgs) {
+              const cues = message.info.role === "user" ? memoryReminderCues.get(message.info.id) : undefined
+              if (!cues) continue
+              message.parts.push({
+                id: PartID.ascending(),
+                messageID: message.info.id,
+                sessionID: message.info.sessionID,
+                type: "text",
+                synthetic: true,
+                text: renderMemoryReminder(cues),
+              })
+            }
           }
 
           const msg: SessionV1.Assistant = {
@@ -2603,7 +3761,26 @@ const layer = Layer.effect(
             agent,
             sessionID,
             parentSessionID: session.parentID,
-          })
+          }).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+              const error = Cause.squash(cause)
+              return Effect.logWarning("advisor failed, continuing", {
+                error,
+                "session.id": sessionID,
+              }).pipe(
+                Effect.andThen(
+                  bus
+                    .publish(TuiEvent.ToastShow, {
+                      message: `Advisor review failed: ${errorMessage(error)}`,
+                      variant: "warning",
+                    })
+                    .pipe(Effect.ignore),
+                ),
+                Effect.as(undefined),
+              )
+            }),
+          )
           if (advice?.reminder) {
             const target = msgs.findLast((m) => m.info.role === "user")
             target?.parts.push({
@@ -2630,7 +3807,7 @@ const layer = Layer.effect(
                 messageID: msg.id,
                 sessionID: msg.sessionID,
                 type: "text",
-                text: AdvisorRun.renderDisplay(advice.notes, advice.reasons, advice.failed),
+                text: AdvisorRun.renderDisplay(advice.notes, advice.reasons, advice.failed, advice.info),
                 synthetic: true,
                 ignored: true,
                 time: { start: now, end: now },
@@ -2640,6 +3817,11 @@ const layer = Layer.effect(
                     notes: advice.notes,
                     reasons: advice.reasons,
                     failed: advice.failed,
+                    // Model chain (hook.ts): which step served, whether it was a backup, models skipped for the session.
+                    served: advice.served,
+                    backup: advice.backup,
+                    skipped: advice.skipped,
+                    chain: advice.chain,
                     usage: advisorUsage,
                   },
                 },
@@ -2654,7 +3836,26 @@ const layer = Layer.effect(
           // FORK_ONLY: loop guard warning (session/loop-guard.ts). Warn only: the warning reaches the
           // model as a synthetic reminder on the next step and the user as an ignored display part.
           // The turn never stops, and the upstream doom-loop ask in processor.ts is unchanged.
-          const loopGuard = LoopGuard.loopGuardFromMessages(msgs)
+          const loopGuard = yield* Effect.sync(() => LoopGuard.loopGuardFromMessages(msgs)).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("loop guard failed, continuing", {
+                    error: Cause.squash(cause),
+                    "session.id": sessionID,
+                  }).pipe(
+                    Effect.andThen(
+                      bus
+                        .publish(TuiEvent.ToastShow, {
+                          message: "Loop guard failed; continuing.",
+                          variant: "warning",
+                        })
+                        .pipe(Effect.ignore),
+                    ),
+                    Effect.as(undefined as LoopGuard.LoopGuardWarning | undefined),
+                  ),
+            ),
+          )
           if (loopGuard) {
             const target = msgs.findLast((m) => m.info.role === "user")
             target?.parts.push({
@@ -2709,7 +3910,7 @@ const layer = Layer.effect(
 
           const finalizeInterruptedAssistant = Effect.gen(function* () {
             if (msg.time.completed) return
-            msg.error ??= MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+            msg.error ??= MessageV2.fromError(new DOMException(abortReason(msg.sessionID), "AbortError"), {
               providerID: msg.providerID,
               aborted: true,
             })
@@ -2775,6 +3976,8 @@ const layer = Layer.effect(
               Effect.provideService(MCP.Service, mcp),
               Effect.provideService(Truncate.Service, truncate),
               Effect.provideService(RuntimeFlags.Service, flags),
+              // Carry the registry so tool progress/completion touches this turn's own row (MiMo v0.1.12 session/projectors.ts:134-168).
+              Effect.provideService(SupervisorRegistryService.Service, supervisorRegistry),
             )
 
             if (lastUser.format?.type === "json_schema") {
@@ -2789,12 +3992,17 @@ const layer = Layer.effect(
             if (step === 1)
               yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
 
+            // Ported from MiMo 0.1.12 packages/opencode/src/session/prompt.ts:3772-3785.
+            // Runs before the transform plugin, matching MiMo 0.1.12 :3787: the plugin sees wrapped text.
+            if (step > 1) wrapSteeredUserMessages(msgs, lastFinished)
+
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
-            // Harness mode injection: detect harness agent and inject prompt
+            // Harness mode injection: detect harness agent and persist the mode block once
+            // MiMo v0.1.11 session/prompt.ts:882-918
             const cfg = yield* config.get()
             const maxModeCfg = cfg.experimental?.maxMode
-            yield* applyHarnessInjection(msgs as never, agent as never, cfg as never, ctx)
+            yield* applyHarnessInjection(msgs as never, agent as never, cfg as never, ctx, sessions as never)
 
             // Bounded context for supervisor turns: a subagent/peer that is not
             // contextMode "full" only sees its own messages, not the full
@@ -2805,7 +4013,9 @@ const layer = Layer.effect(
               ? yield* supervisorRegistry.get(sessionID, lastUser.agentID).pipe(Effect.orElseSucceed(() => undefined))
               : undefined
             const boundedMsgs =
-              lastUser.agentID && supervisorRecord?.contextMode !== "full"
+              lastUser.agentID &&
+              supervisorRecord?.contextMode !== "full" &&
+              supervisorRecord?.contextMode !== "fork"
                 ? msgs.filter((m) => m.info.agentID === lastUser.agentID)
                 : msgs
 
@@ -2815,10 +4025,34 @@ const layer = Layer.effect(
             // the undifferentiated growing parent session. Ported from the V2
             // runLoop (packages/core/src/session/prompt.ts) so the frozen
             // parent context not yet passed to child turns.
+            // Fork reuses the full fork-agent turn.
             const isForkAgent =
-              supervisorRecord?.contextMode === "full" &&
+              (supervisorRecord?.contextMode === "full" || supervisorRecord?.contextMode === "fork") &&
               (supervisorRecord.mode === "subagent" || supervisorRecord.mode === "peer")
             if (isForkAgent) {
+              // Hordecode: fork agents (the checkpoint writer, full-context subagents) run
+              // in the background and cannot ask; over a cap the turn ends with the budget
+              // error and no model call (a writer spent after the cap).
+              const forkSpend = yield* spendCaps()
+              if (forkSpend?.breached) {
+                const cap = forkSpend.breached
+                const text =
+                  cap.kind === "daily"
+                    ? Budget.dailyStopText(cap.cost, cap.limit)
+                    : Budget.budgetStopText(forkSpend.budget.spend, cap.limit)
+                handle.message.error ??= MessageV2.fromError(new Error(text), {
+                  providerID: handle.message.providerID,
+                })
+                handle.message.time.completed = Date.now()
+                yield* sessions.updateMessage(handle.message)
+                yield* Effect.logWarning("spend limit reached", {
+                  "session.id": sessionID,
+                  cap: cap.kind,
+                  limit: cap.limit,
+                  agent: agent.name,
+                })
+                return "break" as const
+              }
               const forkCtxEffect = spawnRef.current?.getForkContext(lastUser.agentID!)
               const forkCtx = forkCtxEffect ? yield* forkCtxEffect : undefined
               if (!forkCtx) {
@@ -2862,7 +4096,9 @@ const layer = Layer.effect(
                       })),
                       sessionID,
                       parentSessionID: session.parentID,
-                      system: forkCtx.system,
+                      system: [],
+                      prebuiltSystem: forkCtx.system,
+                      prefixMessageCount: forkCtx.inheritedMessages.length,
                       messages: [
                         ...forkModelMsgs,
                         ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
@@ -2890,7 +4126,9 @@ const layer = Layer.effect(
                       })),
                       sessionID,
                       parentSessionID: session.parentID,
-                      system: forkCtx.system,
+                      system: [],
+                      prebuiltSystem: forkCtx.system,
+                      prefixMessageCount: forkCtx.inheritedMessages.length,
                       messages: [
                         ...forkModelMsgs,
                         ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
@@ -2914,7 +4152,8 @@ const layer = Layer.effect(
                 return "break" as const
               }
               if ((result as string) === "text-repeat") {
-                yield* Effect.logWarning("max mode: text repetition detected, terminating", { sessionID }).pipe(Effect.ignore)
+                // MiMo 0.1.12 packages/opencode/src/session/prompt.ts:3945 (recover, else stop).
+                if (yield* handleTextRepeat(lastUser)) return "continue" as const
                 return "break" as const
               }
               if (result === "stop") return "break" as const
@@ -2925,6 +4164,8 @@ const layer = Layer.effect(
               // ONE condition, not three lookalikes. Ported from v0.1.11
               // prompt.ts:4160-4223.
               if (!isBoundedComputation && result === "compact") {
+                // Same guard as the token-threshold site; follows no reference (see windowTooSmall). Errored steps stay with the CompactionGuard.advance limit.
+                if (handle.message.finish && !handle.message.error && (yield* windowTooSmall(msgs, handle.message.id, model))) return "break" as const
                 // Subagent overflow -> per-supervisor compaction. Insert a boundary
                 // tagged with the subagent's agent_id; the next runLoop iteration
                 // sees trimmed context. Gate must exclude "main" — see comment at
@@ -2946,6 +4187,7 @@ const layer = Layer.effect(
 
                 // Main-agent provider-signalled overflow: prefer rebuild over
                 // compaction.
+                const justFinishedTokens = overflowContextTokens(handle.message.tokens)
                 const attempt2: RebuildAttempt = yield* attemptRebuild({
                   sessionID,
                   msgs,
@@ -2953,9 +4195,8 @@ const layer = Layer.effect(
                   agent: lastUser.agent,
                   model: { providerID: model.providerID, id: model.id },
                   writerWaitMs: AUTO_WRITER_WAIT_MS,
-                  contextTokens: lastFinished?.tokens
-                    ? overflowContextTokens(lastFinished.tokens)
-                    : Number.POSITIVE_INFINITY,
+                  // Freshness guard input: just-finished response tokens; unknown size (provider error, zero usage) rejects any stale boundary.
+                  contextTokens: justFinishedTokens > 0 ? justFinishedTokens : Number.POSITIVE_INFINITY,
                   usableLimit: overflowUsable({ cfg: (yield* config.get()) as never, model: model as never }),
                   onWaitingForWriter: status
                     .set(sessionID, { type: "busy", message: "Writing checkpoint…" })
@@ -2989,13 +4230,10 @@ const layer = Layer.effect(
               }
               return "continue" as const
             }
-            const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
-              sys.skills(agent),
-              sys.environment(model, agent),
+            const [env, instructions, mcpInstructions] = yield* Effect.all([
+              sys.environment(model, agent, session.time.created),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
-              // F4: retry history drops the degenerate step's reasoning and payload text.
-              MessageV2.toModelMessagesEffect(replayable(boundedMsgs), model),
             ])
             // Surface which instruction files (CLAUDE.md, AGENTS.md, ...) were
             // loaded. Only for primary sessions (subagents would be noisy) and
@@ -3016,12 +4254,7 @@ const layer = Layer.effect(
                 yield* bus.publish(TuiEvent.InstructionsLoaded, { files }).pipe(Effect.ignore)
               }
             }
-            const system = [
-              ...env,
-              ...instructions,
-              ...(mcpInstructions ? [mcpInstructions] : []),
-              ...(skills ? [skills] : []),
-            ]
+            const additions = [...env, ...instructions, ...(mcpInstructions ? [mcpInstructions] : [])]
             // FORK_DELTA: MEMPORT port of MiMo v0.1.16 session/llm.ts:324,357-371. Gate and
             // migration match the Hordecode equivalents (SupervisorRegistry.servesCheckpoint,
             // checkpoint-paths.migrateProjectMemory).
@@ -3033,11 +4266,105 @@ const layer = Layer.effect(
             if (block) {
               const memoryKey = projectMemoryKey({ projectID: ctx.project.id, directory: ctx.directory })
               yield* migrateProjectMemoryBestEffort(memoryKey)
-              system.push(block)
             }
             // opencode/src/session/prompt.ts:1911 (opencode MessageV2.format) vs MaxMode.runMaxStep signature
             const format: { type: string } = lastUser.format ?? { type: "text" as const }
-            if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
+            if (format.type === "json_schema") additions.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
+            // Retry history drops the degenerate step's reasoning and payload text.
+            const { system: prebuiltSystem, inheritedMessages: modelMsgs } = yield* buildLLMRequestPrefix({
+              sessionID,
+              agent,
+              model,
+              msgs: replayable(boundedMsgs),
+              additions,
+              permission: session.permission,
+            }).pipe(Effect.provideService(LLM.Service, llm), Effect.provideService(ToolRegistry.Service, registry))
+            ///4: check the session-tree spend before every model call, so an
+            // overrun is at most the call already in flight. The ledger is the same
+            // tree sum the TUI shows.
+            // Hordecode: the daily cap joins it. Both are pre-call caps; the
+            // one closest to its limit decides the breach, the reminder and the
+            // raise, so a call cannot overrun either by more than one call.
+            const spend = yield* spendCaps()
+            if (spend) {
+              const { budget, caps, breached } = spend
+              if (breached) {
+                const canAsk =
+                  !(session.parentID && askSupervisor?.background) &&
+                  !(session.permission ?? []).some(
+                    (rule) => rule.permission === "question" && rule.action === "deny",
+                  )
+                const answer =
+                  canAsk && Option.isSome(question)
+                    ? yield* question.value
+                        .ask({
+                          sessionID,
+                          questions: [Budget.spendQuestion(breached.kind, breached.cost, breached.limit)],
+                        })
+                        .pipe(Effect.orElseSucceed(() => []))
+                    : []
+                const choice = answer[0]?.[0]
+                if (choice?.startsWith("Raise limit by $")) {
+                  yield* Effect.logWarning("spend limit raised", {
+                    "session.id": sessionID,
+                    cap: breached.kind,
+                    limit: breached.limit,
+                    choice,
+                  })
+                  Budget.raiseLimit(breached.key, breached.limit, 5)
+                } else {
+                  const text =
+                    breached.kind === "daily"
+                      ? Budget.dailyStopText(breached.cost, breached.limit)
+                      : Budget.budgetStopText(budget.spend, breached.limit)
+                  // Hordecode: one notice per exhaustion. The first Stop at a limit records the
+                  // budget error; a later asked-and-stopped turn at the same limit (also after
+                  // reopen, read from the persisted history) ends without a second error line or
+                  // toast. The answered question already tells the user the turn stopped.
+                  // Only an asked-and-stopped turn is quiet: a session that cannot ask (headless run,
+                  // background child) always records the error its parent reads.
+                  const repeat =
+                    choice === "Stop" &&
+                    Budget.alreadyStopped(
+                      msgs,
+                      handle.message.id,
+                      breached.kind,
+                      breached.limit,
+                      breached.kind === "daily" ? Budget.localDayStart(Date.now()) : undefined,
+                    )
+                  if (!repeat) {
+                    handle.message.error ??= MessageV2.fromError(new Error(text), {
+                      providerID: handle.message.providerID,
+                    })
+                  }
+                  handle.message.time.completed = Date.now()
+                  yield* sessions.updateMessage(handle.message)
+                  // One notice per stop: session.error already shows the text as an error
+                  // toast (tui app.tsx), so a second warning toast logged it twice.
+                  if (!repeat) yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                  yield* Effect.logWarning("spend limit reached", {
+                    "session.id": sessionID,
+                    cap: breached.kind,
+                    limit: breached.limit,
+                  })
+                  return "break" as const
+                }
+              }
+              const softRatio = cfg.limits?.soft_ratio ?? 0.8
+              const soft = Budget.stricterCap(
+                caps.filter((cap) => Budget.atLeast(cap.cost, cap.limit * softRatio)),
+              )
+              if (!breached && soft && Budget.claimReminder(soft.key, soft.limit)) {
+                const text =
+                  soft.kind === "daily"
+                    ? Budget.dailyReminderText(soft.cost, soft.limit)
+                    : Budget.softReminderText(budget.spend, soft.limit)
+                modelMsgs.push({ role: "user", content: text })
+                yield* bus
+                  .publish(TuiEvent.ToastShow, { message: text, variant: "warning" })
+                  .pipe(Effect.ignore)
+              }
+            }
             // max-mode ensemble (mirrors fork branch)
             const result = yield* (
               agent.name === MaxMode.MAX_MODE_AGENT && maxModeCfg !== undefined && format.type !== "json_schema"
@@ -3054,7 +4381,8 @@ const layer = Layer.effect(
                     permission: session.permission,
                     sessionID,
                     parentSessionID: session.parentID,
-                    system,
+                    system: additions,
+                    prebuiltSystem,
                     messages: [
                       ...modelMsgs,
                       ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
@@ -3078,7 +4406,8 @@ const layer = Layer.effect(
                     permission: session.permission,
                     sessionID,
                     parentSessionID: session.parentID,
-                    system,
+                    system: additions,
+                    prebuiltSystem,
                     messages: [
                       ...modelMsgs,
                       ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
@@ -3157,8 +4486,67 @@ const layer = Layer.effect(
             }
 
             if ((result as string) === "text-repeat") {
-              yield* Effect.logWarning("max mode: text repetition detected, terminating", { sessionID }).pipe(Effect.ignore)
+              // MiMo 0.1.12 packages/opencode/src/session/prompt.ts:3945 (recover, else stop).
+              if (yield* handleTextRepeat(lastUser)) return "continue" as const
               return "break" as const
+            }
+            if (result === "recover") {
+              const recoveryError = handle.recoveryError
+              if (!recoveryError || midstreamRecoveries >= MIDSTREAM_RECOVERY_LIMIT) {
+                if (recoveryError) {
+                  handle.message.error = recoveryError
+                  yield* sessions.updateMessage(handle.message)
+                  yield* events.publish(Session.Event.Error, { sessionID, error: recoveryError })
+                }
+                yield* status.set(sessionID, { type: "idle" })
+                yield* Effect.logWarning("midstream:cap", { "session.id": sessionID, attempts: midstreamRecoveries })
+                return "break" as const
+              }
+              midstreamRecoveries++
+              const now = Date.now()
+              yield* sessions
+                .updatePart({
+                  id: PartID.ascending(),
+                  messageID: handle.message.id,
+                  sessionID,
+                  type: "text",
+                  text: "The provider connection was interrupted mid-response; the partial output was kept and the step continues.",
+                  synthetic: true,
+                  ignored: true,
+                  time: { start: now, end: now },
+                  metadata: { midstreamRecovery: true },
+                } satisfies SessionV1.TextPart)
+                .pipe(Effect.ignore)
+              const reentry = yield* sessions.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agent: lastUser.agent,
+                agentID: lastUser.agentID,
+                model: lastUser.model,
+                tools: lastUser.tools,
+                format: lastUser.format,
+                time: { created: Date.now() },
+              } satisfies SessionV1.User)
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: reentry.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: [
+                  "<system-reminder>",
+                  "Your previous response was interrupted by a transient provider error after output had already been streamed.",
+                  "The partial text and any completed tool results from that step are preserved above.",
+                  "Continue the task from where it stopped; do not repeat text that was already shown, and do not re-run tools whose results are already present.",
+                  "</system-reminder>",
+                ].join("\n"),
+              } satisfies SessionV1.TextPart)
+              yield* Effect.logInfo("midstream:continue", { "session.id": sessionID, attempt: midstreamRecoveries })
+              // Short backoff (1 s, 2 s, 4 s) so a reset burst does not hit the provider
+              // again at once; interruptible by abort like any other wait.
+              yield* Effect.sleep(`${2 ** (midstreamRecoveries - 1)} seconds`)
+              return "continue" as const
             }
             if (result === "stop") return "break" as const
             // Provider-signalled compact (fork's name for the "overflow" signal):
@@ -3168,6 +4556,8 @@ const layer = Layer.effect(
             // ONE condition, not three lookalikes. Ported from v0.1.11
             // prompt.ts:4160-4223.
             if (!isBoundedComputation && result === "compact") {
+              // Same guard as the token-threshold site; follows no reference (see windowTooSmall). Errored steps stay with the CompactionGuard.advance limit.
+              if (handle.message.finish && !handle.message.error && (yield* windowTooSmall(msgs, handle.message.id, model))) return "break" as const
               // Subagent overflow -> per-supervisor compaction. Insert a boundary
               // tagged with the subagent's agent_id; the next runLoop iteration
               // sees trimmed context. Gate must exclude "main" — see comment at
@@ -3189,6 +4579,7 @@ const layer = Layer.effect(
 
               // Main-agent provider-signalled overflow: prefer rebuild over
               // compaction.
+              const justFinishedTokens = overflowContextTokens(handle.message.tokens)
               const attempt2: RebuildAttempt = yield* attemptRebuild({
                 sessionID,
                 msgs,
@@ -3196,9 +4587,8 @@ const layer = Layer.effect(
                 agent: lastUser.agent,
                 model: { providerID: model.providerID, id: model.id },
                 writerWaitMs: AUTO_WRITER_WAIT_MS,
-                contextTokens: lastFinished?.tokens
-                  ? overflowContextTokens(lastFinished.tokens)
-                  : Number.POSITIVE_INFINITY,
+                // Freshness guard input: just-finished response tokens; unknown size (provider error, zero usage) rejects any stale boundary.
+                contextTokens: justFinishedTokens > 0 ? justFinishedTokens : Number.POSITIVE_INFINITY,
                 usableLimit: overflowUsable({ cfg: (yield* config.get()) as never, model: model as never }),
                 onWaitingForWriter: status
                   .set(sessionID, { type: "busy", message: "Writing checkpoint…" })
@@ -3237,28 +4627,11 @@ const layer = Layer.effect(
           )
           if (outcome === "break") {
             if (lastUser && (yield* taskGate(lastUser))) continue
-            // Goal stop-condition gate (second site: after outcome break).
-            // See the first call site above for why agentID must be
-            // session.parentID-derived, not the agent persona name.
-            if (lastUser) {
-              // Narrowed casts: same dual-path + format mismatch as first site (see comment above)
-              const shouldReenter = yield* Goal.runGate({
-                sessionID,
-                // opencode/src/session/prompt.ts:2082 (opencode MessageV2) vs core/src/session/goal.ts (core MessageV2)
-                lastUser: lastUser as unknown as Parameters<typeof Goal.runGate>[0]["lastUser"],
-                // opencode/src/session/prompt.ts:2083 (opencode MessageV2[]) vs core/src/session/goal.ts (core MessageV2[])
-                msgs: msgs as unknown as Parameters<typeof Goal.runGate>[0]["msgs"],
-                agentID: session.parentID ? lastUser.agent : undefined,
-              }).pipe(
-                Effect.provideService(Goal.Service, goal),
-                Effect.provideService(Bus.Service, bus),
-                // opencode/src/session/prompt.ts:2088 (opencode Session.Interface) vs core/src/session/goal.ts (CoreSessionInterface)
-                Effect.provideService(CoreSessionService, sessions as unknown as CoreSessionInterface),
-              )
-              if (shouldReenter) continue
-            }
+            if (lastUser && (yield* memoryStopGate(lastUser))) continue
+            // No goal check here: every "break" is a stop the agent did not choose (spend limit, refused permission,
+            // provider error, repeat loop). Re-entering would work around it; the goal stays for the next turn.
             // FORK_DELTA: opencode v1.19.5 packages/opencode/src/session/prompt.ts:1334 (`if (outcome === "break") break`)
-            if (lastUser && (yield* contract.stop(lastUser))) continue
+            if (lastUser && (yield* contract.stop(lastUser).pipe(Effect.tap(() => publishContract(sessionID))))) continue
             yield* Effect.logInfo("rl:exit", { "session.id": sessionID, step, site: "outcome:break" })
             break
           }
@@ -3274,9 +4647,10 @@ const layer = Layer.effect(
           continue
         }
 
-        yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
+        // MiMo 0.1.12 packages/opencode/src/session/prompt.ts:4353-4361 (prune call) + compaction.ts:190 (agent slice).
+        yield* compaction.prune({ sessionID, agentID }).pipe(Effect.ignore, Effect.forkIn(scope))
         yield* Effect.logInfo("rl:return", { "session.id": sessionID, step })
-        return yield* lastAssistant(sessionID)
+        return yield* lastAssistant(sessionID, agentID)
       },
     )
 
@@ -3284,11 +4658,75 @@ const layer = Layer.effect(
       input: LoopInput,
     ) {
       const run = runLoop(input.sessionID, input.agentID, input.task_id, input.steps, input.token_cap, input.wall_time_ms, input.source)
+      // Primary turns settle the auto-registered main supervisor row; child
+      // supervisor turns are already settled by the spawner's runTurn.
+      const work =
+        (input.agentID ?? "main") === "main"
+          ? runTurn(input.sessionID, "main", run, {
+              failure: (value) => (value.info.role === "assistant" && value.info.error ? errorMessage(value.info.error) : undefined),
+            }).pipe(Effect.provideService(SupervisorRegistryService.Service, supervisorRegistry))
+          : run
       return yield* state.ensureRunning(
         input.sessionID,
         input.agentID ?? "main",
-        lastAssistant(input.sessionID),
-        run,
+        lastAssistant(input.sessionID, input.agentID),
+        work,
+      ).pipe(
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+          return Effect.gen(function* () {
+            const ctx = yield* InstanceState.context
+            const error = Cause.squash(cause)
+            const message = errorMessage(error)
+            yield* Effect.logError("loop failed, settling assistant message", {
+              error: message,
+              "session.id": input.sessionID,
+            })
+            const msgs = yield* sessions
+              .messages({ sessionID: input.sessionID, agentID: input.agentID ?? "main" })
+              .pipe(Effect.orElseSucceed(() => []))
+            const unfinished = [...msgs]
+              .reverse()
+              .find((item) => item.info.role === "assistant" && !item.info.time.completed)
+            if (unfinished?.info.role === "assistant") {
+              const typed = MessageV2.fromError(error, { providerID: unfinished.info.providerID })
+              const settled = unfinished.info.error ?? typed
+              unfinished.info.error = settled
+              unfinished.info.time.completed = Date.now()
+              yield* sessions.updateMessage(unfinished.info)
+              yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: settled }).pipe(Effect.ignore)
+              yield* bus.publish(TuiEvent.ToastShow, { message: `Turn failed: ${message}`, variant: "error" }).pipe(Effect.ignore)
+              return unfinished
+            }
+            const user = [...msgs].reverse().find((item) => item.info.role === "user")
+            if (user?.info.role === "user") {
+              const now = Date.now()
+              const typed = MessageV2.fromError(error, { providerID: user.info.model.providerID })
+              const assistant: SessionV1.Assistant = {
+                id: MessageID.ascending(),
+                parentID: user.info.id,
+                role: "assistant",
+                mode: user.info.agent,
+                agent: user.info.agent,
+                agentID: user.info.agentID,
+                variant: user.info.model.variant,
+                path: { cwd: ctx.directory, root: ctx.worktree },
+                cost: 0,
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                modelID: user.info.model.modelID,
+                providerID: user.info.model.providerID,
+                time: { created: now, completed: now },
+                sessionID: input.sessionID,
+                error: typed,
+              }
+              const saved = yield* sessions.updateMessage(assistant)
+              yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: saved.error ?? typed }).pipe(Effect.ignore)
+              yield* bus.publish(TuiEvent.ToastShow, { message: `Turn failed: ${message}`, variant: "error" }).pipe(Effect.ignore)
+              return { info: saved, parts: [] } satisfies SessionV1.WithParts
+            }
+            return yield* lastAssistant(input.sessionID, input.agentID)
+          })
+        }),
       )
     })
 
@@ -3367,6 +4805,7 @@ const layer = Layer.effect(
           contextTokens:
             lastFinished?.info.role === "assistant" ? overflowContextTokens(lastFinished.info.tokens) : 0,
           usableLimit: overflowUsable({ cfg: cfg as never, model: model as never }),
+          trigger: "rebuild",
           onWaitingForWriter: status
             .set(input.sessionID, { type: "busy", message: "Writing checkpoint\u2026" })
             .pipe(Effect.catch(() => Effect.void)),
@@ -3424,6 +4863,7 @@ const layer = Layer.effect(
           registry,
           config,
         })
+        yield* publishContract(input.sessionID, true)
         if (reply !== undefined) {
           const shown = yield* prompt({
             sessionID: input.sessionID,
@@ -3438,7 +4878,19 @@ const layer = Layer.effect(
 
       const raw = input.arguments.match(argsRegex) ?? []
       const args = raw.map((arg) => arg.replace(quoteTrimRegex, ""))
-      const templateCommand = yield* Effect.promise(async () => cmd.template)
+      // An MCP prompt is fetched from its server here; its error is shown instead of sending an empty message.
+      const templateCommand = yield* Effect.tryPromise({
+        try: async () => cmd.template,
+        catch: (error) => (error instanceof Error ? error.message : String(error)),
+      }).pipe(
+        Effect.catch((reason) =>
+          Effect.gen(function* () {
+            const error = new NamedError.Unknown({ message: `Command "${input.command}" failed: ${reason}` })
+            yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+            throw error
+          }),
+        ),
+      )
 
       const placeholders = templateCommand.match(placeholderRegex) ?? []
       let last = 0
@@ -3447,22 +4899,22 @@ const layer = Layer.effect(
         if (value > last) last = value
       }
 
-      const withArgs = templateCommand.replaceAll(placeholderRegex, (_, index) => {
-        const position = Number(index)
-        const argIndex = position - 1
-        if (argIndex >= args.length) return ""
-        if (position === last) return args.slice(argIndex).join(" ")
-        return args[argIndex]
-      })
+      // opencode 1d5b54d (#69806): shell blocks come only from the template as written. Arguments are
+      // substituted into each part after the blocks are found, so argument text never forms a block.
       const usesArgumentsPlaceholder = templateCommand.includes("$ARGUMENTS")
-      let template = withArgs.replaceAll("$ARGUMENTS", input.arguments)
-
-      if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {
-        template = template + "\n\n" + input.arguments
-      }
-
-      const shellMatches = ConfigMarkdown.shell(template)
-      if (shellMatches.length > 0) {
+      const substitute = (value: string) =>
+        value
+          .replaceAll(placeholderRegex, (_, index) => {
+            const position = Number(index)
+            const argIndex = position - 1
+            if (argIndex >= args.length) return ""
+            if (position === last) return args.slice(argIndex).join(" ")
+            return args[argIndex]
+          })
+          .replaceAll("$ARGUMENTS", input.arguments)
+      const sources = ConfigMarkdown.shell(templateCommand).map(([, source]) => substitute(source))
+      let outputs: string[] = []
+      if (sources.length > 0) {
         const cfg = yield* config.get()
         // K6: the template text is config content, and a project config is project code.
         // Gate the snippets by the source that supplied this command's template. A denied
@@ -3470,18 +4922,21 @@ const layer = Layer.effect(
         const shellSource = Config.commandShellSource(cfg.code_origins, input.command)
         if (!Config.sourceMayRun(shellSource)) {
           if (shellSource !== undefined) TrustGate.warnDenied(shellSource)
-          template = template.replace(bashRegex, "")
         } else {
           // K6: a project-selected shell is gated like tool/shell.ts; denied falls back.
           const sh = promptShell(cfg)
-          const results = yield* Effect.promise(() =>
-            Promise.all(
-              shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
-            ),
+          outputs = yield* Effect.promise(() =>
+            Promise.all(sources.map(async (cmd) => (await Process.text([cmd], { shell: sh, nothrow: true })).text)),
           )
-          let index = 0
-          template = template.replace(bashRegex, () => results[index++])
         }
+      }
+      let template = templateCommand
+        .split(bashRegex)
+        .map((part, index) => (index % 2 === 1 ? (outputs[(index - 1) / 2] ?? "") : substitute(part)))
+        .join("")
+
+      if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {
+        template = template + "\n\n" + input.arguments
       }
       template = template.trim()
 
@@ -3514,16 +4969,24 @@ const layer = Layer.effect(
       }
 
       const templateParts = yield* resolvePromptParts(template)
-      if (input.command === "dream" || input.command === "distill") {
-        const scoped = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-        const scope = yield* buildDreamScope({
-          directory: scoped.directory,
-          projectID: scoped.projectID,
-          windowDays: input.command === "distill" ? 30 : 7,
-        })
+      const scoped =
+        input.command === "dream" || input.command === "distill"
+          ? yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+          : undefined
+      const dreamScope = scoped
+        ? yield* buildDreamScope({
+            directory: scoped.directory,
+            projectID: scoped.projectID,
+            windowDays: input.command === "distill" ? 30 : 7,
+            mode: "manual",
+            assetDirs: input.command === "distill" ? yield* distillAssetDirs() : undefined,
+          })
+        : undefined
+      const dreamMemoryFile = dreamScope ? memoryPath(dreamScope.projectKey) : undefined
+      if (dreamScope && dreamMemoryFile) {
         templateParts.unshift({
           type: "text",
-          text: `${scope.block}\n\nCurrent project memory file (edit exactly this file): ${memoryPath(scope.projectKey)}`,
+          text: `${dreamScope.block}\n\nCurrent project memory file (edit exactly this file): ${dreamMemoryFile}`,
           synthetic: true,
         })
       }
@@ -3559,6 +5022,52 @@ const layer = Layer.effect(
         { parts },
       )
 
+      // Hordecode: a manual /dream or /distill runs in its own root session, like the automatic
+      // passes (auto path above, sessions.create + prompt with the curator agent). Run in place
+      // (MiMo 0.1.11 command/index.ts:130-160, subtask false) it recorded the curator agent on the
+      // user's session, which the session list then filed under System and opened read-only
+      // The invoking session shows busy while the pass runs, gets a note naming
+      // the pass session, and turns idle so a headless `horde run --command` returns.
+      if (scoped && !isSubtask && !SYSTEM_SPAWNED_AGENT_TYPES.has(scoped.agent ?? "")) {
+        const label = input.command
+        // The curator agent is recorded at create, so the session list files it under System from its
+        // first row, before the pass's first turn records the agent.
+        const own = yield* sessions.create({ title: `Manual ${label} pass`, agent: agent.name }).pipe(Effect.orDie)
+        yield* status.set(input.sessionID, { type: "busy", message: `Manual ${label} pass running in its System session` })
+        const passResult = yield* prompt({
+          sessionID: own.id,
+          model: taskModel,
+          agent: agent.name,
+          parts,
+          variant: input.variant,
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              yield* prompt({
+                sessionID: input.sessionID,
+                agent: input.agent,
+                parts: [
+                  {
+                    type: "text",
+                    text: `Manual ${label} pass ran in its own session "${own.title}" (${own.id}); open it from /sessions under System.`,
+                    synthetic: true,
+                  },
+                ],
+                noReply: true,
+              }).pipe(Effect.ignore)
+              yield* status.set(input.sessionID, { type: "idle" }).pipe(Effect.ignore)
+            }),
+          ),
+        )
+        yield* events.publish(Command.Event.Executed, {
+          name: input.command,
+          sessionID: own.id,
+          arguments: input.arguments,
+          messageID: passResult.info.id,
+        })
+        return passResult
+      }
+
       const result = yield* prompt({
         sessionID: input.sessionID,
         messageID: input.messageID,
@@ -3567,6 +5076,8 @@ const layer = Layer.effect(
         parts,
         variant: input.variant,
       })
+      // No code spill after dream. Follows MiMo Code 0.1.12 dream.txt:137, which keeps
+      // MEMORY.md size as a soft prompt target ("when possible").
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
         sessionID: input.sessionID,
@@ -3579,10 +5090,13 @@ const layer = Layer.effect(
     const impl = Service.of({
       cancel,
       prompt,
+      announceGoal,
       loop,
       shell,
       command,
       resolvePromptParts,
+      predict,
+      recap,
     })
     // opencode/src/session/prompt.ts:2273 (impl function signatures) vs inbox-ref.ts SessionPromptLoopRef
     const loopEntry: { loop: typeof impl.loop; prompt: typeof impl.prompt } = { loop: impl.loop, prompt: impl.prompt }
@@ -3755,51 +5269,10 @@ export function cleanSessionTitle(text: string): string {
     .trim()
 }
 
-const GoalNode = LayerNode.make({
-  service: Goal.Service,
-  layer: Goal.defaultLayer as Layer.Layer<Goal.Service>,
-  deps: [Provider.node],
-})
-
-const BusNode = LayerNode.make({
-  service: Bus.Service,
-  layer: Bus.layer,
-  deps: [],
-})
-
-const SupervisorRegistryNode = LayerNode.make({
-  service: SupervisorRegistryService.Service,
-  layer: SupervisorRegistryService.defaultLayer,
-  deps: [],
-})
-
-const TaskRegistryNode = LayerNode.make({
-  service: TaskRegistry.Service,
-  layer: TaskRegistry.layer as Layer.Layer<TaskRegistry.Service>,
-  deps: [Database.node, BusNode, Config.node],
-})
-
 const TaskGateStateNode = LayerNode.make({
   service: TaskGateState.Service,
   layer: TaskGateState.defaultLayer,
   deps: [],
-})
-
-const MemoryNode = LayerNode.make({
-  service: Memory.Service,
-  layer: Memory.layer as Layer.Layer<Memory.Service>,
-  deps: [Database.node, Config.node, EmbeddingNode, VectorStoreNode],
-})
-
-const SessionCheckpointNode = LayerNode.make({
-  service: SessionCheckpoint.Service,
-  layer: SessionCheckpoint.layer as Layer.Layer<SessionCheckpoint.Service>,
-  deps: [Session.node, BusNode, EventV2.node, Config.node, MemoryNode, TaskRegistryNode, SupervisorRegistryNode],
-})
-const SessionPruneNode = LayerNode.make({
-  service: SessionPrune.Service,
-  layer: SessionPrune.layer as Layer.Layer<SessionPrune.Service>,
-  deps: [Session.node, Config.node, SessionCheckpointNode, SupervisorRegistryNode],
 })
 
 export const node = LayerNode.make({

@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { describe } from "bun:test"
+import { describe, expect } from "bun:test"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
@@ -17,6 +17,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { InstanceStore } from "@/project/instance-store"
 import { InstanceBootstrap } from "@/project/bootstrap"
+import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
 import { Bus } from "@opencode-ai/bus"
 import { Config } from "@/config/config"
 import { TestConfig } from "../fixture/config"
@@ -96,6 +97,65 @@ describe("HISTLIVE live history writer", () => {
           ),
           "live part was not indexed",
         )
+
+        // D3: a hidden checkpoint-writer child is left out of search; an ordinary child is kept.
+        const writerSession = yield* session.create({ parentID: info.id, title: "checkpoint-writer: msg_a..msg_b" })
+        const childSession = yield* session.create({ parentID: info.id, title: "child task" })
+        const put = (sessionID, tag) =>
+          Effect.gen(function* () {
+            const mid = SessionV1.MessageID.ascending(`msg_${tag}`)
+            const pid = SessionV1.PartID.ascending(`prt_${tag}`)
+            yield* database.db.run(
+              sql`INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (${mid}, ${sessionID}, 2, 2, '{"role":"assistant"}')`,
+            )
+            yield* session.updatePart({ id: pid, sessionID, messageID: mid, type: "text", text: "HISTWRITER copy 77" })
+            return pid
+          })
+        const writerPart = yield* put(writerSession.id, "wr")
+        const childPart = yield* put(childSession.id, "ch")
+        const hits = yield* pollWithTimeout(
+          history.search({ query: "HISTWRITER", scope: "global" }).pipe(
+            Effect.map((rows) => (rows.some((row) => row.part_id === childPart) ? rows : undefined)),
+          ),
+          "child part was not indexed",
+        )
+        const indexed = yield* database.db.all(sql`SELECT part_id FROM history_fts WHERE part_id = ${writerPart}`)
+        expect(indexed.length).toBe(1)
+        expect(hits.some((row) => row.part_id === writerPart)).toBe(false)
+        // The found words stand as they are in the text.
+        expect(hits.find((row) => row.part_id === childPart)?.snippet).toBe("HISTWRITER copy 77")
+        // The running turn is no history of its own: its part is left out, earlier ones stay.
+        const found = (since: number) =>
+          history
+            .search({ query: "HISTWRITER", scope: "global", current: { session_id: childSession.id, since } })
+            .pipe(Effect.map((rows) => rows.some((row) => row.part_id === childPart)))
+        expect(yield* found(0)).toBe(false)
+        expect(yield* found(Date.now() + 60_000)).toBe(true)
+        // An earlier search call repeats the words that were searched for; it is found only when asked for by name.
+        yield* database.db.run(
+          sql`INSERT INTO history_fts (part_id, session_id, message_id, project_id, kind, tool_name, body, body_idx, time_created) SELECT 'prt_echo', session_id, message_id, project_id, 'tool_input', 'history', 'HISTWRITER query', 'HISTWRITER query', 3 FROM history_fts WHERE part_id = ${childPart}`,
+        )
+        const echo = (tool_name?: string) =>
+          history
+            .search({ query: "HISTWRITER", scope: "global", tool_name })
+            .pipe(Effect.map((rows) => rows.some((row) => row.part_id === "prt_echo")))
+        expect(yield* echo()).toBe(false)
+        expect(yield* echo("history")).toBe(true)
+
+        // Folders without git share the project id "global": a project search stays in its own folder.
+        yield* database.db.run(sql`PRAGMA foreign_keys = OFF`)
+        yield* database.db.run(sql`UPDATE session SET project_id = 'global', directory = '/lab/alpha' WHERE id = ${childSession.id}`)
+        yield* database.db.run(sql`UPDATE history_fts SET project_id = 'global' WHERE session_id = ${childSession.id}`)
+        const from = (directory: string, scope?: "global") =>
+          history.search({ query: "HISTWRITER", scope }).pipe(
+            Effect.provideService(InstanceRef, { directory, worktree: "/", project: { id: "global" } }),
+            Effect.map((rows) => rows.some((row) => row.part_id === childPart)),
+          )
+        expect(yield* from("/lab/alpha")).toBe(true)
+        expect(yield* from("/lab/alpha/")).toBe(true)
+        expect(yield* from("/lab/beta")).toBe(false)
+        expect(yield* from("/lab/alpha/sub")).toBe(false)
+        expect(yield* from("/lab/beta", "global")).toBe(true)
 
         yield* session.removePart({ sessionID: info.id, messageID, partID })
         yield* pollWithTimeout(

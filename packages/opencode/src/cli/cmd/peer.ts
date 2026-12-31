@@ -1,11 +1,12 @@
 import type { Argv } from "yargs"
 import { Effect } from "effect"
-import { ulid } from "ulid"
+import { autoMessageId } from "../../tool/peer"
 import { effectCmd, fail } from "../effect-cmd"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { PeerIdentity } from "@/peer/identity"
 import { PeerMessage } from "@/peer/message"
+import { PeerExchange } from "@/peer/exchange"
 
 const ListCommand = effectCmd({
   command: "list",
@@ -15,15 +16,18 @@ const ListCommand = effectCmd({
     yargs.option("directory", { type: "string", describe: "only instances in this directory" }),
   handler: Effect.fn("Cli.peer.list")(function* (args: { directory?: string }) {
     const messages = yield* PeerMessage.Service
-    const rows = (yield* messages.listPeers()).filter((row) => !args.directory || row.directory === args.directory)
+    const rows = (yield* messages.listPeerSessions()).filter((row) => !args.directory || row.directory === args.directory)
     if (rows.length === 0) return
     console.log(["id", "pid", "directory", "version", "heartbeat_age_ms", "state"].join("\t"))
-    for (const row of rows)
+    for (const row of rows) {
       console.log(
         [row.id, row.pid, row.directory, row.version, Date.now() - row.heartbeatAt, row.stale ? "stale" : "active"].join(
           "\t",
         ),
       )
+      // Hordecode-own: the root sessions this instance last ran, for `peer send --session`.
+      for (const session of row.sessions) console.log(`  ${session.id}\t${session.title}`)
+    }
   }),
 })
 
@@ -58,6 +62,24 @@ const SendCommand = effectCmd({
     const instance = yield* InstanceState.context
     let receiver = args.to
     if (!receiver) {
+      if (!args.toDirectory) {
+        // Hordecode-own: resolve the receiver from the session when no instance or directory is given.
+        const resolved = yield* messages.resolveSession({ sessionId: args.session })
+        // Name the cause and the candidates, as peer_send does (tool/peer.ts).
+        if (!resolved.ok) {
+          const why =
+            resolved.reason === "unknown-session"
+              ? `session ${args.session} does not exist`
+              : resolved.reason === "no-instance"
+                ? `no live instance serves session ${args.session}`
+                : `session ${args.session} has not run a turn in any live instance yet, and ${resolved.candidates.length} live instances share its directory`
+          const list = resolved.candidates.map((peer) => `  --to ${peer.id}`).join("\n")
+          return yield* fail(`cannot resolve the instance: ${why}.${list ? `\nPick one:\n${list}` : ""}\nOr send any message in that session first, then retry.`)
+        }
+        receiver = resolved.instanceId
+      }
+    }
+    if (!receiver) {
       if (!args.toDirectory) return yield* fail("pass --to or --to-directory")
       const peers = yield* messages.list({ directory: args.toDirectory })
       if (peers.length !== 1) return yield* fail(`found ${peers.length} active peer instance(s) in ${args.toDirectory}; pass --to`)
@@ -69,7 +91,11 @@ const SendCommand = effectCmd({
         senderDirectory: instance.directory,
         receiverInstanceId: receiver,
         receiverSessionId: args.session,
-        messageId: args.messageId ?? ulid(),
+        // Hordecode-own: an agent's shell exports its session (tool/shell.ts), so a reply can be routed back.
+        senderSessionId: process.env["HORDECODE_SESSION_ID"] || undefined,
+        // Agents also send through this CLI from a shell; a fresh ULID made a
+        // retried call a second message. Same content-derived id as the peer_send tool (10-min window).
+        messageId: args.messageId ?? autoMessageId(args.session ?? receiver, args.replyTo, args.message),
         text: args.message,
         replyTo: args.replyTo,
         conversationId: args.conversationId,
@@ -107,10 +133,40 @@ const SweepCommand = effectCmd({
   }),
 })
 
+// Hordecode-own (peer visibility): the listing of the exchange records.
+const AuditCommand = effectCmd({
+  command: "audit",
+  describe: "list messages between sessions: from, to, text hash and length, tools run, result",
+  instance: false,
+  builder: (yargs: Argv) =>
+    yargs
+      .option("session", { type: "string", describe: "only messages from or to this session" })
+      .option("limit", { type: "number", default: 50, describe: "newest rows to show" }),
+  handler: Effect.fn("Cli.peer.audit")(function* (args: { session?: string; limit: number }) {
+    for (const row of PeerExchange.list({ sessionID: args.session, limit: args.limit }))
+      console.log(
+        JSON.stringify({
+          id: row.id,
+          at: new Date(row.created_at).toISOString(),
+          lane: row.lane,
+          from: row.from_session_id ?? row.from_instance_id,
+          to: row.to_session_id,
+          text_sha256: row.text_hash,
+          text_length: row.text_length,
+          tools: row.tools ? JSON.parse(row.tools) : null,
+          state: row.state,
+          result: row.result,
+          reply_length: row.reply_length,
+          cost: row.cost,
+        }),
+      )
+  }),
+})
+
 export const PeerCommand = effectCmd({
   command: "peer",
   describe: "same-machine peer-db/1 messaging between Hordecode instances",
   instance: false,
-  builder: (yargs: Argv) => yargs.command(ListCommand).command(SendCommand).command(ReceiptCommand).command(SweepCommand).demandCommand(),
+  builder: (yargs: Argv) => yargs.command(ListCommand).command(SendCommand).command(ReceiptCommand).command(SweepCommand).command(AuditCommand).demandCommand(),
   handler: Effect.fn("Cli.peer")(function* () {}),
 })

@@ -17,6 +17,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal } from
 import type { PermissionRequest } from "@opencode-ai/sdk/v2"
 import {
   createPermissionBodyState,
+  offersAlways,
   permissionAlwaysLines,
   permissionCancel,
   permissionEscape,
@@ -100,7 +101,7 @@ export function RejectField(props: {
       minHeight={1}
       maxHeight={3}
       wrapMode="word"
-      placeholder="Tell OpenCode what to do differently"
+      placeholder="Tell Hordecode what to do differently"
       placeholderColor={props.theme.muted}
       textColor={props.theme.text}
       focusedTextColor={props.theme.text}
@@ -137,11 +138,16 @@ export function RunPermissionBody(props: {
   onReply: (input: PermissionReply) => void | Promise<void>
 }) {
   const dims = useTerminalDimensions()
-  const [state, setState] = createSignal(createPermissionBodyState(props.request.id))
+  const [state, setState] = createSignal(createPermissionBodyState(props.request.id, offersAlways(props.request)))
   const info = createMemo(() => permissionInfo(props.request))
+  // Hordecode-own: background permission asks carry the subagent name in metadata.
+  const subagent = createMemo(() => {
+    const value = props.request.metadata?.subagent
+    return typeof value === "string" ? value : undefined
+  })
   const ft = createMemo(() => toolFiletype(info().file))
   const narrow = createMemo(() => footerWidthPolicy(dims().width).dialog.narrow)
-  const opts = createMemo(() => permissionOptions(state().stage))
+  const opts = createMemo(() => permissionOptions(state().stage, state().lasting))
   const busy = createMemo(() => state().submitting)
   const title = createMemo(() => {
     if (state().stage === "always") {
@@ -161,7 +167,7 @@ export function RunPermissionBody(props: {
       return
     }
 
-    setState(createPermissionBodyState(id))
+    setState(createPermissionBodyState(id, offersAlways(props.request)))
   })
 
   const shift = (dir: -1 | 1) => {
@@ -271,6 +277,14 @@ export function RunPermissionBody(props: {
           <text fg={state().stage === "reject" ? props.theme.error : props.theme.warning}>△</text>
           <text fg={props.theme.text}>{title()}</text>
         </box>
+        {/* Hordecode-own: a background ask names the subagent that raised it (matches TUI permission header). */}
+        <Show when={subagent()}>
+          <box paddingLeft={2}>
+            <text fg={props.theme.muted} wrapMode="word">
+              {"Subagent: " + subagent()}
+            </text>
+          </box>
+        </Show>
         <Switch>
           <Match when={state().stage === "permission"}>
             <box flexDirection="row" gap={1} paddingLeft={2}>
@@ -284,7 +298,7 @@ export function RunPermissionBody(props: {
           </Match>
           <Match when={state().stage === "reject"}>
             <box paddingLeft={1}>
-              <text fg={props.theme.muted}>Tell OpenCode what to do differently</text>
+              <text fg={props.theme.muted}>Tell Hordecode what to do differently</text>
             </box>
           </Match>
         </Switch>

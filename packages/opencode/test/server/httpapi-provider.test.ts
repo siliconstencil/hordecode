@@ -408,3 +408,25 @@ describe("provider HttpApi", () => {
     { ...projectOptions, init: writeProviderModelsMutationPlugin },
   )
 })
+
+describe("provider list without models", () => {
+  it.instance(
+    "names the same providers and connections, and sends no models",
+    Effect.gen(function* () {
+      const dir = (yield* TestInstance).directory
+      const get = (query: string) =>
+        request(`/provider${query}`, { headers: { "x-opencode-directory": dir } }).pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => body as { all: { id: string; name: string; models: object }[]; connected: string[] }),
+        )
+      const full = yield* get("")
+      const names = yield* get("?models=false")
+      const list = (body: typeof full) => body.all.map((item) => [item.id, item.name])
+      expect(full.all.some((item) => Object.keys(item.models).length > 0)).toBe(true)
+      expect(list(names)).toEqual(list(full))
+      expect(names.connected).toEqual(full.connected)
+      expect(names.all.every((item) => Object.keys(item.models).length === 0)).toBe(true)
+    }),
+    projectOptions,
+  )
+})

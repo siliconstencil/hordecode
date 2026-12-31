@@ -114,9 +114,9 @@ case "${PHASE}" in
     fi
     ;;
   verify)
-    # Must contain actual command output markers, not just claims
-    if ! grep -qiE "\\\$ |exit code|PASS|FAIL|error|pass|fail" "${EVIDENCE_FILE}"; then
-      echo "FAIL: verify evidence missing real command output (no \$/exit-code/PASS/FAIL markers)" >&2
+    # Must contain actual command output markers, not just the words pass/fail/error
+    if ! grep -qE "\\\$ |[Ee]xit code" "${EVIDENCE_FILE}"; then
+      echo "FAIL: verify evidence missing real command output (no \$ prompt or exit-code marker)" >&2
       exit 1
     fi
     # S1: when Repro slot present, enforce non-placeholder + hypotheses
@@ -292,10 +292,14 @@ case "${PHASE}" in
     if [[ -f "${EVIDENCE_DIR}/eval.evidence" ]]; then
       EVAL_JSON=$(grep -oE "[^[:space:]\`'\"]*eval/[A-Za-z0-9._-]+\.json" "${EVIDENCE_DIR}/eval.evidence" | head -1 || true)
     fi
-    if [[ -z "${EVAL_JSON}" && -d "${DOCS_DIR}/eval" ]] && command -v jq >/dev/null 2>&1; then
+    if [[ -z "${EVAL_JSON}" && -d "${DOCS_DIR}/eval" ]]; then
       EVAL_JSON=$(ls -t "${DOCS_DIR}"/eval/*.json 2>/dev/null | head -1 || true)
     fi
-    if [[ -n "${EVAL_JSON}" && -f "${EVAL_JSON}" ]] && command -v jq >/dev/null 2>&1; then
+    if [[ -n "${EVAL_JSON}" && -f "${EVAL_JSON}" ]]; then
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "FAIL: eval result ${EVAL_JSON} cannot be checked for recurring failures because jq is unavailable" >&2
+        exit 1
+      fi
       while IFS=$'\t' read -r FTYPE OCC CONS; do
         [[ -z "${FTYPE}" ]] && continue
         if [[ "${OCC}" -ge 5 ]] || [[ "${CONS}" == "true" ]]; then

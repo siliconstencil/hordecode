@@ -2,14 +2,14 @@ export * as WebFetchTool from "./webfetch"
 
 import { ToolFailure } from "@opencode-ai/llm"
 import { Duration, Effect, Layer, Schema } from "effect"
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { Parser } from "htmlparser2"
 import TurndownService from "turndown"
 import { makeLocationNode } from "../effect/app-node"
 import { LayerNodePlatform } from "../effect/app-node-platform"
 import { PermissionV2 } from "../permission"
 import { isImageAttachment } from "../util/media"
-import { assertSafeUrl } from "../util/ssrf"
+import { inspectUrl, type UrlCheck } from "../util/ssrf"
 import { collectBoundedResponseBody } from "./http-body"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
@@ -91,7 +91,73 @@ const assertHttpUrl = (url: URL) => {
 }
 
 const execute = (http: HttpClient.HttpClient, url: string, format: Format, userAgent = browserUserAgent) =>
-  http.execute(request(url, format, userAgent)).pipe(Effect.flatMap(HttpClientResponse.filterStatusOk))
+  http
+    .execute(request(url, format, userAgent))
+    .pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+    )
+
+const MAX_REDIRECTS = 5
+
+// Hordecode R10 (V2 copy, matches opencode/src/tool/webfetch.ts): redirects are followed by hand so every hop is
+// checked BEFORE it is requested; `allow` asks for a local hop. Departs from upstream opencode 1.19.6
+// core/src/tool/webfetch.ts (fetch follows redirects; final URL checked after the request). The timeout counts
+// request and body time only, not a permission wait.
+const executeChecked = <E, R>(
+  http: HttpClient.HttpClient,
+  url: string,
+  format: Format,
+  budget: { ms: number },
+  allow: (url: string, check: UrlCheck) => Effect.Effect<void, E, R>,
+) =>
+  Effect.gen(function* () {
+    let current = url
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const response = yield* timed(
+        budget,
+        execute(http, current, format).pipe(
+          Effect.catchIf(isCloudflareChallenge, () => execute(http, current, format, "hordecode")),
+          // filterStatusOk fails on 3xx; keep the response so the hop can be checked.
+          Effect.catchIf(
+            (error: unknown) => redirectOf(error) !== undefined,
+            (error) => Effect.succeed(redirectOf(error)!),
+          ),
+        ),
+      )
+      const location = response.status >= 300 && response.status < 400 ? response.headers["location"] : undefined
+      if (!location) {
+        const landed = (response as unknown as { url?: string }).url
+        if (landed && landed !== current) yield* allow(landed, yield* Effect.tryPromise(() => inspectUrl(landed)))
+        return response
+      }
+      const next = new URL(location, current).toString()
+      if (!next.startsWith("http://") && !next.startsWith("https://"))
+        return yield* Effect.fail(new Error("Redirect to a non-http URL"))
+      yield* allow(next, yield* Effect.tryPromise(() => inspectUrl(next)))
+      current = next
+    }
+    return yield* Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+  })
+
+const timed = <A, E, R>(budget: { ms: number }, effect: Effect.Effect<A, E, R>) =>
+  Effect.suspend(() => {
+    const started = Date.now()
+    return effect.pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(Math.max(budget.ms, 1)),
+        orElse: () => Effect.fail(new Error("Request timed out")),
+      }),
+      Effect.ensuring(Effect.sync(() => void (budget.ms -= Date.now() - started))),
+    )
+  })
+
+const redirectOf = (error: unknown): HttpClientResponse.HttpClientResponse | undefined => {
+  if (!error || typeof error !== "object" || !("reason" in error)) return undefined
+  const reason = (error as { reason: unknown }).reason as { _tag?: string; response?: HttpClientResponse.HttpClientResponse }
+  if (reason?._tag !== "StatusCodeError" || !reason.response) return undefined
+  return reason.response.status >= 300 && reason.response.status < 400 ? reason.response : undefined
+}
 
 const collectBody = (response: HttpClientResponse.HttpClientResponse) =>
   collectBoundedResponseBody(
@@ -150,7 +216,24 @@ const layer = Layer.effectDiscard(
                 catch: (error) => error,
               })
 
-              yield* Effect.promise(() => assertSafeUrl(input.url))
+              const first = yield* Effect.promise(() => inspectUrl(input.url))
+              const allowed = new Set<string>()
+              const source = { type: "tool" as const, messageID: context.assistantMessageID, callID: context.toolCallID }
+              const askLocal = (url: string, check: UrlCheck) =>
+                Effect.gen(function* () {
+                  const target = check.local?.target
+                  if (!target || allowed.has(target)) return
+                  yield* permission.assert({
+                    action: "webfetch_local",
+                    resources: [target],
+                    save: [target],
+                    metadata: { url, address: target },
+                    sessionID: context.sessionID,
+                    agent: context.agent,
+                    source,
+                  })
+                  allowed.add(target)
+                })
 
               yield* permission.assert({
                 action: name,
@@ -159,29 +242,21 @@ const layer = Layer.effectDiscard(
                 metadata: input,
                 sessionID: context.sessionID,
                 agent: context.agent,
-                source: { type: "tool", messageID: context.assistantMessageID, callID: context.toolCallID },
+                source,
               })
+              yield* askLocal(input.url, first)
 
+              const budget = { ms: (input.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000 }
               const { body, contentType } = yield* Effect.gen(function* () {
-                const response = yield* execute(http, input.url, input.format).pipe(
-                  // FORK_DELTA: upstream opencode 1.19.6 packages/core/src/tool/webfetch.ts:150 uses "opencode" as the honest fallback UA.
-                  Effect.catchIf(isCloudflareChallenge, () => execute(http, input.url, input.format, "hordecode")),
-                )
-                const finalUrl = (response as unknown as { url?: string }).url
-                if (finalUrl && finalUrl !== input.url) {
-                  yield* Effect.promise(() => assertSafeUrl(finalUrl))
-                }
+                // FORK_DELTA: upstream opencode 1.19.6 packages/core/src/tool/webfetch.ts:150 uses "opencode" as the honest
+                // fallback UA (see executeChecked).
+                const response = yield* executeChecked(http, input.url, input.format, budget, askLocal)
                 const contentType = response.headers["content-type"] || ""
                 const mime = mimeFrom(contentType)
                 if (!isTextualMime(mime) && !isImageAttachment(mime))
                   return yield* Effect.fail(new Error(`Unsupported fetched file content type: ${mime}`))
-                return { body: yield* collectBody(response), contentType }
-              }).pipe(
-                Effect.timeoutOrElse({
-                  duration: Duration.seconds(input.timeout ?? DEFAULT_TIMEOUT_SECONDS),
-                  orElse: () => Effect.fail(new Error("Request timed out")),
-                }),
-              )
+                return { body: yield* timed(budget, collectBody(response)), contentType }
+              })
               const content = new TextDecoder().decode(body)
               const mime = mimeFrom(contentType)
               if (isImageAttachment(mime)) {

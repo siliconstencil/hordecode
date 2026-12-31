@@ -17,11 +17,14 @@ if (!semver.satisfies(process.versions.bun, expectedBunVersionRange)) {
   throw new Error(`This script requires bun@${expectedBunVersionRange}, but you are using bun@${process.versions.bun}`)
 }
 
+// Fork delta: HORDECODE_* first, OPENCODE_* fallback, so a release build given HORDECODE_VERSION (as build.ts
+// reads it) stamps that version into the package metadata and user agent. opencode 1.19.6 script/src/index.ts
+// reads only OPENCODE_*.
 const env = {
-  OPENCODE_CHANNEL: process.env["OPENCODE_CHANNEL"],
-  OPENCODE_BUMP: process.env["OPENCODE_BUMP"],
-  OPENCODE_VERSION: process.env["OPENCODE_VERSION"],
-  OPENCODE_RELEASE: process.env["OPENCODE_RELEASE"],
+  OPENCODE_CHANNEL: process.env["HORDECODE_CHANNEL"] || process.env["OPENCODE_CHANNEL"],
+  OPENCODE_BUMP: process.env["HORDECODE_BUMP"] || process.env["OPENCODE_BUMP"],
+  OPENCODE_VERSION: process.env["HORDECODE_VERSION"] || process.env["OPENCODE_VERSION"],
+  OPENCODE_RELEASE: process.env["HORDECODE_RELEASE"] || process.env["OPENCODE_RELEASE"],
 }
 const CHANNEL = await (async () => {
   if (env.OPENCODE_CHANNEL) return env.OPENCODE_CHANNEL

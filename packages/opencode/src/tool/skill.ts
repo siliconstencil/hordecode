@@ -22,10 +22,13 @@ export const SkillTool = Tool.define(
         Effect.gen(function* () {
           // Model path only: require resolves through the model-invocable set, so a
           // skill with disable-model-invocation is refused here. A user-invoked
-          // path must use Skill.get/Skill.available instead (SKC2 owner decision 2).
+          // path must use Skill.get/Skill.available instead.
           const info = yield* skill
             .require(params.name)
-            .pipe(Effect.catchTag("Skill.NotFoundError", (error) => Effect.die(new Error(error.message))))
+            .pipe(
+              // A skill written during this turn is found without a wasted turn. MiMo 0.1.18 tool/skill.ts:30.
+              Effect.catchTag("Skill.NotFoundError", () => skill.refresh().pipe(Effect.andThen(skill.require(params.name)))),
+              Effect.catchTag("Skill.NotFoundError", (error) => Effect.die(new Error(error.message))))
 
           yield* ctx.ask({
             permission: "skill",

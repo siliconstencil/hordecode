@@ -41,7 +41,7 @@ async function job(input: Msg) {
   }
 
   try {
-    // MRACE: simulate a synchronous SQLite call (VACUUM INTO) that blocks the
+    // Simulate a synchronous SQLite call (VACUUM INTO) that blocks the
     // event loop so the heartbeat timer cannot fire while the lock is held.
     if (input.syncHoldMs && input.syncHoldMs > 0) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, input.syncHoldMs)

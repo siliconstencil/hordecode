@@ -10,7 +10,7 @@ import path from "path"
 import { Effect, ManagedRuntime } from "effect"
 
 const { AppLayer } = await import("@/effect/app-runtime")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { ProjectID } = await import("@opencode-ai/project/schema")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { memoMap } = await import("@opencode-ai/core/effect/memo-map")
@@ -94,7 +94,7 @@ const control = Effect.gen(function* () {
     ),
   )
   const parent = yield* sessions.create({ title: "control parent" })
-  const made = yield* (sessions.create as (input: object) => Effect.Effect<{ directory: string }>)({
+  const made = yield* sessions.create({
     parentID: parent.id,
     directory: sub,
     title: "control child",

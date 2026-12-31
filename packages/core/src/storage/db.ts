@@ -13,6 +13,8 @@ import { InstallationChannel } from "@opencode-ai/core/installation/version"
 import { InstanceState } from "@opencode-ai/core/effect"
 import { iife } from "@opencode-ai/core/util/iife"
 import { init } from "#db"
+import { retryLog } from "../database/busy-retry"
+import { logWriteHold } from "../database/write-hold"
 
 // OPENCODE_MIGRATIONS removed -- dead code (was never called, retained OPENCODE branding)
 
@@ -49,10 +51,10 @@ export type Transaction = SQLiteTransaction<"sync", void>
 
 type Client = SQLiteBunDatabase
 
-// MRACE: switch to WAL without blocking the event loop. journal_mode takes an
+// Switch to WAL without blocking the event loop. journal_mode takes an
 // exclusive lock and SQLite can return SQLITE_BUSY at once; a synchronous retry
 // here blocked the loop for about 5 s per open while another connection held the
-// lock (full opencode suite timeouts, 2026-12-02). Fail fast and continue: the
+// lock (full opencode suite timeouts). Fail fast and continue: the
 // winner sets WAL for the file and the migration Flock serializes migration work.
 function enableWal(db: Client) {
   db.run("PRAGMA busy_timeout = 0")
@@ -108,7 +110,8 @@ export function bootstrapDatabase(db: SQLiteBunDatabase) {
     \`time_completed\` integer,
     \`time_created\` integer NOT NULL,
     \`time_updated\` integer NOT NULL,
-    CONSTRAINT \`supervisor_registry_pk\` PRIMARY KEY(\`session_id\`, \`supervisor_id\`)
+    CONSTRAINT \`supervisor_registry_pk\` PRIMARY KEY(\`session_id\`, \`supervisor_id\`),
+    CONSTRAINT \`fk_supervisor_registry_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
   )`)
 
   db.run(`CREATE TABLE IF NOT EXISTS \`supervisor_fork_context\` (
@@ -169,11 +172,11 @@ export function bootstrapDatabase(db: SQLiteBunDatabase) {
   // memory_fts_idx (FTS5) closes a fresh-database gap:
   // a fresh install must have the memory full-text index, the same class of gap
   // as history_fts_idx above. `memory_fts` (the content table) is created by
-  // schema.up() / migration 20260814225503; the sync triggers are installed at
-  // runtime by the memory service initFts() in packages/memory, which shares this
-  // same core Database.Service, so the index is populated on service init.
+  // schema.up() / migration 20260814225503; the index definition and sync triggers
+  // are maintained by the memory service initFts() in packages/memory, which shares
+  // this same core Database.Service.
   db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS \`memory_fts_idx\` USING fts5(
-    body,
+    body_idx,
     content='memory_fts',
     content_rowid='id',
     tokenize='unicode61 remove_diacritics 1'
@@ -212,7 +215,17 @@ export function use<T>(callback: (trx: TxOrDb) => T): T {
   } catch (err) {
     if (err instanceof LocalContext.NotFound) {
       const effects: (() => void | Promise<void>)[] = []
-      const result = ctx.provide({ effects, tx: Client() }, () => callback(Client()))
+      const client = Client()
+      // While an async retry waits (transactionAsync below) the shared connection is at 100 ms. A plain statement has no
+      // retry of its own, so it gets the normal wait for its duration instead of failing after 100 ms.
+      const waiting = asyncBusyDepth > 0
+      if (waiting) client.$client.run("PRAGMA busy_timeout = 5000")
+      let result: T
+      try {
+        result = ctx.provide({ effects, tx: client }, () => callback(client))
+      } finally {
+        if (waiting) client.$client.run(`PRAGMA busy_timeout = ${ASYNC_BUSY_TIMEOUT_MS}`)
+      }
       for (const effect of effects) effect()
       return result
     }
@@ -235,21 +248,168 @@ export function effect(fn: () => any | Promise<any>) {
 
 type NotPromise<T> = T extends Promise<any> ? never : T
 
+// The legacy write path had no busy retry. Once the 5 s
+// busy_timeout expired, SQLITE_BUSY escaped the caller and ended the turn.
+// Retry the whole rolled-back transaction instead, and take the write lock at
+// BEGIN so a deferred read-then-write cannot fail on a stale snapshot. The
+// callback is DB-work only, so re-running it cannot double-apply a write.
+// Upstream opencode-1.19.6 has no legacy storage/db.ts transaction retry; the
+// fork's only retry was the Effect SqlClient in database/sqlite.bun.ts.
+//
+// This API is synchronous: a sleep would block the whole thread, so attempts
+// run back to back with no extra wait. Each attempt is bounded by the same
+// 5 s busy_timeout, so the worst-case blocked time is 3 x 5000 ms = 15 s.
+// Measured: a 6.5 s holder blocked 6149 ms with 0/614 10 ms event-loop ticks;
+// a 16 s holder blocked 15020 ms with 0/1502 ticks, then failed. Sharing the
+// 120 s Effect budget would block the JS thread up to 120 s, so this path keeps
+// the bounded fail-fast budget.
+const BUSY_ATTEMPTS = 3
+
+// The synchronous busy wait above holds the only JS thread, so a
+// signal handler cannot run between attempts (flake1: 6 s holder delayed
+// SIGINT 6047 ms with 0 ticks). The async variant keeps the whole-transaction
+// retry but bounds each native wait to 100 ms and yields between attempts; the
+// references have only one 5000 ms busy_timeout (opencode-1.19.6
+// database.ts:29, MiMo v0.1.12 storage/db.ts:91).
+const ASYNC_BUSY_TIMEOUT_MS = 100
+const ASYNC_RETRY_DELAY_MS = 100
+const LEGACY_BUSY_BUDGET_MS = BUSY_ATTEMPTS * 5000
+// The async retry must not restore
+// busy_timeout = 5000 after every failed attempt: the 100 ms sleep window
+// would leave the shared connection at 5000 ms and any synchronous write would
+// block the JS thread for the full wait (delaying SIGINT). Keep 100 ms while any
+// async retry loop is active and restore 5000 only when the last one exits.
+let asyncBusyDepth = 0
+
+export function isBusyError(error: unknown): boolean {
+  let current: unknown = error
+  for (let depth = 0; current && depth < 4; depth++) {
+    const value = current as { code?: unknown; errno?: unknown; message?: unknown; cause?: unknown }
+    if (value.code === 5 || value.code === 6 || value.errno === 5 || value.errno === 6) return true
+    if (typeof value.code === "string" && /SQLITE_(BUSY|LOCKED)/.test(value.code)) return true
+    if (typeof value.message === "string" && /database (is|table is) locked/i.test(value.message)) return true
+    current = value.cause
+  }
+  return false
+}
+
+// Measure write transaction hold time from BEGIN to COMMIT/ROLLBACK.
+// The busy retry names the waiting call site.
 export function transaction<T>(
   callback: (tx: TxOrDb) => NotPromise<T>,
   options?: {
     behavior?: "deferred" | "immediate" | "exclusive"
+    label?: string
   },
 ): NotPromise<T> {
   try {
     return callback(ctx.use().tx)
   } catch (err) {
     if (err instanceof LocalContext.NotFound) {
-      const effects: (() => void | Promise<void>)[] = []
-      const txCallback = InstanceState.bind((tx: TxOrDb) => ctx.provide({ tx, effects }, () => callback(tx)))
-      const result = Client().transaction(txCallback, { behavior: options?.behavior })
-      for (const effect of effects) effect()
-      return result as NotPromise<T>
+      const label = options?.label || callback.name || "unnamed"
+      // This synchronous path keeps
+      // its 5000 ms wait per attempt even while an async retry loop holds the
+      // connection at 100 ms, then restores that previous timeout on exit.
+      // Client() stays inside the attempt so a busy bootstrap is retried.
+      let client: ReturnType<typeof Client> | undefined
+      let previous = 5000
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const effects: (() => void | Promise<void>)[] = []
+          let holdStartedAt = 0
+          const txCallback = InstanceState.bind((tx: TxOrDb) => {
+            holdStartedAt = performance.now()
+            return ctx.provide({ tx, effects }, () => callback(tx))
+          })
+          try {
+            if (!client) {
+              client = Client()
+              previous =
+                (client.$client.query("PRAGMA busy_timeout").get() as { timeout?: number } | null)?.timeout ?? 5000
+            }
+            client.$client.run("PRAGMA busy_timeout = 5000")
+            const result = client.transaction(txCallback, { behavior: options?.behavior ?? "immediate" })
+            if (holdStartedAt !== 0) {
+              const durationMs = performance.now() - holdStartedAt
+              holdStartedAt = 0
+              logWriteHold(label, durationMs)
+            }
+            for (const effect of effects) effect()
+            return result as NotPromise<T>
+          } catch (cause) {
+            if (holdStartedAt !== 0) {
+              const durationMs = performance.now() - holdStartedAt
+              holdStartedAt = 0
+              logWriteHold(label, durationMs)
+            }
+            if (!isBusyError(cause) || attempt + 1 >= BUSY_ATTEMPTS) throw cause
+            if (attempt === 0) retryLog.warn("database busy; retrying transaction", { label, delayMs: 0, budgetMs: BUSY_ATTEMPTS * 5000 })
+          }
+        }
+      } finally {
+        if (client) client.$client.run(`PRAGMA busy_timeout = ${previous}`)
+      }
+    }
+    throw err
+  }
+}
+
+export async function transactionAsync<T>(
+  callback: (tx: TxOrDb) => NotPromise<T>,
+  options?: {
+    behavior?: "deferred" | "immediate" | "exclusive"
+    label?: string
+  },
+): Promise<T> {
+  try {
+    return callback(ctx.use().tx)
+  } catch (err) {
+    if (err instanceof LocalContext.NotFound) {
+      const label = options?.label || callback.name || "unnamed"
+      const deadline = Date.now() + LEGACY_BUSY_BUDGET_MS
+      // Keep the 100 ms timeout
+      // through every retry and sleep; restore 5000 only when the last active
+      // async retry loop exits. Client() stays inside the attempt so a busy
+      // bootstrap is retried through the yielding loop.
+      let client: ReturnType<typeof Client> | undefined
+      asyncBusyDepth++
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const effects: (() => void | Promise<void>)[] = []
+          let holdStartedAt = 0
+          const txCallback = InstanceState.bind((tx: TxOrDb) => {
+            holdStartedAt = performance.now()
+            return ctx.provide({ tx, effects }, () => callback(tx))
+          })
+          try {
+            client ??= Client()
+            client.$client.run(`PRAGMA busy_timeout = ${ASYNC_BUSY_TIMEOUT_MS}`)
+            const result = client.transaction(txCallback, { behavior: options?.behavior ?? "immediate" })
+            if (holdStartedAt !== 0) {
+              logWriteHold(label, performance.now() - holdStartedAt)
+              holdStartedAt = 0
+            }
+            for (const effect of effects) await effect()
+            return result as T
+          } catch (cause) {
+            if (holdStartedAt !== 0) {
+              logWriteHold(label, performance.now() - holdStartedAt)
+              holdStartedAt = 0
+            }
+            if (!isBusyError(cause) || Date.now() + ASYNC_RETRY_DELAY_MS > deadline) throw cause
+            if (attempt === 0)
+              retryLog.warn("database busy; retrying transaction", {
+                label,
+                delayMs: ASYNC_RETRY_DELAY_MS,
+                budgetMs: LEGACY_BUSY_BUDGET_MS,
+              })
+            await new Promise<void>((resolve) => setTimeout(resolve, ASYNC_RETRY_DELAY_MS))
+          }
+        }
+      } finally {
+        asyncBusyDepth--
+        if (asyncBusyDepth === 0 && client) client.$client.run("PRAGMA busy_timeout = 5000")
+      }
     }
     throw err
   }

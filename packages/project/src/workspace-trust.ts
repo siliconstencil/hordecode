@@ -2,6 +2,7 @@ import path from "path"
 import os from "os"
 import { readFileSync, realpathSync } from "fs"
 import { Filesystem } from "@opencode-ai/core/util"
+import { PathCase } from "@opencode-ai/core/util/path-case"
 import { Path as GlobalPath } from "@opencode-ai/global"
 import { Flock } from "@opencode-ai/shared/util/flock"
 
@@ -15,15 +16,24 @@ export type TrustWriteResult =
 const STORE_FILE = path.join(GlobalPath.data, "trusted-workspaces.json")
 const LOCK_NAME = `workspace-trust:${STORE_FILE}`
 
-async function readStore(): Promise<string[]> {
-  const text = await Filesystem.readText(STORE_FILE).catch(() => "")
-  if (!text) return []
+// Hordecode-own: `gated` holds, per root, what the user saw when trusting it (core/src/config/gated.ts).
+type Store = { trustedPaths: string[]; gated: Record<string, string[]> }
+
+function parseStore(text: string): Store {
+  if (!text) return { trustedPaths: [], gated: {} }
   const parsed = JSON.parse(text)
-  return Array.isArray(parsed.trustedPaths) ? parsed.trustedPaths : []
+  return {
+    trustedPaths: Array.isArray(parsed.trustedPaths) ? parsed.trustedPaths : [],
+    gated: typeof parsed.gated === "object" && parsed.gated !== null ? parsed.gated : {},
+  }
 }
 
-async function writeStore(trustedPaths: string[]) {
-  await Filesystem.write(STORE_FILE, JSON.stringify({ version: 1, trustedPaths }, null, 2))
+async function readStore() {
+  return parseStore(await Filesystem.readText(STORE_FILE).catch(() => ""))
+}
+
+async function writeStore(store: Store) {
+  await Filesystem.write(STORE_FILE, JSON.stringify({ version: 1, ...store }, null, 2))
 }
 
 // K4: trust keys are filesystem-real paths. A symlinked project directory resolves
@@ -60,8 +70,9 @@ function trustRefusal(normalized: string): TrustRefusalReason | undefined {
   if (path.parse(normalized).root === normalized) return "filesystem-root"
   for (const home of homeCandidates()) {
     const resolved = trustPath(home)
-    if (resolved === normalized) return "home-directory"
-    if (resolved.startsWith(normalized + path.sep)) return "home-ancestor"
+    // Case folds on Windows and macOS (core util/path-case.ts).
+    if (PathCase.equal(resolved, normalized)) return "home-directory"
+    if (PathCase.within(normalized, resolved)) return "home-ancestor"
   }
   return undefined
 }
@@ -72,33 +83,36 @@ export async function checkTrust(directory: string): Promise<TrustLevel> {
 
   // Detect home directory: Unix ($HOME), Windows (%USERPROFILE%, %HOMEDRIVE%%HOMEPATH%)
   const homes = homeCandidates()
-  const isHome = homes.some((h) => trustPath(h) === normalized)
+  const isHome = homes.some((h) => PathCase.equal(trustPath(h), normalized))
   const isRoot = path.parse(normalized).root === normalized
   if (isHome || isRoot) return "dangerous"
 
-  const trustedPaths = await readStore()
+  const { trustedPaths } = await readStore()
   const isTrusted = trustedPaths.some(
-    (trusted) => normalized === trusted || normalized.startsWith(trusted + path.sep),
+    (trusted) => PathCase.within(trusted, normalized),
   )
   return isTrusted ? "trusted" : "untrusted"
 }
 
-export async function markTrusted(directory: string): Promise<TrustWriteResult> {
+export async function markTrusted(directory: string, gated?: readonly string[]): Promise<TrustWriteResult> {
   // K4: write the real path, so a symlinked project records its target (ruling 6).
   const normalized = trustPath(directory)
   const refusal = trustRefusal(normalized)
   if (refusal) return { status: "refused", reason: refusal }
   return Flock.withLock(LOCK_NAME, async (): Promise<TrustWriteResult> => {
-    const trustedPaths = await readStore()
-    if (trustedPaths.includes(normalized)) return { status: "already" }
-    trustedPaths.push(normalized)
-    await writeStore(trustedPaths)
-    return { status: "written" }
+    const store = await readStore()
+    const existing = store.trustedPaths.find((p) => PathCase.equal(p, normalized))
+    const known = existing !== undefined
+    if (known && !gated) return { status: "already" }
+    if (!known) store.trustedPaths.push(normalized)
+    if (gated) store.gated[existing ?? normalized] = [...gated]
+    await writeStore(store)
+    return { status: known ? "already" : "written" }
   })
 }
 
 export async function listTrusted(): Promise<string[]> {
-  return readStore()
+  return (await readStore()).trustedPaths
 }
 
 // K5: the one boundary rule answers from the store without a boot, so a loader in a
@@ -107,10 +121,17 @@ export async function listTrusted(): Promise<string[]> {
 // distinguished from an empty store here: the async reader is the writer's path.
 export function listTrustedSync(): string[] {
   try {
-    const parsed = JSON.parse(readFileSync(STORE_FILE, "utf8"))
-    return Array.isArray(parsed.trustedPaths) ? parsed.trustedPaths : []
+    return parseStore(readFileSync(STORE_FILE, "utf8")).trustedPaths
   } catch {
     return []
+  }
+}
+
+export function listGatedSync(): Record<string, string[]> {
+  try {
+    return parseStore(readFileSync(STORE_FILE, "utf8")).gated
+  } catch {
+    return {}
   }
 }
 
@@ -118,7 +139,8 @@ export async function revokeTrust(directory: string) {
   // K4: revoke the same real path the write recorded (ruling 6).
   const normalized = trustPath(directory)
   await Flock.withLock(LOCK_NAME, async () => {
-    const trustedPaths = await readStore()
-    await writeStore(trustedPaths.filter((p) => p !== normalized))
+    const store = await readStore()
+    for (const key of Object.keys(store.gated)) if (PathCase.equal(key, normalized)) delete store.gated[key]
+    await writeStore({ ...store, trustedPaths: store.trustedPaths.filter((p) => !PathCase.equal(p, normalized)) })
   })
 }

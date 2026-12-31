@@ -160,4 +160,38 @@ describe("config HttpApi", () => {
     }),
     30_000,
   )
+
+  it.live(
+    "returns provider filter origins from /config",
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirEffect({
+        config: {
+          enabled_providers: ["anthropic"],
+          disabled_providers: ["openai"],
+          formatter: false,
+          lsp: false,
+        },
+        trust: true,
+      })
+
+      const response = yield* Effect.promise(() =>
+        Promise.resolve(
+          app().request("/config", {
+            headers: { "x-opencode-directory": tmp.path },
+          }),
+        ),
+      )
+
+      expect(response.status).toBe(200)
+      const body = (yield* Effect.promise(() => response.json())) as {
+        provider_filter_origins?: { enabled_providers?: string; disabled_providers?: string }
+      }
+      const file = path.join(tmp.path, "opencode.json")
+      expect(body.provider_filter_origins).toEqual({
+        enabled_providers: file,
+        disabled_providers: file,
+      })
+    }),
+    45_000,
+  )
 })

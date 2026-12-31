@@ -1,4 +1,5 @@
 import type { Supervisor } from "@opencode-ai/supervisor"
+import { liveness } from "@opencode-ai/supervisor/stuck-evidence"
 
 export interface FleetSession {
   id: string
@@ -47,33 +48,23 @@ function bucketFor(liveness: string): FleetBucket {
   return "idle"
 }
 
-export function deriveLiveness(supervisor: Supervisor, now: number, stallMs = 5 * 60 * 1000): string {
-  const terminal = supervisor.status === "idle" && supervisor.lastOutcome !== undefined
-  if (terminal) {
-    if (supervisor.lastOutcome === "failure") return "failure"
-    if (supervisor.lastOutcome === "cancelled") return "cancelled"
-    return "idle"
-  }
-  const lastActivity = supervisor.lastActivityTime ?? supervisor.time.created
-  const idleMs = now - lastActivity
-  if (supervisor.status === "running" || supervisor.status === "pending") {
-    if (idleMs > stallMs) return "stalled"
-    return "progressing"
-  }
-  return "idle"
+// A child this process runs and that has work in flight (a long command, a wait on its own child, an open question) is
+// progressing however quiet it is. A quiet row never turns idle here: it is stalled until it ends.
+export function fleetLiveness(supervisor: Supervisor, now: number, instanceID?: string, stallMs = 5 * 60 * 1000): string {
+  return liveness(supervisor, { now, instanceID, stallMs, abandonMs: Infinity })
 }
 
 export function assembleFleet(
   inputs: FleetActorInput[],
   worktrees: WorktreeEntry[],
   now: number,
-  stallMs?: number,
+  instanceID?: string,
 ): FleetSummary {
   const byDir = new Map<string, WorktreeEntry>()
   for (const wt of worktrees) byDir.set(wt.directory, wt)
 
   const rows = inputs.map(({ session, supervisor }): FleetRow => {
-    const liveness = supervisor ? deriveLiveness(supervisor, now, stallMs) : "idle"
+    const liveness = supervisor ? fleetLiveness(supervisor, now, instanceID) : "idle"
     const wt = byDir.get(session.directory)
     return {
       sessionID: session.id,

@@ -380,7 +380,7 @@ export function make(options: ClientOptions) {
               steps: input["steps"],
             },
             successStatus: 200,
-            declaredStatuses: [409, 404, 400, 401],
+            declaredStatuses: [409, 404, 503, 400, 401],
             empty: false,
           },
           requestOptions,

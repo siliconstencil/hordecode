@@ -2,6 +2,9 @@ Launch a new supervisor (subagent) to handle complex, multi-step tasks autonomou
 
 JSON calls wrap the action payload inside an `operation` object; `action` is the discriminator field.
 
+`subagent_type` is optional on `run` and `spawn`; when omitted it defaults to `general`, a
+full-capability subagent.
+
 **`spawn` is the DEFAULT.** It launches the subagent in the BACKGROUND and returns
 its supervisor_id immediately, so several subagents run in PARALLEL and you keep
 responding while they work; the result reaches this session's inbox and wakes the loop.
@@ -11,7 +14,7 @@ exception, not the normal path.
 Examples:
 {"operation":{"action":"spawn","subagent_type":"explore","description":"Find error recovery","prompt":"<full task>"}}
 {"operation":{"action":"spawn","subagent_type":"explore","description":"Investigate T4","prompt":"<full task>","task_id":"T4"}}
-{"operation":{"action":"spawn","subagent_type":"general","description":"Long-running search","prompt":"<full task>"}}
+{"operation":{"action":"spawn","description":"Long-running search","prompt":"<full task>"}}
 {"operation":{"action":"status","supervisor_id":"<existing>"}}
 {"operation":{"action":"wait","supervisor_id":"<existing>"}}
 {"operation":{"action":"cancel","supervisor_id":"<existing>"}}
@@ -25,20 +28,21 @@ The exception, `run` blocks the conversation; only for a tiny lookup that gates 
           IMMEDIATELY, so work proceeds in parallel and your turn stays responsive.
           Use it for essentially all delegation: investigation, analysis, review,
           implementation, long searches.
-          required: subagent_type, description, prompt
-          optional: supervisor_id, context, task_id
+          required: description, prompt
+          optional: subagent_type (default "general"), supervisor_id, context, task_id
 - run:    RARE EXCEPTION. Same launch, but BLOCK until completion; result returned inline.
           Only when your very next decision needs the result in this turn and the work is a
           tiny, fast lookup. NEVER use `run` for ordinary analysis, review, or implementation
           work - those go to `spawn`. If you are unsure, use `spawn`.
-          required: subagent_type, description, prompt
-          optional: supervisor_id, timeout_ms, context, task_id
+          required: description, prompt
+          optional: subagent_type (default "general"), supervisor_id, timeout_ms, context, task_id
 - status: poll supervisor state without blocking. required: supervisor_id.
-          Returns: { status: "pending"|"running"|"idle"|"unknown", supervisor_id, turnCount, ... }
-          An `idle` status only means no turn is currently executing; it does not mean the task completed.
+          Returns: { status: "pending"|"running"|"idle"|"success"|"failure"|"cancelled"|"unknown", lastOutcome?, supervisor_id, turnCount, ... }
+          A finished child reports its terminal outcome (success/failure/cancelled) as the
+          status; `idle` means no turn is executing and no outcome is recorded yet.
 - wait:   block until supervisor completes (success/failure/cancelled) or timeout (default 10 min).
           required: supervisor_id. optional: timeout_ms.
-          Returns: { status, supervisor_id, result?, error? }
+          Returns: { status: "success"|"failure"|"cancelled"|"timeout", lastOutcome, supervisor_id, result?, error? }
           A timeout returns { status: "timeout" } and does not cancel the subagent; inspect status
           and results before deciding to send, wait, or cancel.
 - cancel: stop a running supervisor (graceful). required: supervisor_id. Idempotent.
@@ -58,6 +62,11 @@ The exception, `run` blocks the conversation; only for a tiny lookup that gates 
 - **Custom review**: `general` subagent verifies implementation against spec without bias.
 - **Working on a tracked task**: when you spawn a subagent to do work for one of your active tasks (T1, T2, ...) - investigation, focused review, dedicated implementation - pass `task_id` so the subagent's verbatim findings get captured to `tasks/<TID>/progress.md` and reconciled into the next checkpoint. Pass ONLY a task ID the `task` tool returned this session; never invent one. If you haven't created the task yet, create it with the `task` tool first, or omit `task_id` and run ad-hoc.
 - **Don't spawn for**: trivial single-file lookups, answers already in your context, or decisions on partial outputs.
+
+## Limits
+
+- Subagent nesting depth defaults to 3 (max 8; config `subagent_depth`); nested agents count toward depth.
+- One session tree can run 8 concurrent subagents by default (max 16; config `supervisor.max_subagents`).
 
 ## Writing the prompt
 

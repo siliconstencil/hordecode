@@ -5,6 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Agent } from "@/agent/agent"
 import { McpCatalog } from "@/mcp/catalog"
 import { MCP } from "@/mcp"
+import { DEFAULT_TIMEOUTS } from "@/mcp/timeout"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Provider } from "@/provider/provider"
@@ -12,7 +13,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
-import { SessionTools, resetMcpToolSearchDeferral } from "@/session/tools"
+import { SessionTools, resetMcpToolSearchDeferral, mcpToolSearchDeferralSize } from "@/session/tools"
 import { McpToolSearchTool } from "@/tool/mcp-tool-search"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
@@ -24,7 +25,9 @@ import { Effect, Layer } from "effect"
 import { testEffect } from "../lib/effect"
 
 const sessionID = SessionID.make("ses_mcp_tool_search_wiring")
+const treeParentID = SessionID.make("ses_mcp_tool_search_tree_parent")
 const messageID = MessageID.ascending()
+const treeParents = new Map<string, SessionID>()
 const SERVER = "fixtures"
 const MCP_TOOL_NAME = McpCatalog.toolName(SERVER, "get_text")
 const OTHER_MCP_TOOL_NAME = McpCatalog.toolName(SERVER, "get_other")
@@ -55,8 +58,8 @@ const otherToolDef: MCPToolDef = {
 }
 
 const mcpTools: Record<string, MCP.McpTool> = {
-  [MCP_TOOL_NAME]: { def: toolDef, client: {} as Client },
-  [OTHER_MCP_TOOL_NAME]: { def: otherToolDef, client: {} as Client },
+  [MCP_TOOL_NAME]: { def: toolDef, client: {} as Client, server: SERVER, timeouts: DEFAULT_TIMEOUTS },
+  [OTHER_MCP_TOOL_NAME]: { def: otherToolDef, client: {} as Client, server: SERVER, timeouts: DEFAULT_TIMEOUTS },
 }
 let mcpToolMap: Record<string, MCP.McpTool> = mcpTools
 
@@ -95,7 +98,11 @@ const layer = Layer.mergeAll(
     clients: () => Effect.succeed({}),
   }),
   RuntimeFlags.layer(),
-  Layer.mock(ToolRegistry.Service, { tools: () => Effect.succeed([searchTool]) }),
+  Layer.mock(ToolRegistry.Service, { tools: () => Effect.succeed([searchTool, { ...searchTool, id: "view_image" }]) }),
+  Layer.mock(Session.Service, {
+    get: (id: SessionID) =>
+      Effect.succeed({ id, parentID: treeParents.get(id), permission: [] } as unknown as Session.Info),
+  }),
 )
 
 const it = testEffect(layer)
@@ -134,12 +141,12 @@ function modelWithID(id: string, context: number) {
 
 function resolve(
   messages: SessionV1.WithParts[],
-  options: { toolWhitelist?: readonly string[]; model?: Provider.Model } = {},
+  options: { toolWhitelist?: readonly string[]; model?: Provider.Model; session?: Session.Info } = {},
 ) {
   return SessionTools.resolve({
     agent,
     model: options.model ?? model,
-    session: { id: sessionID, permission: [] } as unknown as Session.Info,
+    session: options.session ?? ({ id: sessionID, permission: [] } as unknown as Session.Info),
     processor,
     bypassAgentCheck: false,
     messages,
@@ -157,6 +164,7 @@ beforeEach(() => {
     delete process.env[key]
   }
   resetMcpToolSearchDeferral()
+  treeParents.clear()
   mcpToolMap = mcpTools
 })
 
@@ -206,11 +214,20 @@ beforeAll(async () => {
   )
 })
 
+it.effect("offers view_image only to a model that takes images", () =>
+  Effect.gen(function* () {
+    const seeing = { ...model, capabilities: { input: { image: true } } } as Provider.Model
+    expect((yield* resolve([], { model: seeing })).view_image).toBeDefined()
+    expect((yield* resolve([])).view_image).toBeUndefined()
+  }),
+)
+
 it.effect("defers MCP tools until mcp_tool_search matches them", () =>
   Effect.gen(function* () {
     const first = yield* resolve([])
     expect(first[MCP_TOOL_NAME]).toBeUndefined()
     expect(first.mcp_tool_search).toBeDefined()
+    expect(first.mcp_tool_search.description).toContain("Connected servers and their tools")
 
     const execute = first.mcp_tool_search.execute
     if (!execute) throw new Error("mcp_tool_search has no execute")
@@ -335,6 +352,66 @@ it.effect("auto stays deferred after a size-only deferral on the same session", 
     expect(second[MCP_TOOL_NAME]).toBeUndefined()
     expect(second[OTHER_MCP_TOOL_NAME]).toBeUndefined()
     expect(second.mcp_tool_search).toBeDefined()
+  }),
+)
+
+it.effect("a fork child shares the tree root's defer decision and loaded MCP tools", () =>
+  Effect.gen(function* () {
+    process.env["HORDECODE_MCP_TOOL_SEARCH"] = "auto"
+    const parentSession = { id: treeParentID, permission: [] } as unknown as Session.Info
+    const childID = SessionID.make("ses_mcp_tool_search_tree_child")
+    treeParents.set(childID, treeParentID)
+    const childSession = { id: childID, parentID: treeParentID, permission: [] } as unknown as Session.Info
+
+    const first = yield* resolve([], { session: parentSession, model: modelWithContext(1) })
+    expect(first[MCP_TOOL_NAME]).toBeUndefined()
+    expect(first.mcp_tool_search).toBeDefined()
+    const execute = first.mcp_tool_search.execute
+    if (!execute) throw new Error("mcp_tool_search has no execute")
+    const matched = (yield* Effect.map(
+      Effect.promise(() =>
+        execute(
+          { query: "greeting text" },
+          {
+            toolCallId: "call_mcp_tool_search",
+            abortSignal: new AbortController().signal,
+            messages: [],
+          },
+        ),
+      ),
+      (result) => result as { metadata: { matchedTools: string[] } },
+    ))
+    expect(matched.metadata.matchedTools).toContain(MCP_TOOL_NAME)
+
+    const parentLoaded = yield* resolve([completedSearchPart(matched.metadata)], {
+      session: parentSession,
+      model: modelWithContext(1),
+    })
+    expect(parentLoaded[MCP_TOOL_NAME]).toBeDefined()
+
+    // A wide context would turn deferral off on its own; only the root state
+    // keeps the child's tool prefix identical to the parent's.
+    const child = yield* resolve([], { session: childSession, model: modelWithContext(10_000_000) })
+    expect(child.mcp_tool_search).toBeDefined()
+    expect(child[MCP_TOOL_NAME]).toBeDefined()
+    expect(child[OTHER_MCP_TOOL_NAME]).toBeUndefined()
+  }),
+)
+
+it.effect("child sessions share one root entry instead of growing per child", () =>
+  Effect.gen(function* () {
+    const parentSession = { id: treeParentID, permission: [] } as unknown as Session.Info
+    yield* resolve([], { session: parentSession })
+    expect(mcpToolSearchDeferralSize()).toBe(1)
+
+    for (let index = 0; index < 5; index++) {
+      const childID = SessionID.make(`ses_mcp_tool_search_tree_bulk_${index}`)
+      treeParents.set(childID, treeParentID)
+      yield* resolve([], {
+        session: { id: childID, parentID: treeParentID, permission: [] } as unknown as Session.Info,
+      })
+    }
+    expect(mcpToolSearchDeferralSize()).toBe(1)
   }),
 )
 

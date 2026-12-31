@@ -2,6 +2,322 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.9] - 2026-12-31
+
+0.1.9 follows 0.1.7; 0.1.8 was not published. This section lists changes relative to the 0.1.7 release.
+
+Headlines: long sessions keep their working state, you decide what leaves your machine, background failures now show a short visible note, and the database moves idle history into an archive so it stays small.
+
+### New
+
+- Documentation: a new README in 22 languages and a full [guide](docs/GUIDE.md) with use cases, all commands and tools, settings, measurements and a table for problems.
+- Long-work continuity: after a context overflow, a compaction or a hard kill and resume, a session continues from a fresh checkpoint and its recent turns instead of forgetting or restarting. A new session finds earlier facts of the project by searching memory.
+- Background notices: background failures show a visible note instead of only a log line, coalesced to one hint per failure streak and one recovery note, at most four lines per burst. They cover MCP, peer, supervisor health, database upkeep, startup, scheduled tasks and a checkpoint that could not be saved. Normal checkpoint work is logged and never shown. The top-level `notices` boolean (default `true`, see `docs/CONFIGURATION.md`) hides them; errors and permission prompts stay visible.
+- Prompt suggestions: after a turn, a ghost suggestion for your next message is accepted with the Right arrow (`experimental.predict_next_prompt`, default on). It skips child sessions, times out after 20 s and never suggests push, publish, release, deploy, delete, force, `reset --hard` or send (in English and Turkish). Server route: `POST /session/{sessionID}/predict`.
+- Return recap and pending questions: after 15 or more minutes away, a Recap banner built from the checkpoint and the last reply is shown once (`recap.enabled: false` in `tui.json` turns it off). Reopening a session shows an `Unanswered question: ...` line for a question left open. Server route: `POST /session/{sessionID}/recap`.
+- Database archive: idle sessions move out of the live database when it grows (thresholds under `db.*`) into monthly files `<database>-cold/YYYY-MM.db`, and closed months are sealed with zstd and a sha256 check. Each archived session keeps a catalogue entry, so `history` and `memory` search still find it (`history` with `archive: true` searches inside the month files), and opening it restores it in paced batches. Verified backups run automatically (2 kept in `<database>-backup/`) and write their copy in bounded steps so other writers are not held, one disk budget covers the archive, and `horde db status` shows tiers, budget, last backup and the next action. `horde serve` runs upkeep without a connected client.
+  Downgrade: while sessions are archived, older releases (0.1.7 and earlier) refuse the database with "upgrade-required"; run `horde db restore all` with this version first.
+- Database retention: `db.event_retention_days` (default 30, `0` keeps all) archives events of closed local sessions into `<database>-archive.db` before idle upkeep removes them; `db.archive_retention_days` (default 0, opt-in) trims the archive; `horde db status` prints an `archive` line. Replay and workspace warp read archived events back.
+- Project memory at session start: a root session's first turn carries the project's memory block (`memory.start`, default on) and it is attached again after a rebuild or compaction (`memory.reinject`, default on). Opt-in aids, all default `false`: `memory.pin` (your rule sentences re-attached word for word), `memory.remind_once`, `memory.traces` and `memory.subagent_pack`. Opt-in `memory.rerank` reorders memory search hits with a local model (about 296 MB download once).
+- Memory guidance in prompts: subagents search `memory` and hand durable facts to the parent in a `Durable:` line, while memory write tools stay with main sessions.
+- Session-tree spend limits: `limits.max_cost_usd` caps the USD spent by a session and its descendants, and `limits.soft_ratio` (default 0.8) sets one short budget reminder. `supervisor status` and `wait` report `cost` and `tree_cost`. At a cap the question offers Stop (preselected) or a $5 raise, and no checkpoint writer starts while a cap is over.
+- Provider usage meters: with an OpenCode Go key, the sidebar shows the 5 hour, weekly and monthly windows and `/usage` shows the same meters with reset times. The prompt footer shows a limit-reached label while the selected model's window is limited.
+- Advisor model chain: `experimental.advisor.fallback` adds a backup model, and the session's own model runs last, so an enabled advisor tries every model of the chain. Permanently failing models are skipped for the session, one 60 s budget covers the chain, and the footer reads `+ advisor (backup)` while a backup serves.
+- Background images: `/background` picks PNG or JPEG files from the global config `backgrounds/` folder; oversized or unreadable files (over 32 MiB or 4096 x 4096 pixels) fall back to the starfield with one warning.
+- Project trust and cross-session messages: `horde trust [directory]`, `horde untrust [directory]` and `horde trust list` manage trusted projects, and the TUI asks only when a project sets something gated. Cross-session messages show the target, text and reply to the sender and are marked on the receiver; `peer.inbound` (`ask`, `auto` or `deny`) controls them and `horde peer audit` prints the record.
+- Config: `agent.<name>.tool_allowlist` limits an agent's tools; `provider.<id>.only_configured_models: true` hides unlisted models; `tool.invocation_style` (`json` or `shell`, per tool with `tool.invocation_style_by_tool`) lets `task` and `session` take a shell-style `script`; `mcpServers` from home-level and project config files are imported (native servers win). The `workflow` tool has a `list` operation.
+- Consent record: `/approvals`, "Earlier answers", lists what you were asked, what was answered and by whom (you, auto-approve, a timeout). Commands are stored with secrets masked, and a record never allows anything.
+- Scrolled up in a conversation, a line above the prompt shows how many new messages arrived; `ctrl+end` or a click goes to the end, `ctrl+home` to the start, also while you type (`end` and `ctrl+alt+g` acted only when the prompt had no focus).
+- A long turn no longer ends at a short rate limit because of waits hours before: the five-minute wait budget starts again after every answered step.
+- Feature switches do what they say: `workflow_tool` and `cron` off also remove the tools, `/deep-research`, `/loops` and stop due jobs; `orchestrator` on makes the agent selectable; with `sandbox` on the agent is told that writes outside the project are not kept, or that no sandbox was available.
+- Sending again after `/undo` of the first message no longer stops the screen with an error; Enter and the arrow keys work in the input modalities, agreement and workspace file dialogs.
+- Long-context prices count for a model named in your config without a price of its own, and `cost.context_over_200k` from the config is used; before, spend above 200K tokens was shown too low. `HORDECODE_DISABLE_BUILTIN_SKILLS` leaves out the built-in skills.
+- Long output through a pipe arrives whole (`horde export <id> | jq`, `horde run ... | tool`); before, it was cut after 64 KB.
+- A scheduled job whose model call fails is tried again as documented; before, a one-shot job was lost. With scheduled jobs switched off the sidebar no longer shows a waiting job as armed. Two Hordecode windows open in one folder no longer drop each other's scheduled jobs when both save at the same moment.
+- AI SDK 6.0.259 (was 6.0.168): hardened against prototype names in MCP data and stream part ids.
+- Switching an MCP server or the Advisor on screen says that the switch lasts until Hordecode closes, and which setting keeps it.
+- A misspelled or unknown setting is reported in every section of the config file, for example `compaction.prun`; before, most sections dropped it without a word.
+- `tui.json` problems are shown after the start: an unknown setting by name, and a file that cannot be used with the reason. Before, both were only skipped.
+- The welcome screen shows its key and input hints from 80 columns on; before, they needed a 120 column terminal.
+- Rejecting a permission or dismissing a question leaves one line in the conversation that says why the turn stopped (`notices: false` turns such lines off).
+- Line output such as `horde run` carries no color codes with `NO_COLOR` set or when written to a file or pipe; `FORCE_COLOR` keeps them.
+- New installs fetch the plugin package at 1.19.6, the version of the plugin interface Hordecode carries (was 1.17.18).
+- Warnings and errors on screen take turns and no longer cover one another.
+- `/undo` says so when only the messages went back and the files did not (a folder without git); help names the real key; the API key dialog names its provider; the free-usage message names `/models` and `/connect`; stopping, restarting or masking a system service asks you like starting one.
+- Consent: an agent asks you before it first contacts a conversation it did not start (`permission.session_contact`), can stop, merge or approve only for sessions it started, asks each time before a publishing command such as `git push`, `npm publish` or `docker push` (`permission.bash_publish`; a yes covers that one action, never the next; uploads through `curl`, a script file or an MCP server follow the normal rules), and deletes, host-state commands and memory removal are answered by you alone, also when a background subagent needs them.
+- Consent: an agent can no longer answer a permission question of its subagent, or pre-approve future ones, without asking you (`permission.session_approval`). Such grants are listed in `/approvals` and can be withdrawn there.
+- Consent: when a background subagent needs an answer only you can give (a delete, a push, a contact), the question now appears in the open window with the subagent's name. Without an open window it is refused at once, as before.
+- A shell command that would signal the running Hordecode process or one of its parents (`kill`, `pkill`, `killall`, also with a pid from `pgrep`) is refused with the reason.
+- A script file that changed, or first appeared, after you were asked about the shell command is not run; the error names the file.
+- After a compaction the footer, the sidebar and the subagent bar no longer show the old context size; the size returns with the next answer.
+- An answer that quotes a `<system-reminder>` tag shows it instead of an empty place.
+- `experimental.try_best.bash_retries` has an effect; the key was accepted and ignored.
+- The small permission prompt of `horde run --interactive` names the subagent that asks.
+- `cd dir; command` resolves paths in `dir` when it exists, so a later `cd ../..` or `../file` no longer asks for a folder outside the project. A `cd` that may not run (`false && cd dir; ...`) still asks.
+- Session location: the sidebar and session list show where a conversation runs, including a foreign directory's branch.
+- Contract state: the sidebar shows an armed `/contract` as active, then verified, failed or blocked with the criteria count; a finished contract stays shown until `/contract clear` or until Hordecode exits (contracts are not kept across a restart).
+- Notice history: the palette entry "Notices" (`/notices`) lists the toasts shown in this run (the last 200) with local time and level across the dialog width (a coalesced burst shows its line count), and the session footer counts warnings and errors you have not looked at yet.
+- Session list and sidebar: subagent sessions are grouped under their parent with done, failed and cancelled markers; the sidebar Subagents panel keeps finished subagents for the whole session and opens one on click, with the same sibling counter and cycling as a session opened from a row; automatic dream and distill sessions are listed under `System` and open read-only.
+- Task-board rows in the transcript open a detail dialog with the task's status, owner and times.
+- The sidebar Loops panel shows each job's next run, last run and retry or disabled state in local time (the cron tool row shows the same next run), and `/loops` on its own lists them without a model turn. Opt-in `HORDECODE_EXPERIMENTAL_TOKEN_EFFICIENCY=1` cleans large bash output before it enters the context (`# raw` in a command leaves its output alone).
+
+### Changed
+
+- File tools share one read-first rule: `write`, `multiedit` and `apply_patch` adding over an existing non-empty file require a current read, `apply_patch` records patched and moved paths as known, `write` keeps CRLF on an all-CRLF file, `notebook_edit` keeps line ends, indentation and the final newline, and `hashline_read` notes bytes that are not valid UTF-8.
+- Checkpoint thresholds a session already crossed are remembered across processes, so each `horde run --continue` no longer starts a duplicate checkpoint writer on its first turn. A new threshold still starts one, and a compaction or rebuild counts the thresholds from the start again.
+- `compaction.max_context` `0` (what `/context-limit` Default writes) keeps the full model window.
+- After an overflow the session continues as soon as a finished checkpoint-writer slice fits, instead of waiting for the whole writer run (still at most 180 s).
+- Compaction uses the session checkpoint as prior state, the next checkpoint starts from the compaction summary, and the summary ends with the last 5 files read or edited.
+- A model whose context window is too small for the current system prompt and tools no longer loops: after repeated overflow the turn stops with a clear error instead of retrying.
+- Checkpoints also run on idle when at least 2 tool calls happened since the last checkpoint (30 s debounce; in the TUI the writer starts 5 s after the session goes idle); a writer that keeps `checkpoint.md` unchanged marks the delta reviewed so it is not re-run; large deltas are split into sequential writer calls and the watermark advances only after each write. Writer requests reuse the parent's request prefix only with `checkpoint.fork: true` and the same writer and parent model, which lowers the cost of the writer. Writer sessions are hidden from session lists; automatic dream and distill sessions are listed under `System`.
+- Retry waits are bounded: `Retry-After` up to 60 s waits inline, longer interactive waits show a countdown (5 minute wall per turn), only subagent calls fail fast (a headless `horde run` main session waits inline up to the remaining 5 minute wall and then stops with the reset time), transient errors retry up to 8 times and quota or plan-limit responses stop at once.
+- An MCP server whose connection ends comes back on its own (up to 5 attempts, or at once when a tool call needs it). Its tools stay listed meanwhile, and a call cut off by the drop is reported and not repeated; before, the server stayed failed until it was connected by hand.
+- MCP requests are bounded: per-server `timeout` takes a number or `startup`, `catalog`, `idle` and `execution` limits (defaults 30000, 30000, 60000 and 3600000 ms), and an expired limit names the tool and setting. `compaction.timeoutMs` (default 600000 ms) caps compaction and rolls back with a notice.
+- A busy turn: `Ctrl+C` cancels it, keeps partial output and shows `Interrupted. Press ctrl+c again to exit`; a second press within 2 s exits. `Ctrl+C` on a permission or question prompt during a busy turn rejects the prompt and interrupts the turn. `/exit` during a turn shows `Stopping the current turn...` and exits in at most 2 s, and exit stops tracked shell process groups.
+- A failed turn ends with a visible `Turn failed: ...` toast and a typed error. When only the advisor fails, a warning is shown and the turn goes on. A shell command that exits non-zero shows its exit code to the model.
+- The repeated-call (`doom_loop`) ask counts steps: it asks when the same call with the same input repeats in three consecutive steps (identical parallel calls in one reply count once), follows the session's permission rules, and an unanswered ask stops the turn.
+- Scheduled tasks catch up after the app was closed: a durable recurring job that missed runs fires once for the most recent missed time within 7 days, with an info note, when the first turn after reopening starts; older misses are skipped and the job is rescheduled.
+- Skill search runs only when no listed skill covers the task or you ask for one, at most once per turn (`HORDECODE_SKILL_SEARCH_GATED=0` restores the previous behavior). The skill catalog moved into a user-turn entry with per-skill fingerprints: the catalog is sent once and later turns send only changed entries, so editing a skill keeps the cached prompt prefix intact.
+- The Hordecode theme adds `primaryText` and `agentMax` keys, improves text contrast and gives build, plan, research and max distinct colors. The home screen keeps the starfield, which pauses after 60 s without a key press or while the window is blurred.
+- Delegation is clearer: the supervisor tool lists the available subagent types, depth defaults to 3 (up to 8) and breadth to 8 subagents per session tree (up to 16), supervisor activity writes are limited to one per 30 s, and `supervisor wait` reports a child's own `failed`, `blocked` or `partial` status.
+- Prompts are leaner and aligned: the checkpoint-writer prompt is 38% smaller, writers get live branch and uncommitted-file state and `apply_patch`, dream and distill read the raw trajectory database with read-only `bash`, and `write` requires a current read before replacing a memory file. Prompt history lists the current session first.
+- `HORDECODE_` names are read first with `OPENCODE_` as fallback (an explicit value wins even when `0`), including in release scripts; `HORDECODE_DISABLE_PROVIDER_ENV`, `HORDECODE_DISABLE_GIT` and `HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS` take effect; `workflow.maxDepth` (default 8) and `workflow.maxLifecycleAgents` (default 1000) reach the runtime; `plan_exit` is registered by default. TUI start no longer runs package manager lookups.
+- Prompt cache markers go on the last tool definition, the last system message and the last two non-system messages (4 breakpoints) for providers that support them; a model without `limit.context` logs one warning with a fix hint.
+
+### Security
+
+- `/approvals` lists what "Allow always" allowed and withdraws one or all of it without a restart.
+- Careful mode stays on for background agents after a settings change. Before, it was off for them until the next start.
+- A permission question keeps your selection while the session updates behind it. Before, it could fall back to "Allow once" just before Enter.
+- Updated vite 7.3.8, DOMPurify 3.5.2, pacote 21.5.3 and solid-js 1.9.21.
+- `horde serve` no longer runs prompts through its second session engine. `POST /api/session/{sessionID}/prompt` started a separate tool line with its own, older permission checks; it now answers 503 unless `resume` is `false` (record only). Use `POST /session/{sessionID}/message`. Reads under `/api/session` are unchanged.
+- The log no longer holds whole shell commands: credentials are masked and long commands are cut. The permission audit log masks more forms
+  (`--password value`, `-u user:pass`, OpenAI, GitHub, Slack, AWS, npm and Google keys).
+- Built with Bun 1.4.5 (TLS, HTTP/3, DNS, zlib and zstd fixes, SQLite 3.54.1). It is stricter with company root certificates:
+  a root marked `CA:FALSE`, limited to client authentication or with a too short path length is refused
+  (`INVALID_PURPOSE`, `PATH_LENGTH_EXCEEDED`).
+- Security updates: zod 4.6.7, ws 8.23.4, hono 4.13.28, @hono/node-server 1.19.20, OpenTelemetry 2.8.0; the MCP SDK uses the same
+  zod and hono instead of older copies of its own.
+- Every local server listener requires a password (`serve`, `web`, `acp` and the editor extension) and checks the request host, origin and body type; file reads are returned as attachments. With no `HORDECODE_SERVER_PASSWORD` set, a random password is generated for each start and printed by `serve` and `web`, and bundled clients sign in automatically.
+  Upgrade: set `HORDECODE_SERVER_PASSWORD` (optionally `HORDECODE_SERVER_USERNAME`, default `hordecode`) for a fixed login (`horde run` and `horde attach` take it with `--password`); a server behind a reverse proxy or tunnel lists its public names in the global `server.hosts` setting.
+- Web fetch asks before reaching loopback, private-range or local host targets (`webfetch_local` permission), checks every redirect hop and stops reading a body at 5 MiB; link-local and cloud metadata addresses stay blocked.
+  Upgrade: add `{ "permission": { "webfetch_local": "allow" } }` (or a host pattern such as `"localhost:*"`) to fetch local development servers without a prompt.
+- Shell commands that change host state outside the project (system services, `systemd-run`, `loginctl enable-linger`, crontab edits, `at`, `launchctl load`, `schtasks /create`), also behind `sudo` or `doas`, always ask a person; read-only forms run as before.
+- An untrusted project's config is limited to safe settings: its permission rules can only tighten, and it cannot add provider packages, enable memory indexing or reranking, or cause config files to be written.
+- Provider requests never follow a redirect to another origin, and credentials and provider settings stay with the provider that defined them and out of child process environments.
+- Permission rules cover the real target of file and shell actions: symlinks, redirects, variable and home forms of write targets, equivalent command spellings, Windows path forms, environment files, and absolute-path rules matched against relative paths.
+- Turns started by another session ask a human for every permission, and orchestration tools are refused there.
+- Tool calls run only after the provider confirms the reply finished; streamed events are size-capped; quoted checkpoint and compaction text is escaped; shell blocks in command templates come only from the template itself; internal git checks ignore project hooks.
+- Memory searches and dumps stay within the current project plus global memory unless an explicit scope is chosen, and hidden system agents have fixed tool ceilings.
+
+### Fixed
+
+- Searching in the session list filters the list again; the text was shown but never reached the search.
+- npm: the commands also work when the package manager runs no install script (the default of npm 12).
+- `/compact` during a running turn: a queued message is answered and open work goes on afterwards.
+- Never-ask: after a restart the screen shows the saved state.
+- A tool call with broken arguments or an unknown tool name tells the model what was wrong with it again.
+- Two running programs no longer overwrite each other's memory entries when the agent uses `multiedit` or `hashline_edit`.
+- `/deep-research` no longer stops at its first step because the agent looked at the files before it wrote the brief.
+- A scheduled shell command that lost its approval at a restart is reported once; it no longer starts a model turn at every fire.
+- A loop set just before the full or half hour no longer fires at once.
+- Project memory written before the first git commit of a folder is found again after the commit.
+- Workflows such as `/deep-research` run their steps on the model of the session that started them. Before, a model chosen with `--model` was not passed on and the steps could run on another model that costs money.
+- Checkpoints: when the saved checkpoint file is empty, unreadable or gone, the context is no longer cut at its position; it is written again from the whole conversation, or the conversation is summarized. A memory file that cannot be read is named to the model.
+- Shell permissions: a link in the project that leads out of it is asked by its real target, and `ln` and `cd` with `CDPATH` are checked too.
+- Shell permissions: after `cd -`, a bare `cd`, `pushd` or `pushd +1`, later relative paths are checked against the folder these lead to.
+- A full disk is named as such, on the screen and in `horde run`, instead of a general server error or a database query.
+- Settings files are replaced in one step. A full disk or a stop in the middle of a write no longer leaves
+  `hordecode.json` cut off.
+- `history` searches only the current folder when the folder is not a git repository. Such folders share one project
+  id, so a search in one could answer with a conversation held in another. `scope="global"` still searches everything.
+- A short message such as a greeting is answered at once instead of starting a search through memory, history and
+  other sessions.
+- When a model spends its whole output limit on thinking and writes nothing, it gets your request again instead of "continue where you stopped", so it stays on the task.
+- A session whose messages cannot be loaded no longer opens as an empty conversation: the screen names the reason and goes back to the start, and the next open loads it again. When the archive file of an old session is missing or damaged, the message says which file and what to do.
+- `apply_patch`: a move onto an existing file needs that file to be read first, a move onto the same file keeps it, and a patch with a misplaced or unknown line is refused with the reason instead of being applied without that line.
+- When the network is gone, a turn waits for it for up to an hour (a try at most every 30 s) instead of stopping after eight tries; Esc ends the wait.
+- Tools that replace a file ask for a read of its current text first, and a command stops when a file it loads before the script changed after the question.
+- `curl -o` and `wget -O`/`-P` ask before they write outside the project, like `cp` and `>` do.
+- `horde run` says on stderr when it waits for a rate limit or a busy provider, and for how long.
+- Pipelines report what did not work: a harness fix step without a result is named in the result, a foreground workflow shows its failed steps, and deep-research says how many critical review findings are still in the report.
+- deep-research no longer stops at the brief when the file was written but the step ended without a closing text.
+- A shell command that sets a variable to itself (`S="$S"`) no longer asks for an external directory when the path is inside the project.
+- The agent is told which configured MCP servers are not connected, and when they are back.
+- The terminal UI starts faster: it no longer loads every model of every provider (9 MB) just to list provider names. `GET /provider` takes `models=false`.
+- A remote MCP server that was down at the start, or longer than the reconnect attempts, is connected again when it comes back (one attempt a minute while its status or tools are asked for).
+- The key hints of a permission question are whole at 80 columns.
+- A mistyped command or option prints the reason and one line on help instead of the whole help text.
+- A cleared tool result tells the model how much was cleared and how to get it again; prompt suggestions follow the language of your last message.
+- The slash menu no longer waits for the slowest MCP server, and the prompts of a server that connects later appear as commands without a restart.
+- If the server part of the terminal app ends on its own, waiting requests fail with a clear message instead of hanging.
+- A session with many subagents no longer freezes the screen: the subagent list is refreshed in one step, and only when something changed.
+- Starting Hordecode reads only the history that can be searched instead of parsing every stored step and reasoning part again.
+- The question about a command whose file name is hidden by a variable says why it is asked and shows the command.
+- An open MCP list notices a remote server that stopped answering.
+- The completion message of a workflow counts the steps that failed or timed out.
+- A runtime warning is no longer printed across the screen when a permission question opens.
+- In a long turn (one request, many steps) each checkpoint starts right after the last saved step. A checkpoint starts only when there is something new to save.
+- Typing a slash command that is not available on the current screen (for example `/undo` in an empty session) no longer runs an unrelated command on Enter.
+- Esc in `/connect` goes back one step (API key to auth method to provider list) instead of closing the dialog, and a running wait shows its elapsed time.
+- The checkpoint writer no longer leaves out the older part of a long stretch of work: it hands over everything from the last checkpoint on. A run started while the session was idle also knows the model's context size now, so it needs far fewer calls.
+- Errors that stop the screen from drawing are written to the log file with their stack.
+- A full disk no longer ends the app through its log file or through the saved output of a long command; the command says that only a part of its output was saved.
+- Starting another session no longer deletes the log file of a session that still runs.
+- A permission question that is taller than its window scrolls and says how many lines are hidden. The end of a long command or folder list could be cut off without a word.
+- The background checkpoint no longer skips messages around a compaction: a failed compaction hides nothing from it, and messages written after the last checkpoint are read even when a compaction came in between.
+- Waiting for a subagent whose session was deleted returns how the run ended, instead of no answer until the timeout.
+- The scan for stuck subagents no longer reads the configuration while nothing is wrong, so the global configuration is not loaded before the app asks for it.
+- Reading a file that another call of the same message is still writing says so, instead of "not found" with the same path as a suggestion.
+- Scheduled jobs of a session in another folder than the one `horde serve` or `horde web` was started in fire now; they never did. A scheduled shell command runs in the folder of its session.
+- `steps` and `agent.<name>.steps` stop the turn also when the model or its endpoint ignores the request for a text-only last step. It went on to 200 steps.
+- The reasoning level (`--variant`) reaches subagents and workflow steps that run on the model of the session, and a scheduled prompt no longer resets it.
+- A workflow with more parallel steps than `supervisor.max_subagents` (8) queues the rest. They were refused and counted as empty answers.
+- Permission rules for a path, such as `"secret/**": "deny"` for `edit` or `read`, hold in a project without git too. They were compared with the path from `/` there and never matched. Moving a file with `apply_patch` also asks for its target.
+- Scheduling a shell command (`cron`, `loop`) passes every check of the shell tool: each part of the command against the rules, outside folders, protected paths, and the delete, publish and host-state questions.
+- The `/goal` check uses the same model connection as the conversation. It failed on configs with a `peer`, `cron` or other newer setting and with OpenCode
+  Go, and a failed check ended the goal. Now the goal is kept when a check fails, and it is shown again after a restart.
+- A turn that ends in an error, a refused permission or a spend limit no longer starts again because of a `/goal`.
+- A goal cleared or replaced while it is being checked stays cleared or replaced. The cost of the checks is part of the session cost.
+- Max mode: the judge sees the user's request, a candidate that repeats itself no longer discards the others, and a step without a judgement says so.
+- `horde agent create` names its session, which OpenCode Go requires.
+- A file that you or another program change while an edit waits for your permission is no longer overwritten. The edit stops, and the agent reads the file again.
+- Memory, checkpoints, the task list, the supervisor registry and the inbox each run as one instance in the app. Before, two or three copies ran side by side and did not see each other's state.
+- Two scheduled jobs or loops created at the same moment are both kept. Before, one could disappear without a message. The answer to a new loop now gives its id and says that it fires once.
+- Several Horde versions open at the same time no longer remove the skill folders the others are using.
+- After an upgrade an open session no longer gets the whole list of bundled skills again (24,000 characters each time).
+- A skill file with broken frontmatter and a plugin that fails to load are named in a notice and in the output of `horde run`. They were skipped silently.
+- `/settings` and `/config` open the window that the hint under the prompt calls settings.
+- The delete question and shell deny rules also apply to commands inside `bash -c`, `eval`, here-documents, `echo ... | sh`, `find -exec` and to a
+  command held in a variable (`X=rm; $X -rf dir`).
+- Permission rules, the delete question and the env file question read a shell command the way the shell does: backslashes, quotes
+  inside a word, `$'..'` and `$(echo ...)` no longer hide a command name or a path. `cat $(cmd)` and a command whose name is only
+  known at run time ask first.
+- A subagent's result reaches the main session once. A message sent to a running subagent added a second or third notice of the same
+  answer, and a result read with `supervisor wait` arrived again as a notice.
+- `notebook_edit` refuses a notebook that is not valid UTF-8, like the other write tools, and keeps a byte order mark.
+- The delete question also comes for `find ... -delete`, for a destructive git command behind git options (`git -C dir reset --hard`),
+  for `-f` in any option group (`git clean -xdf`) and for pushes that rewrite or delete a remote branch (`+main`,
+  `--force-with-lease`, `--delete`).
+- `read` accepts a negative offset: `-50` reads the last 50 lines.
+- A skill written during a turn is found by the skill tools in the same turn, and `GET /skill` lists it at once.
+- Installing a plugin from a private git repository works again when the host answers with a sign-in page.
+- A subagent with structured output no longer fails when the endpoint refuses a forced tool choice; the step is sent again without it.
+- The scripts of the bundled skills are installed executable, so the calls in the skill texts work as written.
+- `/reload` reads settings again and rebuilds tools and MCP connections without closing the screen. It waits for running sessions.
+- `--model` now also applies to a session opened with `--session` or `--continue`. Before, the model stored in the session won.
+- A request that is cancelled while Hordecode starts up no longer breaks that part (MCP status, for example) until the next restart.
+- `horde run` says so when it stays open to finish background work after the answer.
+- Cancelling a workflow, or a step that times out, now stops the subagent and its running command at once. Before, they ran on to the end.
+- The MCP list appears at once: a server that is still starting shows "Connecting" and no longer holds the others back. The list follows changes on its own, and a remote server that died is noticed when the list is read.
+- Signing in to an MCP server while another Hordecode window is signing in says that the port is in use. It waited five minutes and then failed.
+- A shell command that leaves a quiet background process behind (`cd app && server > log &`) ends after two seconds instead of holding the call until its time limit; the process runs on and the agent is told how to stop it.
+- Permission check of shell commands: the target of `> file` is read from the folder the command runs in after `cd`. `cd .. && echo x > ../file` could write outside the project without a question; `cd app && echo x > ../file` asked without need. A variable set behind a leading `cd folder &&` no longer causes a question. A `cd` inside parentheses, braces, an `if` or a loop is followed too (such writes asked nothing), and a `$(seq 1 9)` loop no longer asks.
+- Workflow scripts get `null` for a failed `agent()` and for a missing file, as documented. They got `undefined`, so the `=== null` checks in scripts and in the built-in pipelines missed failed steps and could count one as done. `cancel` says what it stopped, and `status`/`wait` count failed and timed-out steps.
+- A second permission request or question starts fresh and never takes over the page or selection of the one before.
+- Closing a fullscreen permission question frees its memory.
+- Packages install correctly when the cache folder is a symlink.
+- A schedule that never comes (a wrong expression, 31 February) is refused with the reason instead of being stored.
+- A task that runs every few minutes and keeps failing gives a notice for the first three failures in a row, then for the 4th, 8th,
+  16th and so on. Tasks that run hourly or less often still report every failure.
+- Warnings of the runtime no longer print over the full screen; they go to the log.
+- An internal error that nothing handles goes to the log. It no longer prints raw error text over the screen, and a `run` whose work is
+  done no longer ends with exit code 1 because of it.
+- `horde run` stops its shell commands when the terminal is closed; they stayed behind.
+- `nohup horde serve` and `nohup horde run` go on after the terminal is closed; a dependency ended them.
+- A history search in the archive names the month files it could not read, instead of answering "0 matches".
+- A project rule or decision in memory that is edited during a session reaches that session, not only a new one.
+- A wrong color in an agent or mode file is reported and no longer stops the start. Any other wrong field in a `mode/*.md` file is
+  now an error that names the file and the field; such a file was dropped without a word.
+- A broken `HORDECODE_ROUTE` starts on the home screen instead of ending the start; a broken `HORDECODE_AUTH_CONTENT` is logged.
+- The question for a shell command that reads an env file names the file and shows the command.
+- The key hints under the prompt no longer break letter by letter when the sidebar leaves little room.
+- `deep-research` stops with an error when its gap check returns nothing, instead of recording that there are no gaps.
+- A plain database write no longer fails after 100 ms when another write is already waiting for the lock; it waits up to 5 seconds as usual.
+- `deep-research` says in its result when critical findings were fixed and the fixed report was not reviewed again.
+- Two skills, agents, commands, hooks or custom tools with one name no longer swap between turns: files load in a fixed order.
+- `/find` matches the Turkish letters `İ`, `I`, `ı` and `i` with each other.
+- `/modalities` keeps text output for a model that has no output data.
+- The running "Thinking" line counts the time after five seconds, so long reasoning no longer looks stuck.
+- Something you set up that cannot be loaded is reported once, by name and with the reason: a skill without a valid name, two different
+  skills with one name, an agent, command, hook or instruction file, a plugin, or a language server that fails to start.
+- `HORDECODE_CORE_ONLY` also leaves out `CLAUDE.md` files, Claude Code skills and commands, as documented; `HORDECODE_DISABLE_CLAUDE_CODE`
+  also covers its commands.
+- A turn whose last eight model steps brought no new tool result stops with a visible message; before, two repeating retry
+  paths could alternate without limit.
+- Configuration that has no effect is reported: unknown fields of an MCP server or provider, misspelled agent fields and
+  permission names, and an MCP tool rule written `server:tool` instead of `server_tool`.
+- `edit: deny` also hides `notebook_edit`.
+- A step that ends as "tool-calls" without any call is retried a limited number of times; before, the turn asked the model
+  again without limit.
+- Error messages name the `hordecode` command and config file; the ACP terminal login starts `hordecode` instead of `opencode`.
+- A model of a provider hidden by `enabled_providers` or `disabled_providers` names that setting and its file instead of
+  asking for credentials.
+- `permission: { "write": "deny" }` (also `multiedit`, `apply_patch`, `hashline_edit`, `patch`) is enforced as an `edit` rule;
+  before, only `edit` was read and the rule had no effect. An `allow` under such a name does not open other edits.
+- `apply_patch` keeps the line endings of CRLF files; before, every line of a changed hunk became LF.
+- `webfetch` refuses an address with a user name or password in it.
+- Shell guard: the command behind `timeout -s KILL 5`, `xargs -I {}`, `setsid`, `env -C DIR` and similar wrappers is checked
+  for outside files and deletes; text the parser cannot read (`{rm,-rf,src}`) is asked as a whole instead of not at all.
+- A tool denied with `*` stays hidden when narrower deny rules follow.
+- A queued prompt taken back with Esc, "Send now" or "Stop turn and edit" keeps its attachments and the current draft, and
+  returns to the prompt when sending fails.
+- A checkpoint writer that ran out of time no longer shows as a session error or makes `horde run` exit 1.
+- Project rules saved while a session is open all reach it, not only the last five.
+- The `OPENCODE_` names of the config variables also reach checkpoint and history.
+- Shell commands that print `$?` or another special shell parameter no longer ask to confirm access to `auth.json`; the credential-file guard still asks for words it cannot resolve.
+- TUI: after `/rebuild` the "checkpoint #N - context rebuilt" marker now shows at the point of the rebuild at the bottom of the transcript, not next to the first message it covers. The order the model sees is unchanged.
+- A shell redirect through a loop variable or a static assignment (`for i in 1 2; do seq 3 > part$i.txt; done`, `f=/abs/path; wc -c < "$f"`) is checked through its values and no longer asks "Access external directory" for the literal `$i`/`$f`; an unresolved relative redirect target that cannot leave the working directory no longer asks either, while `..`, `/`, `~` or a leading variable still ask.
+- After a compaction triggered by `compaction.max_context` (or `/context-limit`), the follow-up note says the configured context threshold was reached instead of blaming the provider's size limit, also when the threshold compacts before a step overflows and when an overflow replays an earlier follow-up.
+- The prompt footer and the sidebar show the configured context limit (`limit 100.0K`) next to the model window when `compaction.max_context` lowers the compaction point.
+- `/context-limit` Custom warns when the value leaves no room for the session start load (system prompt, tools, first turn) and saves it only when entered again; a percent value is taken of the selected model's window instead of a fixed 1M. A value Hordecode would ignore (at or below the output and compaction reserves, or at or above the model window) is refused with the reason instead of being saved.
+- The sidebar provider usage meters say whose account they show (`account; session on <provider>`) when the session runs on another provider.
+- After a hard kill, a tool call that was running is reported to the model as interrupted (`interrupted (process exited)`), with any partial output kept and the interruption appended; before, the model was told the call succeeded with empty output.
+- The checkpoint rebuild marker (`checkpoint #N - context rebuilt`) shows in the TUI transcript; the rebuild boundary is a user-role message and its marker was not rendered.
+- An exited peer instance is no longer listed live or sent to: `peer_list` marks it stale and `peer_send` refuses it as soon as its process is gone (before, for up to 90 s), the TUI marks its instance stopped on exit, and a message is never re-addressed back to the instance that sent it.
+- Peer messaging between two instances in one directory works from the tool surface: the new `peer_list` tool shows each peer instance with its sessions, `peer_send` resolves the receiving instance from the session id, and a delivered peer message names the sender session so the receiver can reply to it.
+- Ctrl+C while another process holds a database write lock exits within about 5 seconds.
+- Two horde processes on one database finish their turns instead of ending with `database busy (SQLITE_BUSY)`; background bookkeeping writes wait for the active writer, and a write holding the lock longer than 2 s logs one warning naming its call site. Idle upkeep reclaims free pages in small steps so a foreground write is not held up.
+- Memory file writes from several Hordecode processes are serialized, so no update is lost. Memory search starts at once on a large index.
+- After a provider-signalled overflow a stale checkpoint is refreshed and a writer starts, so facts survive into later turns; a rejected writer model retries once on the session's own model.
+- Exact slash commands and aliases, including `/exit`, run on Enter even when autocomplete has not caught up. Text typed while a permission or question prompt is up stays in the prompt draft. Enter that ends such typed text does not answer the prompt, and a question's digit keys move to an answer instead of picking it.
+- `horde serve` and `horde run` handle SIGINT and SIGTERM: they stop tool child processes, settle their own runs and exit 130 or 143; shutdown holds a 10 s deadline and an abort closes a pending permission prompt. In `horde run`, a refused permission ask returns to the model as an error and the turn continues.
+- A provider connection that drops mid-answer keeps the partial output and continues (up to 3 times per turn); event streams, sockets and CLI or TUI waits recover in bounded loops with visible feedback.
+- The read-before-edit guard recognises the same file under another spelling (symlinks, `..`, `~`) and `hashline_read` reads, and a full-context subagent can edit a file its parent read before the fork.
+- Subagents: `session send` to a child or a resumed subagent runs as that session's next turn and reports back; a cancelled child can be woken again; a waiting subagent's permission or question ask shows on its parent after a reload, including for ACP clients; a deeply nested subagent no longer stays pending when another session holds a database write.
+- Moving or warping a session carries its subagent sessions, forking carries their work, reverting a turn reverts their file changes, forked subagents keep the parent's MCP tool set, and sidebar and footer totals include subagent cost and tokens.
+- Supervisor notifications omit `Status: unknown` and name `failed` or `blocked` children with that status.
+- A prompt submitted during manual or automatic compaction is still answered, summaries stay bound to their boundary message, and compaction failures restore the previous boundary with a notice.
+- Provider sign-in requests use a 30 s timeout, credentials are written atomically with owner-only permissions, a missing credential shows `Model <provider>/<model> needs credentials. Run /connect <provider>.`, a rejected subscription key reports a clear error, and a provider hidden by `enabled_providers` or `disabled_providers` names the filter and its config source.
+- Interrupting the turn that runs a workflow (Escape twice in the prompt) cancels the run and reports `Workflow <name> cancelled`; Escape in the `/workflows` list only closes the list. Web search surfaces the server error code and cools a provider that answers 429 or 5xx, falling back to the other one.
+- Failed scheduled tasks retry with a notice of the next retry, a missed durable task fires exactly once, when the first turn after reopening starts, and a failed dream or distill shows a notice and schedules its next retry.
+- The return recap also appears on a screen left open with no key pressed, once per idle gap, and names permission prompts that timed out while you were away; each timed-out prompt also leaves one note in the transcript.
+- Scheduled-task retry, missed-run and disabled notices stay in the transcript and print local times.
+- A finished subagent session returns to idle and stays listed instead of being archived.
+- A workflow run left running by a killed process is marked interrupted at the next start and can be resumed; `/workflows` keeps refreshing long runs.
+- Stuck-subagent records of subagents that are no longer running are closed at start.
+- Many subagents in one day no longer push earlier conversations out of the session list.
+- Typing `/command arguments` quickly while the slash list is open keeps the arguments instead of clearing the prompt.
+- The `history` tool prints local times with the UTC offset instead of UTC.
+- The sidebar Directory section always shows a directory; a session list reload no longer drops the open session from the TUI.
+- Model prompts suggest `webfetch` only in sessions that have the tool; shell pipelines get non-interactive environment defaults; token estimates and truncation count UTF-8 bytes.
+- On Windows and macOS, project trust, memory path checks and the scheduler lock compare paths case-insensitively, and the install script's `--binary` option installs `hordecode.exe` and `horde.exe` on Windows and replaces the binary atomically.
+
+- A spend cap shows its `Budget exhausted` line once per exhaustion: a later over-cap turn at the same limit, also after reopening, stops without repeating it. The checkpoint writer and other background fork subagents stop at the cap instead of spending past it, and a reopened sidebar counts the writer's spend, so it matches the cap.
+- The sidebar Subagents panel keeps the 3 newest finished subagents on every nesting level, not only the first.
+- System rows in the session list (automatic dream and distill) refuse pin and rename with a notice; delete keeps its confirmation.
+- A manual `/dream` or `/distill` runs in its own read-only System session, listed under System, and leaves a note in the session it was typed in, instead of turning that session into a read-only System session.
+- `peer_list` with `peer.accept` unset names the setting that admits peers.
+
+### Known limitations
+
+- `horde web` does not carry hordecode branding yet.
+- On Windows, install with npm; there is no PowerShell installer yet.
+- macOS and Windows builds are checked by automated smoke runs before a release; Linux x64 is in daily use.
+- Release binaries are not code-signed yet; verify downloads with SHA256SUMS.
+- After `horde db restore all`, the old monthly archive files stay on disk.
+- Memory search with a configurable relevance threshold moves to a later release.
+
 ## [0.1.7] - 2026-12-07
 
 ### Added
@@ -79,7 +395,8 @@ All notable changes to this project will be documented in this file.
   table-signature fallback) starts a drain only when another connection committed; both runLoop
   drain sites also consume queued rows at the start of an iteration, and an idle session is woken
   through the existing prompt loop. The poller idles at 250 ms without touching the database while
-  `peer.enabled` is false, so enabling it takes effect without a restart.
+  `peer.enabled` is false, so enabling peer starts receiving without a restart; the `peer_send` and
+  `peer_receipt` tools are registered when the tool registry starts and appear only after a restart.
 
 - Peer trust boundary: inbound text is HTML-escaped inside a fixed untrusted-data envelope, slash
   commands stay inert, and the transcript labels the part as a peer message. `peer.accept` now

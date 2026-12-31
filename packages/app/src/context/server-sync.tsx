@@ -24,6 +24,7 @@ import {
   loadProjectsQuery,
   loadProvidersQuery,
   loadReferencesQuery,
+  warmSessions,
 } from "./global-sync/bootstrap"
 import { createChildStoreManager } from "./global-sync/child-store"
 import { applyDirectoryEvent, applyGlobalEvent } from "./global-sync/event-reducer"
@@ -608,6 +609,10 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       retainedLimit: sessionMeta.get(key)?.limit,
       sessionContent: false,
       permission: session.data.permission,
+      // fork: opencode-1.19.6 packages/app/src/context/server-sync.tsx:600 (load a missing ask session)
+      warmSession: (sessionID) => {
+        void warmSessions({ ids: [sessionID], store, setStore, api: serverSDK.api.session }).catch(() => {})
+      },
       vcsCache: children.vcsCache.get(key),
       loadLsp: () => {
         if (!children.active(key)) return

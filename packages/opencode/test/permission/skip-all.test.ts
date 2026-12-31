@@ -8,6 +8,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { InstanceBootstrap } from "../../src/project/bootstrap"
 import { InstanceStore } from "../../src/project/instance-store"
 import { Permission } from "../../src/permission"
+import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
 import { SessionID } from "../../src/session/schema"
 import { testEffect } from "../lib/effect"
 
@@ -166,6 +167,9 @@ it.instance(
       expect(err).toBeInstanceOf(PermissionV1.CorrectedError)
       expect(elapsed).toBeGreaterThanOrEqual(250)
       expect((err as Error).message).toContain("auto-rejected")
+      // D1: the model is told not to retry in this turn and to ask the user instead.
+      expect((err as Error).message).toContain("Do not call this tool again in this turn")
+      expect((err as Error).message).toContain("ask them to approve it")
       expect(yield* permission.list()).toHaveLength(0)
     }),
   { git: true },
@@ -187,7 +191,7 @@ it.instance(
   { git: true },
 )
 
-// Careful guardrail (FORK_DELTA design DESIGN-phase5-guardrail-profiles.md, step G1). Allow rules for
+// Careful guardrail. Allow rules for
 // edit, bash and webfetch do not pass straight through while careful is on; session approval does.
 const allowEdit = [{ permission: "edit", pattern: "*", action: "allow" as const }]
 
@@ -306,6 +310,36 @@ it.instance(
       yield* permission.setSkipAll(true)
       expect(yield* permission.skipAll()).toBe(true)
       expect(yield* permission.careful()).toBe(false)
+    }),
+  { git: true },
+)
+
+it.instance(
+  "approvals - a withdrawn always asks again, for the session and for its background children",
+  () =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const input = request({ patterns: ["/w/a"], always: ["/w/*", "/x/*"] })
+      const first = yield* ask(input).pipe(Effect.forkScoped)
+      const [pending] = yield* waitForPending(1)
+      yield* permission.reply({ requestID: pending!.id, reply: "always" })
+      yield* Fiber.join(first)
+      yield* ask(input)
+      expect(yield* permission.approvals()).toEqual([
+        { permission: "edit", pattern: "/w/*" },
+        { permission: "edit", pattern: "/x/*" },
+      ])
+      expect(forwardRef.getParentGrants(input.sessionID)?.approved).toHaveLength(2)
+
+      expect(yield* permission.revokeApprovals({ permission: "edit", pattern: "/w/*" })).toEqual([
+        { permission: "edit", pattern: "/x/*" },
+      ])
+      expect(forwardRef.getParentGrants(input.sessionID)?.approved.map((rule) => rule.pattern)).toEqual(["/x/*"])
+      const second = yield* ask(input).pipe(Effect.forkScoped)
+      const [again] = yield* waitForPending(1)
+      yield* permission.reply({ requestID: again!.id, reply: "once" })
+      yield* Fiber.join(second)
+      expect(yield* permission.revokeApprovals()).toEqual([])
     }),
   { git: true },
 )

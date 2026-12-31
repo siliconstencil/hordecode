@@ -81,17 +81,24 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(1, error, 0)).toBe(2000)
   })
 
-  test("uses retry-after values even when exceeding 10 minutes with headers", () => {
+  test("uses retry-after values up to the inline wait cap", () => {
     const error = apiError({ "retry-after": "50" })
     expect(SessionRetry.delay(1, error)).toBe(50000)
 
     const longError = apiError({ "retry-after-ms": "700000" })
-    expect(SessionRetry.delay(1, longError)).toBe(700000)
+    expect(SessionRetry.delay(1, longError)).toBe(SessionRetry.RETRY_INLINE_MAX)
   })
 
-  test("caps oversized header delays to the runtime timer limit", () => {
+  test("caps oversized header delays at the inline wait limit", () => {
     const error = apiError({ "retry-after-ms": "999999999999" })
-    expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_MAX_DELAY)
+    expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_INLINE_MAX)
+    expect(SessionRetry.RETRY_INLINE_MAX).toBe(60000)
+
+    const seconds = apiError({ "retry-after": "3600" })
+    expect(SessionRetry.delay(1, seconds)).toBe(SessionRetry.RETRY_INLINE_MAX)
+
+    const date = apiError({ "retry-after": new Date(Date.now() + 3_600_000).toUTCString() })
+    expect(SessionRetry.delay(1, date)).toBe(SessionRetry.RETRY_INLINE_MAX)
   })
 
   it.instance("policy updates retry status and increments attempts", () =>
@@ -124,7 +131,7 @@ describe("session.retry.delay", () => {
     }),
   )
 
-  it.instance("policy stops after five retries", () =>
+  it.instance("policy stops after eight transient retries", () =>
     Effect.gen(function* () {
       const attempts: number[] = []
       const error = apiError({ "retry-after-ms": "0" })
@@ -139,11 +146,11 @@ describe("session.retry.delay", () => {
         }),
       )
 
-      yield* Effect.forEach(Array.from({ length: SessionRetry.RETRY_MAX_RETRIES + 1 }), () =>
+      yield* Effect.forEach(Array.from({ length: SessionRetry.RETRY_TRANSIENT_MAX_RETRIES + 1 }), () =>
         Effect.ignore(step(error)),
       )
 
-      expect(attempts).toStrictEqual([1, 2, 3, 4, 5])
+      expect(attempts).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8])
     }),
   )
 })
@@ -167,6 +174,54 @@ describe("session.retry.policy attempt cap", () => {
       }),
     ).then(() => attempts)
   }
+
+  // A two hour network outage ended five sessions after eight tries.
+  const network = (message: string) =>
+    new SessionV1.APIError({ message, isRetryable: false }).toObject() as SessionRetry.Err
+  const run = (errors: SessionRetry.Err[]) => {
+    const waits: number[] = []
+    const stops: string[] = []
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const budget = { spentMs: 0 }
+        const step = yield* Schedule.toStep(
+          SessionRetry.policy({
+            provider: retryProvider,
+            parse: (input) => input as SessionRetry.Err,
+            budget,
+            random: () => 0.5,
+            set: (info) => Effect.sync(() => void waits.push(info.next - Date.now())),
+            onStop: (info) => Effect.sync(() => void stops.push(info.reason)),
+          }),
+        )
+        // The step returns its delay and does not sleep, so an hour of waits runs at once.
+        for (const error of errors) if (stops.length === 0) yield* Effect.exit(step(Date.now(), error))
+        return { waits, stops, spentMs: budget.spentMs }
+      }),
+    )
+  }
+
+  test("waits up to an hour for a missing network, at most 30 s apart", async () => {
+    const result = await run(Array.from({ length: 200 }, () => network("getaddrinfo EAI_AGAIN opencode.ai")))
+    const total = result.waits.reduce((sum, item) => sum + item, 0)
+    expect(result.stops).toEqual(["wall"])
+    expect(Math.max(...result.waits)).toBeLessThanOrEqual(30_000)
+    expect(total).toBeGreaterThan(3_500_000)
+    expect(total).toBeLessThan(3_640_000)
+    expect(result.spentMs).toBe(0)
+  })
+
+  test("a missing network does not use up the tries for other failures", async () => {
+    const down = Array.from({ length: 20 }, () => network("connect ENETUNREACH 1.2.3.4:443"))
+    const result = await run([...down, ...Array.from({ length: 12 }, () => network("read ECONNRESET"))])
+    expect(result.waits.length).toBe(20 + SessionRetry.RETRY_TRANSIENT_MAX_RETRIES)
+    expect(result.stops).toEqual(["cap"])
+  })
+
+  test("a refused connection keeps the short allowance", async () => {
+    const result = await run(Array.from({ length: 12 }, () => network("connect ECONNREFUSED 127.0.0.1:1")))
+    expect(result.waits.length).toBe(SessionRetry.RETRY_TRANSIENT_MAX_RETRIES)
+  })
 
   test("does not schedule a retry for a non-retryable error", async () => {
     const attempts = await drive(
@@ -494,16 +549,19 @@ describe("session.retry.retryable", () => {
       }).toObject(),
     )
 
-    expect(SessionRetry.retryable(error, "opencode")).toEqual({
-      message: SessionRetry.GO_UPSELL_MESSAGE,
-      action: {
-        reason: "free_tier_limit",
-        provider: "opencode",
-        title: "Free limit reached",
-        message: "Subscribe to OpenCode Go for reliable access to the best open-source models for $10/month.",
-        label: "subscribe",
-        link: SessionRetry.GO_UPSELL_URL,
-      },
+    expect(SessionRetry.retryable(error, "opencode")).toBeUndefined()
+    const decision = SessionRetry.classify(error, "opencode")
+    expect(decision.kind).toBe("stop")
+    expect(decision.class).toBe("quota")
+    expect(decision.message).toContain(SessionRetry.GO_UPSELL_MESSAGE)
+    expect(decision.message).toContain("reset time is unknown")
+    expect(decision.action).toEqual({
+      reason: "free_tier_limit",
+      provider: "opencode",
+      title: "Free limit reached",
+      message: "Subscribe to OpenCode Go for reliable access to the best open-source models for $10/month.",
+      label: "subscribe",
+      link: SessionRetry.GO_UPSELL_URL,
     })
   })
 
@@ -530,18 +588,21 @@ describe("session.retry.retryable", () => {
       }).toObject(),
     )
 
-    expect(SessionRetry.retryable(error, "opencode-go")).toEqual({
+    expect(SessionRetry.retryable(error, "opencode-go")).toBeUndefined()
+    const decision = SessionRetry.classify(error, "opencode-go")
+    expect(decision.kind).toBe("stop")
+    expect(decision.class).toBe("quota")
+    expect(decision.message).toBe(
+      "5 hour usage limit reached. It will reset in 5 hours 23 minutes. To continue using this model now, enable usage from your available balance - https://opencode.ai/workspace/wrk_01K6XGM22R6FM8JVABE9XDQXGH/go",
+    )
+    expect(decision.action).toEqual({
+      reason: "account_rate_limit",
+      provider: "opencode-go",
+      title: "Go limit reached",
       message:
-        "5 hour usage limit reached. It will reset in 5 hours 23 minutes. To continue using this model now, enable usage from your available balance - https://opencode.ai/workspace/wrk_01K6XGM22R6FM8JVABE9XDQXGH/go",
-      action: {
-        reason: "account_rate_limit",
-        provider: "opencode-go",
-        title: "Go limit reached",
-        message:
-          "5 hour usage limit reached. It will reset in 5 hours 23 minutes. To continue using this model now, enable usage from your available balance",
-        label: "open settings",
-        link: "https://opencode.ai/workspace/wrk_01K6XGM22R6FM8JVABE9XDQXGH/go",
-      },
+        "5 hour usage limit reached. It will reset in 5 hours 23 minutes. To continue using this model now, enable usage from your available balance",
+      label: "open settings",
+      link: "https://opencode.ai/workspace/wrk_01K6XGM22R6FM8JVABE9XDQXGH/go",
     })
   })
 
@@ -567,7 +628,8 @@ describe("session.retry.retryable", () => {
       }).toObject(),
     )
 
-    expect(SessionRetry.retryable(error, "opencode-go")?.action?.message).toBe(
+    expect(SessionRetry.retryable(error, "opencode-go")).toBeUndefined()
+    expect(SessionRetry.classify(error, "opencode-go").action?.message).toBe(
       "Usage limit reached. It will reset in 15 minutes. To continue using this model now, enable usage from your available balance",
     )
   })

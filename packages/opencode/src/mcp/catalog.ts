@@ -2,11 +2,15 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import {
   CallToolResultSchema,
   ListToolsResultSchema,
+  ErrorCode,
+  McpError,
   ToolSchema,
+  type CallToolResult,
   type Tool as MCPToolDef,
 } from "@modelcontextprotocol/sdk/types.js"
 import { dynamicTool, jsonSchema, type JSONSchema7, type Tool } from "ai"
 import { Effect } from "effect"
+import { DEFAULT_TIMEOUTS, toolTimeout, type Timeouts } from "./timeout"
 
 const DEFAULT_TIMEOUT = 30_000
 const MAX_LIST_PAGES = 1_000
@@ -39,7 +43,67 @@ export function defs(client: Client, timeout?: number) {
   return listTools(client, timeout ?? DEFAULT_TIMEOUT).pipe(Effect.catch(() => Effect.void))
 }
 
-export function convertTool(mcpTool: MCPToolDef, client: Client, timeout?: number): Tool {
+// Upstream opencode 2.2.5 packages/core/src/mcp/client.ts:369-436 requests progress and
+// bounds execution; Hordecode shares one helper across the native bridge and code-mode and names the limit
+// and config key in the error.
+export interface CallToolOptions {
+  server: string
+  tool: string
+  signal?: AbortSignal
+  idle: number
+  execution: number
+  /** Resolves the client at call time (mcp/index.ts liveClient); the one passed in may have dropped since. */
+  live?: () => Promise<Client>
+}
+
+export async function callTool(
+  client: Client,
+  name: string,
+  args: Record<string, unknown>,
+  options: CallToolOptions,
+): Promise<CallToolResult> {
+  const wall = AbortSignal.timeout(options.execution)
+  const signal = options.signal ? AbortSignal.any([options.signal, wall]) : wall
+  const target = options.live ? await options.live() : client
+  // The wait for a reconnect may outlast the turn: a stopped turn must not send the call afterwards.
+  options.signal?.throwIfAborted()
+  try {
+    return await target.callTool(
+      { name, arguments: args },
+      CallToolResultSchema,
+      {
+        resetTimeoutOnProgress: true,
+        signal,
+        timeout: options.idle,
+        maxTotalTimeout: options.execution,
+        // The MCP SDK only sends a progress token when this hook is present, enabling idle resets.
+        onprogress: () => {},
+      },
+    )
+  } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason ?? error
+    if (wall.aborted) throw toolTimeout(options.server, options.tool, "execution", options.execution)
+    if (error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
+      if (error.message.includes("Maximum total timeout exceeded"))
+        throw toolTimeout(options.server, options.tool, "execution", options.execution)
+      throw toolTimeout(options.server, options.tool, "idle", options.idle)
+    }
+    // A repeat could run a write twice, so the model decides (opencode 2.5.0 mcp/index.ts does not repeat either).
+    if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed)
+      throw new Error(
+        `MCP server "${options.server}" closed the connection during "${options.tool}". The call may have taken effect and was not repeated; check before calling it again.`,
+      )
+    throw error
+  }
+}
+
+export function convertTool(
+  mcpTool: MCPToolDef,
+  client: Client,
+  server: string,
+  timeouts: Timeouts = DEFAULT_TIMEOUTS,
+  live?: () => Promise<Client>,
+): Tool {
   const inputSchema: JSONSchema7 = {
     ...(mcpTool.inputSchema as JSONSchema7),
     type: "object",
@@ -51,18 +115,17 @@ export function convertTool(mcpTool: MCPToolDef, client: Client, timeout?: numbe
     description: mcpTool.description ?? "",
     inputSchema: jsonSchema(inputSchema),
     execute: async (args: unknown, options) => {
-      const result = await client.callTool(
+      const result = await callTool(
+        client,
+        mcpTool.name,
+        (args || {}) as Record<string, unknown>,
         {
-          name: mcpTool.name,
-          arguments: (args || {}) as Record<string, unknown>,
-        },
-        CallToolResultSchema,
-        {
-          resetTimeoutOnProgress: true,
+          server,
+          tool: mcpTool.name,
           signal: options.abortSignal,
-          timeout,
-          // The MCP SDK only sends a progress token when this hook is present, enabling timeout resets.
-          onprogress: () => {},
+          idle: timeouts.idle,
+          execution: timeouts.execution,
+          live,
         },
       )
       if (result.isError)
@@ -116,7 +179,10 @@ export function fetch<T extends { name: string }>(
 
 export const sanitize = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, "_")
 
-export const toolName = (clientName: string, name: string) => sanitize(clientName) + "_" + sanitize(name)
+/** The server part of a tool name. */
+export const serverPrefix = (clientName: string) => sanitize(clientName)
+
+export const toolName = (clientName: string, name: string) => serverPrefix(clientName) + "_" + sanitize(name)
 
 export function prompts(client: Client, timeout?: number) {
   if (!client.getServerCapabilities()?.prompts) return Promise.resolve([])

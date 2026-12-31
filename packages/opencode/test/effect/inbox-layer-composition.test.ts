@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilderV1 } from "../../src/effect/app-node-builder-v1"
-import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
+import { InboxNode } from "@/effect/shared-nodes"
 import { Inbox } from "@opencode-ai/inbox"
 import { Session } from "@/session/session"
 
@@ -31,23 +31,6 @@ async function tryBuildLayer(layer: Layer.Layer<any, any>, label: string): Promi
     return "ERROR"
   }
 }
-
-// ---------------------------------------------------------------------------
-// Recreate InboxNode (match tool/registry.ts:488-492 exactly)
-// ---------------------------------------------------------------------------
-const InboxNode = makeGlobalNode({
-  service: Inbox.Service,
-  layer: Inbox.defaultLayer as unknown as Layer.Layer<Inbox.Service, never, never>,
-  deps: [],
-})
-
-// ============================================================================
-// Test C -- Direct Inbox.defaultLayer (no LayerNode involvement)
-// ============================================================================
-test("Test C: direct Inbox.defaultLayer", async () => {
-  const result = await tryBuildLayer(Inbox.defaultLayer, "Test C")
-  expect(result).not.toBe("TDZ")
-})
 
 // ============================================================================
 // Test B -- Minimal LayerNode compile: InboxNode + Session.node

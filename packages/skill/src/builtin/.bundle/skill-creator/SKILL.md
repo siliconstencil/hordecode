@@ -109,6 +109,8 @@ python scripts/validate_skill.py /path/to/your-skill-name
 
 It checks naming, frontmatter format and length, forbidden content, missing linked files, and body size. Fix every ERROR; treat WARNINGs as review prompts. Expected output on success: `PASS` with 0 errors.
 
+When it becomes available: a skill saved under the project `.hordecode/skills/<name>/SKILL.md` (or the global config `skills/` folder) is rescanned when the user sends the next message, in every session of the running app; no restart is needed. It is not in the catalog during the turn that wrote it, so tell the user it is usable from their next message, and read the file directly if you need it in this turn.
+
 ### Step 6: Test and iterate
 
 Iterate on a single challenging task until it succeeds, then extract the winning approach into the skill — this gives faster signal than broad testing. Then cover:

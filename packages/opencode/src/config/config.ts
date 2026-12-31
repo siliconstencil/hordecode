@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { ConfigWatch } from "./watch"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import path from "path"
@@ -19,23 +20,30 @@ import type { ConsoleState } from "@opencode-ai/core/v1/config/console-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
 import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/unstable/http"
+import { HttpClient, HttpClientRequest, FetchHttpClient, HttpClientResponse } from "effect/unstable/http"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import type { InstanceContext } from "../project/instance-context"
 import { TrustGate } from "../project/trust-gate"
+import { ConfigDiscovery } from "@opencode-ai/core/config/discovery"
+import { ConfigMCP } from "@opencode-ai/core/config/mcp"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { RemoteAuthError } from "@opencode-ai/core/v1/config/error"
+import { ConfigAgentV1 } from "@opencode-ai/core/v1/config/agent"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { ConfigAgent } from "./agent"
 import { ConfigCommand } from "./command"
 import { ConfigMarkdown } from "./markdown"
-import { findUnknownConfigKeys, recordUnknownConfigKeys } from "./unknown-keys"
+import { findUnknownConfigKeys, warnUnknownConfigKeys } from "./unknown-keys"
 import { ConfigManaged } from "./managed"
 import { ConfigParse } from "./parse"
 import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
 import { ConfigVariable } from "./variable"
+import { ConfigUntrusted } from "@opencode-ai/core/config/untrusted"
+import { inTrustedCheckout } from "@opencode-ai/core/config/trusted-checkout"
+import { trustedRoots } from "@opencode-ai/core/config/gated"
+import { CredentialGuard } from "@opencode-ai/core/provider/credential-guard"
 import { ConfigV2Compat } from "./v2-compat"
 import { Npm } from "@opencode-ai/core/npm"
 import { withTransientReadRetry } from "@opencode-ai/core/util/effect-http-client"
@@ -69,6 +77,9 @@ function mergeConfigConcatArrays(target: Info, source: Info): Info {
 // remote URL) that set each field last, so the loader decision asks mayRunFrom on that
 // source instead of reading a local/global label. There is no derived label: the
 // source path is the whole record.
+const MAX_CONFIG_REDIRECTS = 10
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
 export type CodeMap = "mcp" | "lsp" | "formatter" | "provider"
 const CODE_MAPS: CodeMap[] = ["mcp", "lsp", "formatter", "provider"]
 
@@ -120,6 +131,46 @@ function userSuppliedSource(id: string): boolean {
   )
 }
 
+/** Whether a source may set any key: it may also run code, or it is an isolation worktree of a trusted repository. */
+function mayConfigure(id: string) {
+  return userSuppliedSource(id) || inTrustedCheckout(id, trustedRoots(), path.join(Global.Path.data, "worktree"))
+}
+
+// Hordecode-own: an untrusted project cannot pre-allow what only the user may agree to: a loopback or private address
+// for webfetch, the contact with another conversation, answering a child's permission question and a push or publish
+// (core/src/permission/forced-ask.ts). The key is dropped, so the ask reaches the user.
+const USER_ONLY = ["webfetch_local", "session_contact", "session_approval", "bash_publish"]
+function withoutUserOnlyAllow(info: Info, id: string): Info {
+  const skipped: string[] = []
+  const strip = <T extends object>(value: T | undefined, label: string): T | undefined => {
+    if (!value) return value
+    const found = USER_ONLY.filter((key) => key in value)
+    if (found.length === 0) return value
+    skipped.push(...found.map((key) => `${label}.${key}`))
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !found.includes(key))) as T
+  }
+  const agents = <T extends Record<string, unknown> | undefined>(map: T, label: string): T =>
+    map &&
+    (Object.fromEntries(
+      Object.entries(map).map(([name, agent]) => {
+        const item = agent as { permission?: object; tools?: object } | undefined
+        if (!item) return [name, agent]
+        const permission = strip(item.permission, `${label}.${name}.permission`)
+        const tools = strip(item.tools, `${label}.${name}.tools`)
+        return [name, { ...item, ...(item.permission ? { permission } : {}), ...(item.tools ? { tools } : {}) }]
+      }),
+    ) as T)
+  const next = {
+    ...info,
+    ...(info.permission ? { permission: strip(info.permission, "permission") } : {}),
+    ...(info.tools ? { tools: strip(info.tools, "tools") } : {}),
+    ...(info.agent ? { agent: agents(info.agent, "agent") } : {}),
+    ...(info.mode ? { mode: agents(info.mode, "mode") } : {}),
+  }
+  if (skipped.length) TrustGate.warnSkippedKeys(id, skipped)
+  return next
+}
+
 // K3: called for every merge step with the source identity of the layer that supplied
 // `next`. Upstream 1.19.5 config.ts:392 merges without any provenance.
 // K5: `id` is the config file path for a file layer, "env" for OPENCODE_CONFIG_CONTENT
@@ -163,6 +214,25 @@ function recordCodeOrigins(target: Info, source: Info, id: string) {
     sources,
     ...(shellSource !== undefined ? { shellSource } : {}),
     ...(Object.keys(commandSources).length > 0 ? { commandSources } : {}),
+  }
+  // Provider filter origins back the filtered-provider notice; upstream 1.19.6 has no analog.
+  const previousFilter = target.provider_filter_origins
+  const enabledFilterSource = source.enabled_providers !== undefined ? id : previousFilter?.enabled_providers
+  const disabledFilterSource = source.disabled_providers !== undefined ? id : previousFilter?.disabled_providers
+  if (enabledFilterSource !== undefined || disabledFilterSource !== undefined) {
+    target.provider_filter_origins = {
+      ...(enabledFilterSource !== undefined ? { enabled_providers: enabledFilterSource } : {}),
+      ...(disabledFilterSource !== undefined ? { disabled_providers: disabledFilterSource } : {}),
+    }
+  }
+}
+
+// Follows MiMo 0.1.12 packages/opencode/src/config/config.ts:717
+function recordMcpOrigins(target: Info, next: Info, source: string, type: ConfigMCP.Origin["type"]) {
+  if (!next.mcp) return
+  target.mcp_origins = {
+    ...(target.mcp_origins ?? {}),
+    ...Object.fromEntries(Object.keys(next.mcp).map((name) => [name, { type, source }])),
   }
 }
 
@@ -237,6 +307,36 @@ export type CodeOrigins = {
   commandSources?: Record<string, string>
 }
 
+// Source ID per provider filter key; upstream 1.19.6 has no analog.
+export type ProviderFilterOrigins = {
+  enabled_providers?: string
+  disabled_providers?: string
+}
+
+export function providerFilterNotice(
+  config: {
+    enabled_providers?: readonly string[]
+    disabled_providers?: readonly string[]
+    provider_filter_origins?: ProviderFilterOrigins
+  },
+  providerID: string,
+): string | undefined {
+  const key = config.enabled_providers && !config.enabled_providers.includes(providerID)
+    ? "enabled_providers"
+    : config.disabled_providers?.includes(providerID)
+      ? "disabled_providers"
+      : undefined
+  if (!key) return
+  return `Provider "${providerID}" is filtered out by ${key} in ${filterOriginLabel(config.provider_filter_origins?.[key])}.`
+}
+
+function filterOriginLabel(source: string | undefined) {
+  if (!source) return "config"
+  if (source === "env") return "environment config"
+  if (source === "managed") return "managed config"
+  return source
+}
+
 // K5: the loader question. Deduped source IDs across every code-bearing field of the
 // entry, provider models included. An entry runs when every ID is user-supplied
 // ("env"/"managed"/a remote URL) or mayRunFrom(ID) is true.
@@ -278,6 +378,14 @@ type Info = ConfigV1.Info & {
   // code_origins is derived state too: the source ID that supplied the winning value of
   // each code-bearing field. writable() strips it like plugin_origins.
   code_origins?: CodeOrigins
+  // File that supplied enabled_providers/disabled_providers; upstream has no analog.
+  provider_filter_origins?: ProviderFilterOrigins
+  // Derived: provider config split by who wrote it, for the credential guard. writable() strips it.
+  provider_layers?: CredentialGuard.Layers
+  // Derived: tighten-only permission rules of untrusted projects. writable() strips it.
+  permission_floors?: ConfigUntrusted.Floor[]
+  // Follows MiMo 0.1.12 packages/opencode/src/config/config.ts:488
+  mcp_origins?: Record<string, ConfigMCP.Origin>
 }
 
 type State = {
@@ -327,7 +435,15 @@ function patchJsonc(input: string, patch: unknown, path: string[] = []): string 
 }
 
 function writable(info: Info) {
-  const { plugin_origins: _plugin_origins, code_origins: _code_origins, ...next } = info
+  const {
+    plugin_origins: _plugin_origins,
+    code_origins: _code_origins,
+    provider_filter_origins: _provider_filter_origins,
+    provider_layers: _provider_layers,
+    permission_floors: _permission_floors,
+    mcp_origins: _mcp_origins,
+    ...next
+  } = info
   return next
 }
 
@@ -364,11 +480,32 @@ const layer = Layer.effect(
       )
       // Fork addition: parse.ts (PARITY) ignores excess properties, so warn here instead.
       const unknownKeys = findUnknownConfigKeys(result.value)
-      recordUnknownConfigKeys(source, unknownKeys)
+      warnUnknownConfigKeys(source, unknownKeys)
       yield* Effect.forEach(unknownKeys, (key) =>
         Effect.logWarning("unknown configuration key", { source, path: key.path, suggestion: key.suggestion }),
       )
       return ConfigParse.schema(ConfigV1.Info, result.value, source)
+    })
+
+    // opencode b1232dda9 (#70088) packages/ai/src/media-io.ts download: while a request carries configured
+    // headers, redirects are followed by hand so the headers never reach another origin.
+    const getWithinOrigin = Effect.fnUntraced(function* (url: string, headers: Record<string, string> | undefined) {
+      const client = withTransientReadRetry(http)
+      const get = (target: string, sent: Record<string, string>) =>
+        client.execute(HttpClientRequest.get(target).pipe(HttpClientRequest.acceptJson, HttpClientRequest.setHeaders(sent)))
+      if (!headers || Object.keys(headers).length === 0) return yield* get(url, {})
+      const origin = new URL(url).origin
+      let target = url
+      for (let redirects = 0; redirects <= MAX_CONFIG_REDIRECTS; redirects++) {
+        if (new URL(target).origin !== origin) return yield* get(target, {})
+        const response = yield* get(target, headers).pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+        )
+        const location = REDIRECT_STATUSES.has(response.status) ? response.headers["location"] : undefined
+        if (location === undefined) return response
+        target = new URL(location, target).href
+      }
+      return yield* Effect.die(new Error(`remote config at ${url} exceeded ${MAX_CONFIG_REDIRECTS} redirects`))
     })
 
     const fetchRemoteJson = Effect.fnUntraced(function* <S extends Schema.Top>(
@@ -377,13 +514,10 @@ const layer = Layer.effect(
       schema: S,
       loginOrigin: string,
     ) {
-      const response = yield* HttpClient.filterStatusOk(withTransientReadRetry(http))
-        .execute(
-          HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson, HttpClientRequest.setHeaders(headers ?? {})),
-        )
-        .pipe(
-          Effect.catch((error) => Effect.die(new Error(`failed to fetch remote config from ${url}: ${String(error)}`))),
-        )
+      const response = yield* getWithinOrigin(url, headers).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.catch((error) => Effect.die(new Error(`failed to fetch remote config from ${url}: ${String(error)}`))),
+      )
       const body = yield* response.text.pipe(
         Effect.catch((error) => Effect.die(new Error(`failed to read remote config from ${url}: ${String(error)}`))),
       )
@@ -401,12 +535,13 @@ const layer = Layer.effect(
       text: string,
       options: { path: string; write?: boolean } | { dir: string; source: string },
       env?: Record<string, string>,
+      confine?: { refused: (token: string) => void },
     ) {
       const source = "path" in options ? options.path : options.source
       const expanded = yield* Effect.promise(() =>
         ConfigVariable.substitute(
           "path" in options
-            ? { text, type: "path", path: options.path, env }
+            ? { text, type: "path", path: options.path, env, confine }
             : { text, type: "virtual", ...options, env },
         ),
       )
@@ -423,16 +558,32 @@ const layer = Layer.effect(
       if (!data.$schema && options.write !== false) {
         data.$schema = "https://hordecode.com/config.json"
         const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://hordecode.com/config.json",')
-        yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+        // In one step (temporary file, then rename): a stop or a full disk in the middle must not empty the user's settings,
+        // and a second start must not read half a file. opencode 1.19.6 config.ts writes in place here and below.
+        yield* fs.writeWithDirs(options.path, updated).pipe(Effect.catch(() => Effect.void))
       }
       return data
     })
 
-    const loadFile = Effect.fnUntraced(function* (filepath: string, env?: Record<string, string>, write = true) {
+    const loadFile = Effect.fnUntraced(function* (
+      filepath: string,
+      env?: Record<string, string>,
+      write = true,
+      // Set for project files, which are refused substitutions while the project is untrusted.
+      project?: boolean,
+    ) {
       yield* Effect.logInfo("loading", { path: filepath })
       const text = yield* readConfigFile(filepath)
       if (!text) return {} as Info
-      return yield* loadConfig(text, { path: filepath, write }, env)
+      // Hordecode-own: an untrusted project file gets no environment value and no file content.
+      const refused: string[] = []
+      const confine =
+        project && !mayConfigure(filepath)
+          ? { refused: (token: string) => refused.push(token) }
+          : undefined
+      const data = yield* loadConfig(text, { path: filepath, write }, env, confine)
+      if (refused.length) TrustGate.warnSkippedKeys(filepath, refused)
+      return data
     })
 
     const loadGlobal = Effect.fnUntraced(function* (env?: Record<string, string>) {
@@ -443,6 +594,7 @@ const layer = Layer.effect(
       const absorb = (file: string, next: Info) => {
         result = mergeConfigConcatArrays(result, next)
         recordCodeOrigins(result, next, file)
+        recordMcpOrigins(result, next, file, "opencode")
       }
       // Seed the default global config with the schema for editor completion, but avoid writing when the user
       // explicitly routes config through env-provided paths or content.
@@ -471,6 +623,7 @@ const layer = Layer.effect(
               result["$schema"] = "https://hordecode.com/config.json"
               result = mergeConfigConcatArrays(result, rest)
               recordCodeOrigins(result, rest, legacy)
+              recordMcpOrigins(result, rest, legacy, "opencode")
               // K5: code_origins is derived state, never persisted (writable strips it).
               await fsNode.writeFile(
                 path.join(Global.Path.config, "config.json"),
@@ -590,9 +743,87 @@ const layer = Layer.effect(
           record = true,
         ) {
           const scope = kind ?? sourceScope(source)
-          result = mergeConfigConcatArrays(result, next)
-          if (record) recordCodeOrigins(result, next, origin ?? source)
+          // Hordecode-own: of an untrusted project only an allowlist applies (core/src/config/untrusted.ts).
+          const userLevel = origin === "env" || origin === "managed" || /^https?:/.test(source) || TrustGate.isUserOwned(source)
+          if (scope === "local" && !mayConfigure(origin ?? source)) {
+            const clean = ConfigUntrusted.sanitize(next)
+            if (clean.dropped.length) TrustGate.warnSkippedKeys(origin ?? source, clean.dropped)
+            next = clean.config
+            if (clean.floors.length) result.permission_floors = [...(result.permission_floors ?? []), ...clean.floors]
+          }
+          if (next.provider) {
+            const layer = userLevel ? "user" : "project"
+            result.provider_layers = {
+              ...result.provider_layers,
+              [layer]: mergeDeep(result.provider_layers?.[layer] ?? {}, next.provider),
+            }
+          }
+          // The trust allowlist above and the local-fetch and memory-download guards below both apply.
+          if (scope === "local" && !userSuppliedSource(origin ?? source))
+            next = withoutUserOnlyAllow(next, origin ?? source)
+          // Hordecode-own: embedding and rerank start a model download and cc_index indexes the user's Claude Code
+          // memory, so an untrusted project cannot turn them on. The keys
+          // are deleted, not set to undefined, which would override the user's own value in the merge.
+          const blocked =
+            scope === "local" && !userSuppliedSource(origin ?? source)
+              ? (["embedding", "rerank", "cc_index"] as const).filter((key) => next.memory?.[key])
+              : []
+          if (blocked.length) {
+            const memory = { ...next.memory }
+            for (const key of blocked) delete memory[key]
+            TrustGate.warnSkippedKeys(
+              origin ?? source,
+              blocked.map((key) => `memory.${key}`),
+            )
+            result = mergeConfigConcatArrays(result, { ...next, memory })
+          } else result = mergeConfigConcatArrays(result, next)
+          if (record) {
+            recordCodeOrigins(result, next, origin ?? source)
+            recordMcpOrigins(result, next, origin ?? source, "opencode")
+          }
           yield* mergePluginOrigins(source, next.plugin, scope)
+        })
+
+        // Follows MiMo 0.1.12 packages/opencode/src/config/config.ts:731
+        const readClaudeConfig = Effect.fnUntraced(function* (source: string) {
+          const text = yield* readConfigFile(source)
+          if (!text) return undefined
+          return yield* Effect.try({
+            try: () => JSON.parse(text) as unknown,
+            catch: () => new Error(`failed to parse ${source}; Claude Code MCP compatibility skipped.`),
+          }).pipe(
+            Effect.tapError((error) => Effect.logWarning(error.message)),
+            Effect.option,
+            Effect.map(Option.getOrUndefined),
+          )
+        })
+
+        const mergeClaudeMcp = Effect.fnUntraced(function* (source: string) {
+          const data = yield* readClaudeConfig(source)
+          if (!isRecord(data)) return
+          if (!isRecord(data.mcpServers)) return
+          for (const [name, server] of Object.entries(data.mcpServers)) {
+            const existing = result.mcp?.[name]
+            if (existing && result.mcp_origins?.[name]?.type !== "claude") {
+              yield* Effect.logInfo(
+                `skipped Claude Code MCP server "${name}"; native opencode MCP with same name already exists.`,
+              )
+              continue
+            }
+            const converted = ConfigMCP.fromClaude(name, server)
+            if ("warning" in converted) {
+              yield* Effect.logWarning(converted.warning)
+              continue
+            }
+            const next = ConfigParse.schema(
+              ConfigV1.Info,
+              ConfigV2Compat.lower({ mcp: { [name]: converted.config } }, source).value,
+              source,
+            )
+            if (!next.mcp?.[name]) continue
+            result.mcp = { ...(result.mcp ?? {}), [name]: next.mcp[name] }
+            result.mcp_origins = { ...(result.mcp_origins ?? {}), [name]: { type: "claude", source } }
+          }
         })
 
         for (const [key, value] of Object.entries(auth)) {
@@ -651,11 +882,11 @@ const layer = Layer.effect(
 
         if (!Flag.HORDECODE_DISABLE_PROJECT_CONFIG && !Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
           for (const file of yield* ConfigPaths.files("opencode", ctx.directory, ctx.worktree).pipe(Effect.orDie)) {
-            yield* merge(file, yield* loadFile(file, authEnv, mayWriteSource(file)), "local")
+            yield* merge(file, yield* loadFile(file, authEnv, mayWriteSource(file), true), "local")
           }
           // hordecode project files are primary; opencode files above are compat, lower priority.
           for (const file of yield* ConfigPaths.files("hordecode", ctx.directory, ctx.worktree).pipe(Effect.orDie)) {
-            yield* merge(file, yield* loadFile(file, authEnv, mayWriteSource(file)), "local")
+            yield* merge(file, yield* loadFile(file, authEnv, mayWriteSource(file), true), "local")
           }
         }
 
@@ -675,10 +906,10 @@ const layer = Layer.effect(
 
         for (const dir of directories) {
           if (dir.endsWith(".opencode") || dir === (Flag.HORDECODE_CONFIG_DIR ?? Flag.OPENCODE_CONFIG_DIR)) {
-            for (const file of ["opencode.json", "opencode.jsonc"]) {
+            for (const file of ConfigDiscovery.families.opencode) {
               const source = path.join(dir, file)
               yield* Effect.logDebug(`loading config from ${source}`)
-              yield* merge(source, yield* loadFile(source, authEnv, mayWriteSource(source)))
+              yield* merge(source, yield* loadFile(source, authEnv, mayWriteSource(source), true))
               result.agent ??= {}
               result.mode ??= {}
               result.plugin ??= []
@@ -689,10 +920,10 @@ const layer = Layer.effect(
           // project config directory. The opencode files above are compat and merge first; the
           // hordecode files merge last so they take priority, as in the global loader.
           if (dir.endsWith(".hordecode") || dir === (Flag.HORDECODE_CONFIG_DIR ?? Flag.OPENCODE_CONFIG_DIR)) {
-            for (const file of ["hordecode.json", "hordecode.jsonc"]) {
+            for (const file of ConfigDiscovery.families.hordecode) {
               const source = path.join(dir, file)
               yield* Effect.logDebug(`loading config from ${source}`)
-              yield* merge(source, yield* loadFile(source, authEnv, mayWriteSource(source)))
+              yield* merge(source, yield* loadFile(source, authEnv, mayWriteSource(source), true))
               result.agent ??= {}
               result.mode ??= {}
               result.plugin ??= []
@@ -772,17 +1003,25 @@ const layer = Layer.effect(
               [accountSvc.config(accountID, orgID), accountSvc.token(accountID)],
               { concurrency: 2 },
             )
+            // Only the account's own token: the console config must not resolve another issuer's well-known token.
+            const consoleEnv: Record<string, string> = {}
             if (Option.isSome(tokenOpt)) {
-              process.env["OPENCODE_CONSOLE_TOKEN"] = tokenOpt.value
-              yield* env.set("OPENCODE_CONSOLE_TOKEN", tokenOpt.value)
+              // Hordecode-own: opencode 1.19.6 config/config.ts:505 and MiMo 0.1.12 config.ts:898 export it to
+              // process.env; here it stays private like the well-known token (opencode 1.19.6 :333,373).
+              for (const key of ["OPENCODE_CONSOLE_TOKEN", "HORDECODE_CONSOLE_TOKEN"]) {
+                authEnv[key] = tokenOpt.value
+                consoleEnv[key] = tokenOpt.value
+                yield* env.setPrivate(key, tokenOpt.value)
+              }
             }
 
             if (Option.isSome(configOpt)) {
               const source = `${url}/api/config`
-              const next = yield* loadConfig(JSON.stringify(configOpt.value), {
-                dir: path.dirname(source),
-                source,
-              })
+              const next = yield* loadConfig(
+                JSON.stringify(configOpt.value),
+                { dir: path.dirname(source), source },
+                consoleEnv,
+              )
               for (const providerID of Object.keys(next.provider ?? {})) {
                 consoleManagedProviders.add(providerID)
               }
@@ -802,7 +1041,7 @@ const layer = Layer.effect(
         if (existsSync(managedDir)) {
           for (const file of ["opencode.json", "opencode.jsonc"]) {
             const source = path.join(managedDir, file)
-            yield* merge(source, yield* loadFile(source), "global", "managed")
+            yield* merge(source, yield* loadFile(source, authEnv), "global", "managed")
           }
         }
 
@@ -820,6 +1059,16 @@ const layer = Layer.effect(
           )
         }
 
+        // Follows MiMo 0.1.12 packages/opencode/src/config/config.ts:943
+        if (!Flag.HORDECODE_DISABLE_CLAUDE_CODE_MCP) {
+          yield* mergeClaudeMcp(path.join(Global.Path.home, ".claude.json"))
+          // Hordecode-own: a repository's .claude.json names servers to connect to.
+          const projectClaude = path.join(ctx.directory, ".claude.json")
+          if (mayConfigure(projectClaude)) yield* mergeClaudeMcp(projectClaude)
+          else if ((yield* readConfigFile(projectClaude).pipe(Effect.orElseSucceed(() => undefined)))?.includes("mcpServers"))
+            TrustGate.warnSkippedKeys(projectClaude, ["mcpServers"])
+        }
+
         for (const [name, mode] of Object.entries(result.mode ?? {})) {
           result.agent = mergeDeep(result.agent ?? {}, {
             [name]: {
@@ -827,6 +1076,11 @@ const layer = Layer.effect(
               mode: "primary" as const,
             },
           })
+        }
+
+        // Follows MiMo 0.1.12 packages/opencode/src/config/config.ts:957
+        if (Flag.HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS) {
+          result.permission = mergeDeep({ "*": "allow" } as ConfigPermissionV1.Info, result.permission ?? {})
         }
 
         if (Flag.OPENCODE_PERMISSION) {
@@ -838,16 +1092,8 @@ const layer = Layer.effect(
         }
 
         if (result.tools) {
-          const perms: Record<string, ConfigPermissionV1.Action> = {}
-          for (const [tool, enabled] of Object.entries(result.tools)) {
-            const action: ConfigPermissionV1.Action = enabled ? "allow" : "deny"
-            if (tool === "write" || tool === "edit" || tool === "patch") {
-              perms.edit = action
-              continue
-            }
-            perms[tool] = action
-          }
-          result.permission = mergeDeep(perms, result.permission ?? {})
+          // Single tools->permission mapping shared with the agent normaliser (cfgstage1).
+          result.permission = mergeDeep(ConfigAgentV1.toolsToPermission(result.tools), result.permission ?? {})
         }
 
         if (!result.username) {
@@ -890,7 +1136,30 @@ const layer = Layer.effect(
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Config.state")(function* (ctx) {
-        return yield* loadInstanceState(ctx).pipe(Effect.orDie)
+        const loaded = yield* loadInstanceState(ctx).pipe(Effect.orDie)
+        // Hordecode-own: a hand edit of a config file reloads like a UI change.
+        if (!process.env["HORDECODE_DISABLE_CONFIG_WATCH"]) {
+          const stop = ConfigWatch.start({
+            directories: loaded.directories,
+            project: [ctx.directory, ...(ctx.worktree && ctx.worktree !== "/" ? [ctx.worktree] : [])],
+            onChange: () => {
+              // Same chain as the UI path (handlers/global.ts configUpdate), run on the app runtime; imported lazily
+              // because the instance store depends on this module.
+              void Promise.all([import("@/effect/app-runtime"), import("@/server/deferred-dispose")])
+                .then(([{ AppRuntime }, { disposeAllWhenIdle }]) =>
+                  AppRuntime.runPromise(
+                    Effect.gen(function* () {
+                      yield* invalidateGlobal
+                      yield* disposeAllWhenIdle({ source: "config file watch (config/watch.ts)" })
+                    }),
+                  ),
+                )
+                .catch(() => {})
+            },
+          })
+          yield* Effect.addFinalizer(() => Effect.sync(stop))
+        }
+        return loaded
       }),
     )
 
@@ -925,7 +1194,7 @@ const layer = Layer.effect(
       const text = yield* readConfigFile(file)
       const original = text ? ConfigParse.jsonc(text, file) : writable(existing)
       yield* fs
-        .writeFileString(
+        .writeWithDirs(
           file,
           JSON.stringify(mergeDeep(isRecord(original) ? original : writable(existing), writable(config)), null, 2),
         )
@@ -950,12 +1219,12 @@ const layer = Layer.effect(
         const serialized = JSON.stringify(merged, null, 2)
         next = yield* decodeConfig(merged, file)
         changed = serialized !== before
-        if (changed) yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
+        if (changed) yield* fs.writeWithDirs(file, serialized).pipe(Effect.orDie)
       } else {
         const updated = patchJsonc(before, patch)
         next = yield* decodeConfig(ConfigParse.jsonc(updated, file), file)
         changed = updated !== before
-        if (changed) yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
+        if (changed) yield* fs.writeWithDirs(file, updated).pipe(Effect.orDie)
       }
 
       if (changed) yield* invalidate()

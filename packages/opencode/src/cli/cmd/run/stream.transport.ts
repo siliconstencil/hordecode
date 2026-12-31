@@ -66,6 +66,18 @@ type Trace = {
 
 const StreamClosed = undefined as never
 
+// Bound question recovery and idle polling with visible notices; upstream retries indefinitely
+// (opencode 1.19.6 packages/opencode/src/cli/cmd/run/stream.transport.ts:556-599,802-814,867-877).
+const DEFAULT_QUESTION_RECOVERY_MS = 30_000
+const DEFAULT_TURN_IDLE_MS = 12 * 60 * 60 * 1000
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
+
+type StreamTimeouts = {
+  questionRecoveryMs?: number
+  turnIdleMs?: number
+  requestMs?: number
+}
+
 type StreamInput = {
   sdk: OpencodeClient
   directory?: string
@@ -78,6 +90,7 @@ type StreamInput = {
   footer: FooterApi
   trace?: Trace
   signal?: AbortSignal
+  timeouts?: StreamTimeouts
 }
 
 type Wait = {
@@ -402,6 +415,25 @@ function createLayer(input: StreamInput) {
         )
         let closed = false
         let closeStream = () => {}
+        const timeouts = {
+          questionRecoveryMs: input.timeouts?.questionRecoveryMs ?? DEFAULT_QUESTION_RECOVERY_MS,
+          turnIdleMs: input.timeouts?.turnIdleMs ?? DEFAULT_TURN_IDLE_MS,
+          requestMs: input.timeouts?.requestMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        }
+        const reportTimeout = (text: string, type: string, timeoutMs: number) => {
+          input.trace?.write(type, {
+            sessionID: input.sessionID,
+            timeoutMs,
+          })
+          if (!input.footer.isClosed) {
+            input.footer.append({
+              kind: "error",
+              text,
+              phase: "start",
+              source: "system",
+            })
+          }
+        }
         const halt = () => {
           abort.abort()
         }
@@ -559,14 +591,37 @@ function createLayer(input: StreamInput) {
           }
 
           recovering.add(partID)
+          const deadline = Date.now() + timeouts.questionRecoveryMs
           try {
             while (!closed && !abort.signal.aborted && !input.footer.isClosed) {
               if (state.data.questions.length > 0 || !state.data.tools.has(partID)) {
                 return
               }
+              if (Date.now() >= deadline) {
+                reportTimeout(
+                  `question recovery stopped after ${timeouts.questionRecoveryMs}ms waiting for pending questions`,
+                  "question.recover.giveup",
+                  timeouts.questionRecoveryMs,
+                )
+                return
+              }
 
-              const questions = yield* Effect.promise(() => input.sdk.question.list()).pipe(
+              const questions = yield* Effect.promise(() =>
+                input.sdk.question.list(undefined, { signal: AbortSignal.timeout(timeouts.requestMs) }),
+              ).pipe(
+                Effect.timeoutOrElse({
+                  duration: `${timeouts.requestMs} millis`,
+                  orElse: () => Effect.fail(new Error(`question list request timed out after ${timeouts.requestMs}ms`)),
+                }),
                 Effect.map((item) => (item.data ?? []).filter((request) => request.sessionID === input.sessionID)),
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    input.trace?.write("question.list.error", {
+                      sessionID: input.sessionID,
+                      error: formatUnknownError(error),
+                    })
+                  }),
+                ),
                 Effect.orElseSucceed(() => []),
               )
               if (state.data.questions.length > 0 || !state.data.tools.has(partID)) {
@@ -591,17 +646,23 @@ function createLayer(input: StreamInput) {
                 return
               }
 
-              yield* Effect.sleep("250 millis")
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) {
+                continue
+              }
+              yield* Effect.sleep(`${Math.min(250, remaining)} millis`)
             }
           } finally {
             recovering.delete(partID)
           }
         })
 
+        // MiMo 0.1.12 has no CLI run counterpart; read every agent slice.
         const messages = (sessionID: string, limit?: number) =>
           Effect.promise(() =>
             input.sdk.session.messages({
               sessionID,
+              agent_id: "*",
               ...(typeof limit === "number" ? { limit } : {}),
             }),
           ).pipe(
@@ -609,10 +670,12 @@ function createLayer(input: StreamInput) {
             Effect.orElseSucceed(() => []),
           )
 
+        // MiMo 0.1.12 has no CLI run counterpart; read every agent slice.
         const replayMessages = () =>
           Effect.promise(() =>
             input.sdk.session.messages({
               sessionID: input.sessionID,
+              agent_id: "*",
               ...(input.replayLimit === undefined
                 ? {}
                 : { limit: Math.max(input.replayLimit, SUBAGENT_BOOTSTRAP_LIMIT) }),
@@ -800,11 +863,25 @@ function createLayer(input: StreamInput) {
         })
 
         const idle = Effect.fn("RunStreamTransport.idle")((fallback: boolean) =>
-          Effect.promise(() => input.sdk.session.status()).pipe(
+          Effect.promise(() =>
+            input.sdk.session.status(undefined, { signal: AbortSignal.timeout(timeouts.requestMs) }),
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: `${timeouts.requestMs} millis`,
+              orElse: () => Effect.fail(new Error(`session status request timed out after ${timeouts.requestMs}ms`)),
+            }),
             Effect.map((out) => {
               const item = out.data?.[input.sessionID]
               return !item || item.type === "idle"
             }),
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                input.trace?.write("session.status.error", {
+                  sessionID: input.sessionID,
+                  error: formatUnknownError(error),
+                })
+              }),
+            ),
             Effect.orElseSucceed(() => fallback),
           ),
         )
@@ -865,9 +942,23 @@ function createLayer(input: StreamInput) {
         })
 
         const poll = Effect.fn("RunStreamTransport.poll")(function* (next: Wait, signal: AbortSignal) {
+          const startedAt = Date.now()
           while (state.wait === next && !signal.aborted && !input.footer.isClosed && !closed) {
             yield* Effect.sleep("250 millis")
             yield* complete(next, false)
+            if (
+              state.wait === next &&
+              !signal.aborted &&
+              !input.footer.isClosed &&
+              !closed &&
+              Date.now() - startedAt >= timeouts.turnIdleMs
+            ) {
+              const error = new Error(`timed out waiting for session to become idle after ${timeouts.turnIdleMs}ms`)
+              state.wait = undefined
+              reportTimeout(error.message, "turn.idle.timeout", timeouts.turnIdleMs)
+              yield* Deferred.fail(next.done, error).pipe(Effect.ignore)
+              return
+            }
           }
         })
 

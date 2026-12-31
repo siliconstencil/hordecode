@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import path from "path"
 import { LSP } from "@/lsp/lsp"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/lsp.txt:1; the
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/lsp.txt:1; the
 // product name and workspaceSymbol query details follow this lsp tool.
 import DESCRIPTION from "./lsp.txt"
 import { InstanceState } from "@/effect/instance-state"

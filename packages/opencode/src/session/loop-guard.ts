@@ -1,7 +1,7 @@
 // Fork-only loop guard: WARN ONLY. It compares the tool actions of consecutive
 // assistant steps and, when three steps in a row are more than 70% similar, asks the
-// model to change approach. The turn never stops; the upstream doom-loop ask
-// (session/processor.ts DOOM_LOOP_THRESHOLD) is unchanged and stays independent.
+// model to change approach. The turn never stops. The doom_loop ask (session/doom-loop.ts)
+// stays independent: it asks the user when three consecutive steps repeat one exact call.
 //
 // Unit: one assistant step (all of its tool calls together), never a single parallel
 // call. A step is compared with its neighbour as a set of tokens: the tool name plus

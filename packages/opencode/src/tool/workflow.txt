@@ -1,5 +1,6 @@
 Execute a workflow script that orchestrates multiple subagents deterministically. The script is plain JavaScript that runs in a sandbox and fans out subagents via agent(), parallel(), and pipeline(). The "run" operation BLOCKS until the workflow reaches a terminal status (completed/failed/cancelled) and returns the full transcript (phase transitions + log() messages) followed by the script's return value. Phase and log lines stream into the conversation as the workflow runs.
 
+operation "list": list the workflows you can run by name (built-ins and saved .hordecode/workflows or .claude/workflows files), one line each with its purpose. Takes no other field except an optional `workspace`.
 operation "run": start a workflow and block until it terminates unless `async: true` returns a run_id immediately. Provide either `name` (a built-in workflow, see the catalog below, or a saved .hordecode/workflows/<name>.js) or `script` (inline JS; must begin with `export const meta = { name, description }`). Returns the transcript + result. Optionally provide `workspace` (a dir the script's file primitives are jailed to; defaults to the worktree). Note: long workflows (e.g. deep-research) hold the agent's turn for the full duration - that is intentional, mirroring skill semantics.
 operation "status": check a run's status by run_id.
 operation "wait": block until a run completes (or times out), returning its result.
@@ -35,3 +36,27 @@ When invoking a named built-in, `args` can be a bare string (auto-normalized to 
   - `context` (optional): additional context for the brief step
   - `dir` and `today` are auto-injected by the host (workspace root and host YYYY-MM-DD respectively) - you do NOT need to pass them.
 Example: `workflow({operation:"run", name:"deep-research", args:"What are the latest advances in X?"})`
+
+### fact-check
+`args`: string (the question or claims to verify; required; an object is not read). Example: `workflow({operation:"run", name:"fact-check", args:"Is X true?"})`
+
+### harness
+`args`: string (treated as `task`) | object with:
+  - `task` (required): the user's request.
+  - `type` (optional): "feature" | "bugfix" | "refactor" | "feedback" (inferred when omitted).
+  - `isolate_worktrees` (optional): true forces per-task worktrees even for a single-task batch, false never isolates; default isolates batches of more than one task.
+  - `skip_brainstorm`, `skip_report` (optional): true skips that phase.
+  - `maxConcurrent` (optional): tasks run at once in a batch (default 8).
+Example: `workflow({operation:"run", name:"harness", args:{task:"Add retry to the uploader", type:"feature"}})`
+
+### research-experiment
+`args`: object (a JSON string is accepted) with:
+  - `dir` (required): absolute path of the experiment repo; pass the same value as `workspace`.
+  - `goal` (required): one-line goal.
+  - `metric` (required): how to mechanically extract the number from the eval output.
+  - `evalCmd` (required): exact shell command with a fixed budget that prints the metric.
+  - `editable` (required): comma-separated files/globs the loop may modify; everything else is read-only.
+  - `guardCmd` (optional): regression command that must keep exit code 0.
+  - `lowerIsBetter` (optional): default true.
+  - `maxIters` (optional): default 15, capped at 100.
+  - `targetValue` (optional): stop early when the best value passes it.

@@ -79,4 +79,16 @@ describe("ide", () => {
 
     expect(Ide.alreadyInstalled()).toBe(false)
   })
+
+  test("should read HORDECODE_CALLER before OPENCODE_CALLER", () => {
+    delete process.env["HORDECODE_CALLER"]
+    delete process.env["OPENCODE_CALLER"]
+    process.env["HORDECODE_CALLER"] = "vscode"
+    expect(Ide.alreadyInstalled()).toBe(true)
+    delete process.env["HORDECODE_CALLER"]
+    process.env["OPENCODE_CALLER"] = "vscode-insiders"
+    expect(Ide.alreadyInstalled()).toBe(true)
+    process.env["HORDECODE_CALLER"] = "unknown"
+    expect(Ide.alreadyInstalled()).toBe(false)
+  })
 })

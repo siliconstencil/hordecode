@@ -79,6 +79,26 @@ describe("RuntimeFlags", () => {
     }),
   )
 
+  it.effect("enableParallel reads HORDECODE_EXPERIMENTAL_PARALLEL first", () =>
+    Effect.gen(function* () {
+      const hc = yield* readFlags.pipe(
+        Effect.provide(fromConfig({ HORDECODE_EXPERIMENTAL_PARALLEL: "true" })),
+      )
+      const fallback = yield* readFlags.pipe(
+        Effect.provide(fromConfig({ OPENCODE_EXPERIMENTAL_PARALLEL: "true" })),
+      )
+      const veto = yield* readFlags.pipe(
+        Effect.provide(
+          fromConfig({ HORDECODE_EXPERIMENTAL_PARALLEL: "false", OPENCODE_EXPERIMENTAL_PARALLEL: "true" }),
+        ),
+      )
+
+      expect(hc.enableParallel).toBe(true)
+      expect(fallback.enableParallel).toBe(true)
+      expect(veto.enableParallel).toBe(false)
+    }),
+  )
+
   it.effect("enables native LLM via dedicated flag only", () =>
     Effect.gen(function* () {
       const explicit = yield* readFlags.pipe(Effect.provide(fromConfig({ OPENCODE_EXPERIMENTAL_NATIVE_LLM: "true" })))
@@ -353,6 +373,15 @@ describe("RuntimeFlags", () => {
       const flags = yield* readFlags.pipe(Effect.provide(fromConfig({})))
 
       expect(flags.disableClaudeCodeSkills).toBe(false)
+    }),
+  )
+
+  it.effect("HORDECODE_CORE_ONLY leaves out the Claude Code prompt files and skills", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(Effect.provide(fromConfig({ HORDECODE_CORE_ONLY: "1" })))
+
+      expect(flags.disableClaudeCodePrompt).toBe(true)
+      expect(flags.disableClaudeCodeSkills).toBe(true)
     }),
   )
 
@@ -702,6 +731,41 @@ describe("RuntimeFlags", () => {
       )
 
       expect(flags.disableHarnessSkills).toBe(true)
+    }),
+  )
+  // HORDECODE_ names are read first, OPENCODE_ names stay as fallback.
+  it.effect("reads HORDECODE_ names before OPENCODE_ for paired flags", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(
+          fromConfig({
+            HORDECODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "1234",
+            OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "9999",
+            HORDECODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS: "1000",
+            HORDECODE_EXPERIMENTAL_NATIVE_LLM: "true",
+            HORDECODE_EXPERIMENTAL_WEBSOCKETS: "true",
+          }),
+        ),
+      )
+      expect(flags.outputTokenMax).toBe(1234)
+      expect(flags.bashDefaultTimeoutMs).toBe(1000)
+      expect(flags.experimentalNativeLlm).toBe(true)
+      expect(flags.experimentalWebSockets).toBe(true)
+    }),
+  )
+
+  it.effect("keeps OPENCODE_ names as fallback for paired flags", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(
+          fromConfig({
+            OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "9999",
+            OPENCODE_EXPERIMENTAL_NATIVE_LLM: "true",
+          }),
+        ),
+      )
+      expect(flags.outputTokenMax).toBe(9999)
+      expect(flags.experimentalNativeLlm).toBe(true)
     }),
   )
 })

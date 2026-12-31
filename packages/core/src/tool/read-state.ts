@@ -1,28 +1,57 @@
 import path from "path"
+import os from "os"
+import { realpathSync } from "fs"
 import type * as Tool from "./tool"
 import { SessionCwd } from "./session-cwd"
-import { AppFileSystem } from "@opencode-ai/shared/filesystem"
 import { RecoverableError } from "./recoverable"
 import type { SessionID } from "../session/schema"
 
+const READ_TOOLS = new Set(["read", "hashline_read"])
+
+function home(): string {
+  return (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME) ?? os.homedir()
+}
+
+function expandHome(input: string): string {
+  if (input === "~" || input === "~/") return home()
+  if (input.startsWith("~/")) return path.join(home(), input.slice(2))
+  return input
+}
+
+// Resolve symlinks and `.`/`..`/duplicate separators so every spelling of one
+// file lands on the same key. A path that does not exist yet still resolves:
+// realpath the deepest existing ancestor and re-append the missing tail.
+function canonical(input: string): string {
+  const absolute = path.resolve(input)
+  try {
+    return realpathSync.native(absolute)
+  } catch {
+    const parent = path.dirname(absolute)
+    if (parent === absolute) return absolute
+    return path.join(canonical(parent), path.basename(absolute))
+  }
+}
+
 // Same normalization both sides of the comparison go through so a Read on
-// a relative path lines up with an Edit on the absolute one. `cwd` is the
-// caller's InstanceState.context directory (see session-cwd.ts `get`).
+// a relative, symlinked or dot-segment path lines up with an Edit on the
+// clean absolute one. `cwd` is the caller's InstanceState.context directory
+// (see session-cwd.ts `get`).
 function canon(sessionID: SessionID, p: string, cwd?: string): string | undefined {
+  const expanded = expandHome(p)
   let abs: string
-  if (path.isAbsolute(p)) abs = p
+  if (path.isAbsolute(expanded)) abs = expanded
   else {
     // Without a caller-supplied cwd this falls back to Instance.directory,
     // which throws outside the Instance context; a relative path we cannot
     // anchor is treated as "not comparable" rather than a crash.
     try {
-      abs = path.resolve(SessionCwd.get(sessionID, cwd), p)
+      abs = path.resolve(SessionCwd.get(sessionID, cwd), expanded)
     } catch {
       return undefined
     }
   }
-  if (process.platform === "win32") return AppFileSystem.normalizePath(abs).toLowerCase()
-  return abs
+  const resolved = canonical(abs)
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved
 }
 
 // The read tool's input key differs per tool set: `filePath` in the opencode
@@ -57,7 +86,7 @@ export function assertFileRead(ctx: Tool.Context, targetPath: string, toolId: st
   for (const msg of ctx.messages) {
     for (const part of msg.parts) {
       if (part.type !== "tool") continue
-      if (part.tool !== "read") continue
+      if (!READ_TOOLS.has(part.tool)) continue
       if (part.state.status !== "completed") continue
       const fp = readPath(part.state.input)
       if (fp === undefined) continue

@@ -2,6 +2,8 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
+import { Database as StorageDatabase } from "@opencode-ai/core/storage"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -27,7 +29,7 @@ import { SessionCompaction } from "../../src/session/compaction"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
-import { SessionPrompt } from "../../src/session/prompt"
+import { SessionPrompt, TITLE_TIMEOUT_MS, __setTitleTimeoutMsForTest } from "../../src/session/prompt"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { SessionStatus } from "../../src/session/status"
@@ -43,7 +45,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
-import { reply, TestLLMServer } from "../lib/llm-server"
+import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -87,10 +89,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 
@@ -131,8 +131,8 @@ function makeMcp() {
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth"),
       authenticate: () => Effect.die("unexpected MCP auth"),
       finishAuth: () => Effect.die("unexpected MCP auth"),
@@ -355,5 +355,185 @@ it.instance("title generation does not use getSmallModel (uses getModel with ses
     const titleHit = hits[1] // second hit is the title request
     const body = titleHit.body as Record<string, unknown>
     expect(body.model).toBe("test-model")
+  }),
+)
+
+// At most one title call in flight per session, an outer timeout, and a
+// fallback to the session model when the configured title model cannot resolve.
+it.instance("title generation does not retry a failed request through the SDK", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.titleError(500, { error: { message: "title failed" } }, { "retry-after-ms": "0" })
+    yield* llm.text("Hello! How can I help?")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "help me debug this error" }],
+    })
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* Effect.sleep(300)
+    const hits = yield* llm.hits
+    const titleHits = hits.filter((hit) =>
+      JSON.stringify(hit.body).includes("Generate a title for this conversation"),
+    )
+    expect(titleHits).toHaveLength(1)
+    const fresh = yield* sessions.get(chat.id).pipe(Effect.orDie)
+    expect(Session.isDefaultTitle(fresh.title)).toBe(true)
+  }),
+)
+
+it.instance("title generation is single-flight per session while a title call hangs", () =>
+  Effect.gen(function* () {
+    // Bound the hung call well under the 5 s test timeout; the four steps finish
+    // long before it, so single-flight is still what is observed.
+    __setTitleTimeoutMsForTest(2_000)
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.titleHang
+    yield* llm.tool("glob", { pattern: "*.zzz" })
+    yield* llm.tool("glob", { pattern: "*.zzz" })
+    yield* llm.tool("glob", { pattern: "*.zzz" })
+    yield* llm.text("done")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "help me debug this error" }],
+    })
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.info.role).toBe("assistant")
+    const stats = yield* llm.titleStats
+    const hits = yield* llm.hits
+    const titleHits = hits.filter((hit) =>
+      JSON.stringify(hit.body).includes("Generate a title for this conversation"),
+    )
+    expect(stats.maxActive).toBe(1)
+    expect(titleHits).toHaveLength(1)
+  }).pipe(Effect.ensuring(Effect.sync(() => __setTitleTimeoutMsForTest(TITLE_TIMEOUT_MS)))),
+)
+
+it.instance("a hung title call is abandoned by the outer timeout", () =>
+  Effect.gen(function* () {
+    __setTitleTimeoutMsForTest(60)
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.titleHang
+    yield* llm.text("done")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "help me debug this error" }],
+    })
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* Effect.sleep(350)
+    const stats = yield* llm.titleStats
+    const hits = yield* llm.hits
+    const titleHits = hits.filter((hit) =>
+      JSON.stringify(hit.body).includes("Generate a title for this conversation"),
+    )
+    expect(titleHits).toHaveLength(1)
+    expect(stats.active).toBe(0)
+    const fresh = yield* sessions.get(chat.id).pipe(Effect.orDie)
+    expect(Session.isDefaultTitle(fresh.title)).toBe(true)
+  }).pipe(Effect.ensuring(Effect.sync(() => __setTitleTimeoutMsForTest(TITLE_TIMEOUT_MS)))),
+)
+
+it.instance("title generation falls back to the session model when the title agent model cannot resolve", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      agent: { title: { model: "test/missing-title-model" } },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.text("Hello! How can I help?")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "help me debug this error" }],
+    })
+    yield* prompt.loop({ sessionID: chat.id })
+    const fresh = yield* sessions.get(chat.id).pipe(Effect.orDie)
+    expect(Session.isDefaultTitle(fresh.title)).toBe(false)
+    const hits = yield* llm.hits
+    const titleHit = hits.find((hit) => JSON.stringify(hit.body).includes("Generate a title for this conversation"))
+    expect((titleHit?.body as Record<string, unknown> | undefined)?.model).toBe("test-model")
+  }),
+)
+
+// A failed auto-dream run must not consume the interval: the run session
+// starts under a running title, is renamed to the failed title on error, and
+// the parent gets a visible notice instead of a log-only failure.
+it.instance("a failed dream run leaves no success marker and emits a notice", () =>
+  Effect.gen(function* () {
+    const { __resetDebounceForTest, AUTO_DREAM_FAILED_TITLE, AUTO_DREAM_TITLE, AUTO_DREAM_RUNNING_TITLE } =
+      yield* Effect.promise(() => import("@opencode-ai/core/session/auto-dream"))
+    __resetDebounceForTest()
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      dream: { auto: true, interval_days: 0, session_interval: 0 },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const events = yield* EventV2Bridge.Service
+    const chat = yield* sessions.create({
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const before = new Set(
+      StorageDatabase.use((db) => db.select({ id: SessionTable.id }).from(SessionTable).all()).map((row) => row.id),
+    )
+    let notice: string | undefined
+    const unsub = yield* events.listen((event) => {
+      if (event.type === Session.Event.Error.type) {
+        const data = event.data as typeof Session.Event.Error.type extends never ? never : { error: unknown }
+        const text = JSON.stringify(data.error)
+        if (text.includes("Auto dream failed")) notice = text
+      }
+      return Effect.void
+    })
+    yield* Effect.addFinalizer(() => unsub)
+    yield* llm.text("done")
+    yield* llm.pushMatch(
+      (hit) => JSON.stringify(hit.body).includes("Run one automatic dream memory consolidation pass"),
+      httpError(400, { type: "error", error: { type: "invalid_request_error", message: "dream rejected" } }),
+    )
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "finish this turn" }],
+    })
+    yield* prompt.loop({ sessionID: chat.id })
+    // The dream runs in its own session in the background: seconds on a loaded machine.
+    for (let i = 0; i < 750 && !notice; i++) {
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    }
+    expect(notice).toContain("Auto dream failed")
+    // Files of one process share the database: a finished dream of an earlier file is not this run's marker.
+    const titles = StorageDatabase.use((db) =>
+      db.select({ id: SessionTable.id, title: SessionTable.title }).from(SessionTable).all(),
+    ).flatMap((row) => (before.has(row.id) ? [] : [row.title]))
+    expect(titles).toContain(AUTO_DREAM_FAILED_TITLE)
+    expect(titles).not.toContain(AUTO_DREAM_TITLE)
+    expect(titles).not.toContain(AUTO_DREAM_RUNNING_TITLE)
   }),
 )

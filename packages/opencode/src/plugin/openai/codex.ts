@@ -12,6 +12,9 @@ const ISSUER = "https://auth.openai.com"
 const CODEX_API_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 const OAUTH_PORT = 1455
 const OAUTH_POLLING_SAFETY_MARGIN_MS = 3000
+const AUTH_REQUEST_TIMEOUT_MS = 30_000
+// Reference: opencode 1.19.6 packages/opencode/src/plugin/xai.ts:25 uses 5 * 60 * 1000.
+const DEVICE_CODE_DEFAULT_EXPIRES_MS = 5 * 60 * 1000
 const ALLOWED_MODELS = new Set(["gpt-5.5", "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini", "gpt-6-sol", "gpt-6-luna"])
 const DISALLOWED_MODELS = new Set(["gpt-5.5-pro"])
 
@@ -112,10 +115,31 @@ interface CodexAuthPluginOptions {
   issuer?: string
   codexApiEndpoint?: string
   experimentalWebSockets?: boolean
+  timeoutMs?: number
 }
 
-async function exchangeCodeForTokens(code: string, redirectUri: string, pkce: PkceCodes): Promise<TokenResponse> {
-  const response = await fetch(`${ISSUER}/oauth/token`, {
+function requestTimeout(options?: CodexAuthPluginOptions) {
+  return options?.timeoutMs ?? AUTH_REQUEST_TIMEOUT_MS
+}
+
+function isTimeout(error: unknown) {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+}
+
+function positiveSeconds(value: unknown, fallbackMs: number) {
+  const seconds = typeof value === "string" ? Number(value) : value
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return fallbackMs
+  return seconds * 1000
+}
+
+async function exchangeCodeForTokens(
+  code: string,
+  redirectUri: string,
+  pkce: PkceCodes,
+  issuer = ISSUER,
+  timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
+): Promise<TokenResponse> {
+  const response = await fetch(`${issuer}/oauth/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -125,6 +149,7 @@ async function exchangeCodeForTokens(code: string, redirectUri: string, pkce: Pk
       client_id: CLIENT_ID,
       code_verifier: pkce.verifier,
     }).toString(),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) {
     throw new Error(`Token exchange failed: ${response.status}`)
@@ -132,7 +157,11 @@ async function exchangeCodeForTokens(code: string, redirectUri: string, pkce: Pk
   return response.json()
 }
 
-async function refreshAccessToken(refreshToken: string, issuer = ISSUER): Promise<TokenResponse> {
+async function refreshAccessToken(
+  refreshToken: string,
+  issuer = ISSUER,
+  timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
+): Promise<TokenResponse> {
   const response = await fetch(`${issuer}/oauth/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -141,9 +170,15 @@ async function refreshAccessToken(refreshToken: string, issuer = ISSUER): Promis
       refresh_token: refreshToken,
       client_id: CLIENT_ID,
     }).toString(),
+    signal: AbortSignal.timeout(timeoutMs),
+  }).catch((error) => {
+    if (isTimeout(error)) {
+      throw new Error("Codex sign-in refresh timed out. Run /connect openai or check your network.")
+    }
+    throw new Error(`Codex token refresh failed: ${error instanceof Error ? error.message : String(error)}. Run /connect openai or check your network.`)
   })
   if (!response.ok) {
-    throw new Error(`Token refresh failed: ${response.status}`)
+    throw new Error(`Token refresh failed: ${response.status}. Run /connect openai or check your network.`)
   }
   return response.json()
 }
@@ -273,6 +308,7 @@ function waitForOAuthCallback(pkce: PkceCodes, state: string): Promise<TokenResp
 export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPluginOptions = {}): Promise<Hooks> {
   const issuer = options.issuer ?? ISSUER
   const codexApiEndpoint = options.codexApiEndpoint ?? CODEX_API_ENDPOINT
+  const timeoutMs = requestTimeout(options)
   let websocketFetchInstalled = false
   const websocketFetches: Array<ReturnType<typeof OpenAIWebSocketPool.createWebSocketFetch>> = []
 
@@ -368,7 +404,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
 
             if (!currentAuth.access || currentAuth.expires < Date.now()) {
               if (!refreshPromise) {
-                refreshPromise = refreshAccessToken(currentAuth.refresh, issuer)
+                refreshPromise = refreshAccessToken(currentAuth.refresh, issuer, timeoutMs)
                   .then(async (tokens) => {
                     const accountId = extractAccountId(tokens) || authWithAccount.accountId
                     await input.client.auth.set({
@@ -479,23 +515,34 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
                 "User-Agent": `hordecode/${InstallationVersion}`,
               },
               body: JSON.stringify({ client_id: CLIENT_ID }),
+              signal: AbortSignal.timeout(timeoutMs),
+            }).catch((error) => {
+              if (isTimeout(error)) {
+                throw new Error("Codex device authorization request timed out. Run /connect openai again.")
+              }
+              throw error
             })
 
-            if (!deviceResponse.ok) throw new Error("Failed to initiate device authorization")
+            if (!deviceResponse.ok) {
+              throw new Error(`Failed to initiate device authorization (${deviceResponse.status}). Run /connect openai again.`)
+            }
 
             const deviceData = (await deviceResponse.json()) as {
               device_auth_id: string
               user_code: string
               interval: string
+              expires_in?: number | string
             }
             const interval = Math.max(parseInt(deviceData.interval) || 5, 1) * 1000
+            const deadline = Date.now() + positiveSeconds(deviceData.expires_in, DEVICE_CODE_DEFAULT_EXPIRES_MS)
 
             return {
               url: `${ISSUER}/codex/device`,
               instructions: `Enter code: ${deviceData.user_code}`,
               method: "auto" as const,
               async callback() {
-                while (true) {
+                let pollInterval = interval
+                while (Date.now() < deadline) {
                   const response = await fetch(`${ISSUER}/api/accounts/deviceauth/token`, {
                     method: "POST",
                     headers: {
@@ -506,6 +553,12 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
                       device_auth_id: deviceData.device_auth_id,
                       user_code: deviceData.user_code,
                     }),
+                    signal: AbortSignal.timeout(timeoutMs),
+                  }).catch((error) => {
+                    if (isTimeout(error)) {
+                      throw new Error("Codex device authorization timed out waiting for the provider. Run /connect openai again.")
+                    }
+                    throw error
                   })
 
                   if (response.ok) {
@@ -524,10 +577,16 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
                         client_id: CLIENT_ID,
                         code_verifier: data.code_verifier,
                       }).toString(),
+                      signal: AbortSignal.timeout(timeoutMs),
+                    }).catch((error) => {
+                      if (isTimeout(error)) {
+                        throw new Error("Codex device sign-in timed out. Run /connect openai again.")
+                      }
+                      throw error
                     })
 
                     if (!tokenResponse.ok) {
-                      throw new Error(`Token exchange failed: ${tokenResponse.status}`)
+                      throw new Error(`Token exchange failed: ${tokenResponse.status}. Run /connect openai again.`)
                     }
 
                     const tokens: TokenResponse = await tokenResponse.json()
@@ -542,11 +601,31 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
                   }
 
                   if (response.status !== 403 && response.status !== 404) {
-                    return { type: "failed" as const }
+                    const detail = await response.json().catch(() => undefined) as { error?: string } | undefined
+                    if (detail?.error === "access_denied" || detail?.error === "authorization_denied") {
+                      return { type: "failed" as const, message: "Codex device authorization was denied. Run /connect openai again." }
+                    }
+                    return {
+                      type: "failed" as const,
+                      message: `Codex device authorization failed (${response.status}). Run /connect openai again.`,
+                    }
                   }
 
-                  await sleep(interval + OAUTH_POLLING_SAFETY_MARGIN_MS)
+                  const pending = await response.json().catch(() => undefined) as
+                    | { error?: string; interval?: number | string }
+                    | undefined
+                  if (pending?.error === "slow_down") pollInterval += 5000
+                  if (pending?.error === "authorization_denied" || pending?.error === "access_denied") {
+                    return { type: "failed" as const, message: "Codex device authorization was denied. Run /connect openai again." }
+                  }
+                  if (pending?.interval !== undefined) {
+                    pollInterval = Math.max(positiveSeconds(pending.interval, pollInterval), 1000)
+                  }
+                  const remaining = deadline - Date.now()
+                  if (remaining <= 0) break
+                  await sleep(Math.min(pollInterval + OAUTH_POLLING_SAFETY_MARGIN_MS, remaining))
                 }
+                return { type: "failed" as const, message: "Codex device authorization expired. Run /connect openai again." }
               },
             }
           },

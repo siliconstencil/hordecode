@@ -9,8 +9,8 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
   Effect.gen(function* () {
     const mcp = yield* MCP.Service
 
-    const status = Effect.fn("McpHttpApi.status")(function* () {
-      return yield* mcp.status()
+    const status = Effect.fn("McpHttpApi.status")(function* (ctx: { query: { wait?: "true" | "false" } }) {
+      return yield* mcp.status({ wait: ctx.query.wait === "true" })
     })
 
     const add = Effect.fn("McpHttpApi.add")(function* (ctx: { payload: typeof AddPayload.Type }) {

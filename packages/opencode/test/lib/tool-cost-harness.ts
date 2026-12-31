@@ -89,8 +89,8 @@ function makeMcp(instructions: MCP.ServerInstructions[] = []) {
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in prompt tests"),
       authenticate: () => Effect.die("unexpected MCP auth in prompt tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in prompt tests"),
@@ -307,9 +307,14 @@ export function toolCost(body: Record<string, unknown>) {
 
 export const out: Record<string, ReturnType<typeof toolCost>> = {}
 
-export const measure = (label: string, agent: string, agentID?: string) =>
+export const measure = (
+  label: string,
+  agent: string,
+  agentID?: string,
+  extraConfig?: Partial<ConfigV1.Info>,
+) =>
   Effect.gen(function* () {
-    const { llm } = yield* useServerConfig(providerCfg)
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...extraConfig }))
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({

@@ -1,4 +1,4 @@
-Child-session orchestration tool (primary agents; hidden from ordinary subagents; system-spawned agents keep it). Create and manage
+Child-session orchestration tool (primary agents; hidden from ordinary subagents; system-spawned agents keep it; subagents nest through the `supervisor` tool, not this one). Create and manage
 full child sessions, each running in its OWN session id with its own mode,
 model, task panel, and memory. Use this to coordinate many independent tasks
 from a single Orchestrator session instead of doing everything inline.
@@ -20,12 +20,20 @@ JSON calls always wrap the action in an `operation` object — see examples belo
             the child picks it up as its next turn and reports back via
             notification. This is the reliable append verb for child delegation (peer
             instances use `peer_send`), and it is also how you RESUME a finished-and-idle
-            child.
+            child. The target must be a child session; a root session (another
+            user's or another window's conversation) has no inbox here, so ask it with
+            `session ask` or message it with `peer_send` (when `peer.enabled` is set).
 - switch:   move the user's frontend panel to a session. `sessionID` required.
             Use after `list` to resolve which child the user meant in natural
             language, then switch to it. A child cannot switch its parent panel;
             the user returns manually via the session-parent keybind.
 - list:     enumerate this session's child sessions (one line each: id -- title).
+- dashboard: fleet view of this session's child conversation sessions (no
+            arguments). One table grouped by liveness (progressing, stalled,
+            idle, failed, cancelled) with a summary line; columns are SESSION,
+            LIVENESS, AGE, TURNS, MODE, WORKTREE and TITLE. Subagents spawned
+            by the supervisor tool are not listed: they are managed through
+            `supervisor`. Prefer it to `list` plus one `status` per child.
 - status:   report a child session's derived liveness. `sessionID` required.
             Returns `progressing` / `stalled` / `terminal` (derived from supervisor
             status, last outcome, and turn telemetry), plus the raw status and
@@ -46,9 +54,21 @@ JSON calls always wrap the action in an `operation` object — see examples belo
             asks permission before changing the repository.
 - ask:      ask a session a ONE-SHOT, READ-ONLY side question over a FROZEN
             snapshot of its history, without disturbing its running turn.
-            `session_id` + `question` required. Returns the answer to you. The
+            `session_id` + `question` required. Returns the answer to you.
+            Pick ONE channel per question: if you already sent it with
+            `peer_send` (or will), wait for that reply instead of also asking
+            here; the target's user then sees the same request twice. The
             answering fork may only read (read/grep/glob) — it cannot modify
              files, run commands, or continue the session's task.
+            Works on any session in this project, including another window's
+            root session, without `peer.enabled`: the fork runs here on a copy
+            and never starts a turn in the target. Do it only when the user's
+            request needs that conversation: the first contact with a session
+            you did not start asks your user. Asking another session tree
+            follows that project's `peer.inbound` (auto | ask | deny) and the
+            target session sees a note with the question and reply. To make the
+            other agent itself act or answer live, use `peer_send` (needs
+            `peer.enabled`).
 - setmode:  change a child session's agent mode for its SUBSEQUENT turns.
             `sessionID` + `mode` (build|plan|harness) required. Use it to move a
             child between modes without opening a new session — e.g. a `plan`
@@ -59,17 +79,22 @@ JSON calls always wrap the action in an `operation` object — see examples belo
 - approve:  approve a child's CURRENT pending permission request (a background
             child that hit an `ask` gate forwards it to you). `sessionID` required.
             Resolves that one request; if the user already approved it directly,
-            this is a no-op.
+            this is a no-op. Asks the user first (permission `session_approval`),
+            showing the child's title and its pending permission with its patterns;
+            no pending request raises no question, and a rejection leaves the
+            child's own question open for the user.
 - grant-approval: pre-authorize FUTURE permission asks so they auto-approve
             without asking you each time. `target` = a child session id (grant for
             that child) or `all` (grant for every child of yours). Scoped to your
-            own sessions.
+            own sessions. Asks the user first (permission `session_approval`),
+            showing the child or "any child".
 
 ## JSON examples
 
 {"operation":{"action":"create","task":"Implement email/password login","mode":"build"}}
 {"operation":{"action":"create","task":"Design the billing schema","mode":"harness","model":"standard","title":"Billing"}}
 {"operation":{"action":"list"}}
+{"operation":{"action":"dashboard"}}
 {"operation":{"action":"send","sessionID":"ses_...","task":"Continue with the next step"}}
 {"operation":{"action":"status","sessionID":"ses_..."}}
 {"operation":{"action":"join","sessionIDs":["ses_a","ses_b"],"timeout":"120000"}}

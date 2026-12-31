@@ -1,5 +1,6 @@
 export * as ConfigCommand from "./command"
 
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import path from "path"
 import { Cause, Exit, Schema } from "effect"
 import { Glob } from "@opencode-ai/core/util/glob"
@@ -18,7 +19,10 @@ export async function load(dir: string) {
     dot: true,
     symlink: true,
   })) {
-    const md = await ConfigMarkdown.parse(item).catch(() => undefined)
+    const md = await ConfigMarkdown.parse(item).catch((error) => {
+      reportLoadProblem(`Command file ${item} could not be read: ${reason(error)}`)
+      return undefined
+    })
     if (!md) continue
 
     const name = configEntryNameFromPath(path.relative(dir, item), ["command/", "commands/"])

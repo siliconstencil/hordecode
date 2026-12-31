@@ -59,6 +59,11 @@ export const Info = Schema.Struct({
     description:
       "Enable or disable snapshot tracking. When false, filesystem snapshots are not recorded and undoing or reverting will not undo/redo file changes. Defaults to true.",
   }),
+  // Upstream opencode 1.19.6 config has no notices key.
+  notices: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show background info notes (toast / transcript note) for background actions and failures. Set false to hide the notes; background work and logs keep running. Defaults to true.",
+  }),
   plugin: Schema.optional(Schema.mutable(Schema.Array(ConfigPluginV1.Spec))),
   share: Schema.optional(Schema.Literals(["manual", "auto", "disabled"])).annotate({
     description:
@@ -148,6 +153,15 @@ export const Info = Schema.Struct({
       maxConcurrentAgents: Schema.optional(Schema.Number).annotate({
         description: "Process-wide ceiling on subagents running concurrently across ALL workflow runs.",
       }),
+      // Workflow/src/runtime.ts reads maxDepth and maxLifecycleAgents; without them here
+      // the loader stripped both. Mirrors MiMo 0.1.12 packages/opencode/src/config/config.ts:445,448.
+      maxDepth: Schema.optional(Schema.Number).annotate({
+        description: "Max nesting depth for workflow()-calls-workflow. Default 8. Exceeding it fails the run.",
+      }),
+      maxLifecycleAgents: Schema.optional(Schema.Number).annotate({
+        description:
+          "Ceiling on total agents one workflow run may spawn over its life. Default 1000. Over-cap agent() calls return null. Per run: each child workflow has its own budget.",
+      }),
       scriptDeadlineMs: Schema.optional(Schema.Number).annotate({
         description: "Wall-clock budget for a whole workflow script, in milliseconds.",
       }),
@@ -161,7 +175,7 @@ export const Info = Schema.Struct({
     Schema.Struct({
       max_subagents: Schema.optional(PositiveInt).annotate({
         description:
-          "Subagents the supervisor tool runs at once in one session tree (the session and every session under it). Default: 8. Values above 16 are capped at 16. Workflow agents have their own limit (workflow.maxConcurrentAgents).",
+          "Subagents the supervisor tool runs at once in one session tree (the session and every session under it). Default: 8. Values above 16 are capped at 16. Workflow steps wait for one of these places; workflow.maxConcurrentAgents limits all runs of the process together.",
       }),
       // F6: a model named by the model in a supervisor or session create call stays on the session provider.
       allow_cross_provider_models: Schema.optional(Schema.Boolean).annotate({
@@ -268,6 +282,10 @@ export const Info = Schema.Struct({
       reserved: Schema.optional(NonNegativeInt).annotate({
         description: "Token buffer for compaction. Leaves enough window to avoid overflow during compaction.",
       }),
+      timeoutMs: Schema.optional(PositiveInt).annotate({
+        description:
+          "Total wall-time cap in milliseconds across all compaction attempts. On expiry the boundary is rolled back and an error notice is shown. Default: 600000 (10 minutes).",
+      }),
       max_context: Schema.optional(
         Schema.Union([Schema.Union([NonNegativeInt, Schema.String]), Schema.Record(Schema.String, Schema.Union([NonNegativeInt, Schema.String]))]),
       ).annotate({
@@ -309,6 +327,25 @@ export const Info = Schema.Struct({
     description:
       "Defaults for /contract acceptance contracts. Everything defaults to off; segments typed in /contract override these.",
   }),
+  limits: Schema.optional(
+    Schema.Struct({
+      max_cost_usd: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))).annotate({
+        description:
+          "Cap on USD spent across the session tree (the session and all of its descendant sessions). A turn stops before the next model call once the tree reaches it. Default: off.",
+      }),
+      soft_ratio: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1))).annotate({
+        description:
+          "Fraction of a spend cap at which one short budget reminder is added to the agent's context. Default: 0.8.",
+      }),
+      // Hordecode: a day-scoped cap across every session sharing the database.
+      daily_max_cost_usd: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))).annotate({
+        description:
+          "Cap on USD spent across all sessions sharing this installation's database per local calendar day. A turn stops before the next model call once the day's spend reaches it. Default: off.",
+      }),
+    }),
+  ).annotate({
+    description: "Spend limits for a session tree and the installation's day. Defaults to no cap.",
+  }),
   checkpoint: Schema.optional(
     Schema.Struct({
       // Hordecode addition (FORK_DELTA): upstream v1.19.5 has no checkpoint writer model setting.
@@ -318,10 +355,10 @@ export const Info = Schema.Struct({
       }),
       thresholds: Schema.optional(Schema.Array(Schema.String)).annotate({
         description:
-          "Context fill thresholds that trigger checkpoint writes. Strings may be percentages (\"40%\"), absolute tokens (\"100K\", \"1.5M\"), or mixed (\"100K\", \"50%\"). Each threshold must be <= window - 20K reserved. Default: [\"40%\", \"60%\", \"80%\"].",
+          "Context fill thresholds that trigger checkpoint writes. Strings may be percentages (\"40%\"), absolute tokens (\"100K\", \"1.5M\"), or mixed (\"100K\", \"50%\"). Each threshold must be <= window - 13K reserved. Defaults are window-dependent: 20%/40%/60%/80% up to 200K, 10% steps to 90% up to 500K, 5% steps to 90% above; none below 25K.",
       }),
       reserved: Schema.optional(NonNegativeInt).annotate({
-        description: "Token buffer reserved for checkpoint operations. Default: 20000.",
+        description: "Token buffer reserved for checkpoint operations. Default: 13000.",
       }),
       max_writer_failures: Schema.optional(PositiveInt).annotate({
         description:
@@ -395,7 +432,36 @@ export const Info = Schema.Struct({
     Schema.Struct({
       disable_write: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Stop WRITING new memory. Default: false (memory is written). When true, no new memory is produced — session checkpoint.md, project MEMORY.md, notes.md and per-task progress.md are never written, the high-pressure 'save your learnings to memory' nudge is suppressed, and automatic dream/distill runs are skipped. Existing memory stays READABLE on demand: the builtin `memory` search tool keeps working and the files can still be read directly. What does stop is the AUTOMATIC injection — checkpoint rebuild is short-circuited to compaction while writing is off, and the memory dumps that a rebuild would have placed in context are only produced by that rebuild, so nothing is loaded on its own; an agent that wants memory has to search or read for it. Nothing is ever deleted — set it back to false to resume writing on top of the existing files.",
+          "Stop WRITING new memory. Default: false (memory is written). When true, no new memory is produced — session checkpoint.md, project MEMORY.md, notes.md and per-task progress.md are never written, the high-pressure 'save your learnings to memory' nudge is suppressed, and automatic dream/distill runs are skipped. Existing memory stays READABLE on demand: the builtin `memory` search tool keeps working and the files can still be read directly. What does stop is the AUTOMATIC injection — checkpoint rebuild is short-circuited to compaction while writing is off, and the start memory block (memory.start) is off by default, so nothing is loaded on its own; an agent that wants memory has to search or read for it. An explicit memory.start: true still loads it. Nothing is ever deleted — set it back to false to resume writing on top of the existing files.",
+      }),
+      // Fork delta: switches of opencode/src/session/memory-enforce.ts; no upstream counterpart.
+      start: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Attach the project memory (MEMORY.md and records) to the first turn of a root session. Default: true (false while disable_write is true). Environment override: HORDECODE_EXPERIMENTAL_MEMORY_START=0|1.",
+      }),
+      reinject: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Attach the start memory block again after a checkpoint rebuild or compaction. Default: true; has no effect when start is off. Environment override: HORDECODE_EXPERIMENTAL_MEMORY_REINJECT=0|1.",
+      }),
+      rank: Schema.optional(Schema.Literals(["lines", "query", "off"])).annotate({
+        description:
+          "Which records the start block keeps when they do not all fit: lines (constraint lines from every record first), query (ordered by the first message) or off (newest first). Default: lines. Environment override: HORDECODE_EXPERIMENTAL_MEMORY_RANK.",
+      }),
+      pin: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "After a rebuild or compaction, re-attach the user's rule sentences verbatim with the MEMORY.md Rules and Decisions. Default: false. Environment override: HORDECODE_EXPERIMENTAL_MEMORY_PIN=0|1.",
+      }),
+      subagent_pack: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Give each delegated subagent a small project memory pack on its first turn (MEMORY.md rules and decisions plus the records most relevant to its brief, about 300 tokens) and a read-only memory search cue. Default: false. Environment override: HORDECODE_SUBAGENT_MEMORY_PACK=0|1.",
+      }),
+      remind_once: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Add a memory recall reminder once per context window. Default: false. Environment override: HORDECODE_EXPERIMENTAL_MEMORY_REMIND=window|1|0 (1 reminds on every request).",
+      }),
+      traces: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Record failed commands and tool calls as trace files in project memory. Observe only: nothing is added to the context. Default: false. Environment override: HORDECODE_EXPERIMENTAL_MEMORY_OBSERVE=0|1.",
       }),
       cc_index: Schema.optional(Schema.Boolean).annotate({
         description:
@@ -404,6 +470,10 @@ export const Info = Schema.Struct({
       embedding: Schema.optional(Schema.Boolean).annotate({
         description:
           "Enable semantic (vector) memory search. Default false. When true the embedding model (about 133 MB) is downloaded once into <cache>/models on first use; search stays keyword-only until it is ready.",
+      }),
+      rerank: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Rerank the top memory search hits with a local cross-encoder. Default false. When true the model (about 296 MB) is downloaded once into <cache>/models and loaded in the background; it adds about 0.3-0.5 s to a search and about 0.6 GB of memory while loaded. Search keeps its own order until the model is ready.",
       }),
     }),
   ),
@@ -442,7 +512,80 @@ export const Info = Schema.Struct({
       }),
       vacuum: Schema.optional(Schema.Literals(["manual", "auto"])).annotate({
         description:
-          "VACUUM policy. 'manual' (default) only runs it through `horde db vacuum`; 'auto' lets an idle upkeep cycle VACUUM when free pages reach 25% and free disk is at least 2x the file. auto_vacuum is never changed.",
+          "VACUUM policy. 'manual' (default) only runs it through `horde db vacuum`; 'auto' is accepted for compatibility and behaves exactly like 'manual': this key changes nothing at runtime. A full VACUUM is never run automatically. Idle upkeep always reclaims free pages in bounded incremental steps on auto_vacuum INCREMENTAL databases, whatever this key says; the one-batch reclaim at database open is switched only by the environment variable HORDECODE_DB_VACUUM=1 (OPENCODE_DB_VACUUM=1 also works), which is read before configuration loads. `horde db vacuum` also converts a NONE database to auto_vacuum INCREMENTAL, which idle upkeep then reclaims in bounded steps.",
+      }),
+      // Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 have no cold storage.
+      cold_after_days: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Days without an update after which a session's part rows and history index rows may move to monthly cold-storage files next to the database (<database>-cold/YYYY-MM.db) when an archive trigger holds. The session and its messages stay in the live database and in archive_catalog; history and memory search find it; opening the session copies its rows back. 0 disables. Default: 30.",
+      }),
+      cold_batch_rows: Schema.optional(PositiveInt).annotate({
+        description: "Part rows per cold-storage transaction (also capped by cold_batch_bytes). Default: 1000.",
+      }),
+      cold_batch_bytes: Schema.optional(PositiveInt).annotate({
+        description: "Bytes of part data per cold-storage transaction. Default: 2097152 (2 MiB).",
+      }),
+      cold_dry_run: Schema.optional(Schema.Boolean).annotate({
+        description: "Count what cold storage would move and write nothing. Default: false.",
+      }),
+      cold_require_backup: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Require a verified backup before the first cold-storage move (written automatically when db.backup_auto is on, or by `horde db backup`). Default: true.",
+      }),
+      cold_notice: Schema.optional(Schema.Boolean).annotate({
+        description: "Show info notes for archive passes (moves, seals, backups). Default: true.",
+      }),
+      hot_soft_bytes: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Archive trigger: an idle pass moves idle sessions to cold storage once the live database file reaches this size. 0 turns this trigger off. Default: 4294967296 (4 GiB).",
+      }),
+      hot_hard_bytes: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "A warning note asks to look at `horde db status` once the live database file reaches this size. 0 turns the warning off. Default: 8589934592 (8 GiB).",
+      }),
+      cold_min_eligible_bytes: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Archive trigger: move once the part data of sessions idle for cold_after_days reaches this many bytes. 0 turns this trigger off. Default: 268435456 (256 MiB).",
+      }),
+      cold_min_eligible_ratio: Schema.optional(Schema.Number).annotate({
+        description:
+          "Archive trigger: move once idle sessions hold this share (0..1) of the live file. 0 turns this trigger off. Default: 0.15.",
+      }),
+      history_rows_trigger: Schema.optional(NonNegativeInt).annotate({
+        description: "Archive trigger: move once the live history index holds more rows than this. 0 turns this trigger off. Default: 1000000.",
+      }),
+      history_p95_ms: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Archive trigger: move once the 95th percentile of the last 200 history searches in this process exceeds this many ms. 0 turns this trigger off. Default: 150.",
+      }),
+      min_free_bytes: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Disk guard: below this much free disk every upkeep write pauses (backup, cold move, seal, reclaim) and a warning note names `horde db status`. Default: 1073741824 (1 GiB).",
+      }),
+      archive_budget_bytes: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Disk budget for cold files, sealed months, the event archive and backups together. An info note shows at 80%; at 100% cold moves pause. Nothing is deleted to stay in budget. 0 = min(20 GiB, 10% of the disk). Default: 0.",
+      }),
+      seal_after_days: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Days after a month can take no more cold sessions (month end + cold_after_days) before its cold file is sealed: VACUUM INTO, zstd-3, sha256, verified. Default: 7.",
+      }),
+      backup_auto: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Write verified backups automatically into <database>-backup/: before the first cold move, before each month seal, and when the live file passes a new GiB at most weekly. Default: true.",
+      }),
+      backup_keep: Schema.optional(PositiveInt).annotate({
+        description:
+          "Verified automatic backups to keep; the oldest is removed only after a newer one verified. Default: 2.",
+      }),
+      event_retention_days: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Days to keep event rows in the live database. Events in closed sessions older than this window are archived to <database>-archive.db before idle upkeep removes them. 0 keeps events forever. Default: 30.",
+      }),
+      // Upstream opencode v1.19.6 and MiMo v0.1.11 have no archive retention policy.
+      archive_retention_days: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Days to keep archived event rows in the sibling <database>-archive.db. Idle upkeep deletes older archived rows in bounded batches. 0 keeps archived events forever. Default: 0.",
       }),
     }),
   ).annotate({ description: "Database growth, compaction and VACUUM policy." }),
@@ -450,7 +593,7 @@ export const Info = Schema.Struct({
     Schema.Struct({
       auto: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Auto-trigger dream memory consolidation at the end of a project session. Default: false (no background work without opting in).",
+          "Auto-trigger dream memory consolidation at the end of a root session, per exact directory, once dream.session_interval root sessions have been created there since the last automatic run and dream.interval_days days have passed; only runs while memory writing is enabled. Default: false (no background work without opting in).",
       }),
       interval_days: Schema.optional(NonNegativeInt).annotate({
         description: "Minimum days between automatic dream runs. Set to 0 to trigger on every eligible session. Default: 7.",
@@ -471,7 +614,7 @@ export const Info = Schema.Struct({
     Schema.Struct({
       auto: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Auto-trigger distill workflow packaging at the end of a project session. Default: false (off unless set to true; no background work without opting in).",
+          "Auto-trigger distill workflow packaging at the end of a root session, per exact directory, once distill.session_interval root sessions have been created there since the last automatic run and distill.interval_days days have passed; only runs while memory writing is enabled. Default: false (off unless set to true; no background work without opting in).",
       }),
       interval_days: Schema.optional(NonNegativeInt).annotate({
         description: "Minimum days between automatic distill runs. Default: 30.",
@@ -540,7 +683,7 @@ export const Info = Schema.Struct({
       }),
       predict_next_prompt: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Predict the user's likely next prompt after each turn and show it as inline ghost text (Tab to accept). Enabled by default; set to false to disable.",
+          "Predict the user's likely next prompt after each turn and show it as ghost text in the empty input (Right arrow to accept). Enabled by default; set to false to disable.",
       }),
       policies: Schema.optional(Schema.mutable(Schema.Array(ConfigExperimental.Policy))).annotate({
         description: "Policy statements applied to supported resources, such as provider access",
@@ -572,6 +715,11 @@ export const Info = Schema.Struct({
         Schema.Struct({
           enabled: Schema.optional(Schema.Boolean),
           model: Schema.optional(Schema.String),
+          // No upstream v1.19.5 / MiMo v0.1.11 counterpart. Consumer: opencode/src/session/advisor/hook.ts.
+          fallback: Schema.optional(Schema.String).annotate({
+            description:
+              "Optional backup advisor model (provider/model or a model group), tried when `model` fails. The session's own model always serves last, so an enabled advisor is never left without a review.",
+          }),
           triggers: Schema.optional(
             Schema.Struct({
               files_touched: Schema.optional(Schema.Number),
@@ -580,7 +728,7 @@ export const Info = Schema.Struct({
               context_percent: Schema.optional(Schema.Number),
               // Fork-only (FORK_DELTA): upstream v1.19.5 has no advisor; its experimental block is
               // packages/core/src/v1/config/config.ts:169-173 and carries none of these keys. MiMo Code v0.1.11
-              // packages/opencode/src/config/config.ts has no advisor either. Consumer: advisor/trigger.ts.
+              // packages/opencode/src/config/config.ts has no advisor either. Consumer: opencode/src/session/advisor/trigger.ts.
               no_progress: Schema.optional(Schema.Number),
             }),
           ),

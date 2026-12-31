@@ -12,6 +12,7 @@ const root = "/permission"
 const ReplyPayload = Schema.Struct({
   reply: PermissionV1.Reply,
   message: Schema.optional(Schema.String),
+  automatic: Schema.optional(Schema.Boolean),
 })
 
 export const PermissionApi = HttpApi.make("permission")

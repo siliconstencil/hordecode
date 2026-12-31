@@ -1,14 +1,24 @@
 ---
 name: harness:deliberate
-description: Gated deliberate wrapper over sequential-thinking (mirror of research:deliberate).
+description: Gated written deliberation for report and merge decisions.
 trigger: report/merge when alternatives>=3 or confidence<0.9 or conflict>0.3
 aliases: ["research:deliberate"]
 ---
 
-# harness:deliberate -- Gate: harness:report / harness:merge (conditional, mirror)
+# harness:deliberate -- Gate: harness:report / harness:merge (conditional)
 
-Identical contract to `research:deliberate`; map phases:
-- research SYNTHESIZE -> harness:report synthesis section
-- research DECIDE -> harness:merge decision consolidation
+Run when the trigger holds during `harness:report` or `harness:merge`: at least 3 alternatives, confidence below 0.9, or conflict above 0.3.
 
-Trigger, artifact content (Branch/Revision + hypotheses + reversal), and budget (2 min / 3K carved from stage-budgets.conf synthesize/report) identical. The artifact lives in the harness evidence dir, `<harness-evidence>/<run-id>/seqthink-evidence.md` (research keeps it in `findings/<run-id>/`). Gate: `harness-gate.sh report`/`merge` conditional check (same regex as research-gate).
+**Budget:** 2 minutes / 3000 tokens (`deliberate=3000` in `stage-budgets.conf`, carved from the report budget, not additive).
+
+**No MCP is required.** Write the deliberation as structured text; a sequential-thinking MCP tool is optional.
+
+Write `<harness-evidence>/<run-id>/seqthink-evidence.md` containing:
+- the trigger values that fired (alternatives, confidence, conflict)
+- at least 2 hypotheses
+- `Branch:` and `Revision:` lines
+- a reversal test for each hypothesis: what evidence would change the decision
+
+When the trigger does not hold, write `SKIPPED: <reason>` to the same file.
+
+Gate: `harness-gate.sh <run-id> report` and `harness-gate.sh <run-id> merge` check this artifact conditionally when the run evidence contains the trigger markers.

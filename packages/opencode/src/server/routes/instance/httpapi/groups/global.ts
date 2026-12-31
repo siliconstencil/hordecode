@@ -70,6 +70,7 @@ export const GlobalPaths = {
   event: "/global/event",
   config: "/global/config",
   dispose: "/global/dispose",
+  reload: "/global/reload",
   upgrade: "/global/upgrade",
 } as const
 
@@ -121,6 +122,16 @@ export const GlobalApi = HttpApi.make("global").add(
           identifier: "global.dispose",
           summary: "Dispose instance",
           description: "Clean up and dispose all OpenCode instances, releasing all resources.",
+        }),
+      ),
+      HttpApiEndpoint.post("reload", GlobalPaths.reload, {
+        success: described(Schema.Struct({ running: Schema.Int }), "Reload accepted"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "global.reload",
+          summary: "Reload",
+          description:
+            "Read the configuration again and rebuild every instance (tools, MCP connections, plugins) as soon as no session is running. `running` is the number of sessions it waits for.",
         }),
       ),
       HttpApiEndpoint.post("upgrade", GlobalPaths.upgrade, {

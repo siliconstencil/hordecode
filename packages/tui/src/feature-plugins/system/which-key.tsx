@@ -91,22 +91,23 @@ function text(value: unknown) {
   return trimmed || undefined
 }
 
-function ink(api: TuiPluginApi, name: string, fallback: string): Color {
+function ink(api: TuiPluginApi, name: string, fallback: Color): Color {
   const value = Reflect.get(api.theme.current, name)
   if (typeof value === "string") return value
   if (value instanceof RGBA) return value
   return fallback
 }
 
-function skin(api: TuiPluginApi): Skin {
+export function skin(api: TuiPluginApi): Skin {
+  const primary = ink(api, "primary", "#5f87ff")
   return {
     panel: ink(api, "backgroundMenu", "#1c1c1c"),
     text: ink(api, "text", "#f0f0f0"),
     muted: ink(api, "textMuted", "#a5a5a5"),
     subtle: ink(api, "borderSubtle", "#6f6f6f"),
     key: ink(api, "warning", "#ffd75f"),
-    accent: ink(api, "primary", "#5f87ff"),
-    tab: ink(api, "primary", "#5f87ff"),
+    accent: ink(api, "primaryText", primary),
+    tab: primary,
     tabText: ink(api, "selectedListItemText", "#ffffff"),
   }
 }

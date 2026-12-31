@@ -36,7 +36,7 @@ function eventResponse(events: EventV2.Interface, bus: Bus.Interface) {
     // InstructionsLoaded, ...) publishes through @opencode-ai/bus, a separate
     // pub/sub from EventV2 above -- the original single event.ts route subscribes to
     // its one unified Bus directly (Bus.subscribeAll in
-    // server/routes/instance/event.ts:89); fork split session/durable events
+    // the pre-httpapi server/routes/instance/event.ts:89); fork split session/durable events
     // into EventV2 but never bridged the older Bus into this SSE stream, so
     // every TuiEvent silently never reached an SSE-connected TUI client.
     // subscribeAllCallback (not subscribeAll) resolves the instance-scoped Bus

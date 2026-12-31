@@ -2,14 +2,16 @@
 
 Use this template when writing eval results.
 
+Use the run id format `<YYYYMMDD>-<HHMMSS>-<random4>` for the eval file and for every stage summary path. The same id is used by the workflow evidence directory.
+
 ## JSON Trace
 
-Write to `<harness-docs>/eval/<YYYY-MM-DD>-<pipeline-id>.json`:
+Write to `<harness-docs>/eval/<run-id>.json`:
 
 ```json
 {
   "date": "2026-07-20",
-  "pipeline_id": "EVAL-001",
+  "pipeline_id": "20260720-143000-a1b2",
   "project": "<project name>",
   "session_id": "<session id if available>",
   "stages": [
@@ -53,7 +55,7 @@ Write to `<harness-docs>/eval/<YYYY-MM-DD>-<pipeline-id>.json`:
       "stage": "brainstorm",
       "scores": { "completeness": 0.85, "user_alignment": 0.80 },
       "verdict": "PASS",
-      "evidence": "<harness-docs>/stages/<pipeline-id>/brainstorm.md"
+      "evidence": "<harness-docs>/stages/20260720-143000-a1b2/brainstorm.md"
     }
   ],
   "token_usage": [
@@ -77,7 +79,7 @@ Write to `<harness-docs>/eval/<YYYY-MM-DD>-<pipeline-id>.json`:
 Append to `<harness-docs>/eval/SUMMARY.md`:
 
 ```markdown
-## <YYYY-MM-DD> Pipeline <pipeline-id>
+## 2026-07-20 Run 20260720-143000-a1b2
 - **Overall:** <score>/1.0 -- PASS | WARN | FAIL
 - **Strongest:** <stage> (<score>)
 - **Weakest:** <stage> (<score>) -- <reason>

@@ -63,6 +63,13 @@ process.env["OPENCODE_EXPERIMENTAL_WORKSPACES"] = "true"
 const testHome = path.join(dir, "home")
 await fs.mkdir(testHome, { recursive: true })
 process.env["OPENCODE_TEST_HOME"] = testHome
+// External skill discovery reads ~/.claude and ~/.agents and walks project ancestors,
+// so a suite running under a real home tree picked up the user's installed skills.
+// Disable it for the suite; skill.test.ts re-enables it explicitly where it is under test.
+process.env["HORDECODE_DISABLE_EXTERNAL_SKILLS"] = "1"
+// The suite owns this switch; a value exported by the caller's shell must not leak into tests.
+delete process.env["HORDECODE_DISABLE_CLAUDE_CODE_SKILLS"]
+process.env["HOME"] = testHome
 
 // Set test managed config directory to isolate tests from system managed settings
 const testManagedConfigDir = path.join(dir, "managed")
@@ -113,8 +120,3 @@ delete process.env["OTEL_RESOURCE_ATTRIBUTES"]
 const testDbPath = path.join(dir, "test.db")
 process.env["OPENCODE_DB"] = testDbPath
 process.env["HORDECODE_DB"] = testDbPath
-
-// Now safe to import from src/
-const { initProjectors } = await import("../src/server/projectors")
-
-initProjectors()

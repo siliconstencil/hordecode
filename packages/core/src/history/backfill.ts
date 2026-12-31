@@ -12,17 +12,28 @@ import type { MessageV2 } from "../session/message-v2"
 const log = Log.create({ service: "history.backfill" })
 
 const BATCH = 500
+const BACKFILL_BUDGET_MS = 15 * 60_000
+
+export type BackfillOptions = {
+  budgetMs?: number
+  batchPauseMs?: number
+  sessionPauseMs?: number
+}
 
 /**
  * Walk PartTable newest-session-first with the given enabled kinds.
  * Idempotent -- re-running skips already-indexed parts via NOT EXISTS.
  * Exposed for tests so callers can pass a pre-resolved enabled set.
  */
-export function backfillAll(enabled: ReadonlySet<Kind> = new Set(DEFAULT_KINDS)) {
+export function backfillAll(
+  enabled: ReadonlySet<Kind> = new Set(DEFAULT_KINDS),
+  options: BackfillOptions = {},
+) {
   return Effect.gen(function* () {
     if (enabled.size === 0) return
 
     const resolver = makeResolver()
+    const deadline = performance.now() + (options.budgetMs ?? BACKFILL_BUDGET_MS)
     const sessions = Database.use((db) =>
       db
         .select({ id: SessionTable.id, project_id: SessionTable.project_id })
@@ -31,26 +42,50 @@ export function backfillAll(enabled: ReadonlySet<Kind> = new Set(DEFAULT_KINDS))
         .all(),
     )
 
-    for (const session of sessions) {
-      yield* scanSession(session, resolver, enabled).pipe(
+    for (const [index, session] of sessions.entries()) {
+      if (performance.now() >= deadline) {
+        log.warn("backfill stopped at budget", { sessions: sessions.length, processed: index })
+        return
+      }
+      yield* scanSession(session, resolver, enabled, deadline, options).pipe(
         Effect.catchCause((cause) =>
           Effect.sync(() => log.warn("session scan failed", { session: session.id, cause: String(cause) })),
         ),
       )
-      yield* Effect.sleep("50 millis")
+      yield* Effect.sleep(`${options.sessionPauseMs ?? 50} millis`)
     }
     log.info("backfill complete", { sessions: sessions.length })
   })
+}
+
+// The part types that can give an indexed row. Every other part has no row for good, so without this filter each start
+// read and parsed all of them again (measured: 225,000 parts, 162 MB, per folder and process).
+function partTypes(enabled: ReadonlySet<Kind>) {
+  return [
+    ...(enabled.has("user_text") || enabled.has("assistant_text") ? ["text"] : []),
+    ...(enabled.has("reasoning") ? ["reasoning"] : []),
+    ...(enabled.has("tool_input") || enabled.has("tool_error") || enabled.has("tool_output") ? ["tool"] : []),
+  ]
 }
 
 function scanSession(
   session: { id: string; project_id: string },
   resolver: Resolver,
   enabled: ReadonlySet<Kind>,
+  deadline: number,
+  options: BackfillOptions,
 ) {
   return Effect.gen(function* () {
     let cursor = ""
+    const types = sql.join(
+      partTypes(enabled).map((type) => sql`${type}`),
+      sql`, `,
+    )
     while (true) {
+      if (performance.now() >= deadline) {
+        log.warn("session scan stopped at budget", { session: session.id })
+        return
+      }
       const parts = Database.use((db) =>
         db
           .select()
@@ -59,6 +94,7 @@ function scanSession(
             and(
               eq(PartTable.session_id, session.id as any),
               gt(PartTable.id, cursor as any),
+              sql`json_extract(${PartTable.data}, '$.type') IN (${types})`,
               sql`NOT EXISTS (SELECT 1 FROM history_fts WHERE history_fts.part_id = ${PartTable.id})`,
             ),
           )
@@ -70,7 +106,7 @@ function scanSession(
 
       yield* writeBatch(parts, session.project_id, resolver, enabled)
       cursor = parts[parts.length - 1]!.id
-      yield* Effect.sleep("10 millis")
+      yield* Effect.sleep(`${options.batchPauseMs ?? 10} millis`)
     }
   })
 }
@@ -111,21 +147,26 @@ function writeBatch(
       })
     }
     if (writes.length === 0) return
-    Database.transaction((tx) => {
-      for (const w of writes) {
-        upsertHistoryBody(tx, {
-          part_id: w.part.id,
-          session_id: w.part.session_id,
-          message_id: w.part.message_id,
-          project_id: projectID,
-          kind: w.kind,
-          tool_name: w.tool_name,
-          body: w.body,
-          body_idx: w.body_idx,
-          time_created: w.time,
-        })
-      }
-    })
+    yield* Effect.promise(() =>
+      Database.transactionAsync(
+        (tx) => {
+          for (const w of writes) {
+            upsertHistoryBody(tx, {
+              part_id: w.part.id,
+              session_id: w.part.session_id,
+              message_id: w.part.message_id,
+              project_id: projectID,
+              kind: w.kind,
+              tool_name: w.tool_name,
+              body: w.body,
+              body_idx: w.body_idx,
+              time_created: w.time,
+            })
+          }
+        },
+        { label: "history.backfill" },
+      ),
+    )
   })
 }
 

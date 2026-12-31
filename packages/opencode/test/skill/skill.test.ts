@@ -11,12 +11,19 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { provideInstance, provideTmpdirInstance, testInstanceStoreLayer, tmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { _test as loadProblems } from "../../src/config/load-problems"
 import path from "path"
 import fs from "fs/promises"
 
 const node = LayerNode.compile(CrossSpawnSpawner.node)
 
-const it = testEffect(Layer.mergeAll(LayerNode.compile(Skill.node), node, testInstanceStoreLayer))
+const it = testEffect(
+  Layer.mergeAll(
+    LayerNode.compile(Skill.node, [[RuntimeFlags.node, RuntimeFlags.layer({ disableExternalSkills: false })]]),
+    node,
+    testInstanceStoreLayer,
+  ),
+)
 const itWithoutClaudeCodeSkills = testEffect(
   Layer.mergeAll(
     LayerNode.compile(Skill.node, [[RuntimeFlags.node, RuntimeFlags.layer({ disableClaudeCodeSkills: true })]]),
@@ -201,6 +208,40 @@ description: Second test skill.
     ),
   )
 
+  it.live("keeps the catalog identical across refreshes when nothing changed on disk", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          // Unquoted colon in the description: raw YAML fails, the parser falls
+          // back to sanitization. A poisoned gray-matter cache entry from that
+          // first parse must not drop the skill on the next discovery.
+          yield* Effect.promise(() =>
+            Bun.write(
+              path.join(dir, ".opencode", "skill", "refresh-stable", "SKILL.md"),
+              `---
+name: refresh-stable
+description: Validates output: checks spec, drift and coverage.
+---
+
+# Refresh Stable
+
+Keeps its place in the catalog across refreshes.
+`,
+            ),
+          )
+
+          const skill = yield* Skill.Service
+          const first = (yield* skill.all()).filter((s) => s.location.startsWith(dir)).map((s) => s.name)
+          expect(first).toContain("refresh-stable")
+
+          yield* skill.refresh()
+          const second = (yield* skill.all()).filter((s) => s.location.startsWith(dir)).map((s) => s.name)
+          expect(second).toEqual(first)
+        }),
+      { git: true },
+    ),
+  )
+
   it.live("skips skills with missing frontmatter", () =>
     provideTmpdirInstance(
       (dir) =>
@@ -217,6 +258,26 @@ Just some content without YAML frontmatter.
 
           const skill = yield* Skill.Service
           expect((yield* skill.all()).filter((s) => s.location !== "<built-in>" && s.location.startsWith(dir))).toEqual([])
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live("names a skill whose frontmatter cannot be parsed", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const lines: string[] = []
+          loadProblems((batch) => lines.push(...batch))
+          yield* Effect.addFinalizer(() => Effect.sync(() => loadProblems()))
+          yield* Effect.promise(() =>
+            Bun.write(path.join(dir, ".opencode", "skill", "broken", "SKILL.md"), "---\nname: broken\ndescription: [unclosed\n---\nx"),
+          )
+          const skill = yield* Skill.Service
+          expect((yield* skill.all()).filter((s) => s.location.startsWith(dir))).toEqual([])
+          yield* Effect.sleep("700 millis")
+          expect(lines).toHaveLength(1)
+          expect(lines[0]).toContain(path.join("broken", "SKILL.md") + " could not be loaded: Failed to parse YAML frontmatter")
         }),
       { git: true },
     ),
@@ -653,6 +714,76 @@ description: A skill reachable from two default roots.
         }),
       { git: true },
     ),
+  )
+
+  // Two user skill roots can define the same
+  // frontmatter `name:`. Discovery scans ~/.claude before ~/.agents, so the
+  // catalog must pick the same winner on every refresh regardless of how long
+  // each file takes to parse. loadSkills must not parse every match
+  // with unbounded concurrency: the last file to finish would win and the winner
+  // could flip between turns, emitting a spurious catalog delta even though
+  // nothing changed on disk.
+  it.live("keeps the duplicate-root winner stable across refreshes", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir({ git: true })),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+
+      const names = ["dup-a", "dup-b", "dup-c", "dup-d", "dup-e", "dup-f"]
+      const body = (name: string, description: string, padding: number) => `---
+name: ${name}
+description: ${description}
+---
+
+# ${name}
+
+${"x".repeat(padding)}
+`
+
+      yield* Effect.promise(async () => {
+        for (const [index, name] of names.entries()) {
+          // Alternate which root is slow to parse so the pre-fix race resolves
+          // differently per name instead of hiding behind one scan order.
+          const slowClaude = index % 2 === 0
+          await fs.mkdir(path.join(tmp.path, ".claude", "skills", name), { recursive: true })
+          await fs.mkdir(path.join(tmp.path, ".agents", "skills", name), { recursive: true })
+          await Bun.write(
+            path.join(tmp.path, ".claude", "skills", name, "SKILL.md"),
+            body(name, "claude root", slowClaude ? 256 * 1024 : 0),
+          )
+          await Bun.write(
+            path.join(tmp.path, ".agents", "skills", name, "SKILL.md"),
+            body(name, "agents root", slowClaude ? 0 : 256 * 1024),
+          )
+        }
+      })
+
+      yield* withHome(
+        tmp.path,
+        Effect.gen(function* () {
+          const skill = yield* Skill.Service
+          const winners = Effect.map(skill.all(), (list) =>
+            Object.fromEntries(
+              list
+                .filter((s) => names.includes(s.name))
+                .map((s) => [
+                  s.name,
+                  s.location.includes(path.join(".agents", "skills")) ? ".agents" : ".claude",
+                ]),
+            ),
+          )
+
+          const first = yield* winners
+          expect(Object.keys(first).sort()).toEqual([...names].sort())
+          for (const name of names) expect(first[name]).toBe(".agents")
+
+          yield* skill.refresh()
+          const second = yield* winners
+          expect(second).toEqual(first)
+        }).pipe(provideInstance(tmp.path)),
+      )
+    }),
   )
 
   it.instance("discovers harness skills by default", () =>

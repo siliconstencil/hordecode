@@ -1,9 +1,7 @@
-import "./init-projectors"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { ConfigProvider, Context, Effect, Exit, Layer, Scope } from "effect"
-import { HttpRouter, HttpServer } from "effect/unstable/http"
 import { OpenApi } from "effect/unstable/httpapi"
 import { createGatedServer } from "./startup-gate"
 import { MDNS } from "./mdns"
@@ -12,6 +10,10 @@ import { disposeMiddleware } from "./routes/instance/httpapi/lifecycle"
 import { WebSocketTracker } from "./routes/instance/httpapi/websocket-tracker"
 import { PublicApi } from "./routes/instance/httpapi/public"
 import type { CorsOptions } from "@opencode-ai/server/cors"
+import { RequestGuard } from "@opencode-ai/server/request-guard"
+import { HttpMiddleware, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { randomBytes } from "node:crypto"
+import { ServerAuth } from "./auth"
 import { lazy } from "@/util/lazy"
 
 // @ts-ignore This global is needed to prevent ai-sdk from logging warnings to stdout https://github.com/vercel/ai/blob/2dc67e0ef538307f21368db32d5a12345d98831b/packages/ai/src/logger/log-warnings.ts#L85
@@ -21,8 +23,12 @@ export type Listener = {
   hostname: string
   port: number
   url: URL
+  /** Basic auth credentials the listener accepts; generated when none was configured. */
+  auth: ListenerAuth
   stop: (close?: boolean) => Promise<void>
 }
+
+export type ListenerAuth = { username: string; password: string; generated: boolean }
 
 type ServerApp = {
   fetch(request: Request): Response | Promise<Response>
@@ -32,6 +38,8 @@ type ServerApp = {
 type ListenOptions = CorsOptions & {
   port: number
   hostname: string
+  /** Extra accepted Host names on a loopback bind (config `server.hosts`). */
+  hosts?: ReadonlyArray<string>
   mdns?: boolean
   mdnsDomain?: string
 }
@@ -70,36 +78,69 @@ export async function openapi() {
 
 export let url: URL | undefined
 
+// Fork delta: every TCP listener requires a password. Upstream 2.5.0
+// packages/cli/src/server-process.ts:91-96 generates randomBytes(32) base64url when none is set;
+// opencode 1.19.6 server.ts listens without one. The value goes to the listener's own
+// ConfigProvider, not process.env, so child processes do not inherit it.
+export function resolveAuth(env: NodeJS.ProcessEnv = process.env): ListenerAuth {
+  const username = env.HORDECODE_SERVER_USERNAME || env.OPENCODE_SERVER_USERNAME || "hordecode"
+  const configured = env.HORDECODE_SERVER_PASSWORD || env.OPENCODE_SERVER_PASSWORD
+  if (configured) return { username, password: configured, generated: false }
+  return { username, password: randomBytes(32).toString("base64url"), generated: true }
+}
+
+// Fork delta: transport gate on the TCP listener only (Host on loopback binds,
+// Origin and JSON body type on mutations); see packages/server/src/request-guard.ts. The
+// in-process handler (Default) has no Host and no browser caller, so it is not gated.
+function guardMiddleware(opts: RequestGuard.Options) {
+  return HttpMiddleware.make((app) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const rejection = RequestGuard.check(request.method, request.headers, opts)
+      if (!rejection) return yield* app
+      return HttpServerResponse.jsonUnsafe(
+        { _tag: rejection.status === 415 ? "UnsupportedMediaType" : "ForbiddenError", message: rejection.message },
+        { status: rejection.status },
+      )
+    }),
+  )
+}
+
 export async function listen(opts: ListenOptions): Promise<Listener> {
   const listener = await Effect.runPromise(listenEffect(opts))
   return {
     hostname: listener.hostname,
     port: listener.port,
     url: listener.url,
+    auth: listener.auth,
     stop: (close?: boolean) => Effect.runPromiseExit(listener.stop(close)).then(() => undefined),
   }
 }
 
 const listenEffect: (opts: ListenOptions) => Effect.Effect<EffectListener, unknown> = Effect.fn("Server.listen")(
   function* (opts: ListenOptions) {
-    const state = yield* startWithPortFallback(opts)
+    const auth = resolveAuth()
+    const state = yield* startWithPortFallback(opts, auth)
     const address = yield* tcpAddress(state)
     const listenerUrl = makeURL(opts.hostname, address.port)
     const unpublishMdns = yield* setupMdns(opts, address.port, state.scope)
     url = listenerUrl
+    ServerAuth.setActive(auth)
 
     return {
       hostname: opts.hostname,
       port: address.port,
       url: listenerUrl,
+      auth,
       stop: yield* makeStop(state, unpublishMdns, listenerUrl),
     }
   },
 )
 
-function listenerLayer(opts: ListenOptions, port: number) {
+function listenerLayer(opts: ListenOptions, port: number, auth: ListenerAuth) {
+  const guard = guardMiddleware({ hostname: opts.hostname, cors: opts.cors, hosts: opts.hosts })
   return HttpRouter.serve(HttpApiApp.createRoutes(opts), {
-    middleware: disposeMiddleware,
+    middleware: (app) => disposeMiddleware(guard(app)),
     disableLogger: true,
     disableListenLog: true,
   }).pipe(
@@ -110,20 +151,35 @@ function listenerLayer(opts: ListenOptions, port: number) {
     // `ConfigProvider` snapshots `process.env` on first read and caches the
     // result on a module-singleton Reference; without overriding it here,
     // every later `Server.listen()` keeps observing that initial snapshot.
-    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv())),
+    // Fork delta: the listener password is layered over the env snapshot.
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: {
+            ...definedEnv(),
+            HORDECODE_SERVER_USERNAME: auth.username,
+            HORDECODE_SERVER_PASSWORD: auth.password,
+          },
+        }),
+      ),
+    ),
   )
 }
 
-function startWithPortFallback(opts: ListenOptions) {
-  if (opts.port !== 0) return startListener(opts, opts.port)
-  // Match the legacy listener port-resolution behavior: explicit `0` prefers
-  // 4096 first, then any free port.
-  return startListener(opts, 4096).pipe(Effect.catch(() => startListener(opts, 0)))
+function definedEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined))
 }
 
-function startListener(opts: ListenOptions, port: number) {
+function startWithPortFallback(opts: ListenOptions, auth: ListenerAuth) {
+  if (opts.port !== 0) return startListener(opts, opts.port, auth)
+  // Match the legacy listener port-resolution behavior: explicit `0` prefers
+  // 4096 first, then any free port.
+  return startListener(opts, 4096, auth).pipe(Effect.catch(() => startListener(opts, 0, auth)))
+}
+
+function startListener(opts: ListenOptions, port: number, auth: ListenerAuth) {
   const scope = Scope.makeUnsafe()
-  return Layer.buildWithMemoMap(listenerLayer(opts, port), Layer.makeMemoMapUnsafe(), scope).pipe(
+  return Layer.buildWithMemoMap(listenerLayer(opts, port, auth), Layer.makeMemoMapUnsafe(), scope).pipe(
     Effect.provide(HttpApiApp.context),
     Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)),
     Effect.map(
@@ -177,7 +233,10 @@ function makeStop(state: ListenerState, unpublishMdns: Effect.Effect<void>, list
         Effect.ignore,
         Effect.ensuring(
           Effect.sync(() => {
-            if (url === listenerUrl) url = undefined
+            if (url === listenerUrl) {
+              url = undefined
+              ServerAuth.setActive(undefined)
+            }
           }),
         ),
       ),

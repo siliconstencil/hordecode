@@ -5,7 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -63,7 +64,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 // trigger.test.ts, facts.test.ts, run.test.ts, emission-guard.test.ts, display.test.ts,
 // runtime.test.ts) calls maybeAdvise or its collaborators directly; none of them drives the real
 // SessionPrompt loop, so removing the call site at prompt.ts:1877 leaves the whole 72-test advisor
-// suite green (reports/xray/session-features.md, card 1, "revert check: ... 77 pass, 0 fail"). This
+// suite green. This
 // file closes that gap: it drives the real loop against the scripted LLM server and asserts on the
 // persisted session state the loop call produces (the reminder part and the advisor display part).
 
@@ -97,13 +98,12 @@ const checkpointStub = Layer.succeed(
     maybeCheckpointOnIdle: () => Effect.succeed("skipped" as const),
   }),
 )
+let fireCheckpointsImpl: () => Effect.Effect<void> = () => Effect.void
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
-    fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
+    fireCheckpoints: () => fireCheckpointsImpl(),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -143,8 +143,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in advisor loop tests"),
       authenticate: () => Effect.die("unexpected MCP auth in advisor loop tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in advisor loop tests"),
@@ -374,6 +374,39 @@ it.instance("no advisor call when the trigger never fires (tool_failures below t
     expect(yield* llm.calls).toBe(3)
     expect(yield* advisorNotes(chat.id)).toHaveLength(0)
   }),
+)
+
+it.instance("a failing checkpoint side call does not end the main turn", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "checkpoint side call", permission: allowAll })
+    let checkpointCalled = false
+
+    yield* llm.text("first answer")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        fireCheckpointsImpl = () =>
+          Effect.sync(() => {
+            checkpointCalled = true
+          }).pipe(Effect.andThen(Effect.die(new Error("checkpoint side call defect"))))
+        yield* llm.text("second answer")
+        yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "again" }] })
+      }),
+      Effect.sync(() => {
+        fireCheckpointsImpl = () => Effect.void
+      }),
+    )
+
+    expect(checkpointCalled).toBe(true)
+    const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+    const answers = msgs.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.text === "second answer")
+    expect(answers).toHaveLength(1)
+  }),
+  20_000,
 )
 
 it.instance("the advisor is a no-op when experimental.advisor is absent (default off)", () =>

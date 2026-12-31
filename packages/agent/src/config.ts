@@ -27,22 +27,19 @@ export function resolveInvalidOutputPolicy(input: {
   return "supervisor"
 }
 
-/** Decide how a permission `ask` from the current turn should be routed:
- *  - system agent -> non-interactive (auto-deny, no human to answer)
- *  - orchestrator peer (background + mode:peer + has a parent) -> forward the ask
- *    for approval (interactive, with the parent session as approval route)
- *  - other background (e.g. harness subagents) -> non-interactive (auto-deny)
- *  - normal foreground -> interactive
- *  Pure function so the gate is unit-testable without a full prompt turn.
- */
+// Routing for context.ask(): determines whether the current tool execution
+// should be interactive (human-attached), forwarded (orchestrator peer), or
+// inherit parent grants (background subagent with a parent session).
+//
+// Pure function so the gate is unit-testable without a full prompt turn.
 export function decideAskRouting(input: {
   askSupervisor?: { agent: string; background: boolean; mode: string; parentSupervisorID?: string }
   sessionParentID?: string
   agentName: string
-  // When false, orchestrator-peer forwarding is disabled (feature flag off) and
-  // a peer falls back to the background auto-deny path.
+  // When false, orchestrator-peer forwarding is disabled and a peer falls back
+  // to the background auto-deny path.
   orchestratorEnabled?: boolean
-}): { interactive: boolean; forward?: { parentSessionID: string } } {
+}): { interactive: boolean; forward?: { parentSessionID: string }; inherit?: { parentSessionID: string } } {
   const isSystemAgent = input.askSupervisor
     ? SYSTEM_SPAWNED_AGENT_TYPES.has(input.askSupervisor.agent)
     : SYSTEM_SPAWNED_AGENT_TYPES.has(input.agentName)
@@ -54,6 +51,13 @@ export function decideAskRouting(input: {
     !!(input.askSupervisor?.parentSupervisorID || input.sessionParentID)
   if (isOrchestratorPeer && input.sessionParentID) {
     return { interactive: true, forward: { parentSessionID: input.sessionParentID } }
+  }
+  // Ordinary background subagent that has a parent session: don't fail closed
+  // outright -- let it inherit the permissions the parent already holds a grant
+  // for. Still non-interactive (no human attached); the ask consults the parent
+  // snapshot and auto-allows only genuinely-granted paths, else fails closed.
+  if (input.askSupervisor?.background && input.sessionParentID) {
+    return { interactive: false, inherit: { parentSessionID: input.sessionParentID } }
   }
   return { interactive: !input.askSupervisor?.background }
 }

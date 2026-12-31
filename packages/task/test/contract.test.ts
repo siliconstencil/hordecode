@@ -224,3 +224,21 @@ describe("reentryText", () => {
   })
 })
 
+
+describe("TUI summary (UXEYE G12)", () => {
+  test("summary is compact and changedSince reports each change once", () => {
+    expect(TaskContract.summary(sid)).toBeUndefined()
+    expect(TaskContract.changedSince(sid)).toBeUndefined()
+    const c = TaskContract.arm({ session_id: sid, spec, protected_hashes: { a: "h" }, now: 1 })
+    expect(TaskContract.summary(sid)).toEqual({ id: c.id, objective: "o", status: "active", passed: 0, total: 2, reentries: 0, unattended: false })
+    expect(TaskContract.changedSince(sid)).toBeDefined()
+    expect(TaskContract.changedSince(sid)).toBeUndefined()
+    TaskContract.record(sid, "C1", "passed")
+    TaskContract.finish(sid, "blocked", "cap")
+    expect(TaskContract.changedSince(sid)).toBeDefined()
+    expect(TaskContract.summary(sid)).toMatchObject({ status: "blocked", reason: "cap", passed: 1 })
+    TaskContract.disarm(sid)
+    expect(TaskContract.changedSince(sid)).toBeDefined()
+    expect(TaskContract.summary(sid)).toBeUndefined()
+  })
+})

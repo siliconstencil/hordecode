@@ -1,8 +1,9 @@
+import { SessionContact } from "@/session/contact"
 import * as Tool from "./tool"
 import type { ExecuteResult } from "./tool"
 import DESCRIPTION from "./session.txt"
 import SHELL_DESCRIPTION from "./session.shell.txt"
-import { Effect, Cause, Deferred, Exit, Option, Schema } from "effect"
+import { Effect, Cause, Deferred, Exit, Fiber, Option, Schema } from "effect"
 import { tokenize } from "./shell-tokenize"
 import { joinGroup } from "@opencode-ai/supervisor/group"
 import { Session } from "../session/session"
@@ -39,10 +40,17 @@ import {
 } from "./subagent-limits"
 import { Integrate } from "../worktree/integrate"
 import { ShellID } from "./shell/id"
-import { assembleFleet, deriveLiveness, renderFleetTable } from "./fleet"
+import { assembleFleet, fleetLiveness, renderFleetTable } from "./fleet"
 import type { FleetActorInput, WorktreeEntry } from "./fleet"
 import { classifySession } from "@opencode-ai/core/session/visibility"
 import { Global } from "@opencode-ai/core/global"
+import { sessionTreeCost } from "@opencode-ai/inbox/inbox"
+import { PeerExchange } from "../peer/exchange"
+import type { TaskPromptOps } from "./task"
+import { PeerIdentity } from "../peer/identity"
+import { isPeerOrigin } from "../peer/origin"
+import { PeerNote, type Note } from "../peer/note"
+import { realDirectory } from "../peer/policy"
 import path from "path"
 import { realpathSync } from "fs"
 
@@ -131,6 +139,8 @@ function SIDE_QUESTION_PROMPT(question: string): string {
     "You MAY use read-only tools (read/grep/glob) to inspect files, but you MUST NOT",
     "modify any file, run any command, or change any state. Do NOT continue, resume, or",
     "execute the session's underlying task -- just answer the question, then stop.",
+    // The copy has no reply path to the user, so it must not ask back (opencode 2.5.0 btw.tsx instructions).
+    "Never ask the user a question back: nobody can answer it here. If something is missing, say what is missing and answer what you can.",
     "</system-reminder>",
     "",
     question,
@@ -147,6 +157,11 @@ export function forkQuery(
   question: string,
   slot?: SubagentSlot,
   selectedModel?: SideQuestionModel,
+  // Hordecode-own (peer visibility): the caller records the answering child, watches it and reads what it ran.
+  hooks?: {
+    onChild?: (childSessionID: SessionID) => Effect.Effect<void>
+    onSpawn?: (spawned: { sessionID: SessionID; supervisorID: string }) => Effect.Effect<unknown>
+  },
 ) {
   return Effect.gen(function* () {
     // Slice selection as in MiMo Code 0.1.11 packages/opencode/src/tool/session.ts:77-84: the main conversation when it has a
@@ -205,6 +220,7 @@ export function forkQuery(
     })
 
     const childSession = yield* sessions.create({ parentID: targetSessionID, title: `ask: ${question.slice(0, 40)}` })
+    if (hooks?.onChild) yield* hooks.onChild(childSession.id)
 
     const pID = toLegacyProviderID(model.providerID as never)
     const mID = toLegacyModelID(model.modelID as never)
@@ -230,6 +246,7 @@ export function forkQuery(
       } satisfies ForkContext,
     })
     slot?.bind(result.sessionID, result.supervisorID)
+    if (hooks?.onSpawn) yield* hooks.onSpawn({ sessionID: result.sessionID, supervisorID: result.supervisorID })
     const outcome = yield* Deferred.await(result.outcome)
     if (outcome.status === "success") return outcome.finalText ?? "(no answer)"
     const reason = outcome.status === "failure" ? outcome.error : outcome.status
@@ -711,6 +728,160 @@ export const SessionTool = Tool.define<
         }),
       )
 
+    // Hordecode-own: `session send` reaches only child sessions (a root has no inbox receiver row), so the
+    // failure names the cross-session lane instead of leaving the caller to guess.
+    const notChildSend = (sid: string) =>
+      `session ${sid} not found or has no inbox receiver -- nothing was enqueued. session send reaches only child sessions created with session create; to reach another root session ask it a question with session ask, or message it with peer_send (available when peer.enabled is set).`
+
+    const POLL = "500 millis"
+
+    const sameTree = (a: string, b: string) =>
+      Effect.all([rootSessionOf(sessions, a as SessionID), rootSessionOf(sessions, b as SessionID)]).pipe(
+        Effect.map(([x, y]) => x === y),
+      )
+
+    // Hordecode-own (peer visibility): the receiver's policy for one message from another session tree. It
+    // records the message, waits for the receiving user when the policy says ask, and refuses on deny, on a
+    // refusal or when nobody answers in time.
+    const admitPeerMessage = Effect.fnUntraced(function* (input: {
+      lane: "ask" | "send"
+      abort: AbortSignal
+      from: string
+      to: Session.Info
+      text: string
+    }) {
+      const instance = yield* InstanceState.context
+      const cfg = yield* config.get()
+      // `admit` already limited the target to this project directory, so an unset policy is the same-project one.
+      const mode = cfg.peer?.inbound ?? "auto"
+      const record = yield* PeerExchange.create({
+        lane: input.lane,
+        state: mode === "auto" ? "running" : mode === "ask" ? "pending" : "refused",
+        fromSessionID: input.from,
+        fromName: PeerExchange.title(input.from),
+        fromInstanceID: PeerIdentity.id,
+        fromDirectory: instance.directory,
+        toSessionID: input.to.id,
+        toName: input.to.title,
+        toDirectory: realDirectory(input.to.directory),
+        text: input.text,
+        ...(mode === "deny" ? { result: "peer.inbound is deny" } : {}),
+      })
+      const waited = Effect.gen(function* () {
+        let current = record
+        while (current.state === "pending") {
+          yield* Effect.sleep(POLL)
+          if (Date.now() - current.created_at > PeerExchange.APPROVAL_MS) yield* PeerExchange.decide(record.id, false)
+          current = PeerExchange.get(record.id)!
+          if (current.cancel_requested) yield* PeerExchange.decide(record.id, false)
+          // A tool abort reaches this code as a signal, not as a fiber interrupt.
+          if (input.abort.aborted) {
+            yield* PeerExchange.abandon(record.id, "the sender stopped waiting")
+            current = PeerExchange.get(record.id)!
+          }
+        }
+        return current
+      })
+      // An aborted sender leaves nothing an approval could still start.
+      return yield* waited.pipe(
+        Effect.onInterrupt(() => PeerExchange.abandon(record.id, "the sender stopped waiting")),
+      )
+    })
+
+    const askPeer = Effect.fnUntraced(function* (input: {
+      ctx: Tool.Context
+      supervisor: SupervisorInterface
+      target: Session.Info
+      question: string
+      slot: SubagentSlot
+    }) {
+      const { ctx, target, question } = input
+      const started = Date.now()
+      const sent = { action: "ask", to: target.id as string, toName: target.title, text: question }
+      yield* SessionContact.ask(ctx, {
+        from: yield* rootSessionOf(sessions, ctx.sessionID),
+        to: yield* rootSessionOf(sessions, target.id),
+        title: target.title,
+        directory: target.directory,
+        action: "ask",
+        text: question,
+      })
+      yield* ctx.metadata({ title: `Asking ${target.title}`, metadata: { peer: sent } as Metadata })
+      const record = yield* admitPeerMessage({ lane: "ask", abort: ctx.abort, from: ctx.sessionID, to: target, text: question })
+      const note: Note = {
+        id: record.id,
+        lane: "ask",
+        from: ctx.sessionID,
+        fromName: record.from_name ?? "",
+        state: record.state === "running" ? "answering" : record.state,
+        question,
+      }
+      const written = yield* PeerNote.writeNote(sessions, target.id, note)
+      if (record.state === "refused" || record.state === "cancelled")
+        return {
+          title: `Ask refused by ${target.title}`,
+          output: `Not asked: ${record.result ?? "refused"}.`,
+          metadata: { sessionID: target.id as string, peer: { ...sent, state: "refused" } } as Metadata,
+        }
+
+      let child: SessionID | undefined
+      let answering: SessionID | undefined
+      const stop = { fiber: undefined as Fiber.Fiber<unknown, unknown> | undefined }
+      const finish = Effect.fnUntraced(function* (state: "completed" | "failed" | "cancelled", reply: string) {
+        if (stop.fiber) yield* Fiber.interrupt(stop.fiber)
+        const tools = answering
+          ? (yield* sessions.messages({ sessionID: answering, agentID: "*" }))
+              .filter((m) => m.info.role === "assistant")
+              .flatMap((m) => m.parts)
+              .flatMap((p) => (p.type === "tool" ? [p.tool] : []))
+          : []
+        const cost = child ? yield* sessionTreeCost(child) : 0
+        const durationMs = Date.now() - started
+        yield* PeerExchange.update(record.id, {
+          state,
+          tools: JSON.stringify(tools),
+          reply_length: reply.length,
+          cost,
+          finished_at: Date.now(),
+        })
+        yield* PeerNote.writeNote(sessions, target.id, { ...note, state, reply, tools, durationMs, cost }, written)
+        return { tools, cost, durationMs }
+      })
+      const answer = yield* forkQuery(sessions, provider, input.supervisor, target.id, question, input.slot, undefined, {
+        onChild: (id) => {
+          child = id
+          return PeerExchange.update(record.id, { child_session_id: id })
+        },
+        onSpawn: (spawned) =>
+          Effect.gen(function* () {
+            answering = spawned.sessionID
+            // The receiving user interrupts from their own process: the flag in the shared table stops the fork.
+            stop.fiber = yield* Effect.gen(function* () {
+              while (!PeerExchange.get(record.id)?.cancel_requested && !ctx.abort.aborted) yield* Effect.sleep(POLL)
+              // The receiver's own abort may already have marked the registry row cancelled, which makes
+              // supervisor.cancel a no-op here: stop the running turn in this process first.
+              const ops = (ctx.extra as { promptOps?: TaskPromptOps } | undefined)?.promptOps
+              if (ops) yield* ops.cancel(spawned.sessionID)
+              yield* input.supervisor.cancel(spawned.sessionID, spawned.supervisorID, "graceful")
+            }).pipe(Effect.ignore, Effect.forkDetach)
+          }),
+      }).pipe(
+        Effect.onError(() => finish("failed", "").pipe(Effect.ignore)),
+        Effect.onInterrupt(() => finish("cancelled", "").pipe(Effect.ignore)),
+      )
+      const stopped = PeerExchange.get(record.id)?.cancel_requested === 1
+      const aborted = ctx.abort.aborted
+      const done = yield* finish(stopped || aborted ? "cancelled" : "completed", answer)
+      return {
+        title: `Asked ${target.title}`,
+        output: stopped ? `The receiving user stopped the answer.\n${answer}` : answer,
+        metadata: {
+          sessionID: target.id as string,
+          peer: { ...sent, state: stopped ? "cancelled" : "completed", cost: done.cost, durationMs: done.durationMs },
+        } as Metadata,
+      }
+    })
+
     const requireSupervisor = () => {
       const a = spawnRef.current
       if (!a) return Effect.fail(new Error("Supervisor service unavailable"))
@@ -732,10 +903,17 @@ export const SessionTool = Tool.define<
                   detail: `${act} requires sessionID (alias session_id accepted) — got neither`,
                 }),
               )
-        // SX3b: one admission for every by-id action, same rule as the server
+        // One admission for every by-id action, same rule as the server
         // guard (MiMo 0.1.11 packages/opencode/src/session/session.ts:868-871).
         // A foreign id and a missing id share the action's not-found answer.
         const instance = yield* InstanceState.context
+        // Hordecode-own: a turn answering another session starts, steers and approves nothing.
+        if (!["list", "status", "dashboard"].includes(action) && isPeerOrigin(ctx.sessionID, ctx.messageID))
+          return yield* Effect.fail(
+            new Tool.RefusalError({
+              detail: `session ${action} is not available while answering a message from another session; ask the user`,
+            }),
+          )
         const admit = (raw: string | SessionID) =>
           sessions.get(SessionID.make(String(raw))).pipe(
             Effect.option,
@@ -749,6 +927,28 @@ export const SessionTool = Tool.define<
               }),
             ),
           )
+
+        // Hordecode-own (consent boundary): stopping, merging, changing or approving for a session is for the session
+        // that started it, directly or through its children. The directory check alone let an agent do this to any
+        // other conversation of the same folder. MiMo 0.1.12 tool/session.ts checks the project only.
+        const isOwn = Effect.fnUntraced(function* (info: Session.Info) {
+          let parent = info.parentID
+          for (let hop = 0; parent && hop < 16; hop++) {
+            if (parent === ctx.sessionID) return true
+            const next = yield* sessions.get(parent).pipe(Effect.orElseSucceed(() => undefined))
+            parent = next?.parentID
+          }
+          return false
+        })
+        const admitOwn = Effect.fnUntraced(function* (verb: string, raw: string) {
+          const info = yield* admit(raw)
+          if (!info || (yield* isOwn(info))) return info
+          return yield* Effect.fail(
+            new Tool.RefusalError({
+              detail: `${verb}: session ${raw} was not started by this session. Only the user can do this to another conversation; tell the user instead of trying another way.`,
+            }),
+          )
+        })
 
         if (action === "create") {
           const createOp = op as Extract<Operation, { action: "create" }>
@@ -800,7 +1000,7 @@ export const SessionTool = Tool.define<
           const sessionProviderID = (ctx.extra as { model?: Provider.Model } | undefined)?.model?.providerID
           if (createOp.model && sessionProviderID && cfg.supervisor?.allow_cross_provider_models !== true) {
             const refusal = yield* crossProviderRefusal(provider, createOp.model, sessionProviderID)
-            if (refusal) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: refusal }))
+            if (refusal) return yield* Effect.fail(new Tool.RefusalError({ detail: refusal }))
           }
           const depthLimit = subagentDepthLimit(cfg.subagent_depth)
           const depth = yield* subagentDepthOf(sessions, supervisorReg, ctx.sessionID as SessionID, depthLimit)
@@ -931,13 +1131,13 @@ export const SessionTool = Tool.define<
             session: { id: child.id, title: child.title, directory: child.directory },
             supervisor: sup ?? null,
           }))
-          const summary = assembleFleet(inputs, worktrees, Date.now())
+          const summary = assembleFleet(inputs, worktrees, Date.now(), supervisorReg.instanceID)
           return { title: `Fleet: ${summary.total}`, output: renderFleetTable(summary), metadata: {} as Metadata }
         }
 
         if (action === "cancel") {
           const s = yield* requireSid("cancel")
-          if (!(yield* admit(s)))
+          if (!(yield* admitOwn("cancel", s)))
             return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `cancel: unknown session ${s}` }))
           const supervisor = yield* requireSupervisor()
           const cancelRow = yield* childSupervisorRow(s as SessionID)
@@ -977,7 +1177,7 @@ export const SessionTool = Tool.define<
         if (action === "merge") {
           const s = yield* requireSid("merge")
           const mergeOp = op as Extract<Operation, { action: "merge" }>
-          const child = yield* admit(s)
+          const child = yield* admitOwn("merge", s)
           if (!child) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `merge: unknown session ${s}` }))
           const wtSvc = yield* Worktree.Service
           const listed = yield* wtSvc.list().pipe(Effect.catch(() => Effect.succeed([] as { directory: string; branch?: string }[])))
@@ -1010,7 +1210,8 @@ export const SessionTool = Tool.define<
 
         if (action === "ask") {
           const s = yield* requireSid("ask")
-          if (!(yield* admit(s)))
+          const target = yield* admit(s)
+          if (!target)
             return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `ask: unknown session ${s}` }))
           const supervisor = yield* requireSupervisor()
           const q = input.operation.question
@@ -1023,19 +1224,31 @@ export const SessionTool = Tool.define<
           const slotLimit = maxSubagentsLimit(cfg.supervisor?.max_subagents)
           const subagentSlot = yield* acquireSubagentSlot(supervisorReg, rootSessionID, slotLimit)
           if (!subagentSlot) return yield* Effect.die(new Error(subagentBreadthRefusal(slotLimit)))
+          if (!(yield* sameTree(ctx.sessionID, s)))
+            return yield* askPeer({ ctx, supervisor, target, question: q, slot: subagentSlot }).pipe(
+              Effect.onExit(() => subagentSlot.release),
+            )
           const answer = yield* forkQuery(sessions, provider, supervisor, s as SessionID, q, subagentSlot).pipe(
             Effect.onExit(() => subagentSlot.release),
           )
-          return { title: `Asked ${s}`, output: answer, metadata: { sessionID: s } as Metadata }
+          return {
+            title: `Asked ${s}`,
+            output: answer,
+            metadata: { sessionID: s, peer: { action: "ask", to: s, toName: target.title, text: q } } as Metadata,
+          }
         }
 
         if (action === "setmode") {
           const s = yield* requireSid("setmode")
-          if (!(yield* admit(s)))
+          if (!(yield* admitOwn("setmode", s)))
             return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: `setmode: unknown session ${s}` }))
           const childID = s as SessionID
           const mode = input.operation.mode ?? "build"
-          const slice = yield* sessions.messages({ sessionID: childID })
+          // MiMo 0.1.12 packages/opencode/src/tool/session.ts:1233-1237 rewrites the child's slice and agent.
+          const row = yield* childSupervisorRow(childID)
+          const lane = row?.supervisorID ?? "main"
+          yield* supervisorReg.updateAgent(childID, lane, mode).pipe(Effect.catch(() => Effect.void))
+          const slice = yield* sessions.messages({ sessionID: childID, agentID: lane })
           const lastUser = slice.findLast((m: { info: { role: string } }) => m.info?.role === "user")
           const lastAssistant = slice.findLast((m: { info: { role: string } }) => m.info?.role === "assistant")
           for (const m of [lastUser, lastAssistant]) {
@@ -1052,13 +1265,27 @@ export const SessionTool = Tool.define<
         if (action === "grant-approval") {
           const t = input.operation.target
           if (!t) return yield* Effect.fail(new Tool.InvalidArgumentsError({ tool: id, detail: "grant-approval requires target" }))
-          if (t !== "all" && !(yield* admit(t)))
+          const info = t === "all" ? undefined : yield* admitOwn("grant-approval", t)
+          if (t !== "all" && !info)
             return {
               title: `Approval granted for ${t}`,
               output: `Child ${t} has no permission requests to auto-approve.`,
               metadata: {} as Metadata,
             }
-          forwardRef.setGrant(ctx.sessionID, t === "all" ? "*" : t)
+          // Hordecode-own (session_approval consent): pre-approving a child's future asks is the user's decision, not the agent's.
+          const pattern = t === "all" ? "*" : t
+          yield* ctx.ask({
+            permission: "session_approval",
+            patterns: [pattern],
+            always: [pattern],
+            metadata: {
+              action: "grant-approval",
+              child: t,
+              title: t === "all" ? "any child" : (info?.title ?? t),
+              target: t,
+            },
+          })
+          forwardRef.setGrant(ctx.sessionID, pattern)
           return {
             title: `Approval granted for ${t}`,
             output: t === "all" ? `Future permission asks from ANY child will be auto-approved.` : `Future permission asks from child ${t} will be auto-approved.`,
@@ -1068,13 +1295,28 @@ export const SessionTool = Tool.define<
 
         if (action === "approve") {
           const s = yield* requireSid("approve")
-          if (!(yield* admit(s)))
+          const info = yield* admitOwn("approve", s)
+          const pending = info ? forwardRef.findPendingByChild(s) : undefined
+          if (!info || !pending)
             return {
               title: `No pending approval for ${s}`,
               output: `Child ${s} has no pending permission request.`,
               metadata: { sessionID: s },
             }
-          const approved = forwardRef.resolve(s, "allow")
+          // Hordecode-own (session_approval consent): answering a child's permission question is the user's decision.
+          yield* ctx.ask({
+            permission: "session_approval",
+            patterns: [s],
+            always: [s],
+            metadata: {
+              action: "approve",
+              child: s,
+              title: info.title ?? s,
+              permission: pending.rec.permission ?? "",
+              patterns: pending.rec.patterns ?? [],
+            },
+          })
+          const approved = forwardRef.resolve(s, "allow", pending.requestID)
           return {
             title: approved ? `Approved ${s}` : `No pending approval for ${s}`,
             output: approved ? `Approved child ${s}'s pending permission request.` : `Child ${s} has no pending permission request.`,
@@ -1084,11 +1326,44 @@ export const SessionTool = Tool.define<
 
         if (action === "send") {
           const sid = yield* requireSid("send")
-          if (!(yield* admit(sid)))
+          const receiver = yield* admit(sid)
+          if (!receiver)
             return {
               title: `Sent to ${sid}`,
-              output: `session ${sid} not found or has no inbox receiver -- nothing was enqueued.`,
+              output: notChildSend(sid),
               metadata: { sessionID: sid } as Metadata,
+            }
+          // A subagent's registry row is keyed (child session, "<agent>-N"), so its inbox
+          // receiver is the supervisor id, not the session id, and `session send` would
+          // enqueue nowhere. Point the caller at the supervisor tool instead.
+          const supervisorRow = yield* childSupervisorRow(SessionID.make(sid))
+          if (supervisorRow?.mode === "subagent")
+            return yield* Effect.fail(
+              new Tool.RefusalError({
+                detail: `session send targets peers; ${sid} is a supervisor child -- send to it with the supervisor tool's "send" action (supervisor send) and to_supervisor_id "${supervisorRow.supervisorID}".`,
+              }),
+            )
+          const text = input.operation.task ?? ""
+          const sent = { action: "send", to: sid, toName: receiver.title, text }
+          // Hordecode-own: a send into another session tree passes the receiver's inbound policy and is recorded.
+          const foreign = !(yield* sameTree(ctx.sessionID, sid))
+          if (foreign)
+            yield* SessionContact.ask(ctx, {
+              from: yield* rootSessionOf(sessions, ctx.sessionID),
+              to: yield* rootSessionOf(sessions, SessionID.make(sid)),
+              title: receiver.title,
+              directory: receiver.directory,
+              action: "send",
+              text,
+            })
+          const record = !foreign
+            ? undefined
+            : yield* admitPeerMessage({ lane: "send", abort: ctx.abort, from: ctx.sessionID, to: receiver, text })
+          if (record?.state === "refused" || record?.state === "cancelled")
+            return {
+              title: `Send refused by ${receiver.title}`,
+              output: `Not sent: ${record.result ?? "refused"}.`,
+              metadata: { sessionID: sid, peer: { ...sent, state: "refused" } } as Metadata,
             }
           const sendResult = yield* inboxSvc
             .send({
@@ -1105,18 +1380,23 @@ export const SessionTool = Tool.define<
                 ),
               ),
             )
+          if (record)
+            yield* PeerExchange.update(record.id, {
+              state: sendResult.inboxID ? "delivered" : "failed",
+              ref_id: sendResult.inboxID,
+            })
           return {
             title: `Sent to ${sid}`,
             output: sendResult.inboxID
               ? `Enqueued the task into child ${sid} and woke it. It will pick it up as its next turn and report back via notification.`
-              : `session ${sid} not found or has no inbox receiver -- nothing was enqueued.`,
-            metadata: { sessionID: sid } as Metadata,
+              : notChildSend(sid),
+            metadata: { sessionID: sid, peer: sent } as Metadata,
           }
         }
 
         if (action === "status") {
           const sid = yield* requireSid("status")
-          // SX3: a foreign id answers like a missing one (MiMo 0.1.11
+          // A foreign id answers like a missing one (MiMo 0.1.11
           // packages/opencode/src/session/session.ts:868-871); the supervisor row
           // is not an admission by itself.
           if (!(yield* admit(sid))) {
@@ -1135,7 +1415,7 @@ export const SessionTool = Tool.define<
             }
           }
           // opencode/src/tool/session.ts:833 (supervisor registry entry) vs Supervisor schema
-          const livenessRaw = deriveLiveness(entry as unknown as Supervisor, Date.now())
+          const livenessRaw = fleetLiveness(entry as unknown as Supervisor, Date.now(), supervisorReg.instanceID)
           const stalled = livenessRaw === "stalled"
           const terminal = livenessRaw === "idle" || livenessRaw === "failure" || livenessRaw === "cancelled"
           const liveness = terminal ? "terminal" : stalled ? "stalled" : "progressing"
@@ -1201,6 +1481,7 @@ export const SessionTool = Tool.define<
         return yield* Effect.fail(new Error(`session: unhandled action: ${action}`))
       })
 
+    // Shell is part of Tool.DefWithoutID now (mirrors MiMo 0.1.12 packages/opencode/src/tool/shell-wrap.ts:21-27).
     return {
       description: DESCRIPTION,
       parameters: Parameters,
@@ -1210,6 +1491,6 @@ export const SessionTool = Tool.define<
         parse: parseSessionScript,
         recover: recoverSessionArgs,
       },
-    } as unknown as Tool.DefWithoutID<typeof Parameters, Metadata> // opencode/src/tool/session.ts:899 (Tool definition shape)
+    } // opencode/src/tool/session.ts:899 (Tool definition shape)
   }),
 )

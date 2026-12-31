@@ -8,7 +8,7 @@ Every rule below exists because the mistake it prevents was found in this tree.
 
 ## 1. What this project is
 
-Hordecode is a friendly fork of opencode with three layers, and every change belongs to exactly
+Hordecode is built on an opencode base with three layers, and every change belongs to exactly
 one of them:
 
 | Layer | Owner | Goal |
@@ -35,7 +35,9 @@ Look the file up in `docs/upstream-map-files.tsv` before editing.
 - FORK_DELTA: changed base file. The same rule; one provenance line per hunk.
 - FORK_ONLY: Hordecode owns it. Check whether MiMo has the same pattern first.
 - Upstream infrastructure Hordecode cannot run (`infra/`, `github/`, upstream-only workflows,
-  translated READMEs, `artifacts/`) stays at parity and is never rebranded or removed.
+  `artifacts/`) stays at parity and is never rebranded or removed.
+- The translated READMEs (`README.<language>.md`) are translations of our own `README.md`. Change the
+  English text first, then the translations; `bun script/readme-translations.ts` checks them.
 
 New fork behavior goes into a fork package or a new file, not into an upstream file, whenever
 that is possible. A one-line hook in the upstream file is better than a rewritten upstream file.

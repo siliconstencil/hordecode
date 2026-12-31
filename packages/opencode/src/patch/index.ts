@@ -205,6 +205,12 @@ export function parsePatch(patchText: string): { hunks: Hunk[] } {
   while (i < endIdx) {
     const header = parsePatchHeader(lines, i)
     if (!header) {
+      // Hordecode-own: opencode 1.19.6 patch/index.ts skips such a line, so the patch reports success without that part.
+      const line = lines[i].trim()
+      if (line.startsWith("*** Move to:"))
+        throw new Error(`Invalid patch: "${line}" must stand directly below its *** Update File line, before the first @@`)
+      if (line.startsWith("@@") || (line.startsWith("***") && line !== "*** End of File"))
+        throw new Error(`Invalid patch: unexpected line "${line}"`)
       i++
       continue
     }
@@ -318,11 +324,22 @@ export function deriveNewContentsFromChunks(
     originalLines.pop()
   }
 
-  const replacements = computeReplacements(originalLines, filePath, chunks)
+  const crlf = isMostlyCrlf(originalLines)
+  const replacements = computeReplacements(originalLines, filePath, chunks).map(
+    ([start, count, lines]): [number, number, string[]] => [
+      start,
+      count,
+      keepLineEndings(lines, originalLines.slice(start, start + count), crlf),
+    ],
+  )
   let newLines = applyReplacements(originalLines, replacements)
 
   // Ensure trailing newline
   if (newLines.length === 0 || newLines[newLines.length - 1] !== "") {
+    // Only a last line that had no ending at all needs one; every other line already carries its own.
+    const last = newLines.length - 1
+    if (crlf && last >= 0 && !originalContent.text.endsWith("\n") && !newLines[last].endsWith("\r"))
+      newLines[last] += "\r"
     newLines.push("")
   }
 
@@ -337,6 +354,27 @@ export function deriveNewContentsFromChunks(
     content: newContent,
     bom: originalContent.bom || next.bom,
   }
+}
+
+// Patch text has no line endings of its own, so its lines were written with LF into CRLF files, the hunk's unchanged
+// context lines included (upstream opencode 1.19.6 patch/index.ts). A context line keeps the bytes it had; an added line
+// takes the ending of the lines around it.
+function isMostlyCrlf(lines: readonly string[]) {
+  const crlf = lines.filter((line) => line.endsWith("\r")).length
+  return crlf > 0 && crlf * 2 >= lines.length
+}
+
+function keepLineEndings(lines: readonly string[], replaced: readonly string[], crlfFile: boolean) {
+  const crlf = replaced.some((line) => line.endsWith("\r")) ? isMostlyCrlf(replaced) : crlfFile && replaced.length <= 1
+  let from = 0
+  return lines.map((line) => {
+    const at = replaced.findIndex((old, index) => index >= from && old.replace(/\r$/, "") === line)
+    if (at !== -1) {
+      from = at + 1
+      return replaced[at]
+    }
+    return crlf && !line.endsWith("\r") ? `${line}\r` : line
+  })
 }
 
 function computeReplacements(

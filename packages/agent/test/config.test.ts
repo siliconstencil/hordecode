@@ -49,11 +49,11 @@ describe("decideAskRouting", () => {
     })
   })
 
-  test("a peer without a parent session, or with forwarding disabled, is auto-denied like any background turn", () => {
+  test("a peer without a parent session is auto-denied; with forwarding disabled it only inherits the parent's grants", () => {
     expect(decideAskRouting({ agentName: "build", askSupervisor: peer })).toEqual({ interactive: false })
     expect(
       decideAskRouting({ agentName: "build", askSupervisor: peer, sessionParentID: "ses_parent", orchestratorEnabled: false }),
-    ).toEqual({ interactive: false })
+    ).toEqual({ interactive: false, inherit: { parentSessionID: "ses_parent" } })
   })
 
   test("other background turns (subagents) are non-interactive", () => {

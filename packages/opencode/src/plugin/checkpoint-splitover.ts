@@ -12,7 +12,7 @@ const EMPTY_CTX: CheckpointContext.CheckpointContext = {
 
 export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promise<Hooks> {
   const projectID = pluginInput.project.id as ProjectID
-  // SX2: same key as MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
+  // Same key as MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
   // (git project id) plus the non-git exact directory from PluginInput.
   const projectKey = projectMemoryKey({ projectID, directory: pluginInput.directory })
 

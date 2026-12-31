@@ -105,3 +105,56 @@ describe("loop guard in the live loop", () => {
     60_000,
   )
 })
+
+// doom_loop counts steps (session/doom-loop.ts). With doom_loop denied, an ask that fires ends the turn.
+const denyDoom = [...allowAll, { permission: "doom_loop", pattern: "*", action: "deny" as const }]
+
+describe("doom_loop in the live loop", () => {
+  it.instance(
+    "three parallel identical reads in one step raise no doom_loop ask",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Doom parallel", permission: denyDoom })
+        const file = path.join(dir, "same.txt")
+        yield* llm.push(
+          reply().tool("read", { filePath: file }).tool("read", { filePath: file }).tool("read", { filePath: file }),
+        )
+        yield* llm.push(reply().text("done").stop())
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          agentID: "doom-parallel",
+          parts: [{ type: "text", text: "read" }],
+        })
+        const inputs = (yield* llm.inputs).filter((body) => !isTitleRequest(body))
+        expect(inputs.length).toBe(2)
+      }),
+    60_000,
+  )
+
+  it.instance(
+    "the same read in three consecutive steps raises the doom_loop ask and a denial ends the turn",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Doom steps", permission: denyDoom })
+        const file = path.join(dir, "same.txt")
+        for (let i = 0; i < 4; i++) yield* llm.push(reply().tool("read", { filePath: file }))
+        yield* llm.push(reply().text("done").stop())
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          agentID: "doom-steps",
+          parts: [{ type: "text", text: "read" }],
+        })
+        const inputs = (yield* llm.inputs).filter((body) => !isTitleRequest(body))
+        expect(inputs.length).toBe(3)
+      }),
+    60_000,
+  )
+})

@@ -24,7 +24,7 @@ export const HistoryFtsTable = sqliteTable(
 // Resumable CJK index rebuild state. Cursor and body_idx writes commit together.
 export const HistoryIndexMigrationTable = sqliteTable("history_index_migration", {
   version: integer().primaryKey(),
-  phase: text({ enum: ["clean", "repair", "finalize", "done"] }).notNull(),
+  phase: text({ enum: ["clean", "repair", "finalize", "done", "failed"] }).notNull(),
   cursor: integer().notNull().default(0),
   fts_end: integer().notNull().default(0),
   part_end: integer().notNull().default(0),

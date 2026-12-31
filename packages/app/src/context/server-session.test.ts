@@ -229,7 +229,7 @@ describe("server session", () => {
     await ctx.store.sync("root")
 
     expect(ctx.get).toEqual([{ sessionID: "root" }])
-    expect(ctx.messages).toEqual([{ sessionID: "root", limit: 20, before: undefined }])
+    expect(ctx.messages).toEqual([{ sessionID: "root", limit: 20, before: undefined, agent_id: "*" }])
     expect(ctx.store.data.message.root).toEqual([])
   })
 
@@ -344,6 +344,41 @@ describe("server session", () => {
     expect(store.data.session_message.root.map((message) => message.id)).toEqual([user.id, assistant.id])
   })
 
+  test("includes supervisor-slice messages on the V1 timeline fallback", async () => {
+    const user = userMessage("message-main", { sessionID: "root" })
+    const base = assistantMessage("message-supervisor", user.id, { sessionID: "root" })
+    const assistant = { ...base, agentID: "general-1" } as unknown as AssistantMessage
+    const requests: unknown[] = []
+    const client = {
+      session: {
+        get: async () => ({ data: session("root") }),
+        messages: async (input: { agent_id?: string }) => {
+          requests.push(input)
+          return response([
+            { info: user, parts: [textPart(user.id, { sessionID: "root", text: "main" })] },
+            ...(input.agent_id === "*"
+              ? [{ info: assistant, parts: [textPart(assistant.id, { sessionID: "root", text: "supervisor" })] }]
+              : []),
+          ])
+        },
+      },
+    } as unknown as OpencodeClient
+    const messageApi = {
+      list: () => {
+        throw new Error("current message endpoint called")
+      },
+    } as unknown as MessageApi
+    const store = createServerSession(client, {} as SessionApi, messageApi, {
+      protocol: Promise.resolve("v1"),
+    })
+    store.remember(session("root"))
+
+    await store.sync("root")
+
+    expect(requests).toEqual([{ sessionID: "root", limit: 20, before: undefined, agent_id: "*" }])
+    expect(store.data.message.root.map((message) => message.id)).toEqual([user.id, assistant.id])
+  })
+
   test("backfills an assistant-only initial page through its user root", async () => {
     const user = userMessage("message-1")
     const assistants = [assistantMessage("message-2", user.id), assistantMessage("message-3", user.id)]
@@ -360,7 +395,7 @@ describe("server session", () => {
 
     await store.sync("child")
 
-    expect(client.requests).toEqual([{ sessionID: "child", limit: 20, before: undefined }])
+    expect(client.requests).toEqual([{ sessionID: "child", limit: 20, before: undefined, agent_id: "*" }])
     expect(client.rootRequests).toEqual([{ sessionID: "child", messageID: user.id }])
     expect(store.data.message.child).toEqual([user, ...assistants])
     expect(store.history.more("child")).toBe(true)

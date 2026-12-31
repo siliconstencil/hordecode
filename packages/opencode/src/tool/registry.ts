@@ -1,3 +1,4 @@
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
@@ -25,7 +26,11 @@ import { HistoryTool } from "./history"
 import { WorkflowTool } from "./workflow"
 import { SessionTool } from "./session"
 import * as Tool from "./tool"
+import { shellWrap } from "./shell-wrap"
+import { resolveInvocationStyle } from "./invocation-style"
+import { ToolJsonSchema } from "./json-schema"
 import { Config } from "@/config/config"
+import { Log } from "@opencode-ai/core/util"
 import { TrustGate } from "@/project/trust-gate"
 import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
 import type { JSONSchema7, JSONSchema7Definition } from "@ai-sdk/provider"
@@ -38,10 +43,8 @@ import { WebSearchTool } from "./websearch"
 import { LspTool } from "./lsp"
 import * as Truncate from "./truncate"
 import { History } from "@opencode-ai/core/history"
-import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
-import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
+import { BusNode, SupervisorRegistryNode, TaskRegistryNode, MemoryNode, InboxNode, SupervisorWaiterNode, SessionCheckpointNode } from "@/effect/shared-nodes"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
-import { Bus } from "@opencode-ai/bus"
 import { ApplyPatchTool } from "./apply_patch"
 import { Glob } from "@opencode-ai/core/util/glob"
 import path from "path"
@@ -57,10 +60,11 @@ import { Todo } from "../session/todo"
 import { LSP } from "@/lsp/lsp"
 import { Instruction } from "../session/instruction"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { EventV2 } from "@opencode-ai/core/event"
 import { Agent } from "../agent/agent"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "../agent/config"
+import { memoryToolAllowed } from "../session/memory-teaching"
 import { Skill } from "../skill"
 import { Permission } from "@/permission"
 import { BackgroundJob } from "@/background/job"
@@ -80,22 +84,25 @@ import { MemoryUpdateTool } from "./memory-update"
 import { MemoryForgetTool } from "./memory-forget"
 import { MemorySessionTool } from "./memory-session"
 import { ChangeDirectoryTool } from "./change-directory"
-import { PeerSendTool, PeerReceiptTool } from "./peer"
+import { PeerSendTool, PeerReceiptTool, PeerListTool } from "./peer"
 import { PeerMessage } from "@/peer/message"
 import { NotebookEditTool } from "./notebook-edit"
 import { MultiEditTool } from "./multiedit"
 import { HashlineReadTool, HashlineEditTool } from "./hashline"
 import { SupervisorTool } from "./supervisor"
-import { CronTool } from "./cron"
+import { authorizeWith, makeCronTool } from "./cron"
 import { McpToolSearchTool } from "./mcp-tool-search"
-import { Memory } from "@opencode-ai/memory"
-import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
-import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
-import { SupervisorWaiter } from "@opencode-ai/supervisor/waiter"
-import { TaskRegistry } from "@opencode-ai/task/registry"
-import { Inbox } from "@opencode-ai/inbox"
 import { Scheduler, defaultLayer } from "@opencode-ai/cron/scheduler"
 import { Worktree } from "@/worktree"
+
+// Follows MiMo 0.1.12 packages/opencode/src/tool/registry.ts:80,101-107
+const log = Log.create({ service: "tool.registry" })
+const fallbackWarned = new Set<string>()
+function warnShellFallbackOnce(id: string) {
+  if (fallbackWarned.has(id)) return
+  fallbackWarned.add(id)
+  log.warn(`tool '${id}' configured with invocation_style='shell' but has no shell field; falling back to JSON`)
+}
 
 // Gate orchestration on agent mode, not name. Custom subagents must not be able
 // to opt back in. Fork agents keep the tool so their schema stays byte-identical
@@ -198,9 +205,10 @@ const layer = Layer.effect(
     const changedirtool = yield* ChangeDirectoryTool
     const peersend = yield* PeerSendTool
     const peerreceipt = yield* PeerReceiptTool
+    const peerlist = yield* PeerListTool
     const notebookedittool = yield* NotebookEditTool
     const supervisorTool = yield* SupervisorTool
-    const crontool = yield* CronTool
+    const crontool = yield* makeCronTool(authorizeWith(shell))
     const mcpToolSearchTool = yield* McpToolSearchTool
     const multiedit = yield* MultiEditTool
     const hashlineRead = yield* HashlineReadTool
@@ -310,7 +318,7 @@ const layer = Layer.effect(
         const questionEnabled = ["app", "cli", "desktop"].includes(flags.client) || flags.enableQuestionTool
         const peerEnabled = cfg.peer?.enabled === true
         const peerTools = peerEnabled
-          ? yield* Effect.all({ send: Tool.init(peersend), receipt: Tool.init(peerreceipt) })
+          ? yield* Effect.all({ send: Tool.init(peersend), receipt: Tool.init(peerreceipt), list: Tool.init(peerlist) })
           : undefined
 
         const tool = yield* Effect.all({
@@ -375,13 +383,17 @@ const layer = Layer.effect(
             tool.skillsearch,
             tool.patch,
             tool.history,
-            tool.workflow,
+            // Hordecode-own (MiMo 0.1.12 registers both always): a feature switched off keeps no tool either.
+            ...(Flag.HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL ? [tool.workflow] : []),
             tool.session,
             ...(tool.execute ? [tool.execute] : []),
             // Hordecode: opt-in hashline edit tools (HORDECODE_HASHLINE / features switch); list pattern of upstream registry.ts:247
             ...(flags.experimentalHashline ? [tool.hashline_read, tool.hashline_edit] : []),
             ...(flags.experimentalLspTool ? [tool.lsp] : []),
-            ...(flags.experimentalPlanMode && flags.client === "cli" ? [tool.plan, tool.plan_enter] : []),
+            // MiMo 0.1.12 packages/opencode/src/tool/registry.ts:261,294 registers plan_exit
+            // unconditionally; Hordecode-only plan_enter stays behind OPENCODE_EXPERIMENTAL_PLAN_MODE.
+            tool.plan,
+            ...(flags.experimentalPlanMode && flags.client === "cli" ? [tool.plan_enter] : []),
             tool.memory,
             tool.memory_status,
             tool.memory_dump,
@@ -393,10 +405,10 @@ const layer = Layer.effect(
             tool.changedir,
             // Coordinator finding: the peer schemas cost request tokens, so they
             // exist only when the channel is enabled (default off, OD8).
-            ...(peerTools ? [peerTools.send, peerTools.receipt] : []),
+            ...(peerTools ? [peerTools.list, peerTools.send, peerTools.receipt] : []),
             tool.notebookedit,
             tool.supervisor,
-            tool.cron,
+            ...(Flag.HORDECODE_EXPERIMENTAL_CRON ? [tool.cron] : []),
             tool.mcp_tool_search,
             tool.multiedit,
           ],
@@ -427,6 +439,25 @@ const layer = Layer.effect(
       return codeMode.describeCatalog(tools, Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize))
     })
 
+    // Subagent catalog from MiMo 0.1.12 packages/opencode/src/tool/registry.ts:336-350,454.
+    // Filter by "supervisor": the fork supervisor tool asks that permission before spawning.
+    const describeSubagents = Effect.fn("ToolRegistry.describeSubagents")(function* (caller: Agent.Info) {
+      const items = (yield* agent.list()).filter((item) => item.mode !== "primary" && !item.hidden)
+      const filtered = items.filter(
+        (item) => Permission.evaluate("supervisor", item.name, caller.permission).action !== "deny",
+      )
+      const list = filtered.toSorted((a, b) => a.name.localeCompare(b.name))
+      return [
+        "Available agent types and the tools they have access to:",
+        list
+          .map(
+            (item) =>
+              `- ${item.name}: ${item.description ?? "This subagent should only be called manually by the user."}`,
+          )
+          .join("\n"),
+      ].join("\n")
+    })
+
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
       const filtered = (yield* all()).filter((tool) => {
         if (tool.id === WebSearchTool.id) {
@@ -438,17 +469,29 @@ const layer = Layer.effect(
         if (tool.id === ApplyPatchTool.id) return usePatch
         if (tool.id === EditTool.id || tool.id === WriteTool.id) return !usePatch
         if (tool.id === SessionTool.id) return hasSessionTool(input.agent)
+        // Write/maintenance memory tools off subagent surface.
+        if (!memoryToolAllowed(input.agent, tool.id)) return false
 
         return true
       })
+      // MiMo 0.1.12 tool/registry.ts:387-392 applies the per-agent allowlist as its own
+      // pass after the other filters; invalid and mcp_tool_search always stay.
+      const allowlist = input.agent.toolAllowlist
+      const allowed = allowlist
+        ? filtered.filter((tool) => tool.id === "invalid" || tool.id === "mcp_tool_search" || allowlist.includes(tool.id))
+        : filtered
 
-      const codeModeDescription = filtered.some((tool) => tool.id === "execute")
+      const codeModeDescription = allowed.some((tool) => tool.id === "execute")
         ? yield* describeCodeMode(input)
         : undefined
-      const visible = filtered.filter((tool) => tool.id !== "execute" || codeModeDescription)
+      const visible = allowed.filter((tool) => tool.id !== "execute" || codeModeDescription)
       const shellDescription = usesGPTToolset(input.modelID)
         ? yield* gptShellDescription(input.modelID)
         : undefined
+
+      // Follows MiMo 0.1.12 packages/opencode/src/tool/registry.ts:431-432
+      const cfg = yield* config.get()
+      const resolveStyle = (toolId: string) => resolveInvocationStyle(cfg.tool, toolId)
 
       return yield* Effect.forEach(
         visible,
@@ -459,19 +502,30 @@ const layer = Layer.effect(
             jsonSchema: tool.jsonSchema,
           }
           yield* plugin.trigger("tool.definition", { toolID: tool.id }, output)
-          const jsonSchema =
-            output.parameters === tool.parameters || output.jsonSchema !== tool.jsonSchema
+          // Follows MiMo 0.1.12 packages/opencode/src/tool/registry.ts:443-464
+          const style = resolveStyle(tool.id)
+          const useShell = style === "shell" && tool.shell !== undefined
+          if (style === "shell" && !tool.shell) warnShellFallbackOnce(tool.id)
+          const effective = useShell ? shellWrap(tool) : tool
+          const description = useShell ? tool.shell!.description : output.description
+          const jsonSchema = useShell
+            ? ToolJsonSchema.fromSchema(effective.parameters as Schema.Top)
+            : output.parameters === tool.parameters || output.jsonSchema !== tool.jsonSchema
               ? output.jsonSchema
               : undefined
           return {
             id: tool.id,
-            description: [output.description, tool.id === "execute" ? codeModeDescription : undefined]
+            description: [
+              description,
+              tool.id === "execute" ? codeModeDescription : undefined,
+              tool.id === SupervisorTool.id ? yield* describeSubagents(input.agent) : undefined,
+            ]
               .filter(Boolean)
               .join("\n"),
-            parameters: output.parameters,
+            parameters: useShell ? effective.parameters : output.parameters,
             jsonSchema,
-            execute: tool.execute,
-            formatValidationError: tool.formatValidationError,
+            execute: effective.execute,
+            formatValidationError: effective.formatValidationError,
           }
         }),
         { concurrency: "unbounded" },
@@ -570,32 +624,7 @@ function isJsonSchemaObject(value: unknown): value is Record<string, unknown> {
 }
 
 const HistoryNode = makeGlobalNode({ service: History.Service, layer: History.layer, deps: [Config.node] })
-const SupervisorRegistryNode = makeGlobalNode({ service: SupervisorRegistryService.Service, layer: SupervisorRegistryService.defaultLayer, deps: [] })
-const BusNode = makeGlobalNode({ service: Bus.Service, layer: Bus.defaultLayer, deps: [] })
-const MemoryNode = makeGlobalNode({ service: Memory.Service, layer: Memory.layer as Layer.Layer<Memory.Service>, deps: [Database.node, Config.node, EmbeddingNode, VectorStoreNode] })
 const SchedulerNode = makeGlobalNode({ service: Scheduler, layer: defaultLayer, deps: [] })
-const SupervisorWaiterNode = makeGlobalNode({
-  service: SupervisorWaiter.Service,
-  layer: SupervisorWaiter.defaultLayer,
-  deps: [Database.node],
-})
-const TaskRegistryNode = makeGlobalNode({
-  service: TaskRegistry.Service,
-  layer: TaskRegistry.layer as Layer.Layer<TaskRegistry.Service>,
-  deps: [Database.node, BusNode, Config.node],
-})
-const InboxNode = makeGlobalNode({
-  service: Inbox.Service,
-  layer: Inbox.defaultLayer as Layer.Layer<Inbox.Service, never, never>,
-  deps: [Database.node],
-})
-// SupervisorTool spawns with context:"state", which reads SessionCheckpoint
-// to prepend the parent session's latest checkpoint onto the child prompt.
-const SessionCheckpointNode = makeGlobalNode({
-  service: SessionCheckpoint.Service,
-  layer: SessionCheckpoint.layer as Layer.Layer<SessionCheckpoint.Service, never, never>,
-  deps: [Session.node, BusNode, EventV2.node, Config.node, MemoryNode, TaskRegistryNode, SupervisorRegistryNode],
-})
 export const node = LayerNode.make({
   service: Service,
   layer,
@@ -622,6 +651,7 @@ export const node = LayerNode.make({
     LSP.node,
     Instruction.node,
     FSUtil.node,
+    EffectFlock.node,
     EventV2Bridge.node,
     httpClient,
     CrossSpawnSpawner.node,

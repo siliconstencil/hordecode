@@ -112,7 +112,8 @@ describe("mcp connect entrance", () => {
           const mcp = yield* MCP.Service
           // The state builder already refused the entry.
           const status = yield* mcp.status()
-      expect(status["k6connect-denied"]?.status).toBe("disabled")
+      // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+      expect(status["k6connect-denied"]).toBeUndefined()
 
           // The connect entrance must refuse with the same typed answer.
           const exit = yield* mcp.connect("k6connect-denied").pipe(Effect.exit)

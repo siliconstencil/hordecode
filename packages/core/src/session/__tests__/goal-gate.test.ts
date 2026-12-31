@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
-import type { LanguageModelV3 } from "@ai-sdk/provider"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -9,9 +8,6 @@ import { Goal } from "../goal"
 import { SessionID, MessageID } from "../schema"
 import type { MessageV2 } from "../message-v2"
 import * as Session from "../session"
-import { Provider } from "../../provider/index"
-import { Auth } from "../../auth"
-import { Config } from "../../config/index"
 import { Storage } from "../../storage"
 import { Bus } from "@opencode-ai/bus"
 
@@ -40,91 +36,11 @@ afterAll(async () => {
 
 const ses = SessionID.make("ses_goal_gate")
 
-const PROVIDER_ID = "test-judge" as never
-const MODEL_ID = "test-model" as never
+type Behavior = () => { ok: boolean; impossible?: boolean; reason: string }
 
-function fakeModel(behavior: () => { ok: boolean; impossible?: boolean; reason: string }): LanguageModelV3 {
-  return {
-    specificationVersion: "v3",
-    provider: PROVIDER_ID,
-    modelId: MODEL_ID,
-    supportedUrls: {},
-    doGenerate: async () => {
-      const verdict = behavior()
-      return {
-        content: [{ type: "text", text: JSON.stringify(verdict) }],
-        finishReason: "stop",
-        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
-        warnings: [],
-      }
-    },
-    doStream: async () => {
-      throw new Error("doStream not used by Goal.evaluate (it only streams on the openai-oauth path)")
-    },
-  } as unknown as LanguageModelV3
-}
-
-function providerLayer(behavior: () => { ok: boolean; impossible?: boolean; reason: string }) {
-  const model = {
-    id: MODEL_ID,
-    providerID: PROVIDER_ID,
-    name: "Test Judge",
-    capabilities: {
-      toolcall: false,
-      attachment: false,
-      reasoning: false,
-      temperature: true,
-      interleaved: false,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
-      output: { text: true, image: false, audio: false, video: false, pdf: false },
-    },
-    api: { id: MODEL_ID, url: "http://127.0.0.1/unused", npm: "@ai-sdk/openai-compatible" },
-    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: 100_000, output: 10_000 },
-    status: "active",
-    options: {},
-    headers: {},
-    release_date: "2025-01-01",
-  } as unknown as Provider.Model
-  return Layer.succeed(
-    Provider.Service,
-    Provider.Service.of({
-      list: () => Effect.die("not used"),
-      getProvider: () => Effect.die("not used"),
-      getModel: () => Effect.succeed(model),
-      getLanguage: () => Effect.succeed(fakeModel(behavior)),
-      closest: () => Effect.die("not used"),
-      getSmallModel: () => Effect.succeed(undefined),
-      getVisionModel: () => Effect.succeed(undefined),
-      resolveModelRef: () => Effect.die("not used"),
-      defaultModel: () => Effect.succeed({ providerID: PROVIDER_ID, modelID: MODEL_ID }),
-    } as unknown as Provider.Interface),
-  )
-}
-
-const authLayer = Layer.succeed(
-  Auth.Service,
-  Auth.Service.of({
-    get: () => Effect.succeed(undefined),
-    all: () => Effect.succeed({}),
-    set: () => Effect.die("not used"),
-    remove: () => Effect.die("not used"),
-  } as unknown as Auth.Interface),
-)
-
-const configLayer = Layer.succeed(
-  Config.Service,
-  Config.Service.of({
-    get: () => Effect.succeed({} as never),
-    getGlobal: () => Effect.die("not used"),
-    getConsoleState: () => Effect.die("not used"),
-    update: () => Effect.die("not used"),
-    updateGlobal: () => Effect.die("not used"),
-    invalidate: () => Effect.die("not used"),
-    directories: () => Effect.die("not used"),
-    waitForDependencies: () => Effect.die("not used"),
-  } as unknown as Config.Interface),
-)
+// The caller supplies the judge (opencode session/goal-judge.ts); its own request is tested there.
+let behavior: Behavior
+const judge = () => Effect.sync(() => ({ verdict: behavior() }))
 
 type SessionCall =
   | { kind: "updateMessage"; msg: unknown }
@@ -148,17 +64,28 @@ function fakeSessionLayer(calls: SessionCall[]) {
   )
 }
 
-function layerFor(behavior: () => { ok: boolean; impossible?: boolean; reason: string }, calls: SessionCall[]) {
+// Outside the layer, as a file on disk is: a rebuilt layer must find what the earlier one wrote.
+const rows = new Map<string, unknown>()
+function memoryStorage() {
+  return Layer.succeed(
+    Storage.Service,
+    Storage.Service.of({
+      read: <T>(key: string[]) =>
+        rows.has(key.join("/")) ? Effect.succeed(rows.get(key.join("/")) as T) : Effect.fail(new Error("missing")),
+      write: (key, content) => Effect.sync(() => void rows.set(key.join("/"), content)),
+      remove: (key) => Effect.sync(() => void rows.delete(key.join("/"))),
+    }),
+  )
+}
+
+function layerFor(calls: SessionCall[]) {
   // Goal.runGate (unlike Goal.layer's own methods) is a standalone Effect.fn that requires
   // Session.Service and Bus.Service directly from the ambient context at call time, not just at
   // Goal.layer's build time. Layer.provide() satisfies a dependency but hides its services from the
   // layer downstream (effect/Layer.js: provide uses an "identity" merge, keeping only self's output);
   // Bus.layer must be provideMerge'd (or merged as a sibling) so Bus.Service stays visible to runGate.
   return Layer.mergeAll(Goal.layer, fakeSessionLayer(calls)).pipe(
-    Layer.provide(Storage.defaultLayer),
-    Layer.provide(providerLayer(behavior)),
-    Layer.provide(authLayer),
-    Layer.provide(configLayer),
+    Layer.provide(memoryStorage()),
     Layer.provideMerge(Bus.layer),
   )
 }
@@ -173,30 +100,21 @@ const user = (): MessageV2.User =>
     model: { providerID: "test" as never, modelID: "ignored" as never },
   }) as unknown as MessageV2.User
 
-const assistantSaying = (text: string): MessageV2.WithParts =>
-  ({
-    info: {
-      id: MessageID.ascending(),
-      sessionID: ses,
-      role: "assistant",
-      time: { created: Date.now(), completed: Date.now() },
-    },
-    parts: [{ id: "prt_1" as never, sessionID: ses, messageID: "msg_1" as never, type: "text", text }],
-  }) as unknown as MessageV2.WithParts
-
 const run = <A, R>(
-  behavior: () => { ok: boolean; impossible?: boolean; reason: string },
+  next: Behavior,
   calls: SessionCall[],
   effect: (goal: Goal.Interface) => Effect.Effect<A, never, R>,
-): Promise<A> =>
-  Effect.runPromise(
+): Promise<A> => {
+  behavior = next
+  return Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
         const goal = yield* Goal.Service
         return yield* effect(goal)
-      }).pipe(Effect.provide(layerFor(behavior, calls) as Layer.Layer<R | Goal.Service>)),
+      }).pipe(Effect.provide(layerFor(calls) as Layer.Layer<R | Goal.Service>)),
     ),
   )
+}
 
 describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () => {
   test("no active goal: returns false, never calls the judge", async () => {
@@ -209,7 +127,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       },
       calls,
       (goal) =>
-        Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] }),
+        Goal.runGate({ sessionID: ses, lastUser: user(), judge }),
     )
     expect(stop).toBe(false)
     expect(judgeCalls).toBe(0)
@@ -224,7 +142,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       (goal) =>
         Effect.gen(function* () {
           yield* goal.set(ses, "make the tests pass")
-          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] })
+          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), judge })
           const after = yield* goal.get(ses)
           return { stop, after }
         }),
@@ -243,7 +161,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       (goal) =>
         Effect.gen(function* () {
           yield* goal.set(ses, "do the impossible")
-          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] })
+          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), judge })
           return { stop, after: yield* goal.get(ses) }
         }),
     )
@@ -259,7 +177,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       (goal) =>
         Effect.gen(function* () {
           yield* goal.set(ses, "make test/foo.test.ts pass")
-          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] })
+          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), judge })
           return { stop, after: yield* goal.get(ses) }
         }),
     )
@@ -273,15 +191,8 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
     expect(messages.some((m) => m.role === "user")).toBe(true)
   })
 
-  // OPEN DECISION / real defect found by this test (see reports/rnd/r6-session-tests.md): goal.ts's own
-  // comment on runGate says "fail-open on any judge error so a flaky judge can never trap the user", and
-  // evaluate()'s two call sites both use Effect.promise (not Effect.tryPromise) around generateObject /
-  // streamObject -- a promise rejection there becomes an Effect *defect* (an uncatchable die), not a typed
-  // failure. runGate wraps the evaluate() call in `.pipe(Effect.catch(...))`, which only catches the typed
-  // (E-channel) failure -- and evaluate()'s declared type is `Effect.Effect<Verdict>` (E = never), so that
-  // catch can never fire for any real judge/provider failure. The fix (Effect.catch -> Effect.catchCause)
-  // is unambiguous and lands in its own commit right after this one, inside the FORK_ONLY goal.ts.
-  test("judge failure: the gate fails open, allows the stop and clears the goal", async () => {
+  // Without a verdict nothing is known about the goal: the user is not trapped in the turn, and keeps the goal.
+  test("judge failure: the gate allows the stop and keeps the goal", async () => {
     const calls: SessionCall[] = []
     const result = await run(
       () => {
@@ -291,13 +202,46 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       (goal) =>
         Effect.gen(function* () {
           yield* goal.set(ses, "anything")
-          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] })
+          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: user(), judge })
           return { stop, after: yield* goal.get(ses) }
         }),
     )
     expect(result.stop).toBe(false)
-    expect(result.after).toBeUndefined()
+    expect(result.after).toEqual({ condition: "anything", react: 0 })
     expect(calls).toHaveLength(0)
+  })
+
+  test("a goal cleared during the check does not come back", async () => {
+    const calls: SessionCall[] = []
+    const result = await run(() => ({ ok: false, reason: "not yet" }), calls, (goal) =>
+      Effect.gen(function* () {
+        yield* goal.set(ses, "old")
+        const stop = yield* Goal.runGate({
+          sessionID: ses,
+          lastUser: user(),
+          judge: () => goal.clear(ses).pipe(Effect.andThen(judge())),
+        })
+        return { stop, after: yield* goal.get(ses) }
+      }),
+    )
+    expect(result).toEqual({ stop: false, after: undefined })
+    expect(calls).toHaveLength(0)
+  })
+
+  test("a verdict for the old goal does not touch the goal set during the check", async () => {
+    const calls: SessionCall[] = []
+    const result = await run(() => ({ ok: true, reason: "the old goal is met" }), calls, (goal) =>
+      Effect.gen(function* () {
+        yield* goal.set(ses, "old")
+        const stop = yield* Goal.runGate({
+          sessionID: ses,
+          lastUser: user(),
+          judge: () => goal.set(ses, "new").pipe(Effect.andThen(judge())),
+        })
+        return { stop, after: yield* goal.get(ses) }
+      }),
+    )
+    expect(result).toEqual({ stop: false, after: { condition: "new", react: 0 } })
   })
 
   test("no user model on the turn: returns false without calling the judge (runGate's own early-out)", async () => {
@@ -313,7 +257,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
       (goal) =>
         Effect.gen(function* () {
           yield* goal.set(ses, "anything")
-          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: noModelUser, msgs: [assistantSaying("done")] })
+          const stop = yield* Goal.runGate({ sessionID: ses, lastUser: noModelUser, judge })
           return { stop, after: yield* goal.get(ses) }
         }),
     )
@@ -339,7 +283,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
           return yield* Goal.runGate({
             sessionID: ses,
             lastUser: user(),
-            msgs: [assistantSaying("done")],
+            judge,
             agentID: "worker",
           })
         }),
@@ -359,7 +303,7 @@ describe("Goal.runGate (real Goal.layer, fake judge model, fake Session)", () =>
           const stops: boolean[] = []
           for (let i = 0; i < Goal.MAX_GOAL_REACT + 1; i++) {
             stops.push(
-              yield* Goal.runGate({ sessionID: ses, lastUser: user(), msgs: [assistantSaying("done")] }),
+              yield* Goal.runGate({ sessionID: ses, lastUser: user(), judge }),
             )
           }
           return { stops, after: yield* goal.get(ses) }
@@ -389,7 +333,7 @@ describe("Goal state survives a service layer rebuild (persisted through Storage
           const goal = yield* Goal.Service
           yield* goal.set(ses, "persist me")
           expect(yield* goal.get(ses)).toBeDefined()
-        }).pipe(Effect.provide(layerFor(() => ({ ok: true, reason: "n/a" }), calls))),
+        }).pipe(Effect.provide(layerFor(calls))),
       ),
     )
     // A second, wholly separate top-level run: a different process lifetime in all but name.
@@ -398,7 +342,7 @@ describe("Goal state survives a service layer rebuild (persisted through Storage
         Effect.gen(function* () {
           const goal2 = yield* Goal.Service
           return yield* goal2.get(ses)
-        }).pipe(Effect.provide(layerFor(() => ({ ok: true, reason: "n/a" }), calls))),
+        }).pipe(Effect.provide(layerFor(calls))),
       ),
     )
     expect(afterRestart).toEqual({ condition: "persist me", react: 0 })

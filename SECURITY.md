@@ -20,7 +20,7 @@ If you need true isolation, run Hordecode inside a Docker container or VM.
 
 ### Server Mode
 
-Server mode is opt-in only. When enabled, set `HORDECODE_SERVER_PASSWORD` to require HTTP Basic Auth. `OPENCODE_SERVER_PASSWORD` is also accepted for compatibility. Without this, the server runs unauthenticated (with a warning). It is the end user's responsibility to secure the server - any functionality it provides is not a vulnerability.
+Server mode is opt-in only. Every server listener requires HTTP Basic Auth. Set `HORDECODE_SERVER_PASSWORD` to choose the password (`OPENCODE_SERVER_PASSWORD` is also accepted for compatibility); without it, a random password is generated at each start and printed. It is the end user's responsibility to secure the server - any functionality it provides is not a vulnerability.
 
 ### Out of Scope
 

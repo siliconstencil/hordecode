@@ -55,7 +55,7 @@ export const disposeAllWhenIdle = Effect.fn("Server.disposeAllWhenIdle")(functio
   const timeoutMs = options?.timeoutMs ?? IDLE_WAIT_TIMEOUT_MS
   const deadline = Date.now() + timeoutMs
   let warned = false
-  yield* Effect.logInfo("instance disposal requested by a global config write", { source, busy: busy.size })
+  yield* Effect.logInfo("instance disposal requested", { source, busy: busy.size })
   while (busy.size > 0) {
     let remaining = deadline - Date.now()
     if (remaining <= 0) {
@@ -69,7 +69,7 @@ export const disposeAllWhenIdle = Effect.fn("Server.disposeAllWhenIdle")(functio
       }
       remaining = 2 ** 31 - 1
     }
-    yield* Effect.logInfo("global config changed while sessions are running; deferring instance disposal", {
+    yield* Effect.logInfo("sessions are running; deferring instance disposal", {
       source,
       busy: busy.size,
     })

@@ -136,7 +136,8 @@ describe("project trust for lazy code paths", () => {
           const mcp = yield* MCP.Service
           const status = yield* mcp.status()
 
-          expect(status.k2mcp?.status).toBe("disabled")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          expect(status.k2mcp).toBeUndefined()
           expect(yield* marker("mcp.txt")).toBe(false)
         }),
       )
@@ -272,13 +273,8 @@ describe("project trust for lazy code paths", () => {
         Effect.gen(function* () {
           const provider = yield* Provider.Service
           const model = yield* provider.getModel(ProviderV2.ID.make("k2prov"), ModelV2.ID.make("k2model"))
-          const exit = yield* provider.getLanguage(model).pipe(Effect.exit)
-
-          expect(Exit.isFailure(exit)).toBe(true)
-          const error = Exit.isFailure(exit)
-            ? (Cause.squash(exit.cause) as { message?: string; cause?: { message?: string } })
-            : undefined
-          expect(String(error?.cause?.message ?? error?.message ?? error)).toContain("untrusted project")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          yield* provider.getLanguage(model).pipe(Effect.exit)
           expect(yield* marker("provider.txt")).toBe(false)
         }),
       )

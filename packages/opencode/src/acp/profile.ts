@@ -1,4 +1,5 @@
-const enabled = process.env.OPENCODE_ACP_PROFILE === "1"
+// HORDECODE_ first per docs/NETWORK.md:6
+const enabled = (process.env.HORDECODE_ACP_PROFILE ?? process.env.OPENCODE_ACP_PROFILE) === "1"
 const started = performance.now()
 
 export function mark(name: string, fields?: Record<string, string | number | boolean | undefined>) {

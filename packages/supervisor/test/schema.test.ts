@@ -73,6 +73,11 @@ describe("Supervisor schema", () => {
     expect(result.success).toBe(true)
   })
 
+  test("contextMode accepts fork", () => {
+    expect(ContextMode.safeParse("fork").success).toBe(true)
+    expect(Supervisor.safeParse({ ...base, contextMode: "fork" }).success).toBe(true)
+  })
+
   test("tools accepts INHERIT literal", () => {
     const result = Supervisor.safeParse({ ...base, tools: "INHERIT" })
     expect(result.success).toBe(true)

@@ -79,6 +79,39 @@ describe("tool.assertExternalDirectory", () => {
     }),
   )
 
+  // R7: a symlink inside the project that points outside must ask on the real target.
+  it.instance("asks for a symlink inside the project that resolves outside", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { requests, ctx } = makeCtx()
+      const fsn = require("fs") as typeof import("fs")
+      const outside = fsn.mkdtempSync(path.join(path.dirname(test.directory), "r7-outside-"))
+      fsn.writeFileSync(path.join(outside, "secret.txt"), "dummy")
+      fsn.symlinkSync(outside, path.join(test.directory, "link"))
+
+      yield* assertExternalDirectoryEffect(ctx, path.join(test.directory, "link", "secret.txt"))
+
+      const req = requests.find((r) => r.permission === "external_directory")
+      expect(req).toBeDefined()
+      expect(req!.patterns).toEqual([glob(path.join(fsn.realpathSync(outside), "*"))])
+      fsn.rmSync(outside, { recursive: true, force: true })
+    }),
+  )
+
+  it.instance("does not ask for a symlink inside the project that resolves inside", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { requests, ctx } = makeCtx()
+      const fsn = require("fs") as typeof import("fs")
+      fsn.mkdirSync(path.join(test.directory, "real"))
+      fsn.symlinkSync(path.join(test.directory, "real"), path.join(test.directory, "alias"))
+
+      yield* assertExternalDirectoryEffect(ctx, path.join(test.directory, "alias", "new-file.txt"))
+
+      expect(requests.length).toBe(0)
+    }),
+  )
+
   it.instance("uses target directory when kind=directory", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

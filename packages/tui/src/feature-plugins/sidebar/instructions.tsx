@@ -30,7 +30,7 @@ function View(props: { api: TuiPluginApi }) {
           <For each={list()}>
             {(file) => (
               <box flexDirection="row" gap={1}>
-                <text flexShrink={0} fg={theme().primary}>
+                <text flexShrink={0} fg={(theme().primaryText ?? theme().primary)}>
                   •
                 </text>
                 <text fg={theme().textMuted} wrapMode="none">

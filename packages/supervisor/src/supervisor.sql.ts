@@ -18,7 +18,8 @@ export const SupervisorRegistryTable = sqliteTable(
     lifecycle: text().$type<"ephemeral" | "persistent">().notNull(),
     agent: text().notNull(),
     description: text().notNull(),
-    context_mode: text().$type<"none" | "state" | "full">().notNull(),
+    // Hordecode fork mode in the registry row.
+    context_mode: text().$type<"none" | "state" | "full" | "fork">().notNull(),
     context_watermark: text().$type<MessageID>(),
     background: integer({ mode: "boolean" }).notNull(),
     tools: text({ mode: "json" }).$type<readonly string[] | "INHERIT">(),

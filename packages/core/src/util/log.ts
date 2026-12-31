@@ -19,6 +19,8 @@ const keep = 10
 // unbounded file, and cap the total of archived logs so the directory can't
 // fill the disk. The active file is excluded from the total and kept separate.
 const MAX_FILE_SIZE = 50 * 1024 * 1024
+// A log that changed this recently may belong to a running process; only the size budget removes it.
+const RECENT_MS = 24 * 60 * 60 * 1000
 const MAX_TOTAL_SIZE = 200 * 1024 * 1024
 
 let level: Level = "INFO"
@@ -94,7 +96,7 @@ export async function init(options: Options) {
   } else {
     await fs.truncate(logpath).catch(() => {})
   }
-  stream = createWriteStream(logpath, { flags: "a" })
+  stream = open(logpath)
   written = 0
   write = async (msg: any) => {
     written += Buffer.byteLength(msg)
@@ -102,13 +104,14 @@ export async function init(options: Options) {
       written = 0
       await rotate()
     }
-    return new Promise((resolve, reject) => {
-      stream!.write(msg, (err) => {
-        if (err) reject(err)
-        else resolve(msg.length)
-      })
-    })
+    // Nobody awaits a log line, so a rejected write (full disk) would be an unhandled rejection.
+    return new Promise((resolve) => stream!.write(msg, () => resolve(msg.length)))
   }
+}
+
+// A log that cannot be written must not end the app: without a listener the stream's error is thrown.
+function open(target: string) {
+  return createWriteStream(target, { flags: "a" }).on("error", () => {})
 }
 
 // Archive the active file as <logpath>.<timestamp> and start a fresh one at the
@@ -117,7 +120,7 @@ export async function init(options: Options) {
 async function rotate() {
   const previous = stream
   await fs.rename(logpath, `${logpath}.${stamp()}`).catch(() => {})
-  stream = createWriteStream(logpath, { flags: "a" })
+  stream = open(logpath)
   if (previous) previous.end()
   void cleanup(Global.Path.log)
 }
@@ -132,17 +135,18 @@ async function cleanup(dir: string) {
       .filter((name) => name.includes(".log") && path.join(dir, name) !== logpath)
       .map(async (name) => {
         const stat = await fs.stat(path.join(dir, name)).catch(() => null)
-        return stat?.isFile() ? { name, size: stat.size } : null
+        return stat?.isFile() ? { name, size: stat.size, changed: stat.mtimeMs } : null
       }),
   )
-  // Sort oldest first by name; filenames are timestamp-encoded so lexical order
-  // is chronological within each family.
-  const files = stats.flatMap((f) => (f ? [f] : [])).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  // Oldest change first. By name, the session logs (<iso>.log) of processes that still run came before every old
+  // dev.log archive and were deleted under them.
+  const files = stats.flatMap((f) => (f ? [f] : [])).sort((a, b) => a.changed - b.changed)
+  const recent = Date.now() - RECENT_MS
 
   let total = files.reduce((sum, f) => sum + f.size, 0)
   let remaining = files.length
   const doomed = files.filter((f) => {
-    if (remaining <= keep && total <= MAX_TOTAL_SIZE) return false
+    if (total <= MAX_TOTAL_SIZE && (remaining <= keep || f.changed > recent)) return false
     total -= f.size
     remaining -= 1
     return true

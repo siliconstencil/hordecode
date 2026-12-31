@@ -6,6 +6,10 @@
 //   1) parsePath must accept episodic paths and produce scope='episodic',
 //      scope_id=<thread_id or ''>, type='episodic', key=<id>.
 //   2) reconcile() must NOT call console.warn for episodic paths.
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { describe, expect, test, spyOn } from "bun:test"
 import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
@@ -13,6 +17,7 @@ import { parsePath } from "./paths"
 import * as MemoryModule from "./service"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
+const lockLayer = AppNodeBuilder.build(LayerNode.group([FSUtil.node, EffectFlock.node]))
 const Memory = { Service: MemoryModule.Service, layer: MemoryModule.layer }
 
 function makeConfigLayer() {
@@ -52,7 +57,7 @@ describe("reconcile() no-warn on episodic", () => {
   test("reconcile() does not console.warn 'path outside memory layout' for an episodic row from saveSession", async () => {
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer()
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {})

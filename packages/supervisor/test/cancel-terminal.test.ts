@@ -28,6 +28,7 @@ import type { InstanceContext } from "@opencode-ai/project/instance"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import { Service as RegistryService, layer as registryLayer } from "../src/registry"
 import * as Supervisor from "../src/spawn"
+import { FailureClassifier } from "../src/failure-classifier"
 import { SupervisorTurn } from "../src/turn"
 
 const PROJECT_ID = "proj_cancel_terminal"
@@ -75,6 +76,7 @@ const fakeDeps = Layer.mergeAll(
 const AppLayer = Supervisor.layer.pipe(
   Layer.provideMerge(registryLayer.pipe(Layer.provide(Bus.layer))),
   Layer.provide(fakeDeps),
+  Layer.provide(Layer.succeed(FailureClassifier.Service, FailureClassifier.Service.of({ retryable: () => false }))),
 )
 
 const runtime = ManagedRuntime.make(AppLayer)

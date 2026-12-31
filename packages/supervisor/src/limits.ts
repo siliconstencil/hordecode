@@ -76,9 +76,11 @@ export function subagentDepthRefusal(limit: number) {
 }
 
 export function subagentBreadthRefusal(slotLimit: number) {
+  const subject = slotLimit === 1 ? "1 subagent is" : `${slotLimit} subagents are`
+  const wait = slotLimit === 1 ? "Wait for it to finish" : "Wait for one to finish"
   return slotLimit < MAX_SUBAGENTS
-    ? `${slotLimit} subagents are already running in this session (limit ${slotLimit}). Wait for one to finish, or raise "supervisor.max_subagents" (up to ${MAX_SUBAGENTS}).`
-    : `${slotLimit} subagents are already running in this session, the most the supervisor runs at once. Wait for one to finish.`
+    ? `${subject} already running in this session (limit ${slotLimit}). ${wait}, or raise "supervisor.max_subagents" (up to ${MAX_SUBAGENTS}).`
+    : `${subject} already running in this session, the most the supervisor runs at once. ${wait}.`
 }
 
 // The subset of a Session service the limit walk needs. Both the core and opencode Session

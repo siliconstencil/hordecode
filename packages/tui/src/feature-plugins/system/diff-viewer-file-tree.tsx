@@ -8,11 +8,16 @@ import { Panel } from "./diff-viewer-ui"
 
 const FILE_TREE_STATUS_WIDTH = 2
 
+export function fileTreeSelectedTextColor(theme: DiffViewerFileTreeTheme): ColorInput {
+  return theme.primaryText ?? theme.primary
+}
+
 export type DiffViewerFileTreeTheme = {
   readonly background: RGBA
   readonly backgroundPanel: ColorInput
   readonly backgroundElement: ColorInput
   readonly primary: ColorInput
+  readonly primaryText?: ColorInput
   readonly secondary: ColorInput
   readonly selectedListItemText: ColorInput
   readonly text: RGBA
@@ -94,7 +99,7 @@ export function DiffViewerFileTree(props: DiffViewerFileTreeProps) {
                           highlighted()
                             ? props.theme.background
                             : selected()
-                              ? props.theme.primary
+                              ? fileTreeSelectedTextColor(props.theme)
                               : reviewed() || row.kind === "directory"
                                 ? props.theme.textMuted
                                 : props.theme.text

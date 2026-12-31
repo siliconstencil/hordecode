@@ -48,9 +48,13 @@ export function fuseRrfWeighted(
   return fused
 }
 
-function jaccard(a: string, b: string): number {
-  const ta = new Set(a.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])
-  const tb = new Set(b.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])
+// Hordecode-own: MiMo 0.1.12 has no MMR step. The token set of a body is
+// built once per candidate and reused for every pairwise comparison.
+function tokenSet(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])
+}
+
+function jaccardSets(ta: Set<string>, tb: Set<string>): number {
   if (ta.size === 0 && tb.size === 0) return 0
   let inter = 0
   for (const t of ta) if (tb.has(t)) inter++
@@ -87,6 +91,12 @@ export function mmrSelect<T extends { id: string; score: number; body: string; e
   const norm = (s: number) => (s - minScore) / range
   const selected: T[] = []
   const remaining = [...sorted]
+  const tokens = new Map<T, Set<string>>()
+  const tokensOf = (c: T) => {
+    let t = tokens.get(c)
+    if (!t) tokens.set(c, (t = tokenSet(c.body)))
+    return t
+  }
   // first pick highest score
   selected.push(remaining.shift()!)
   while (selected.length < cap && remaining.length > 0) {
@@ -98,7 +108,7 @@ export function mmrSelect<T extends { id: string; score: number; body: string; e
       for (const sel of selected) {
         let sim = 0
         if (cand.embedding && sel.embedding) sim = cosineSim(cand.embedding, sel.embedding)
-        else sim = jaccard(cand.body, sel.body)
+        else sim = jaccardSets(tokensOf(cand), tokensOf(sel))
         if (sim > maxSim) maxSim = sim
       }
       const mmr = lambda * norm(cand.score) - (1 - lambda) * maxSim
@@ -119,8 +129,50 @@ export function typeBoost(type: string): number {
   return 1.0
 }
 
+// Hordecode-own: recency half-life. The former 14 days cut a 100-day-old note to under 1% of a fresh one and lost
+// top-1 hits on a labelled note set; 90 days keeps the recency prior (60-120 days measured alike).
+export const DECAY_HALF_LIFE_DAYS = 90
+
 export function timeDecay(lastIndexedAt: number, now = Date.now()): number {
-  return Math.exp((Math.log(0.5) / (14 * 24 * 60 * 60 * 1000)) * Math.max(0, now - lastIndexedAt))
+  return Math.exp((Math.log(0.5) / (DECAY_HALF_LIFE_DAYS * 24 * 60 * 60 * 1000)) * Math.max(0, now - lastIndexedAt))
+}
+
+// Hordecode-own: English function words. They make the OR-joined FTS query match most rows (search p95 about 780 ms
+// with them, 160 ms without on 2,850 notes; hit counts within one of each other) and hide the overlap check below.
+const STOPWORDS = new Set(
+  "a an the of to in on at by for with from and or but if then so as is are was were be been being do does did done how what why when where which who whom whose that this these those it its into about after before than too very can could should would may might will shall not no nor also any all each both few more most other some such only own same s t just there here their them they we you your i me my he she his her him us our over under again further once during while between out up down off above below until against through".split(
+    " ",
+  ),
+)
+export function isStopword(token: string): boolean {
+  return STOPWORDS.has(token.toLowerCase())
+}
+
+export function contentTokens(query: string): string[] {
+  const out = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) => t.toLowerCase()).filter((t) => !STOPWORDS.has(t))
+  return [...new Set(out)]
+}
+
+// Share of the query's content words that the best of the given bodies contains (substring match, lower-cased).
+export function lexicalCoverage(tokens: string[], bodies: string[]): number {
+  if (tokens.length === 0) return 1
+  let best = 0
+  for (const body of bodies) {
+    const lower = body.toLowerCase()
+    let n = 0
+    for (const t of tokens) if (lower.includes(t)) n++
+    if (n > best) best = n
+  }
+  return best / tokens.length
+}
+
+// Hordecode-own soft flag: bge-small cosines sit in a compressed 0.5-1 band (BAAI/bge-small-en-v1.5 model card), so no
+// cosine cut alone separates "nothing relevant" from a paraphrase. Weak cosine AND under half of the query's content
+// words in the best lexical hit flagged 0 of 100 answerable and 71% of 80 unanswerable queries on a labelled set.
+export const LOW_CONFIDENCE_COSINE = 0.66
+export const LOW_CONFIDENCE_COVERAGE = 0.5
+export function isLowConfidence(bestCosine: number, coverage: number): boolean {
+  return bestCosine < LOW_CONFIDENCE_COSINE && coverage < LOW_CONFIDENCE_COVERAGE
 }
 
 export function floorFilter<T extends { score: number }>(rows: T[], floorRatio: number): T[] {

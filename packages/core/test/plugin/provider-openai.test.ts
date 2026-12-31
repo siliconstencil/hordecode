@@ -1,7 +1,8 @@
 import { AISDK } from "@opencode-ai/core/aisdk"
 import { describe, expect } from "bun:test"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
-import { Effect } from "effect"
+import { Duration, Effect } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Integration } from "@opencode-ai/core/integration"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -25,6 +26,17 @@ const addPlugin = Effect.fn(function* () {
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Expected value")
   return value
+}
+
+function eventually<A extends { status: string }>(effect: Effect.Effect<A>): Effect.Effect<A> {
+  return Effect.gen(function* () {
+    let value = yield* effect
+    for (let i = 0; i < 100 && value.status === "pending"; i++) {
+      yield* Effect.yieldNow
+      value = yield* effect
+    }
+    return value
+  })
 }
 
 function fakeSelectorSdk(calls: string[]) {
@@ -173,4 +185,87 @@ describe("OpenAIPlugin", () => {
       ).toBe(true)
     }),
   )
+
+  it.effect("stops headless device polling at expires_in and reports OpenAI", () => {
+    const state = { polls: 0 }
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const previous = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.includes("/deviceauth/usercode")) {
+            return Response.json({ device_auth_id: "dev", user_code: "CODE", interval: "1", expires_in: 1 })
+          }
+          state.polls++
+          return Response.json({ error: "authorization_pending" }, { status: 403 })
+        }) as typeof fetch
+        return { restore: () => (globalThis.fetch = previous) }
+      }),
+      () =>
+        Effect.gen(function* () {
+          yield* addPlugin()
+          const integration = yield* Integration.Service
+          const attempt = yield* integration.connection.oauth({
+            integrationID: Integration.ID.make("openai"),
+            methodID: Integration.MethodID.make("chatgpt-headless"),
+            inputs: {},
+          })
+          yield* TestClock.adjust(Duration.seconds(3))
+          yield* Effect.yieldNow
+          const status = yield* eventually(integration.attempt.status(attempt.attemptID))
+          expect(status.status).toBe("failed")
+          if (status.status === "failed") expect(status.message).toContain("OpenAI device authorization expired")
+          expect(state.polls).toBe(1)
+        }),
+      (patch) => Effect.sync(patch.restore),
+    )
+  })
+
+  it.effect("grows the headless device poll interval after slow_down", () => {
+    const state = { polls: 0 }
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const previous = globalThis.fetch
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = String(input)
+          if (url.includes("/deviceauth/usercode")) {
+            return Response.json({ device_auth_id: "dev", user_code: "CODE", interval: "1", expires_in: 60 })
+          }
+          if (url.includes("/deviceauth/token")) {
+            state.polls++
+            if (state.polls === 1) return Response.json({ error: "slow_down" }, { status: 403 })
+            return Response.json({ authorization_code: "code", code_verifier: "verifier" })
+          }
+          return Response.json({
+            id_token: "id",
+            access_token: "access",
+            refresh_token: "refresh",
+            expires_in: 3600,
+          })
+        }) as typeof fetch
+        return { restore: () => (globalThis.fetch = previous) }
+      }),
+      () =>
+        Effect.gen(function* () {
+          yield* addPlugin()
+          const integration = yield* Integration.Service
+          const attempt = yield* integration.connection.oauth({
+            integrationID: Integration.ID.make("openai"),
+            methodID: Integration.MethodID.make("chatgpt-headless"),
+            inputs: {},
+          })
+          yield* Effect.yieldNow
+          expect(state.polls).toBe(1)
+          yield* TestClock.adjust(Duration.seconds(5))
+          yield* Effect.yieldNow
+          expect(state.polls).toBe(1)
+          yield* TestClock.adjust(Duration.seconds(4))
+          yield* Effect.yieldNow
+          const status = yield* eventually(integration.attempt.status(attempt.attemptID))
+          expect(state.polls).toBe(2)
+          expect(status.status).toBe("complete")
+        }),
+      (patch) => Effect.sync(patch.restore),
+    )
+  })
 })

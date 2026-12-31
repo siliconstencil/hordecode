@@ -18,6 +18,7 @@ type Flow =
 type Hit = {
   url: URL
   body: Record<string, unknown>
+  headers: Record<string, string | undefined>
 }
 
 type Match = (hit: Hit) => boolean
@@ -46,6 +47,7 @@ type HttpError = {
   type: "http-error"
   status: number
   body: unknown
+  headers?: Record<string, string>
 }
 
 export type Item = Sse | HttpError
@@ -96,12 +98,12 @@ function finishLine(reason: string, usage?: Usage) {
   return chunk({ finish: reason, usage })
 }
 
-function toolStartLine(id: string, name: string) {
+function toolStartLine(id: string, name: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           id,
           type: "function",
           function: {
@@ -114,12 +116,12 @@ function toolStartLine(id: string, name: string) {
   })
 }
 
-function toolArgsLine(value: string) {
+function toolArgsLine(value: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           function: {
             arguments: value,
           },
@@ -415,7 +417,7 @@ function modelFrom(body: unknown) {
   return body.model
 }
 
-function send(item: Sse) {
+function send(item: Sse, onEnd?: Effect.Effect<void>) {
   const head = bytes(item.head)
   const tail = bytes([...item.tail, ...(item.hang || item.error ? [] : [done])])
   const empty = Stream.fromIterable<Uint8Array>([])
@@ -426,17 +428,25 @@ function send(item: Sse) {
   let end: Stream.Stream<Uint8Array, unknown> = empty
   if (item.error) end = Stream.concat(empty, Stream.fail(item.error))
   else if (item.hang) end = Stream.concat(empty, Stream.never)
-
-  return HttpServerResponse.stream(Stream.concat(body, end), { contentType: "text/event-stream" })
+  const stream = Stream.concat(body, end)
+  return HttpServerResponse.stream(onEnd ? Stream.ensuring(stream, onEnd) : stream, {
+    contentType: "text/event-stream",
+  })
 }
 
 const reset = Effect.fn("TestLLMServer.reset")(function* (item: Sse) {
   const req = yield* HttpServerRequest.HttpServerRequest
   const res = NodeHttpServerRequest.toServerResponse(req)
   yield* Effect.sync(() => {
-    res.writeHead(200, { "content-type": "text/event-stream" })
-    for (const part of item.head) res.write(line(part))
-    for (const part of item.tail) res.write(line(part))
+    const payload = [...item.head, ...item.tail].map(line).join("")
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "content-length": String(Buffer.byteLength(payload) + 1024),
+    })
+    res.write(payload)
+  })
+  yield* Effect.sleep("25 millis")
+  yield* Effect.sync(() => {
     res.destroy(new Error("connection reset"))
   })
   return yield* Effect.never
@@ -446,6 +456,7 @@ function fail(item: HttpError) {
   return HttpServerResponse.text(JSON.stringify(item.body), {
     status: item.status,
     contentType: "application/json",
+    headers: item.headers,
   })
 }
 
@@ -501,6 +512,15 @@ export class Reply {
     return this
   }
 
+  // Hordecode: SSE review fix - expose finish "length" so output-length continuation is testable.
+  length() {
+    this.#finish = "length"
+    this.#hang = false
+    this.#error = undefined
+    this.#reset = false
+    return this
+  }
+
   toolCalls() {
     this.#finish = "tool_calls"
     this.#hang = false
@@ -509,11 +529,20 @@ export class Reply {
     return this
   }
 
-  tool(name: string, input: unknown) {
+  tool(name: string, input: unknown, index = 0) {
     const id = this.#id()
     const args = JSON.stringify(input)
-    this.#tail = [...this.#tail, toolStartLine(id, name), toolArgsLine(args)]
+    this.#tail = [...this.#tail, toolStartLine(id, name, index), toolArgsLine(args, index)]
     return this.toolCalls()
+  }
+
+  // The stream closes without any finish_reason.
+  noFinish() {
+    this.#finish = undefined
+    this.#hang = false
+    this.#error = undefined
+    this.#reset = false
+    return this
   }
 
   pendingTool(name: string, input: unknown) {
@@ -565,11 +594,12 @@ export function reply() {
   return new Reply()
 }
 
-export function httpError(status: number, body: unknown): Item {
+export function httpError(status: number, body: unknown, headers?: Record<string, string>): Item {
   return {
     type: "http-error",
     status,
     body,
+    headers,
   }
 }
 
@@ -597,10 +627,11 @@ function item(input: Item | Reply) {
   return input instanceof Reply ? input.item() : input
 }
 
-function hit(url: string, body: unknown) {
+function hit(url: string, body: unknown, headers: Record<string, string | undefined> = {}) {
   return {
     url: new URL(url, "http://localhost"),
     body: body && typeof body === "object" ? (body as Record<string, unknown>) : {},
+    headers,
   } satisfies Hit
 }
 
@@ -621,7 +652,7 @@ namespace TestLLMServer {
     readonly toolHang: (name: string, input: unknown) => Effect.Effect<void>
     readonly reason: (value: string, opts?: { text?: string; usage?: Usage }) => Effect.Effect<void>
     readonly fail: (message?: unknown) => Effect.Effect<void>
-    readonly error: (status: number, body: unknown) => Effect.Effect<void>
+    readonly error: (status: number, body: unknown, headers?: Record<string, string>) => Effect.Effect<void>
     readonly hang: Effect.Effect<void>
     readonly hold: (value: string, wait: PromiseLike<unknown>) => Effect.Effect<void>
     readonly reset: Effect.Effect<void>
@@ -631,6 +662,9 @@ namespace TestLLMServer {
     readonly inputs: Effect.Effect<Record<string, unknown>[]>
     readonly pending: Effect.Effect<number>
     readonly misses: Effect.Effect<Hit[]>
+    readonly titleHang: Effect.Effect<void>
+    readonly titleError: (status: number, body: unknown, headers?: Record<string, string>) => Effect.Effect<void>
+    readonly titleStats: Effect.Effect<{ active: number; maxActive: number }>
   }
 }
 
@@ -645,6 +679,9 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
       let list: Queue[] = []
       let waits: Wait[] = []
       let misses: Hit[] = []
+      let titleList: Item[] = []
+      let activeTitles = 0
+      let maxActiveTitles = 0
 
       const queue = (...input: (Item | Reply)[]) => {
         list = [...list, ...input.map((value) => ({ item: item(value) }))]
@@ -672,11 +709,28 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
       const handle = Effect.fn("TestLLMServer.handle")(function* (mode: "chat" | "responses") {
         const req = yield* HttpServerRequest.HttpServerRequest
         const body = yield* req.json.pipe(Effect.orElseSucceed(() => ({})))
-        const current = hit(req.originalUrl, body)
+        const current = hit(req.originalUrl, body, req.headers)
         if (isTitleRequest(body)) {
           hits = [...hits, current]
+          activeTitles = activeTitles + 1
+          maxActiveTitles = Math.max(maxActiveTitles, activeTitles)
           yield* notify()
+          const onEnd = Effect.sync(() => {
+            activeTitles = activeTitles - 1
+          })
+          const queued = titleList[0]
+          if (queued) {
+            titleList = titleList.slice(1)
+            const tracked = item(queued)
+            if (tracked.type !== "sse") {
+              activeTitles = activeTitles - 1
+              return fail(tracked)
+            }
+            if (mode === "responses") return send(responses(tracked, modelFrom(body)), onEnd)
+            return send(tracked, onEnd)
+          }
           const auto: Sse = { type: "sse", head: [role()], tail: [textLine("E2E Title"), finishLine("stop")] }
+          activeTitles = activeTitles - 1
           if (mode === "responses") return send(responses(auto, modelFrom(body)))
           return send(auto)
         }
@@ -747,8 +801,12 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         fail: Effect.fn("TestLLMServer.fail")(function* (message: unknown = "boom") {
           queue(reply().streamError(message).item())
         }),
-        error: Effect.fn("TestLLMServer.error")(function* (status: number, body: unknown) {
-          queue(httpError(status, body))
+        error: Effect.fn("TestLLMServer.error")(function* (
+          status: number,
+          body: unknown,
+          headers?: Record<string, string>,
+        ) {
+          queue(httpError(status, body, headers))
         }),
         hang: Effect.gen(function* () {
           queue(reply().hang().item())
@@ -761,6 +819,9 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
           list = []
           waits = []
           misses = []
+          titleList = []
+          activeTitles = 0
+          maxActiveTitles = 0
         }),
         hits: Effect.sync(() => [...hits]),
         calls: Effect.sync(() => hits.length),
@@ -773,6 +834,17 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         inputs: Effect.sync(() => hits.map((hit) => hit.body)),
         pending: Effect.sync(() => list.length),
         misses: Effect.sync(() => [...misses]),
+        titleHang: Effect.sync(() => {
+          titleList = [...titleList, reply().hang().item()]
+        }),
+        titleError: Effect.fn("TestLLMServer.titleError")(function* (
+          status: number,
+          body: unknown,
+          headers?: Record<string, string>,
+        ) {
+          titleList = [...titleList, httpError(status, body, headers)]
+        }),
+        titleStats: Effect.sync(() => ({ active: activeTitles, maxActive: maxActiveTitles })),
       })
     }),
   ).pipe(Layer.provide(HttpRouter.layer), Layer.provide(NodeHttpServer.layer(() => Http.createServer(), { port: 0 })))

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto"
 import { Effect, ManagedRuntime } from "effect"
 
 const { AppLayer } = await import("@/effect/app-runtime")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { ProjectID } = await import("@opencode-ai/project/schema")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { memoMap } = await import("@opencode-ai/core/effect/memo-map")

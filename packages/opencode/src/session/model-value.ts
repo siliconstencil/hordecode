@@ -56,9 +56,8 @@ export const crossProviderRefusal = Effect.fnUntraced(function* (
   const models = Object.values(providers[sessionProviderID]?.models ?? {}).map((m) => `${m.providerID}/${m.id}`)
   const listed = models.length > 0 ? models.join(", ") : "none configured"
   return (
-    `model "${ref}" is on provider "${parsed.providerID}", but this session runs on "${sessionProviderID}". ` +
-    `A model chosen in a tool call must stay on the session provider. ` +
-    `Models on "${sessionProviderID}": ${listed}. ` +
-    `Set "supervisor.allow_cross_provider_models": true to allow a model from another provider.`
+    `The model "${ref}" is on provider "${parsed.providerID}", but this session runs on "${sessionProviderID}"; ` +
+    `choose a model on "${sessionProviderID}" (${listed}) or set ` +
+    `"supervisor.allow_cross_provider_models": true to allow a model from another provider.`
   )
 })

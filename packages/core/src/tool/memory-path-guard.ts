@@ -1,8 +1,12 @@
+import * as os from "os"
 import * as path from "path"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import type { SessionID } from "../session/schema"
 import { projectMemoryKey } from "../session/checkpoint-paths"
 import { FSUtil } from "../fs-util"
+import { PathCase } from "../util/path-case"
+import { Global } from "../global"
+import type { EffectFlock } from "../util/effect-flock"
 import type { DreamMemoryScope } from "../session/dream-scope"
 
 const VALID_SCOPES = ["global", "projects", "sessions"] as const
@@ -10,6 +14,11 @@ const VALID_SCOPES = ["global", "projects", "sessions"] as const
 // CW1: contract from MiMo packages/cli/src/session/checkpoint.ts:447
 // (read/write/edit/glob/grep/task). MiMo limits by instruction only; refusing
 // non-contract tools at execution is the departure.
+// apply_patch is in the contract as in MiMo 0.1.12
+// packages/opencode/src/agent/prompt/checkpoint-writer.txt:154 ("Use Edit/Write on
+// Claude models, apply_patch on GPT-5+ models"). GPT-5+ models get apply_patch
+// instead of edit/write (opencode/src/tool/registry.ts usePatch), so without it the
+// writer had no file tool on those models.
 /** Tools the checkpoint-writer agent may execute. A fork:false writer request
  *  advertises exactly this set (ForkContext.toolSchema); this set is also
  *  enforced at execution for any call that still arrives. */
@@ -17,6 +26,7 @@ export const CHECKPOINT_WRITER_TOOLS: ReadonlySet<string> = new Set([
   "read",
   "write",
   "edit",
+  "apply_patch",
   "glob",
   "grep",
   "task",
@@ -35,9 +45,9 @@ export function checkpointWriterToolRefusal(agentName: string, toolName: string)
   if (agentName !== "checkpoint-writer") return undefined
   if (CHECKPOINT_WRITER_TOOLS.has(toolName)) return undefined
   return (
-    `The checkpoint-writer agent may only use read, write, edit, glob, grep, task.\n` +
+    `The checkpoint-writer agent may only use read, write, edit, apply_patch, glob, grep, task.\n` +
     `Refused: the "${toolName}" tool is outside that contract.\n` +
-    `Use write or edit for <MEMORY_PATH> and <CHECKPOINT_PATH>; use task for task state.`
+    `Use write or edit (apply_patch on GPT-5+ models) for <MEMORY_PATH> and <CHECKPOINT_PATH>; use task for task state.`
   )
 }
 
@@ -59,7 +69,7 @@ export function assertAgentWriteSandbox(input: {
   memoryRoot: string
   worktree: string
   /** Exact instance directory. Required to resolve `.hordecode` when a non-git
-   *  project reports the filesystem root as its worktree (DS1). */
+   *  project reports the filesystem root as its worktree. */
   directory?: string
   /** True when the writing session descends from a checkpoint-writer session. */
   writerDescendant?: boolean
@@ -111,9 +121,9 @@ export function assertAgentWriteSandbox(input: {
 
 /** True when `child` is `root` itself or nested under it. Normalizes a trailing
  *  separator so `/a/memory` does not match `/a/memory-other`. */
+// Hordecode-own: case folds on Windows and macOS (util/path-case.ts), as the external_directory check does.
 function pathContains(root: string, child: string): boolean {
-  const normalizedRoot = root.endsWith(path.sep) ? root.slice(0, -1) : root
-  return child === normalizedRoot || child.startsWith(normalizedRoot + path.sep)
+  return PathCase.within(root, child)
 }
 
 const TASK_ID_RE = /^T\d+(\.\d+)*$/
@@ -148,7 +158,7 @@ function isCheckpointWriterAllowed(parts: string[]): boolean {
       return file === "checkpoint.md" || file === "notes.md" || file.startsWith("checkpoint-")
     }
     if (rest.length === 3 && rest[0] === "tasks") {
-      return TASK_ID_RE.test(rest[1]) && rest[2].endsWith(".md")
+      return TASK_ID_RE.test(PathCase.insensitive() ? rest[1].toUpperCase() : rest[1]) && rest[2].endsWith(".md")
     }
     return false
   }
@@ -214,7 +224,7 @@ export function assertMemoryWriteAllowed(input: {
   agentName: string
   memoryRoot: string
   projectID: ProjectID
-  /** SX2: exact working directory; resolves the non-git project memory key. */
+  /** Exact working directory; resolves the non-git project memory key. */
   directory?: string
   sessionID: SessionID
   taskId?: string
@@ -222,7 +232,7 @@ export function assertMemoryWriteAllowed(input: {
   writeEnabled?: boolean
 }): void {
   const { target, agentName, memoryRoot, projectID, sessionID } = input
-  // SX2: owner decision -- the hint and allowlist must name the same key the
+  // The hint and allowlist must name the same key the
   // checkpoint writer uses. MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30
   // keys by project id only; the directory-derived non-git key is the departure.
   // Core external-directory.ts:110-116 previously passed only the raw project id.
@@ -231,8 +241,7 @@ export function assertMemoryWriteAllowed(input: {
   const notesFile = path.join(memoryRoot, "sessions", sessionID, "notes.md")
   const checkpointFile = path.join(memoryRoot, "sessions", sessionID, "checkpoint.md")
   const taskMemDir = path.join(memoryRoot, "sessions", sessionID, "tasks")
-  const normalizedRoot = memoryRoot.endsWith(path.sep) ? memoryRoot : memoryRoot + path.sep
-  if (!target.startsWith(normalizedRoot)) return
+  if (!pathContains(memoryRoot, target)) return
 
   // Memory write switch. Deliberately worded so the refusal cannot be mistaken
   // for a path/permission problem -- a model that reads "not allowed here" tends to
@@ -254,8 +263,9 @@ export function assertMemoryWriteAllowed(input: {
     )
   }
 
-  const rel = path.relative(memoryRoot, target)
-  const parts = rel.split(path.sep)
+  const rel = PathCase.below(memoryRoot, target) ?? path.relative(memoryRoot, target)
+  // Segment names compare case-folded where the filesystem folds case; ids keep their spelling.
+  const parts = rel.split(path.sep).map((part) => PathCase.fold(part))
 
   if (parts.length < 2) {
     throw new Error(formatMainAgentHelp(memoryFile, notesFile, target))
@@ -290,7 +300,7 @@ export function assertMemoryWriteAllowed(input: {
     if (
       input.taskId &&
       parts[2] === "tasks" &&
-      parts[3] === input.taskId &&
+      parts[3] === PathCase.fold(input.taskId) &&
       parts.length >= 5 &&
       parts[parts.length - 1].endsWith(".md")
     ) {
@@ -359,7 +369,7 @@ export function dreamMemoryPathAllowed(input: {
   const scopedFiles = [...input.scope.checkpointFiles, ...input.scope.notesFiles].map(canonical)
   return (
     pathContains(projectDir, target) ||
-    (input.mode === "read" && (target === globalFile || scopedFiles.includes(target)))
+    (input.mode === "read" && (PathCase.equal(target, globalFile) || scopedFiles.some((file) => PathCase.equal(file, target))))
   )
 }
 
@@ -399,4 +409,57 @@ function canonical(p: string): string {
   if (resolved !== path.resolve(p)) return resolved
   const parent = FSUtil.resolve(path.dirname(p))
   return path.join(parent, path.basename(p))
+}
+
+export const MEMORY_LOCK_TIMEOUT_MS = 10_000
+
+export function isMemoryPath(target: string, root = Global.Path.memory): boolean {
+  return pathContains(canonical(root), canonical(target))
+}
+
+export function memoryLockKey(target: string): string {
+  // Two spellings of one file on a case-insensitive filesystem share one lock.
+  return PathCase.fold(canonical(target))
+}
+
+export function memoryLockMessage(tool: string, target: string, error: EffectFlock.LockError): string {
+  if (error._tag === "LockTimeoutError") {
+    return `${tool}: timed out after ${MEMORY_LOCK_TIMEOUT_MS / 1000}s waiting for the memory file lock on ${target}; another writer is active. Retry.`
+  }
+  return `${tool}: memory file lock on ${target} is compromised (${error.detail}); retry.`
+}
+
+// Hordecode-own; extends the file-tool memory lock to shell.
+/** Key of the root lock: shell commands that touch memory hold it exclusive, file
+ *  tools and the memory service hold it shared (then their per-file key). */
+export function memoryRootLockKey(root = Global.Path.memory): string {
+  return memoryLockKey(root)
+}
+
+// Hordecode-own; extends the file-tool memory lock to shell.
+/**
+ * True when a shell command may touch memory: its text names the memory root in
+ * any spelling (absolute, `~`, `$HOME`, `${HOME}`, or the trailing two path
+ * components such as `hordecode/memory` that env-built paths still spell out),
+ * or its working directory is inside the root. One substring pass; false for
+ * ordinary commands. Over-matching only costs a lock, never correctness.
+ */
+export function commandTouchesMemory(
+  command: string,
+  cwd: string | undefined,
+  root = Global.Path.memory,
+  home = os.homedir(),
+): boolean {
+  const abs = PathCase.fold(path.resolve(root))
+  if (cwd && pathContains(abs, path.resolve(cwd))) return true
+  command = PathCase.fold(command)
+  home = PathCase.fold(home)
+  if (command.includes(abs)) return true
+  const tail = path.basename(path.dirname(abs)) + "/" + path.basename(abs)
+  if (command.includes(tail)) return true
+  if (home && pathContains(path.resolve(home), abs)) {
+    const rel = abs.slice(path.resolve(home).length)
+    if (command.includes("~" + rel) || command.includes("$HOME" + rel) || command.includes("${HOME}" + rel)) return true
+  }
+  return false
 }

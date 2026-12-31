@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { floorFilter, fuseRrf, RRF_K, timeDecay, typeBoost } from "./rrf"
+import { floorFilter, fuseRrf, mmrSelect, RRF_K, timeDecay, typeBoost } from "./rrf"
 
 describe("fuseRrf", () => {
   test("id present in both lists has fused score = sum 1/(K+rank) from each", () => {
@@ -80,11 +80,11 @@ describe("typeBoost / timeDecay / floorFilter (BM25 fallback scoring)", () => {
     expect(typeBoost("unknown")).toBe(1.0)
   })
 
-  test("timeDecay: now -> 1.0, 14 days -> 0.5, 0 days clamped", () => {
+  test("timeDecay: now -> 1.0, 90 days -> 0.5, 0 days clamped", () => {
     const now = Date.now()
     expect(timeDecay(now, now)).toBeCloseTo(1.0, 5)
-    const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000
-    expect(timeDecay(now - fourteenDaysMs, now)).toBeCloseTo(0.5, 5)
+    const halfLifeMs = 90 * 24 * 60 * 60 * 1000
+    expect(timeDecay(now - halfLifeMs, now)).toBeCloseTo(0.5, 5)
     expect(timeDecay(now + 1000, now)).toBeCloseTo(1.0, 5)
   })
 
@@ -115,5 +115,74 @@ describe("typeBoost / timeDecay / floorFilter (BM25 fallback scoring)", () => {
     const filtered = floorFilter(scored, 0.15)
     expect(filtered.some((r) => r.path === "c.md")).toBe(false)
     expect(filtered.some((r) => r.path === "a.md")).toBe(true)
+  })
+})
+
+describe("mmrSelect token sets", () => {
+  // Reference: the pairwise Jaccard that tokenizes both bodies on every comparison.
+  function reference<T extends { id: string; score: number; body: string }>(candidates: T[], lambda: number, k: number): T[] {
+    const toks = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])
+    const jac = (a: string, b: string) => {
+      const ta = toks(a)
+      const tb = toks(b)
+      if (ta.size === 0 && tb.size === 0) return 0
+      let inter = 0
+      for (const t of ta) if (tb.has(t)) inter++
+      const union = ta.size + tb.size - inter
+      return union === 0 ? 0 : inter / union
+    }
+    const sorted = [...candidates].sort((a, b) => b.score - a.score)
+    const cap = Math.min(k, sorted.length, 20)
+    const range = sorted[0]!.score - sorted[sorted.length - 1]!.score || 1
+    const min = sorted[sorted.length - 1]!.score
+    const selected = [sorted.shift()!]
+    while (selected.length < cap && sorted.length > 0) {
+      let best = -1
+      let bestMmr = -Infinity
+      sorted.forEach((c, i) => {
+        let maxSim = 0
+        for (const s of selected) maxSim = Math.max(maxSim, jac(c.body, s.body))
+        const m = lambda * ((c.score - min) / range) - (1 - lambda) * maxSim
+        if (m > bestMmr) {
+          bestMmr = m
+          best = i
+        }
+      })
+      selected.push(sorted.splice(best, 1)[0]!)
+    }
+    return selected
+  }
+
+  function corpus(n: number) {
+    let seed = 7
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
+    return Array.from({ length: n }, (_, i) => ({
+      id: String(i),
+      score: rnd() * 10,
+      body: Array.from({ length: 5 + Math.floor(rnd() * 40) }, () => `w${Math.floor(rnd() * 30)}`).join(" "),
+    }))
+  }
+
+  test("selection and order equal the pairwise reference", () => {
+    for (const n of [1, 2, 7, 25, 50]) {
+      const input = corpus(n)
+      for (const k of [3, 5, 20]) {
+        expect(mmrSelect(input, 0.5, k).map((x) => x.id)).toEqual(reference(input, 0.5, k).map((x) => x.id))
+      }
+    }
+  })
+
+  test("each candidate body is read once, not once per comparison", () => {
+    const reads = new Map<string, number>()
+    const input = corpus(25).map((c) => ({
+      id: c.id,
+      score: c.score,
+      get body() {
+        reads.set(c.id, (reads.get(c.id) ?? 0) + 1)
+        return (c as { body: string }).body
+      },
+    }))
+    mmrSelect(input, 0.5, 20)
+    for (const n of reads.values()) expect(n).toBe(1)
   })
 })

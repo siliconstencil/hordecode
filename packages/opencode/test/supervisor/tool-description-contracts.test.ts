@@ -42,10 +42,10 @@ describe("tool description contracts", () => {
     expect(docPromisesMode && !outputCarriesMode).toBe(false)
   })
 
-  test("write doc does not claim a read-first enforcement the tool lacks", () => {
-    expect(writeDoc.includes("does not enforce a prior read")).toBe(true)
-    expect(writeDoc.includes("MUST use the Read tool first")).toBe(false)
-    expect(writeDoc.includes("This tool will fail if you did not read the file first")).toBe(false)
+  test("write doc states the read-first enforcement the tool has", () => {
+    expect(writeDoc.includes("does not enforce a prior read")).toBe(false)
+    expect(writeDoc.includes("MUST read it first")).toBe(true)
+    expect(writeDoc.includes("An empty existing file can be written without a read")).toBe(true)
   })
 
   test("new teaching text keeps em dashes, arrows, ellipses, section signs and middle dots ASCII", () => {

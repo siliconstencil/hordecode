@@ -1,12 +1,13 @@
 import { Config } from "@/config/config"
+import { ClientPresence } from "@/client-presence"
 import { GlobalBus, type GlobalEvent as GlobalBusEvent } from "@/bus/global"
 import { EffectBridge } from "@/effect/bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Installation } from "@/installation"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
-import { disposeAllWhenIdle } from "@/server/deferred-dispose"
+import { busySessions, disposeAllWhenIdle } from "@/server/deferred-dispose"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
-import { Effect, Queue } from "effect"
+import { Effect, Option, Queue } from "effect"
 import * as Stream from "effect/Stream"
 import { HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
@@ -25,12 +26,16 @@ function eventData(data: unknown): Sse.Event {
 
 function eventResponse() {
   return Effect.gen(function* () {
+    // Hordecode-own: an attached /global/event stream marks an interactive client for background permission asks.
+    const presence = Option.getOrUndefined(yield* Effect.serviceOption(ClientPresence.Service))
     yield* Effect.logInfo("global event connected")
     const events = Stream.callback<GlobalBusEvent>((queue) => {
       const handler = (event: GlobalBusEvent) => Queue.offerUnsafe(queue, event)
       return Effect.acquireRelease(
-        Effect.sync(() => GlobalBus.on("event", handler)),
-        () => Effect.sync(() => GlobalBus.off("event", handler)),
+        Effect.sync(() => GlobalBus.on("event", handler)).pipe(
+          Effect.andThen(presence ? presence.attach() : Effect.succeed(Effect.void)),
+        ),
+        (release) => Effect.sync(() => GlobalBus.off("event", handler)).pipe(Effect.andThen(release)),
       )
     })
     const heartbeat = Stream.tick("10 seconds").pipe(
@@ -89,6 +94,14 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       return true
     })
 
+    // Hordecode-own (/reload): the SIGUSR2 reload of cli/tui/worker.ts, but it never interrupts a running turn.
+    const reload = Effect.fn("GlobalHttpApi.reload")(function* () {
+      yield* config.invalidate()
+      const running = busySessions()
+      bridge.fork(disposeAllWhenIdle({ source: "POST /global/reload" }))
+      return { running }
+    })
+
     const upgrade = Effect.fn("GlobalHttpApi.upgrade")(function* (ctx: { payload: typeof GlobalUpgradeInput.Type }) {
       const method = yield* installation.method()
       if (method === "unknown") {
@@ -128,6 +141,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       .handle("configGet", configGet)
       .handle("configUpdate", configUpdate)
       .handle("dispose", dispose)
+      .handle("reload", reload)
       .handle("upgrade", upgrade)
   }),
 )

@@ -155,8 +155,9 @@ test("the session prompt gate keeps the child-session and slice-view conditions"
   const start = lines.findIndex((line) => line.includes("const visible = createMemo"))
   expect(start).toBeGreaterThan(-1)
 
-  const block = lines.slice(start, start + 4).join("\n")
+  const block = lines.slice(start, start + 9).join("\n")
   expect(block).toContain("!session()?.parentID")
+  expect(block).toContain("!curator()")
   expect(block).toContain('currentAgentID() === "main"')
   expect(block).toContain("permissions().length === 0")
   expect(block).toContain("questions().length === 0")

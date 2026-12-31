@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import http from "node:http"
 import net from "node:net"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -434,18 +435,76 @@ describe("HttpApi Server.listen", () => {
     }
   })
 
-  testPty("keeps PTY websocket tickets optional when server auth is disabled", async () => {
+  // A listener without a configured password generates one (was: auth disabled).
+  test("generates a password when none is configured", async () => {
     await using tmp = await tmpdir({ config: { formatter: false, lsp: false } })
     const listener = await startNoAuthListener()
     try {
-      const info = await createCat(listener, tmp.path)
-      const ws = await openSocket(socketURL(listener, info.id, tmp.path))
-      const message = waitForMessage(ws, (message) => message.includes("ping-no-auth"))
-      ws.send("ping-no-auth\n")
-      expect(await message).toContain("ping-no-auth")
-      ws.close(1000)
+      expect(listener.auth.generated).toBe(true)
+      expect(listener.auth.password.length).toBeGreaterThanOrEqual(32)
+      const bare = await fetch(new URL("/config", listener.url), { headers: { "x-opencode-directory": tmp.path } })
+      expect(bare.status).toBe(401)
+      const basic = `Basic ${btoa(`${listener.auth.username}:${listener.auth.password}`)}`
+      const ok = await fetch(new URL("/config", listener.url), {
+        headers: { authorization: basic, "x-opencode-directory": tmp.path },
+      })
+      expect(ok.status).toBe(200)
     } finally {
-      await stop(listener, "timed out cleaning up no-auth listener").catch(() => undefined)
+      await stop(listener, "timed out cleaning up generated-password listener").catch(() => undefined)
+    }
+  })
+
+  test("accepts a listed reverse-proxy Host on a loopback bind", async () => {
+    await using tmp = await tmpdir({ config: { formatter: false, lsp: false } })
+    await startListener().then((listener) => stop(listener, "timed out stopping the first listener"))
+    const listener = await Server.listen({ hostname: "127.0.0.1", port: 0, hosts: ["app.example"] })
+    const get = (host: string) =>
+      new Promise<number>((resolve, reject) => {
+        const headers = { host, authorization: authorization(), "x-opencode-directory": tmp.path }
+        http
+          .get({ host: "127.0.0.1", port: listener.port, path: "/config", headers }, (res) => {
+            res.resume()
+            resolve(res.statusCode ?? 0)
+          })
+          .on("error", reject)
+      })
+    try {
+      expect(await get("app.example")).toBe(200)
+      expect(await get("evil.example")).toBe(403)
+    } finally {
+      await stop(listener, "timed out cleaning up proxy-host listener").catch(() => undefined)
+    }
+  })
+
+  test("rejects cross-origin, typeless and rebinding requests at the listener", async () => {
+    await using tmp = await tmpdir({ config: { formatter: false, lsp: false } })
+    const listener = await startListener()
+    const port = listener.port
+    const raw = (method: string, headers: Record<string, string>, body?: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          { host: "127.0.0.1", port, method, path: "/session", headers: { "x-opencode-directory": tmp.path, ...headers } },
+          (res) => {
+            res.resume()
+            resolve(res.statusCode ?? 0)
+          },
+        )
+        req.on("error", reject)
+        req.end(body)
+      })
+    try {
+      const auth = { authorization: authorization() }
+      expect(await raw("POST", { ...auth, "content-length": "2" }, "{}")).toBe(415)
+      expect(await raw("POST", { ...auth, "content-type": "text/plain" }, "{}")).toBe(415)
+      expect(await raw("POST", { ...auth, "content-type": "application/json", origin: "https://evil.example" }, "{}")).toBe(403)
+      expect(await raw("GET", { ...auth, host: `evil.example:${port}`, origin: `http://evil.example:${port}` })).toBe(403)
+      expect(await raw("POST", { ...auth, host: `evil.example:${port}`, "content-type": "application/json" }, "{}")).toBe(403)
+      expect(await raw("GET", { ...auth, host: `localhost:${port}` })).toBe(200)
+      expect(await raw("POST", { ...auth, "content-type": "application/json", origin: "oc://renderer" }, "{}")).toBe(200)
+      expect(await raw("POST", { ...auth, "content-type": "application/json" }, "{}")).toBe(200)
+      expect(await raw("OPTIONS", { origin: "http://localhost:3000", "access-control-request-method": "POST" })).toBeLessThan(300)
+    } finally {
+      await stop(listener, "timed out cleaning up guard listener").catch(() => undefined)
     }
   })
 })

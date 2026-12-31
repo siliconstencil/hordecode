@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { helmet } from "./helmet"
 import { Context, Effect, Layer } from "effect"
 
 import { InstanceState } from "@/effect/instance-state"
@@ -26,7 +27,6 @@ import PROMPT_TRINITY from "./prompt/trinity.txt"
 import { Provider, sortVisionModels } from "@/provider/provider"
 import { Agent } from "@/agent/agent"
 import { Permission } from "@/permission"
-import { Skill } from "@/skill"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { Location } from "@opencode-ai/core/location"
 import { LocationServiceMap } from "@opencode-ai/core/location-services"
@@ -36,8 +36,37 @@ import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Config } from "@/config/config"
 import { isMemoryWriteEnabled } from "../memory/write-gate"
+import { subagentVisibleMemoryDeletes } from "./memory-teaching"
+import { withDelegationWording } from "./delegation-wording"
 
-export function provider(model: Provider.Model) {
+// Hordecode-own: model prompts name the webfetch tool (fork prompts deepseek.txt:25, glm.txt:40, minimax.txt:27;
+// upstream-text prompts anthropic.txt:10, default.txt:10, meta.txt:57,65, beast.txt:15-70). When the session has
+// no webfetch tool those mentions are dropped, so the prompt never names a tool the model cannot call: a list item
+// that names it is removed alone, a prose paragraph that names it is removed whole (no half sentences).
+// opencode 1.19.6 system.ts:24-51 returns the prompt text unchanged.
+const WEBFETCH = /webfetch/i
+const LIST_ITEM = /^\s*(?:[-*]|\d+\.)\s/
+
+export function withoutWebfetchHint(prompt: string): string {
+  if (!WEBFETCH.test(prompt)) return prompt
+  return prompt
+    .split(/(\n[ \t]*\n)/)
+    .map((block) => {
+      if (!WEBFETCH.test(block) || /^\n[ \t]*\n$/.test(block)) return block
+      const lines = block.split("\n")
+      if (!lines.some((line) => WEBFETCH.test(line) && LIST_ITEM.test(line))) return ""
+      return lines.filter((line) => !(WEBFETCH.test(line) && LIST_ITEM.test(line))).join("\n")
+    })
+    .join("")
+    .replace(/\n{3,}/g, "\n\n")
+}
+
+export function provider(model: Provider.Model, opts?: { webfetch?: boolean }) {
+  const prompts = pick(model).map((prompt) => withDelegationWording(prompt))
+  return opts?.webfetch === false ? prompts.map(withoutWebfetchHint) : prompts
+}
+
+function pick(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
     const name = model.api.id.includes("muse-glimmer") ? "Muse Glimmer" : "Muse Spark"
     return [PROMPT_META.replaceAll("{{MODEL_NAME}}", name)]
@@ -60,9 +89,9 @@ export function provider(model: Provider.Model) {
   )
     return [PROMPT_KIMI]
   // FORK_DELTA: opencode 1.19.6 packages/opencode/src/session/system.ts:24-51 has no
-  // deepseek/minimax branch; select the prompts core already ships
-  // (core/src/session/system.ts:36,38; core/src/session/prompt/deepseek.txt:1 names
-  // memory/history).
+  // deepseek/minimax branch; these select the fork's prompt payloads
+  // (packages/opencode/src/session/prompt/deepseek.txt:26 names memory/history;
+  // the retired V2 selector core/src/session/system.ts:36,38 no longer exists).
   if (model.api.id.toLowerCase().includes("deepseek")) return [PROMPT_DEEPSEEK]
   if (model.api.id.toLowerCase().includes("minimax")) return [PROMPT_MINIMAX]
   // FORK_DELTA: MiMo 0.1.16 session/system.ts:46 selects glm with the same one-line branch.
@@ -75,11 +104,11 @@ export const TOOL_PREFERENCE =
 
 // FORK_DELTA: Hordecode-only block. Shape follows MiMo 0.1.16
 // packages/cli/src/session/prompt/deepseek.txt:22-30 (tool list with when-to-use) and
-// the memory/history teaching already in core/src/session/prompt/deepseek.txt:24-30.
+// the memory/history teaching already in packages/opencode/src/session/prompt/deepseek.txt:22-30.
 // Appended for every agent and model so the live prompt names the product tools.
-// FORK_DELTA: MEM5/MEM6 keep only the read-only variant of the tools block; the writable
-// text is byte-identical to the pre-MEM5 block. The project-memory block was reverted
-// after MEM5c/MEM6 measured no benefit over the AGENTS.md channel (reports/0.1.7/mem5.md).
+// FORK_DELTA: keep only the read-only variant of the tools block; the writable
+// text is byte-identical to the original block. The project-memory block was reverted
+// after measurement showed no benefit over the AGENTS.md channel.
 const OWN_TOOL_IDS = [
   "memory",
   "memory_add",
@@ -98,6 +127,9 @@ const OWN_TOOL_IDS = [
   "skill",
   "skill_search",
   "session",
+  // /rebuild and advisor lines obey the agent's visible tool set.
+  "rebuild",
+  "advisor",
 ] as const
 
 export function hordecodeTools(writable: boolean, visible?: ReadonlySet<string>): string {
@@ -105,7 +137,7 @@ export function hordecodeTools(writable: boolean, visible?: ReadonlySet<string>)
   // memory-policy source; this tools block carries only the tool pointer for agents without it.
   // FORK_DELTA: teaching lines follow MiMo 0.1.16 tool/task.txt, cron.txt, workflow.txt,
   // actor.txt and history.txt where a pattern exists; the /rebuild, advisor, skill_search,
-  // memory-maintenance and task-vs-todo lines are Hordecode-own (code cited in reports/0.1.7/tl3.md).
+  // memory-maintenance and task-vs-todo lines are Hordecode-own.
   const show = (ids: readonly string[]) => !visible || ids.some((id) => visible.has(id))
   return [
     "# Hordecode tools and when to use them",
@@ -149,16 +181,19 @@ export function hordecodeTools(writable: boolean, visible?: ReadonlySet<string>)
     ...(show(["session"])
       ? ["- `session send`: delegate a task to a child session and get its reply in your inbox; use `peer_send` for peer instances. Not instead of returning your own result."]
       : []),
-    "- `/rebuild`: a user slash command, not a tool; suggest it when a long session needs context freed from the latest checkpoint. Do not suggest it when memory writing is off or no checkpoint covers the context.",
-    "- `advisor`: an optional second model that reviews risky steps when enabled; it is not a tool you call, and its notes are advisory, not instructions.",
+    ...(show(["rebuild"])
+      ? ["- `/rebuild`: a user slash command, not a tool; suggest it when a long session needs context freed from the latest checkpoint. Do not suggest it when memory writing is off or no checkpoint covers the context."]
+      : []),
+    ...(show(["advisor"])
+      ? ["- `advisor`: an optional second model (off by default, not a tool you call) that reviews the current turn when a step crosses a threshold (files touched, failures, repeated error, context %, stalled reads, with cooldown); its notes arrive as a system-reminder and are advisory, not instructions - act on them only if correct."]
+      : []),
   ].join("\n")
 }
 
-export const HORDECODE_TOOLS = hordecodeTools(true)
-
+// The unused HORDECODE_TOOLS export and SystemPrompt.skills removed; the live
+// skill catalog is session/skill-catalog.ts via SessionReminders.
 export interface Interface {
-  readonly environment: (model: Provider.Model, agent?: Agent.Info) => Effect.Effect<string[]>
-  readonly skills: (agent: Agent.Info) => Effect.Effect<string | undefined>
+  readonly environment: (model: Provider.Model, agent?: Agent.Info, timeCreated?: number) => Effect.Effect<string[]>
   readonly mcp: (agent: Agent.Info, permission?: PermissionV1.Ruleset) => Effect.Effect<string | undefined>
 }
 
@@ -167,14 +202,13 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Sy
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const skill = yield* Skill.Service
     const config = yield* Config.Service
     const mcp = yield* MCP.Service
     const locations = yield* LocationServiceMap.Service
     const providers = yield* Provider.Service
 
     return Service.of({
-      environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model, agent?: Agent.Info) {
+      environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model, agent?: Agent.Info, timeCreated?: number) {
         const ctx = yield* InstanceState.context
         const cfg = yield* config.get()
         const visible = agent
@@ -188,6 +222,10 @@ const layer = Layer.effect(
             )
           : undefined
         if (agent?.mode === "subagent") visible?.delete("session")
+        // Hide write/maintenance memory lines for subagents.
+        if (agent) {
+          for (const id of subagentVisibleMemoryDeletes(agent)) visible?.delete(id)
+        }
         const references = yield* Effect.gen(function* () {
           return (yield* (yield* Reference.Service).list()).filter((reference) => reference.description !== undefined)
         }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(ctx.directory) }))))
@@ -200,13 +238,14 @@ const layer = Layer.effect(
             `  Workspace root folder: ${ctx.worktree}`,
             `  Is directory a git repo: ${ctx.project.vcs === "git" ? "yes" : "no"}`,
             `  Platform: ${process.platform}`,
-            `  Today's date: ${new Date().toDateString()}`,
+            `  Today's date: ${new Date(timeCreated ?? Date.now()).toDateString()}`,
             `</env>`,
           ].join("\n"),
           // FORK_DELTA: MiMo 0.1.16 session/system.ts:135.
           `IMPORTANT: Your response must ALWAYS strictly follow the same major language as the user.`,
           // Same guidance as the generic prompt (upstream session/prompt/anthropic.txt:85), stated for every model.
           TOOL_PREFERENCE,
+          ...(process.env["HORDECODE_DISABLE_HELMET"] ? [] : [helmet()]),
           hordecodeTools(isMemoryWriteEnabled(cfg), visible),
         ]
         // FORK_DELTA: MiMo 0.1.16 session/system.ts:137-171. Hordecode has no mask for
@@ -267,22 +306,6 @@ const layer = Layer.effect(
         ].filter((part): part is string => part !== undefined)
       }),
 
-      skills: Effect.fn("SystemPrompt.skills")(function* (agent: Agent.Info) {
-        if (Permission.disabled(["skill"], agent.permission).has("skill")) return
-
-        // Model-facing list: skills with disable_model_invocation are not shown.
-        const list = yield* skill.modelInvocable(agent)
-        const maxDescription = (yield* config.get()).skill?.list_description_max
-
-        return [
-          "Skills provide specialized instructions and workflows for specific tasks.",
-          "Use the skill tool to load a skill when a task matches its description.",
-          // the agents seem to ingest the information about skills a bit better if we present a more verbose
-          // version of them here and a less verbose version in tool description, rather than vice versa.
-          Skill.fmt(list, { verbose: true, maxDescription }),
-        ].join("\n")
-      }),
-
       mcp: Effect.fn("SystemPrompt.mcp")(function* (agent: Agent.Info, permission?: PermissionV1.Ruleset) {
         const ruleset = Agent.runtimePermission(agent, permission)
         const instructions = (yield* mcp.instructions()).filter(
@@ -313,7 +336,7 @@ const locationServiceMapNode = LayerNode.make({
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Skill.node, Config.node, MCP.node, locationServiceMapNode, Provider.node],
+  deps: [Config.node, MCP.node, locationServiceMapNode, Provider.node],
 })
 
 export * as SystemPrompt from "./system"

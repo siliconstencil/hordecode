@@ -514,6 +514,8 @@ export const Assistant = Schema.Struct({
   structured: Schema.optional(Schema.Any),
   variant: Schema.optional(Schema.String),
   finish: Schema.optional(Schema.String),
+  // Hordecode: provider raw finish reason, kept so stored data can tell real cutoffs from unknown.
+  rawFinish: Schema.optional(Schema.String),
 }).annotate({ identifier: "AssistantMessage" })
 export type Assistant = Omit<Types.DeepMutable<Schema.Schema.Type<typeof Assistant>>, "error"> & {
   error?: AssistantError
@@ -580,6 +582,10 @@ export const SessionInfo = Schema.Struct({
   directory: Schema.String,
   path: optional(Schema.String),
   parentID: optional(SessionID),
+  // Fork provenance must ride the session.created/updated events, or the
+  // projector inserts the row without it; upstream v1.19.6 SessionInfo has no such fields.
+  contextFrom: optional(SessionID),
+  contextWatermark: optional(MessageID),
   summary: optional(SessionSummary),
   cost: optional(Schema.Finite),
   tokens: optional(SessionTokens),

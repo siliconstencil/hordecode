@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import Notifications from "../../../../src/feature-plugins/system/notifications"
 import type { Event, PermissionRequest, QuestionRequest, Session } from "@opencode-ai/sdk/v2"
-import type { TuiAttentionNotifyInput } from "@opencode-ai/plugin/tui"
+import type { TuiAttentionNotifyInput, TuiToast } from "@opencode-ai/plugin/tui"
 import { createTuiPluginApi } from "../../../fixture/tui-plugin"
 
 async function setup() {
   const notifications: TuiAttentionNotifyInput[] = []
+  const toasts: TuiToast[] = []
   const handlers = new Map<Event["type"], ((event: Event) => void)[]>()
   const session = (id: string, title: string, parentID?: string): Session => ({
     id,
@@ -51,6 +52,11 @@ async function setup() {
           get: (sessionID: string) => sessions[sessionID],
         },
       },
+      ui: {
+        toast: (input) => {
+          toasts.push(input)
+        },
+      },
     }),
     undefined,
     {} as never,
@@ -58,6 +64,7 @@ async function setup() {
 
   return {
     notifications,
+    toasts,
     emit(event: Event) {
       for (const handler of handlers.get(event.type) ?? []) handler(event)
     },
@@ -263,5 +270,44 @@ describe("internal notifications TUI plugin", () => {
         sound: { name: "error", when: "always" },
       },
     ])
+  })
+
+  test("notifies supervisor stuck once without a plugin toast", async () => {
+    const harness = await setup()
+
+    harness.emit({
+      id: "event-1",
+      type: "supervisor.stuck",
+      properties: {
+        sessionID: "subagent",
+        supervisorID: "general-1",
+        description: "child task",
+        lastTurnTime: 0,
+        stuckDuration: 6 * 60_000,
+      },
+    })
+
+    expect(harness.notifications).toEqual([
+      {
+        title: "Subagent session",
+        message: 'Supervisor "child task" (general-1) stuck -- no activity for 6m',
+        notification: false,
+        sound: { name: "error", when: "always" },
+      },
+    ])
+    expect(harness.toasts).toEqual([])
+  })
+
+  test("does not forward tui.toast.show to the plugin toast", async () => {
+    const harness = await setup()
+
+    harness.emit({
+      id: "event-1",
+      type: "tui.toast.show",
+      properties: { message: "hello", variant: "info", duration: 5000 },
+    })
+
+    expect(harness.toasts).toEqual([])
+    expect(harness.notifications).toEqual([])
   })
 })

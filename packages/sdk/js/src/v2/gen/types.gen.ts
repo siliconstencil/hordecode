@@ -79,6 +79,7 @@ export type Event =
   | EventSessionTryBestDetected
   | EventSupervisorStuck
   | EventMcpToolsChanged
+  | EventMcpStatusChanged
   | EventMcpBrowserOpenFailed
   | EventCommandExecuted
   | EventProjectUpdated
@@ -134,8 +135,11 @@ export type WellKnownAuth = {
 
 export type Auth = OAuth | ApiAuth | WellKnownAuth
 
-export type EffectHttpApiErrorBadRequest = {
-  _tag: "BadRequest"
+export type AuthStoreError = {
+  name: "AuthStoreError"
+  data: {
+    message: string
+  }
 }
 
 export type InvalidRequestError = {
@@ -143,6 +147,10 @@ export type InvalidRequestError = {
   message: string
   kind?: string
   field?: string
+}
+
+export type EffectHttpApiErrorBadRequest = {
+  _tag: "BadRequest"
 }
 
 export type MoveSessionError = {
@@ -178,6 +186,8 @@ export type Session = {
   directory: string
   path?: string
   parentID?: string
+  contextFrom?: string
+  contextWatermark?: string
   summary?: {
     additions: number
     deletions: number
@@ -392,6 +402,7 @@ export type AssistantMessage = {
   structured?: unknown
   variant?: string
   finish?: string
+  rawFinish?: string
 }
 
 export type Message = UserMessage | AssistantMessage
@@ -711,6 +722,7 @@ export type SessionStatus =
   | {
       type: "retry"
       attempt: number
+      max?: number
       message: string
       action?: {
         reason: string
@@ -1425,6 +1437,7 @@ export type GlobalEvent = {
             messageID: string
             callID: string
           }
+          forced?: boolean
         }
       }
     | {
@@ -1471,6 +1484,7 @@ export type GlobalEvent = {
         id: string
         type: "tui.toast.show"
         properties: {
+          sessionID?: string
           title?: string
           message: string
           variant: "info" | "success" | "warning" | "error"
@@ -1530,6 +1544,13 @@ export type GlobalEvent = {
     | {
         id: string
         type: "mcp.tools.changed"
+        properties: {
+          server: string
+        }
+      }
+    | {
+        id: string
+        type: "mcp.status.changed"
         properties: {
           server: string
         }
@@ -1727,6 +1748,7 @@ export type ServerConfig = {
   hostname?: string
   mdns?: boolean
   mdnsDomain?: string
+  hosts?: Array<string>
   cors?: Array<string>
 }
 
@@ -1782,6 +1804,7 @@ export type AgentConfig = {
   steps?: number
   maxSteps?: number
   permission?: PermissionConfig
+  tool_allowlist?: Array<string>
   [key: string]:
     | unknown
     | string
@@ -1806,6 +1829,7 @@ export type AgentConfig = {
     | "info"
     | number
     | PermissionConfig
+    | Array<string>
     | undefined
 }
 
@@ -1813,6 +1837,7 @@ export type PeerConfig = {
   enabled?: boolean
   accept?: "off" | "same-directory" | "allowlist"
   allowlist?: Array<string>
+  inbound?: "ask" | "auto" | "deny"
 }
 
 export type ProviderConfig = {
@@ -1923,7 +1948,17 @@ export type ProviderConfig = {
       }
     }
   }
+  only_configured_models?: boolean
 }
+
+export type McpTimeoutConfig =
+  | number
+  | {
+      startup?: number
+      catalog?: number
+      idle?: number
+      execution?: number
+    }
 
 export type McpLocalConfig = {
   /**
@@ -1939,7 +1974,7 @@ export type McpLocalConfig = {
     [key: string]: string
   }
   enabled?: boolean
-  timeout?: number
+  timeout?: McpTimeoutConfig
 }
 
 export type McpOAuthConfig = {
@@ -1967,7 +2002,7 @@ export type McpRemoteConfig = {
    * OAuth authentication configuration for the MCP server. Set to false to disable OAuth auto-detection.
    */
   oauth?: McpOAuthConfig | false
-  timeout?: number
+  timeout?: McpTimeoutConfig
 }
 
 /**
@@ -2015,6 +2050,7 @@ export type Config = {
     ignore?: Array<string>
   }
   snapshot?: boolean
+  notices?: boolean
   plugin?: Array<
     | string
     | [
@@ -2072,6 +2108,14 @@ export type Config = {
      * Process-wide ceiling on subagents running concurrently across ALL workflow runs.
      */
     maxConcurrentAgents?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    /**
+     * Max nesting depth for workflow()-calls-workflow. Default 8. Exceeding it fails the run.
+     */
+    maxDepth?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    /**
+     * Ceiling on total agents one workflow run may spawn over its life. Default 1000. Over-cap agent() calls return null. Per run: each child workflow has its own budget.
+     */
+    maxLifecycleAgents?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
     /**
      * Wall-clock budget for a whole workflow script, in milliseconds.
      */
@@ -2162,6 +2206,7 @@ export type Config = {
     tail_turns?: number
     preserve_recent_tokens?: number
     reserved?: number
+    timeoutMs?: number
     /**
      * Compact earlier than the model window. A token count (300000), a shorthand string ("300K", "1M", "50%"), or a map keyed by "<providerID>/<modelID>" with wildcards ("openai/gpt-5*"). Always clamped to the model's real window — it can only lower the compaction trigger, never raise it. 0 means no budget.
      */
@@ -2179,6 +2224,11 @@ export type Config = {
     checkpoint?: boolean
     baseline?: boolean
     unattended?: boolean
+  }
+  limits?: {
+    max_cost_usd?: number
+    soft_ratio?: number
+    daily_max_cost_usd?: number
   }
   checkpoint?: {
     model?: string
@@ -2210,8 +2260,16 @@ export type Config = {
   }
   memory?: {
     disable_write?: boolean
+    start?: boolean
+    reinject?: boolean
+    rank?: "lines" | "query" | "off"
+    pin?: boolean
+    subagent_pack?: boolean
+    remind_once?: boolean
+    traces?: boolean
     cc_index?: boolean
     embedding?: boolean
+    rerank?: boolean
   }
   history?: {
     kinds?: Array<"user_text" | "assistant_text" | "tool_input" | "tool_error" | "reasoning" | "tool_output">
@@ -2223,6 +2281,28 @@ export type Config = {
     cycle_budget_ms?: number
     min_size_mb?: number
     vacuum?: "manual" | "auto"
+    cold_after_days?: number
+    cold_batch_rows?: number
+    cold_batch_bytes?: number
+    cold_dry_run?: boolean
+    cold_require_backup?: boolean
+    cold_notice?: boolean
+    hot_soft_bytes?: number
+    hot_hard_bytes?: number
+    cold_min_eligible_bytes?: number
+    /**
+     * Archive trigger: move once idle sessions hold this share (0..1) of the live file. 0 turns this trigger off. Default: 0.15.
+     */
+    cold_min_eligible_ratio?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    history_rows_trigger?: number
+    history_p95_ms?: number
+    min_free_bytes?: number
+    archive_budget_bytes?: number
+    seal_after_days?: number
+    backup_auto?: boolean
+    backup_keep?: number
+    event_retention_days?: number
+    archive_retention_days?: number
   }
   dream?: {
     auto?: boolean
@@ -2257,6 +2337,9 @@ export type Config = {
       hashline?: boolean
     }
     continue_loop_on_deny?: boolean
+    uncommitted_hint?: {
+      enabled?: boolean
+    }
     mcp_timeout?: number
     predict_next_prompt?: boolean
     policies?: Array<ConfigV2ExperimentalPolicy>
@@ -2273,6 +2356,7 @@ export type Config = {
     advisor?: {
       enabled?: boolean
       model?: string
+      fallback?: string
       triggers?: {
         files_touched?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
         tool_failures?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
@@ -2286,6 +2370,362 @@ export type Config = {
       max_notes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       cooldown_steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
     }
+  }
+}
+
+export type ConfigInfo = {
+  $schema?: string
+  shell?: string
+  logLevel?: LogLevel
+  server?: ServerConfig
+  command?: {
+    [key: string]: {
+      template: string
+      description?: string
+      agent?: string
+      model?: string
+      variant?: string
+      subtask?: boolean
+    }
+  }
+  skills?: {
+    paths?: Array<string>
+    urls?: Array<string>
+  }
+  references?: {
+    [key: string]: string | ConfigV2ReferenceGit | ConfigV2ReferenceLocal
+  }
+  reference?: {
+    [key: string]: string | ConfigV2ReferenceGit | ConfigV2ReferenceLocal
+  }
+  watcher?: {
+    ignore?: Array<string>
+  }
+  snapshot?: boolean
+  notices?: boolean
+  plugin?: Array<
+    | string
+    | [
+        string,
+        {
+          [key: string]: unknown
+        },
+      ]
+  >
+  share?: "manual" | "auto" | "disabled"
+  autoshare?: boolean
+  /**
+   * Check for new versions and show an update notice. Updates are never installed automatically; confirm the notice or run `horde upgrade`. Set to false to disable update checks. true and 'notify' behave the same
+   */
+  autoupdate?: boolean | "notify"
+  disabled_providers?: Array<string>
+  enabled_providers?: Array<string>
+  model?: string
+  small_model?: string
+  vision_model?: string
+  model_groups?: {
+    [key: string]:
+      | string
+      | {
+          default: string
+          models?: Array<string>
+        }
+  }
+  default_agent?: string
+  subagent_depth?: number
+  username?: string
+  mode?: {
+    build?: AgentConfig
+    plan?: AgentConfig
+    [key: string]: AgentConfig | undefined
+  }
+  agent?: {
+    plan?: AgentConfig
+    build?: AgentConfig
+    general?: AgentConfig
+    explore?: AgentConfig
+    title?: AgentConfig
+    summary?: AgentConfig
+    compaction?: AgentConfig
+    [key: string]: AgentConfig | undefined
+  }
+  steps?: number
+  harness?: {
+    docs?: string
+    docs_absolute?: boolean
+    triage?: boolean
+  }
+  workflow?: {
+    /**
+     * Process-wide ceiling on subagents running concurrently across ALL workflow runs.
+     */
+    maxConcurrentAgents?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    /**
+     * Max nesting depth for workflow()-calls-workflow. Default 8. Exceeding it fails the run.
+     */
+    maxDepth?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    /**
+     * Ceiling on total agents one workflow run may spawn over its life. Default 1000. Over-cap agent() calls return null. Per run: each child workflow has its own budget.
+     */
+    maxLifecycleAgents?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    /**
+     * Wall-clock budget for a whole workflow script, in milliseconds.
+     */
+    scriptDeadlineMs?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+  peer?: PeerConfig
+  supervisor?: {
+    max_subagents?: number
+    allow_cross_provider_models?: boolean
+  }
+  provider?: {
+    [key: string]: ProviderConfig
+  }
+  mcp?: {
+    [key: string]:
+      | McpLocalConfig
+      | McpRemoteConfig
+      | {
+          enabled: boolean
+        }
+  }
+  /**
+   * Enable or configure formatters. Omit or set to false to disable, true to enable built-ins, or an object to enable built-ins with overrides.
+   */
+  formatter?:
+    | boolean
+    | {
+        [key: string]: {
+          disabled?: boolean
+          command?: Array<string>
+          environment?: {
+            [key: string]: string
+          }
+          extensions?: Array<string>
+        }
+      }
+  /**
+   * Enable or configure LSP servers. Omit or set to false to disable, true to enable built-ins, or an object to enable built-ins with overrides.
+   */
+  lsp?:
+    | boolean
+    | {
+        [key: string]:
+          | {
+              disabled: true
+            }
+          | {
+              command: Array<string>
+              extensions?: Array<string>
+              disabled?: boolean
+              env?: {
+                [key: string]: string
+              }
+              initialization?: {
+                [key: string]: unknown
+              }
+            }
+      }
+  instructions?: Array<string>
+  layout?: LayoutConfig
+  permission?: PermissionConfig
+  tools?: {
+    [key: string]: boolean
+  }
+  tool?: {
+    invocation_style?: "json" | "shell"
+    invocation_style_by_tool?: {
+      [key: string]: "json" | "shell"
+    }
+    read?: {
+      reuse?: boolean
+    }
+  }
+  attachment?: AttachmentConfig
+  enterprise?: {
+    url?: string
+  }
+  skill?: {
+    list_description_max?: number
+  }
+  tool_output?: {
+    max_lines?: number
+    max_bytes?: number
+  }
+  compaction?: {
+    auto?: boolean
+    prune?: boolean
+    tail_turns?: number
+    preserve_recent_tokens?: number
+    reserved?: number
+    timeoutMs?: number
+    /**
+     * Compact earlier than the model window. A token count (300000), a shorthand string ("300K", "1M", "50%"), or a map keyed by "<providerID>/<modelID>" with wildcards ("openai/gpt-5*"). Always clamped to the model's real window — it can only lower the compaction trigger, never raise it. 0 means no budget.
+     */
+    max_context?:
+      | number
+      | string
+      | {
+          [key: string]: number | string
+        }
+  }
+  contract?: {
+    max_wall_ms?: number
+    max_tool_calls?: number
+    max_cost_usd?: number
+    checkpoint?: boolean
+    baseline?: boolean
+    unattended?: boolean
+  }
+  limits?: {
+    max_cost_usd?: number
+    soft_ratio?: number
+    daily_max_cost_usd?: number
+  }
+  checkpoint?: {
+    model?: string
+    thresholds?: Array<string>
+    reserved?: number
+    max_writer_failures?: number
+    fork?: boolean
+    push_caps?: {
+      tasks_ledger?: number
+      focus_task?: number
+      supervisor_ledger?: number
+      memory_titles?: number
+      global?: number
+      checkpoint?: number
+      memory?: number
+      notes?: number
+      design_decisions?: number
+      open_notes?: number
+      recent_user?: number
+      recent_user_per_msg?: number
+    }
+    task_archive_days?: number
+    task_cleanup_days?: number
+    memory_reconcile_on_search?: boolean
+    /**
+     * Relative BM25 floor for memory.search (OR-joined query): keep results scoring >= this fraction of the top hit, dropping common-word-only noise. The #1 result is always kept. Default: 0.15. Set 0 to keep all matches.
+     */
+    memory_search_score_floor?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+  memory?: {
+    disable_write?: boolean
+    start?: boolean
+    reinject?: boolean
+    rank?: "lines" | "query" | "off"
+    pin?: boolean
+    subagent_pack?: boolean
+    remind_once?: boolean
+    traces?: boolean
+    cc_index?: boolean
+    embedding?: boolean
+    rerank?: boolean
+  }
+  history?: {
+    kinds?: Array<"user_text" | "assistant_text" | "tool_input" | "tool_error" | "reasoning" | "tool_output">
+  }
+  db?: {
+    upkeep?: boolean
+    idle_minutes?: number
+    batch_size?: number
+    cycle_budget_ms?: number
+    min_size_mb?: number
+    vacuum?: "manual" | "auto"
+    cold_after_days?: number
+    cold_batch_rows?: number
+    cold_batch_bytes?: number
+    cold_dry_run?: boolean
+    cold_require_backup?: boolean
+    cold_notice?: boolean
+    hot_soft_bytes?: number
+    hot_hard_bytes?: number
+    cold_min_eligible_bytes?: number
+    /**
+     * Archive trigger: move once idle sessions hold this share (0..1) of the live file. 0 turns this trigger off. Default: 0.15.
+     */
+    cold_min_eligible_ratio?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    history_rows_trigger?: number
+    history_p95_ms?: number
+    min_free_bytes?: number
+    archive_budget_bytes?: number
+    seal_after_days?: number
+    backup_auto?: boolean
+    backup_keep?: number
+    event_retention_days?: number
+    archive_retention_days?: number
+  }
+  dream?: {
+    auto?: boolean
+    interval_days?: number
+    session_interval?: number
+    token_cap?: number
+    wall_time_ms?: number
+  }
+  distill?: {
+    auto?: boolean
+    interval_days?: number
+    session_interval?: number
+    token_cap?: number
+    wall_time_ms?: number
+  }
+  cron?: {
+    timezone?: string
+  }
+  experimental?: {
+    disable_paste_summary?: boolean
+    batch_tool?: boolean
+    openTelemetry?: boolean
+    openTelemetryContent?: boolean
+    primary_tools?: Array<string>
+    switches?: {
+      workspaces?: boolean
+      orchestrator?: boolean
+      workflow_tool?: boolean
+      cron?: boolean
+      permission_audit?: boolean
+      sandbox?: boolean
+      hashline?: boolean
+    }
+    continue_loop_on_deny?: boolean
+    uncommitted_hint?: {
+      enabled?: boolean
+    }
+    mcp_timeout?: number
+    predict_next_prompt?: boolean
+    policies?: Array<ConfigV2ExperimentalPolicy>
+    maxMode?: {
+      candidates?: number
+    }
+    try_best?: {
+      edit_window?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      edit_similarity?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      edit_matches?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      action_streak?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      bash_retries?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+    advisor?: {
+      enabled?: boolean
+      model?: string
+      fallback?: string
+      triggers?: {
+        files_touched?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        tool_failures?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        same_error?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        context_percent?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        no_progress?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      rearm?: boolean
+      sensitivity?: "low" | "default" | "high"
+      min_severity?: "nit" | "concern" | "blocker"
+      max_notes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      cooldown_steps?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+  }
+  provider_filter_origins?: {
+    enabled_providers?: string
+    disabled_providers?: string
   }
 }
 
@@ -2497,6 +2937,8 @@ export type GlobalSession = {
   directory: string
   path?: string
   parentID?: string
+  contextFrom?: string
+  contextWatermark?: string
   summary?: {
     additions: number
     deletions: number
@@ -2667,6 +3109,7 @@ export type Agent = {
     [key: string]: unknown
   }
   steps?: number
+  toolAllowlist?: Array<string>
   skillPipeline?: string
 }
 
@@ -2685,6 +3128,10 @@ export type FormatterStatus = {
 
 export type McpStatusConnected = {
   status: "connected"
+}
+
+export type McpStatusPending = {
+  status: "pending"
 }
 
 export type McpStatusDisabled = {
@@ -2707,6 +3154,7 @@ export type McpStatusNeedsClientRegistration = {
 
 export type McpStatus =
   | McpStatusConnected
+  | McpStatusPending
   | McpStatusDisabled
   | McpStatusFailed
   | McpStatusNeedsAuth
@@ -2779,6 +3227,7 @@ export type PermissionRequest = {
     messageID: string
     callID: string
   }
+  forced?: boolean
 }
 
 export type PermissionNotFoundError = {
@@ -2833,6 +3282,7 @@ export type ProviderAuthError1 = {
     | "ProviderAuthOauthCodeMissing"
     | "ProviderAuthOauthCallbackFailed"
     | "ProviderAuthValidationFailed"
+    | "ProviderAuthStorageFailed"
   data: {
     providerID?: string
     field?: string
@@ -2883,6 +3333,14 @@ export type SupervisorInfo = {
 
 export type SessionAskResponse = {
   answer: string
+}
+
+export type SessionPredictResponse = {
+  prediction: string
+}
+
+export type SessionRecapResponse = {
+  recap: string
 }
 
 export type TextPartInput = {
@@ -2973,6 +3431,7 @@ export type EventTuiCommandExecute = {
 export type EventTuiToastShow = {
   type: "tui.toast.show"
   properties: {
+    sessionID?: string
     title?: string
     message: string
     variant: "info" | "success" | "warning" | "error"
@@ -2988,6 +3447,13 @@ export type EventTuiSessionSelect = {
      */
     sessionID: string
   }
+}
+
+export type UpstreamError = {
+  _tag: "UpstreamError"
+  message: string
+  service?: string
+  status?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
 }
 
 export type Workspace = {
@@ -3268,6 +3734,7 @@ export type V2Event =
   | SessionTryBestDetected
   | SupervisorStuck
   | McpToolsChanged
+  | McpStatusChanged
   | McpBrowserOpenFailed
   | CommandExecuted
   | ProjectUpdated
@@ -3342,6 +3809,7 @@ export type EventTuiToastShow2 = {
   id: string
   type: "tui.toast.show"
   properties: {
+    sessionID?: string
     title?: string
     message: string
     variant: "info" | "success" | "warning" | "error"
@@ -3377,6 +3845,10 @@ export type SkillV2Source = SkillV2DirectorySource | SkillV2UrlSource | SkillV2E
 
 export type MoveSessionDestination = {
   directory: string
+}
+
+export type MoveSessionOutput = {
+  skipped: Array<string>
 }
 
 export type ModelRef = {
@@ -4196,6 +4668,21 @@ export type ProjectDirectories = Array<{
 export type PtyTicketConnectToken = {
   ticket: string
   expires_in: number
+}
+
+export type UsageLimitsMeter = {
+  percent: number
+  limited: boolean
+  /**
+   * Milliseconds since the Unix epoch
+   */
+  resetsAt: number
+}
+
+export type UsageLimitsGo = {
+  rolling: UsageLimitsMeter
+  weekly: UsageLimitsMeter
+  monthly: UsageLimitsMeter
 }
 
 export type WorkspaceEventConnectionStatus = {
@@ -6065,6 +6552,7 @@ export type PermissionAsked = {
       messageID: string
       callID: string
     }
+    forced?: boolean
   }
 }
 
@@ -6151,6 +6639,7 @@ export type TuiToastShow = {
   }
   location?: LocationRef
   data: {
+    sessionID?: string
     title?: string
     message: string
     variant: "info" | "success" | "warning" | "error"
@@ -6254,6 +6743,23 @@ export type McpToolsChanged = {
     [key: string]: unknown
   }
   type: "mcp.tools.changed"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    server: string
+  }
+}
+
+export type McpStatusChanged = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "mcp.status.changed"
   durable?: {
     aggregateID: string
     seq: number
@@ -7290,6 +7796,7 @@ export type EventPermissionAsked = {
       messageID: string
       callID: string
     }
+    forced?: boolean
   }
 }
 
@@ -7349,6 +7856,14 @@ export type EventSupervisorStuck = {
 export type EventMcpToolsChanged = {
   id: string
   type: "mcp.tools.changed"
+  properties: {
+    server: string
+  }
+}
+
+export type EventMcpStatusChanged = {
+  id: string
+  type: "mcp.status.changed"
   properties: {
     server: string
   }
@@ -7566,9 +8081,9 @@ export type AuthRemoveData = {
 
 export type AuthRemoveErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * AuthStoreError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: AuthStoreError | InvalidRequestError
 }
 
 export type AuthRemoveError = AuthRemoveErrors[keyof AuthRemoveErrors]
@@ -7593,9 +8108,9 @@ export type AuthSetData = {
 
 export type AuthSetErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * AuthStoreError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: AuthStoreError | InvalidRequestError
 }
 
 export type AuthSetError = AuthSetErrors[keyof AuthSetErrors]
@@ -7678,7 +8193,7 @@ export type ExperimentalControlPlaneMoveSessionResponses = {
   /**
    * Session moved
    */
-  204: void
+  200: MoveSessionOutput
 }
 
 export type ExperimentalControlPlaneMoveSessionResponse =
@@ -7812,6 +8327,33 @@ export type GlobalDisposeResponses = {
 
 export type GlobalDisposeResponse = GlobalDisposeResponses[keyof GlobalDisposeResponses]
 
+export type GlobalReloadData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/global/reload"
+}
+
+export type GlobalReloadErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type GlobalReloadError = GlobalReloadErrors[keyof GlobalReloadErrors]
+
+export type GlobalReloadResponses = {
+  /**
+   * Reload accepted
+   */
+  200: {
+    running: number
+  }
+}
+
+export type GlobalReloadResponse = GlobalReloadResponses[keyof GlobalReloadResponses]
+
 export type GlobalUpgradeData = {
   body?: {
     target: string
@@ -7889,7 +8431,7 @@ export type ConfigGetResponses = {
   /**
    * Get config info
    */
-  200: Config
+  200: ConfigInfo
 }
 
 export type ConfigGetResponse = ConfigGetResponses[keyof ConfigGetResponses]
@@ -8224,6 +8766,34 @@ export type ToolIdsResponses = {
 }
 
 export type ToolIdsResponse = ToolIdsResponses[keyof ToolIdsResponses]
+
+export type ExperimentalCronListData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/cron"
+}
+
+export type ExperimentalCronListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalCronListError = ExperimentalCronListErrors[keyof ExperimentalCronListErrors]
+
+export type ExperimentalCronListResponses = {
+  /**
+   * Scheduled jobs and loops
+   */
+  200: Array<unknown>
+}
+
+export type ExperimentalCronListResponse = ExperimentalCronListResponses[keyof ExperimentalCronListResponses]
 
 export type PeerInstancesData = {
   body?: never
@@ -8862,6 +9432,7 @@ export type CommandListData = {
   query?: {
     directory?: string
     workspace?: string
+    wait?: "true" | "false"
   }
   url: "/command"
 }
@@ -9010,6 +9581,7 @@ export type McpStatusData = {
   query?: {
     directory?: string
     workspace?: string
+    wait?: "true" | "false"
   }
   url: "/mcp"
 }
@@ -9899,6 +10471,7 @@ export type PermissionReplyData = {
   body?: {
     reply: "once" | "always" | "reject"
     message?: string
+    automatic?: boolean
   }
   path: {
     requestID: string
@@ -9990,6 +10563,109 @@ export type PermissionSetSkipAllResponses = {
 
 export type PermissionSetSkipAllResponse = PermissionSetSkipAllResponses[keyof PermissionSetSkipAllResponses]
 
+export type PermissionApprovalsData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/approvals"
+}
+
+export type PermissionApprovalsErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionApprovalsError = PermissionApprovalsErrors[keyof PermissionApprovalsErrors]
+
+export type PermissionApprovalsResponses = {
+  /**
+   * Standing approvals
+   */
+  200: Array<{
+    permission: string
+    pattern: string
+  }>
+}
+
+export type PermissionApprovalsResponse = PermissionApprovalsResponses[keyof PermissionApprovalsResponses]
+
+export type PermissionHistoryData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/history"
+}
+
+export type PermissionHistoryErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionHistoryError = PermissionHistoryErrors[keyof PermissionHistoryErrors]
+
+export type PermissionHistoryResponses = {
+  /**
+   * Answered permission questions, newest first
+   */
+  200: Array<{
+    time: number
+    kind: string
+    sessionID?: string
+    permission: string
+    patterns: Array<string>
+    answer: string
+    by: string
+    note?: string
+  }>
+}
+
+export type PermissionHistoryResponse = PermissionHistoryResponses[keyof PermissionHistoryResponses]
+
+export type PermissionRevokeApprovalsData = {
+  body?: {
+    permission?: string
+    pattern?: string
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/approvals/revoke"
+}
+
+export type PermissionRevokeApprovalsErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionRevokeApprovalsError = PermissionRevokeApprovalsErrors[keyof PermissionRevokeApprovalsErrors]
+
+export type PermissionRevokeApprovalsResponses = {
+  /**
+   * Approvals that are left
+   */
+  200: Array<{
+    permission: string
+    pattern: string
+  }>
+}
+
+export type PermissionRevokeApprovalsResponse =
+  PermissionRevokeApprovalsResponses[keyof PermissionRevokeApprovalsResponses]
+
 export type PermissionCarefulData = {
   body?: never
   path?: never
@@ -10054,6 +10730,7 @@ export type ProviderListData = {
   query?: {
     directory?: string
     workspace?: string
+    models?: "true" | "false"
   }
   url: "/provider"
 }
@@ -10198,6 +10875,7 @@ export type SessionListData = {
     start?: number
     search?: string
     limit?: number
+    system?: boolean | "true" | "false"
   }
   url: "/session"
 }
@@ -10222,6 +10900,7 @@ export type SessionListResponse = SessionListResponses[keyof SessionListResponse
 
 export type SessionCreateData = {
   body?: {
+    id?: string
     parentID?: string
     title?: string
     agent?: string
@@ -10235,6 +10914,8 @@ export type SessionCreateData = {
     }
     permission?: PermissionRuleset
     workspaceID?: string
+    contextFrom?: string
+    contextWatermark?: string
   }
   path?: never
   query?: {
@@ -10415,6 +11096,7 @@ export type SessionChildrenData = {
   query?: {
     directory?: string
     workspace?: string
+    visible?: "true" | "false"
   }
   url: "/session/{sessionID}/children"
 }
@@ -11049,6 +11731,74 @@ export type SessionAskResponses = {
 }
 
 export type SessionAskResponse2 = SessionAskResponses[keyof SessionAskResponses]
+
+export type SessionPredictData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/predict"
+}
+
+export type SessionPredictErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionPredictError = SessionPredictErrors[keyof SessionPredictErrors]
+
+export type SessionPredictResponses = {
+  /**
+   * Predicted next prompt
+   */
+  200: SessionPredictResponse
+}
+
+export type SessionPredictResponse2 = SessionPredictResponses[keyof SessionPredictResponses]
+
+export type SessionRecapData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/recap"
+}
+
+export type SessionRecapErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionRecapError = SessionRecapErrors[keyof SessionRecapErrors]
+
+export type SessionRecapResponses = {
+  /**
+   * Generated session recap
+   */
+  200: SessionRecapResponse
+}
+
+export type SessionRecapResponse2 = SessionRecapResponses[keyof SessionRecapResponses]
 
 export type SessionPromptAsyncData = {
   body?: {
@@ -11762,6 +12512,7 @@ export type TuiExecuteCommandResponse = TuiExecuteCommandResponses[keyof TuiExec
 
 export type TuiShowToastData = {
   body?: {
+    sessionID?: string
     title?: string
     message: string
     variant: "info" | "success" | "warning" | "error"
@@ -11916,6 +12667,38 @@ export type TuiControlResponseResponses = {
 }
 
 export type TuiControlResponseResponse = TuiControlResponseResponses[keyof TuiControlResponseResponses]
+
+export type UsageGoData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/hordecode/usage/go"
+}
+
+export type UsageGoErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+}
+
+export type UsageGoError = UsageGoErrors[keyof UsageGoErrors]
+
+export type UsageGoResponses = {
+  /**
+   * The OpenCode Go meters, or null when no opencode-go API key is configured or Go does not cover it
+   */
+  200: UsageLimitsGo
+}
+
+export type UsageGoResponse = UsageGoResponses[keyof UsageGoResponses]
 
 export type WorkflowListData = {
   body?: never
@@ -12262,7 +13045,10 @@ export type ExperimentalWorkspaceWarpResponses = {
   /**
    * Session warped
    */
-  204: void
+  200: {
+    warped: Array<string>
+    skipped: Array<string>
+  }
 }
 
 export type ExperimentalWorkspaceWarpResponse =
@@ -12623,6 +13409,10 @@ export type V2SessionPromptErrors = {
    * ConflictError
    */
   409: ConflictError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
 }
 
 export type V2SessionPromptError = V2SessionPromptErrors[keyof V2SessionPromptErrors]

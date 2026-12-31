@@ -44,6 +44,8 @@ import type {
   ExperimentalConsoleSwitchOrgResponses,
   ExperimentalControlPlaneMoveSessionErrors,
   ExperimentalControlPlaneMoveSessionResponses,
+  ExperimentalCronListErrors,
+  ExperimentalCronListResponses,
   ExperimentalProjectCopyGenerateNameErrors,
   ExperimentalProjectCopyGenerateNameResponses,
   ExperimentalResourceListErrors,
@@ -92,6 +94,8 @@ import type {
   GlobalEventResponses,
   GlobalHealthErrors,
   GlobalHealthResponses,
+  GlobalReloadErrors,
+  GlobalReloadResponses,
   GlobalUpgradeErrors,
   GlobalUpgradeResponses,
   HordecodeAdvisorSet,
@@ -130,14 +134,20 @@ import type {
   PathGetResponses,
   PeerInstancesErrors,
   PeerInstancesResponses,
+  PermissionApprovalsErrors,
+  PermissionApprovalsResponses,
   PermissionCarefulErrors,
   PermissionCarefulResponses,
+  PermissionHistoryErrors,
+  PermissionHistoryResponses,
   PermissionListErrors,
   PermissionListResponses,
   PermissionReplyErrors,
   PermissionReplyResponses,
   PermissionRespondErrors,
   PermissionRespondResponses,
+  PermissionRevokeApprovalsErrors,
+  PermissionRevokeApprovalsResponses,
   PermissionRuleset,
   PermissionSetCarefulErrors,
   PermissionSetCarefulResponses,
@@ -226,10 +236,14 @@ import type {
   SessionMessageResponses,
   SessionMessagesErrors,
   SessionMessagesResponses,
+  SessionPredictErrors,
+  SessionPredictResponses,
   SessionPromptAsyncErrors,
   SessionPromptAsyncResponses,
   SessionPromptErrors,
   SessionPromptResponses,
+  SessionRecapErrors,
+  SessionRecapResponses,
   SessionRevertErrors,
   SessionRevertResponses,
   SessionShareErrors,
@@ -292,6 +306,8 @@ import type {
   TuiShowToastResponses,
   TuiSubmitPromptErrors,
   TuiSubmitPromptResponses,
+  UsageGoErrors,
+  UsageGoResponses,
   V2AgentListErrors,
   V2AgentListResponses,
   V2CommandListErrors,
@@ -839,6 +855,42 @@ export class Console extends HeyApiClient {
   }
 }
 
+export class Cron extends HeyApiClient {
+  /**
+   * List scheduled jobs
+   *
+   * List the scheduled jobs and loops the cron scheduler knows, with the next run time when known.
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalCronListResponses,
+      ExperimentalCronListErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/cron",
+      ...options,
+      ...params,
+    })
+  }
+}
+
 export class Session extends HeyApiClient {
   /**
    * List sessions
@@ -1293,6 +1345,11 @@ export class Experimental extends HeyApiClient {
     return (this._console ??= new Console({ client: this.client }))
   }
 
+  private _cron?: Cron
+  get cron(): Cron {
+    return (this._cron ??= new Cron({ client: this.client }))
+  }
+
   private _session?: Session
   get session(): Session {
     return (this._session ??= new Session({ client: this.client }))
@@ -1385,6 +1442,18 @@ export class Global extends HeyApiClient {
   public dispose<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).post<GlobalDisposeResponses, GlobalDisposeErrors, ThrowOnError>({
       url: "/global/dispose",
+      ...options,
+    })
+  }
+
+  /**
+   * Reload
+   *
+   * Read the configuration again and rebuild every instance (tools, MCP connections, plugins) as soon as no session is running. `running` is the number of sessions it waits for.
+   */
+  public reload<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).post<GlobalReloadResponses, GlobalReloadErrors, ThrowOnError>({
+      url: "/global/reload",
       ...options,
     })
   }
@@ -2330,12 +2399,13 @@ export class Command extends HeyApiClient {
   /**
    * List commands
    *
-   * Get a list of all available commands in the OpenCode system.
+   * Get a list of all available commands in the OpenCode system. With wait=false the prompts of MCP servers that are still starting are left out.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
       directory?: string
       workspace?: string
+      wait?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -2346,6 +2416,7 @@ export class Command extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "wait" },
           ],
         },
       ],
@@ -2565,12 +2636,13 @@ export class Mcp extends HeyApiClient {
   /**
    * Get MCP status
    *
-   * Get the status of all Model Context Protocol (MCP) servers.
+   * Get the status of all Model Context Protocol (MCP) servers. Servers still starting are "pending"; with wait=true the answer comes when every server has answered or failed.
    */
   public status<ThrowOnError extends boolean = false>(
     parameters?: {
       directory?: string
       workspace?: string
+      wait?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -2581,6 +2653,7 @@ export class Mcp extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "wait" },
           ],
         },
       ],
@@ -3364,6 +3437,7 @@ export class Permission extends HeyApiClient {
       workspace?: string
       reply?: "once" | "always" | "reject"
       message?: string
+      automatic?: boolean
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -3377,6 +3451,7 @@ export class Permission extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "reply" },
             { in: "body", key: "message" },
+            { in: "body", key: "automatic" },
           ],
         },
       ],
@@ -3454,6 +3529,109 @@ export class Permission extends HeyApiClient {
       ThrowOnError
     >({
       url: "/permission/skip-all",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * List standing approvals
+   *
+   * What earlier "always" replies allow in this folder until the instance ends.
+   */
+  public approvals<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<PermissionApprovalsResponses, PermissionApprovalsErrors, ThrowOnError>({
+      url: "/permission/approvals",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * List answered permission questions
+   *
+   * The newest 100 records of this folder: what was asked, how it was answered and by whom. A record never allows anything.
+   */
+  public history<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<PermissionHistoryResponses, PermissionHistoryErrors, ThrowOnError>({
+      url: "/permission/history",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Withdraw standing approvals
+   *
+   * Withdraw the approvals that match every given field, or all of them when no field is given. Work already done is not undone.
+   */
+  public revokeApprovals<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      permission?: string
+      pattern?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "permission" },
+            { in: "body", key: "pattern" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      PermissionRevokeApprovalsResponses,
+      PermissionRevokeApprovalsErrors,
+      ThrowOnError
+    >({
+      url: "/permission/approvals/revoke",
       ...options,
       ...params,
       headers: {
@@ -3677,12 +3855,13 @@ export class Provider extends HeyApiClient {
   /**
    * List providers
    *
-   * Get a list of all available AI providers, including both available and connected ones.
+   * Get a list of all available AI providers, including both available and connected ones. With models=false the models and default models are left empty; the full list is several megabytes.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
       directory?: string
       workspace?: string
+      models?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -3693,6 +3872,7 @@ export class Provider extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "models" },
           ],
         },
       ],
@@ -3756,6 +3936,7 @@ export class Session2 extends HeyApiClient {
       start?: number
       search?: string
       limit?: number
+      system?: boolean | "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -3772,6 +3953,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "start" },
             { in: "query", key: "search" },
             { in: "query", key: "limit" },
+            { in: "query", key: "system" },
           ],
         },
       ],
@@ -3792,6 +3974,7 @@ export class Session2 extends HeyApiClient {
     parameters?: {
       directory?: string
       workspace?: string
+      id?: string
       parentID?: string
       title?: string
       agent?: string
@@ -3805,6 +3988,8 @@ export class Session2 extends HeyApiClient {
       }
       permission?: PermissionRuleset
       workspaceID?: string
+      contextFrom?: string
+      contextWatermark?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -3815,6 +4000,7 @@ export class Session2 extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "body", key: "id" },
             { in: "body", key: "parentID" },
             { in: "body", key: "title" },
             { in: "body", key: "agent" },
@@ -3822,6 +4008,8 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
             { in: "body", key: "workspaceID" },
+            { in: "body", key: "contextFrom" },
+            { in: "body", key: "contextWatermark" },
           ],
         },
       ],
@@ -3991,6 +4179,7 @@ export class Session2 extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
+      visible?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4002,6 +4191,7 @@ export class Session2 extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "visible" },
           ],
         },
       ],
@@ -4616,6 +4806,70 @@ export class Session2 extends HeyApiClient {
         ...options?.headers,
         ...params.headers,
       },
+    })
+  }
+
+  /**
+   * Predict next prompt
+   *
+   * Predict the user's most likely next prompt from the session's last finished assistant reply. Returns an empty string when disabled, unavailable, or for a subagent session.
+   */
+  public predict<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionPredictResponses, SessionPredictErrors, ThrowOnError>({
+      url: "/session/{sessionID}/predict",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Generate session recap
+   *
+   * Generate and store one short recap note for the session's current last activity. Returns an empty string when unavailable or for a subagent session.
+   */
+  public recap<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionRecapResponses, SessionRecapErrors, ThrowOnError>({
+      url: "/session/{sessionID}/recap",
+      ...options,
+      ...params,
     })
   }
 
@@ -5449,6 +5703,7 @@ export class Tui extends HeyApiClient {
     parameters?: {
       directory?: string
       workspace?: string
+      sessionID?: string
       title?: string
       message?: string
       variant?: "info" | "success" | "warning" | "error"
@@ -5463,6 +5718,7 @@ export class Tui extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "body", key: "sessionID" },
             { in: "body", key: "title" },
             { in: "body", key: "message" },
             { in: "body", key: "variant" },
@@ -5560,6 +5816,38 @@ export class Tui extends HeyApiClient {
   private _control?: Control
   get control(): Control {
     return (this._control ??= new Control({ client: this.client }))
+  }
+}
+
+export class Usage extends HeyApiClient {
+  /**
+   * Get OpenCode Go usage
+   *
+   * The rolling, weekly and monthly OpenCode Go meters for the configured opencode-go API key. Cached for 60 seconds. Answers 502 when the Go usage endpoint is unavailable.
+   */
+  public go<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<UsageGoResponses, UsageGoErrors, ThrowOnError>({
+      url: "/hordecode/usage/go",
+      ...options,
+      ...params,
+    })
   }
 }
 
@@ -7849,6 +8137,11 @@ export class OpencodeClient extends HeyApiClient {
   private _tui?: Tui
   get tui(): Tui {
     return (this._tui ??= new Tui({ client: this.client }))
+  }
+
+  private _usage?: Usage
+  get usage(): Usage {
+    return (this._usage ??= new Usage({ client: this.client }))
   }
 
   private _workflow?: Workflow

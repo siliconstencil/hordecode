@@ -131,7 +131,7 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
           }
         }
 
-        // SX3b: the SessionTable id is authoritative, not the external link.
+        // The SessionTable id is authoritative, not the external link.
         // JSON import preserves the source id and writes no link row, so a
         // later import-opencode must still see that session as foreign.
         const stored = Database.use((db) =>
@@ -167,7 +167,7 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
           parts.push(...batchParts)
         }
 
-        Database.transaction((tx) => {
+        await Database.transactionAsync((tx) => {
           tx.insert(ProjectTable)
             .values({
               id: project.id,
@@ -270,7 +270,7 @@ export async function run(opts?: { force?: boolean; dbPath?: string }): Promise<
               set: { source_mtime: sess.time_updated, time_imported: now, message_ids: messageIds },
             })
             .run()
-        })
+        }, { label: "session.opencodeImport" })
 
         if (existing) stats.resynced++
         else stats.imported++

@@ -28,7 +28,7 @@ import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
-import { SessionID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
@@ -51,6 +51,10 @@ import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
 import { SessionPrune } from "@opencode-ai/core/session/prune"
 import { prefixCaptureRef } from "@opencode-ai/core/session/prefix-capture-ref"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { LLMRequestPrep } from "../../src/session/llm/request"
+import { buildLLMRequestPrefix } from "../../src/session/llm-request-prefix"
+import { ProviderTest } from "../fake/provider"
 
 const noopBootstrapLayer = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
 
@@ -91,10 +95,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 
@@ -116,8 +118,8 @@ function makeMcp() {
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
       authenticate: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
@@ -283,6 +285,166 @@ it.instance("prefix capture returns system/messages/permission for known agent w
     expect(real.system.length).toBeGreaterThan(0)
     expect(Object.keys(real.tools).length).toBeGreaterThan(0)
   }),
+  { config: testProviderConfig },
+)
+
+const addUser = Effect.fn("test.addUser")(function* (sessionID: SessionID, text: string, agent = "general") {
+  const session = yield* Session.Service
+  const msg = yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "user",
+    sessionID,
+    agent,
+    model: ref,
+    time: { created: Date.now() },
+  })
+  yield* session.updatePart({
+    id: PartID.ascending(),
+    messageID: msg.id,
+    sessionID,
+    type: "text",
+    text,
+  })
+  return msg
+})
+
+it.instance(
+  "capture matches the parent request prefix and stays stable across consecutive calls",
+  () =>
+    Effect.gen(function* () {
+      expect(prefixCaptureRef.current).toBeDefined()
+      if (!prefixCaptureRef.current) return
+      const capture = prefixCaptureRef.current
+      const session = yield* Session.use.create({ title: "capture-parity" })
+      yield* addUser(session.id, "hello parent")
+      const msgs = yield* Session.Service.use((svc) => svc.messages({ sessionID: session.id }))
+      const agents = yield* AgentSvc.Service
+      const agent = yield* agents.get("general")
+      expect(agent).toBeDefined()
+      if (!agent) return
+      const model = ProviderTest.model({ id: ref.modelID, providerID: ref.providerID })
+
+      const input = {
+        sessionID: session.id,
+        agentName: "general",
+        providerID: String(ref.providerID),
+        modelID: String(ref.modelID),
+        msgs,
+      }
+      const first = yield* capture(input)
+      const base = agent.prompt ?? SystemPrompt.provider(model).join("\n")
+      expect(first.system.length).toBeGreaterThan(0)
+      expect(first.system[0].startsWith(base)).toBe(true)
+
+      const plugin = yield* Plugin.Service
+      const flags = yield* RuntimeFlags.Service
+      const writer = (yield* agents.get("checkpoint-writer")) ?? agent
+      const userInfo = msgs.findLast((m) => m.info.role === "user")?.info as SessionV1.User
+      const prepare = (messages: typeof first.inheritedMessages) =>
+        LLMRequestPrep.prepare({
+          user: userInfo,
+          sessionID: session.id,
+          parentSessionID: session.id,
+          model,
+          agent: writer,
+          system: [],
+          prebuiltSystem: first.system,
+          messages,
+          tools: first.tools,
+          provider: ProviderTest.info({}, model),
+          auth: undefined,
+          plugin,
+          flags,
+          isWorkflow: false,
+        } as any)
+
+      const parent = yield* prepare(first.inheritedMessages)
+      expect(parent.system).toEqual(first.system)
+
+      const second = yield* capture(input)
+      expect(second.system).toEqual(first.system)
+      expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools))
+      expect(second.inheritedMessages).toEqual(first.inheritedMessages)
+
+      const grown = yield* prepare([...first.inheritedMessages, { role: "assistant", content: "own output" }] as any)
+      expect(grown.system).toEqual(parent.system)
+      expect(grown.messages.slice(0, parent.messages.length)).toEqual(parent.messages)
+    }),
+  { config: testProviderConfig },
+)
+
+it.instance("prebuilt writer system bypasses the runtime system transform", () =>
+  Effect.gen(function* () {
+    const calls: string[] = []
+    const plugin = Plugin.Service.of({
+      trigger: (name, _input, output) => {
+        calls.push(name)
+        if (name === "experimental.chat.system.transform") (output as { system: string[] }).system.push("MUTATED")
+        return Effect.succeed(output)
+      },
+      list: () => Effect.succeed([]),
+      init: () => Effect.void,
+      reloadFileHooks: () => Effect.void,
+    })
+    const flags = yield* RuntimeFlags.Service
+    const model = ProviderTest.model({ id: ref.modelID, providerID: ref.providerID })
+    const prepared = yield* LLMRequestPrep.prepare({
+      user: {
+        id: MessageID.make("msg_freeze"),
+        sessionID: SessionID.make("ses_freeze"),
+        role: "user",
+        time: { created: 0 },
+        agent: "general",
+        model: ref,
+      } satisfies SessionV1.User,
+      sessionID: "ses_freeze",
+      model,
+      agent: {
+        name: "checkpoint-writer",
+        mode: "subagent",
+        options: {},
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      },
+      system: [],
+      prebuiltSystem: ["FROZEN"],
+      messages: [{ role: "user", content: "hi" }],
+      tools: {},
+      provider: ProviderTest.info({}, model),
+      auth: undefined,
+      plugin,
+      flags,
+      isWorkflow: false,
+    } as any)
+    expect(prepared.system).toEqual(["FROZEN"])
+    expect(calls).not.toContain("experimental.chat.system.transform")
+  }),
+)
+
+it.instance(
+  "buildLLMRequestPrefix returns byte-identical prefix across consecutive calls",
+  () =>
+    Effect.gen(function* () {
+      const session = yield* Session.use.create({ title: "prefix-consecutive" })
+      yield* addUser(session.id, "hello")
+      const msgs = yield* Session.Service.use((svc) => svc.messages({ sessionID: session.id }))
+      const agents = yield* AgentSvc.Service
+      const agent = yield* agents.get("general")
+      expect(agent).toBeDefined()
+      if (!agent) return
+      const model = ProviderTest.model({ id: ref.modelID, providerID: ref.providerID })
+      const input = {
+        sessionID: session.id,
+        agent,
+        model,
+        msgs,
+        additions: ["fixed addition"],
+      }
+      const first = yield* buildLLMRequestPrefix(input)
+      const second = yield* buildLLMRequestPrefix(input)
+      expect(second.system).toEqual(first.system)
+      expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools))
+      expect(second.inheritedMessages).toEqual(first.inheritedMessages)
+    }),
   { config: testProviderConfig },
 )
 

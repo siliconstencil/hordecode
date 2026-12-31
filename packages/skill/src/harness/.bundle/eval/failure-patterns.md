@@ -23,7 +23,7 @@ Common failure types, their root causes, and recommended fixes.
 
 **Examples:**
 - Used `bash cat` instead of `read` tool (violates AGENTS.md)
-- Used `grep` instead of `codebase-memory` for cross-package search
+- Used `grep` instead of a code index for cross-package search
 - Used `edit` instead of `write` for full file rewrite
 
 **Detection:** Agent's tool choice violates documented tool doctrine.

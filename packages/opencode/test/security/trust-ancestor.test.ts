@@ -73,7 +73,7 @@ const tuiPluginFile = (id: string, markerName: string) =>
   ].join("\n")
 
 describe("project plugin discovery above the worktree", () => {
-  // K5: guards the K4 finding N1. A non-git project resolves its worktree to "/", so
+  // A non-git project resolves its worktree to "/", so
   // the config walk from the trusted child reaches the parent's .hordecode directory.
   // The walk is not the boundary; mayRunFrom must deny the ancestor plugin while the
   // plugin inside the trusted child still loads.
@@ -104,7 +104,7 @@ describe("project plugin discovery above the worktree", () => {
 })
 
 describe("tui.json above the worktree", () => {
-  // K5: guards the K4 finding N2. The TUI config walk returns the ancestor tui.json as
+  // The TUI config walk returns the ancestor tui.json as
   // an origin; the host asks mayRunFrom about each origin instead of trusting the scope
   // label, so the ancestor plugin cannot run from a trusted descendant.
   test("a trusted project does not import an ancestor tui.json plugin", async () => {
@@ -152,7 +152,7 @@ describe("tui.json above the worktree", () => {
 })
 
 describe("user-owned config directory", () => {
-  // K5: guards K4 ruling 3. The throwaway home's config directory is user-owned, so a
+  // The throwaway home's config directory is user-owned, so a
   // plugin under it runs even though the opened project has no trust record.
   it.live("a user-owned ancestor config dir still runs", () => {
     const home = path.join(base, "home")

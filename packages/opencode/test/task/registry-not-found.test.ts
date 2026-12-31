@@ -5,7 +5,7 @@ import { Cause, Effect, Exit, ManagedRuntime } from "effect"
 
 const { AppLayer } = await import("@/effect/app-runtime")
 const { memoMap } = await import("@opencode-ai/core/effect/memo-map")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { TaskRegistry } = await import("@opencode-ai/task/registry")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { ProjectID } = await import("@opencode-ai/project/schema")

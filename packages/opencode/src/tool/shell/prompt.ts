@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/bash.txt:1 and
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/bash.txt:1 and
 // bash.gpt.txt into per-shell templates; the registry selects the GPT one.
 import DESCRIPTION from "./shell.txt"
 import DESCRIPTION_GPT from "./bash.gpt.txt"

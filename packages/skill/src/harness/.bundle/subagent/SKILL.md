@@ -23,7 +23,7 @@ Execute plan by dispatching fresh subagent per task, with two-stage review after
 
 **Per Task:**
 
-- **Dispatch implementer** -- create+bind task (--task TID, auto-starts), inject covered spec as Intent
+- **Dispatch implementer** -- create a task with the `task` tool, pass its `task_id` in the `supervisor` call (binding auto-starts it), inject covered spec as Intent
 - **Implementer asks questions?** -- Yes -> answer, provide context, re-dispatch
 - **Implementer implements** -- tests, commits, self-reviews
 - **Spec review phase 1** -- dispatch with spec + diff only, no report
@@ -35,7 +35,7 @@ Execute plan by dispatching fresh subagent per task, with two-stage review after
 
 **More tasks remain?** -- Yes -> next task (dispatch implementer)
 
-**Finish:** Dispatch final code reviewer for entire implementation -> **harness:merge**
+**Finish:** Dispatch final code reviewer for entire implementation -> **harness:verify** -> **harness:review** -> **harness:report** -> **harness:eval** -> **harness:merge**
 
 ## Model Selection
 
@@ -76,10 +76,18 @@ Before Task 1: scan entire plan for conflicts, contradictions, ambiguous contrac
 
 For spec-anchored review gate, full example workflow, advantages, and prompt templates, see `<harness:subagent>/reference.md`.
 
+Prompt templates:
+- Implementer: `<harness:subagent>/implementer-prompt.md`
+- Spec compliance reviewer: `<harness:subagent>/spec-reviewer-prompt.md`
+- Code quality reviewer: `<harness:subagent>/code-quality-reviewer-prompt.md`
+
 ## Integration
 
 - **harness:worktree** - Isolated workspace
 - **harness:plan** - Creates the plan
+- **harness:verify** - Verify implementation before review
 - **harness:review** - Code review template
+- **harness:report** - Write the final report
+- **harness:eval** - Measure pipeline quality
 - **harness:merge** - Complete development
 - **harness:tdd** - TDD workflow in subagent prompts

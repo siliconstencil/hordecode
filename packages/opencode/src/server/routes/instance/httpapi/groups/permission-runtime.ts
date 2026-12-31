@@ -11,6 +11,18 @@ import { described } from "./metadata"
 // `permission` like the rest of the permission API.
 const root = "/permission"
 
+const Approval = Schema.Struct({ permission: Schema.String, pattern: Schema.String })
+const Consent = Schema.Struct({
+  time: Schema.Finite,
+  kind: Schema.String,
+  sessionID: Schema.optional(Schema.String),
+  permission: Schema.String,
+  patterns: Schema.Array(Schema.String),
+  answer: Schema.String,
+  by: Schema.String,
+  note: Schema.optional(Schema.String),
+})
+
 export const PermissionRuntimeApi = HttpApi.make("permission-runtime").add(
   HttpApiGroup.make("permission-runtime")
     .add(
@@ -37,6 +49,42 @@ export const PermissionRuntimeApi = HttpApi.make("permission-runtime").add(
           summary: "Set skip-all state",
           description:
             "Enable or disable runtime auto-allow for permission asks. Applies instance-wide, so subagents inherit it. Explicit deny rules and forced-ask permissions (e.g. bash_delete) still apply.",
+        }),
+      ),
+      HttpApiEndpoint.get("approvals", `${root}/approvals`, {
+        query: WorkspaceRoutingQuery,
+        success: described(Schema.Array(Approval), "Standing approvals"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "permission.approvals",
+          summary: "List standing approvals",
+          description: "What earlier \"always\" replies allow in this folder until the instance ends.",
+        }),
+      ),
+      HttpApiEndpoint.get("history", `${root}/history`, {
+        query: WorkspaceRoutingQuery,
+        success: described(Schema.Array(Consent), "Answered permission questions, newest first"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "permission.history",
+          summary: "List answered permission questions",
+          description:
+            "The newest 100 records of this folder: what was asked, how it was answered and by whom. A record never allows anything.",
+        }),
+      ),
+      HttpApiEndpoint.post("revokeApprovals", `${root}/approvals/revoke`, {
+        query: WorkspaceRoutingQuery,
+        payload: Schema.Struct({
+          permission: Schema.optional(Schema.String),
+          pattern: Schema.optional(Schema.String),
+        }),
+        success: described(Schema.Array(Approval), "Approvals that are left"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "permission.revokeApprovals",
+          summary: "Withdraw standing approvals",
+          description:
+            "Withdraw the approvals that match every given field, or all of them when no field is given. Work already done is not undone.",
         }),
       ),
       HttpApiEndpoint.get("careful", `${root}/careful`, {

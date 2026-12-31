@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs"
+import { tmpdir } from "os"
+import path from "path"
 import { assertFileRead } from "../../src/tool/read-state"
 import { isRecoverableError } from "../../src/tool/recoverable"
 
@@ -112,6 +115,41 @@ describe("assertFileRead edit-gate", () => {
       throw new Error("expected throw")
     } catch (e) {
       expect(isRecoverableError(e)).toBe(true)
+    }
+  })
+})
+
+describe("assertFileRead path identity", () => {
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "core-guard-path-")))
+  const file = path.join(dir, "a.txt")
+  const link = path.join(dir, "link")
+  writeFileSync(file, "one\n")
+  symlinkSync(dir, link)
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+
+  const withRead = (filePath: string): any => ({
+    sessionID: "test-session" as any,
+    messages: [
+      { parts: [{ type: "tool" as const, tool: "read", state: { status: "completed" as const, input: { filePath } } }] },
+    ],
+  })
+
+  test("a read through a symlinked directory matches the real path", () => {
+    expect(() => assertFileRead(withRead(path.join(link, "a.txt")), file, "edit")).not.toThrow()
+  })
+
+  test("a read with dot segments and duplicate separators matches the clean path", () => {
+    expect(() => assertFileRead(withRead(`${dir}/sub/.././a.txt`), file, "edit")).not.toThrow()
+    expect(() => assertFileRead(withRead(`${dir}//a.txt`), file, "edit")).not.toThrow()
+  })
+
+  test("a read written with ~ matches the absolute path", () => {
+    const previous = process.env.HOME
+    process.env.HOME = dir
+    try {
+      expect(() => assertFileRead(withRead("~/a.txt"), file, "edit")).not.toThrow()
+    } finally {
+      process.env.HOME = previous
     }
   })
 })

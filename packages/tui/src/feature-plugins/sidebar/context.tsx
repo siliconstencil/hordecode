@@ -3,7 +3,8 @@ import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { streamingTPS, completedTPS, formatTPS } from "../../util/tps"
-import { contextUsage, pressureColor } from "../../util/context-usage"
+import { contextAnswer, contextUsage, pressureColor } from "../../util/context-usage"
+import { Locale } from "../../util/locale"
 
 const id = "internal:sidebar-context"
 
@@ -51,13 +52,12 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
   const tpsLabel = createMemo(() => formatTPS(tps()))
 
   const state = createMemo(() => {
-    const l = msg().findLast(
-      (item): item is AssistantMessage => item.role === "assistant" && item.tokens.output > 0,
-    )
-    if (!l) return null
+    const answer = contextAnswer(msg())
+    if (!answer) return null
+    const l = answer.message
     const model = props.api.state.provider.find((item) => item.id === l.providerID)?.models[l.modelID]
     if (!model) return null
-    return contextUsage({ tokens: l.tokens, model, config: props.api.state.config })
+    return contextUsage({ tokens: answer.tokens, model, config: props.api.state.config })
   })
 
   return (
@@ -67,7 +67,9 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
           style={{ fg: s().percent === null ? theme().textMuted : pressureColor(theme(), s().pressure) }}
           wrapMode="none"
         >
-          {s().percent === null ? "ctx —" : `ctx ${s().percent}%`}
+          {/* Hordecode G2: configured compaction limit; opencode 1.19.6 sidebar context shows the percent only. */}
+          {(s().percent === null ? "ctx —" : `ctx ${s().percent}%`) +
+            (s().cap !== null ? ` · limit ${Locale.number(s().cap!)}` : "")}
         </text>
       )}
     </Show>

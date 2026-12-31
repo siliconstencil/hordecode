@@ -9,12 +9,27 @@ import { useSync } from "../../context/sync"
 import { SplitBorder } from "../../ui/border"
 import { useTuiConfig } from "../../config"
 import { useBindings, useOpencodeModeStack } from "../../keymap"
+import { decideDialogCtrlC, isCtrlCPress, useExitIntentOptional } from "../../exit-intent"
+import { claimDraftKey, claimDraftReturn, questionDigit, useDialogDraft } from "../../component/prompt/dialog-draft"
 
 const QUESTION_MODE = "question"
 
+const QUESTION_KEYS: ReadonlySet<string> = new Set(["h", "l", "j", "k", "1", "2", "3", "4", "5", "6", "7", "8", "9"])
+
+// Hordecode-own: a question that follows another one directly starts with its own tab, selection and answers.
 export function QuestionPrompt(props: { request: QuestionRequest; directory?: string }) {
+  const request = createMemo(() => props.request)
+  return (
+    <Show when={request().id} keyed>
+      {(_id: string) => <QuestionForm {...props} request={request()} />}
+    </Show>
+  )
+}
+
+function QuestionForm(props: { request: QuestionRequest; directory?: string }) {
   const sdk = useSDK()
   const sync = useSync()
+  const exitIntent = useExitIntentOptional()
   const { theme } = useTheme()
   const renderer = useRenderer()
   const tuiConfig = useTuiConfig()
@@ -33,6 +48,10 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
   })
 
   let textarea: TextareaRenderable | undefined
+
+  // Hordecode-own (dialog draft): typed text goes to the hidden composer's draft unless the
+  // custom-answer field is open.
+  useDialogDraft({ active: () => !store.editing, reserved: () => QUESTION_KEYS })
 
   const question = createMemo(() => questions()[store.tab])
   const confirm = createMemo(() => !single() && store.tab === questions().length)
@@ -236,8 +255,12 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
           name: "app.exit",
           title: "Reject question",
           category: "Question",
-          run() {
+          // FORK_DELTA: opencode 1.19.6 binds Ctrl+C here to reject only. As in permission.tsx, a Ctrl+C
+          // while the asking session is busy rejects and interrupts the turn through the exit intent.
+          run(ctx?: { event?: { name?: string; ctrl?: boolean } }) {
             reject()
+            const busy = (sync.data.session_status?.[props.request.sessionID]?.type ?? "idle") !== "idle"
+            if (exitIntent && decideDialogCtrlC({ ctrlC: isCtrlCPress(ctx?.event), busy }) === "stop") exitIntent.ctrlC()
           },
         },
       ],
@@ -252,10 +275,10 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
           key: "h",
           desc: "Previous question",
           group: "Question",
-          cmd: () => selectTab((store.tab - 1 + tabs()) % tabs()),
+          cmd: () => claimDraftKey("h") || selectTab((store.tab - 1 + tabs()) % tabs()),
         },
         { key: "right", desc: "Next question", group: "Question", cmd: () => selectTab((store.tab + 1) % tabs()) },
-        { key: "l", desc: "Next question", group: "Question", cmd: () => selectTab((store.tab + 1) % tabs()) },
+        { key: "l", desc: "Next question", group: "Question", cmd: () => claimDraftKey("l") || selectTab((store.tab + 1) % tabs()) },
         {
           key: "tab",
           desc: "Next question",
@@ -266,19 +289,16 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
         },
         ...(confirm()
           ? [
-              { key: "return", desc: "Submit answer", group: "Question", cmd: () => submit() },
+              { key: "return", desc: "Submit answer", group: "Question", cmd: () => claimDraftReturn() || submit() },
               { key: "escape", desc: "Reject question", group: "Question", cmd: () => reject() },
               ...tuiConfig.keybinds.get("app.exit"),
             ]
           : [
               ...Array.from({ length: max }, (_, index) => ({
                 key: String(index + 1),
-                desc: `Select answer ${index + 1}`,
+                desc: `Move to answer ${index + 1}`,
                 group: "Question",
-                cmd: () => {
-                  moveTo(index)
-                  selectOption()
-                },
+                cmd: () => questionDigit(String(index + 1), index, { claim: claimDraftKey, move: moveTo }),
               })),
               {
                 key: "up",
@@ -290,11 +310,17 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                 key: "k",
                 desc: "Previous answer",
                 group: "Question",
-                cmd: () => moveTo((store.selected - 1 + total) % total),
+                cmd: () => claimDraftKey("k") || moveTo((store.selected - 1 + total) % total),
               },
               { key: "down", desc: "Next answer", group: "Question", cmd: () => moveTo((store.selected + 1) % total) },
-              { key: "j", desc: "Next answer", group: "Question", cmd: () => moveTo((store.selected + 1) % total) },
-              { key: "return", desc: "Select answer", group: "Question", cmd: () => selectOption() },
+              { key: "j", desc: "Next answer", group: "Question", cmd: () => claimDraftKey("j") || moveTo((store.selected + 1) % total) },
+              { key: "return", desc: "Select answer", group: "Question", cmd: () => {
+                  // Enter that ends typed-ahead text answers nothing, and a leading
+                  // j/k of that text must not leave the cursor on another answer.
+                  if (claimDraftReturn()) return moveTo(0)
+                  selectOption()
+                },
+              },
               { key: "escape", desc: "Reject question", group: "Question", cmd: () => reject() },
               ...tuiConfig.keybinds.get("app.exit"),
             ]),

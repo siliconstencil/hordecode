@@ -211,8 +211,8 @@ describe("checkpoint writer child-session isolation (fork behavioral)", () => {
           tools?: string[]
           forkContext?: { toolSchema?: string[] }
         }
-        expect(args.tools).toEqual(["read", "write", "edit", "glob", "grep", "task"])
-        expect(args.forkContext?.toolSchema).toEqual(["read", "write", "edit", "glob", "grep", "task"])
+        expect(args.tools).toEqual(["read", "write", "edit", "apply_patch", "glob", "grep", "task"])
+        expect(args.forkContext?.toolSchema).toEqual(["read", "write", "edit", "apply_patch", "glob", "grep", "task"])
       }),
     )
   })

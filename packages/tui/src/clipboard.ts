@@ -3,19 +3,92 @@ import { readFile, rm } from "node:fs/promises"
 import { platform, release, tmpdir } from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
+import { Log } from "@opencode-ai/core/util"
 
 const exec = promisify(execFile)
+const log = Log.create({ service: "tui.clipboard" })
 
-function command(command: string, args: string[] = [], input?: string) {
+const CLIPBOARD_TIMEOUT_MS = 5_000
+const CLIPBOARD_KILL_TIMEOUT_MS = 1_000
+
+function formatTimeout(ms: number) {
+  return ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`
+}
+
+// Injectable clipboard command runner with a bounded child wait (opencode 1.19.6 packages/tui/src/clipboard.ts:9-21,30-75,99-125).
+export type ClipboardCommandOptions = {
+  spawn?: typeof spawn
+  timeoutMs?: number
+  killTimeoutMs?: number
+}
+
+export function command(command: string, args: string[] = [], input?: string, options?: ClipboardCommandOptions) {
+  const timeoutMs = options?.timeoutMs ?? CLIPBOARD_TIMEOUT_MS
+  const killTimeoutMs = options?.killTimeoutMs ?? CLIPBOARD_KILL_TIMEOUT_MS
   return new Promise<Buffer>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] })
+    const child = (options?.spawn ?? spawn)(command, args, {
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
+    })
     const output: Buffer[] = []
-    child.on("error", reject)
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const clearTimers = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+    }
+    const succeed = (value: Buffer) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      resolve(value)
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      reject(error)
+    }
+    child.on("error", (error) => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+      fail(error)
+    })
     child.stdout?.on("data", (chunk: Buffer) => output.push(chunk))
     child.on("close", (code) => {
-      if (code === 0) return resolve(Buffer.concat(output))
-      reject(new Error(`${command} exited with code ${code}`))
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+      if (code === 0) return succeed(Buffer.concat(output))
+      fail(new Error(`${command} exited with code ${code}`))
     })
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timer = undefined
+        if (settled) return
+        settled = true
+        clearTimers()
+        reject(new Error(`Clipboard command timed out after ${formatTimeout(timeoutMs)}`))
+        child.kill("SIGTERM")
+        if (killTimeoutMs > 0) {
+          killTimer = setTimeout(() => {
+            killTimer = undefined
+            child.kill("SIGKILL")
+          }, killTimeoutMs)
+          killTimer.unref?.()
+        }
+      }, timeoutMs)
+      timer.unref?.()
+    }
     if (input !== undefined) child.stdin?.end(input)
   })
 }
@@ -31,18 +104,22 @@ export async function read() {
   if (platform() === "darwin") {
     const file = path.join(tmpdir(), "hordecode-clipboard.png")
     try {
-      await exec("osascript", [
-        "-e",
-        'set imageData to the clipboard as "PNGf"',
-        "-e",
-        `set fileRef to open for access POSIX file "${file}" with write permission`,
-        "-e",
-        "set eof fileRef to 0",
-        "-e",
-        "write imageData to fileRef",
-        "-e",
-        "close access fileRef",
-      ])
+      await exec(
+        "osascript",
+        [
+          "-e",
+          'set imageData to the clipboard as "PNGf"',
+          "-e",
+          `set fileRef to open for access POSIX file "${file}" with write permission`,
+          "-e",
+          "set eof fileRef to 0",
+          "-e",
+          "write imageData to fileRef",
+          "-e",
+          "close access fileRef",
+        ],
+        { timeout: CLIPBOARD_TIMEOUT_MS, killSignal: "SIGKILL" },
+      )
       return { data: (await readFile(file)).toString("base64"), mime: "image/png" }
     } catch {
       // Fall through to text clipboard.
@@ -54,23 +131,33 @@ export async function read() {
   if (platform() === "win32" || release().includes("WSL")) {
     const script =
       "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [System.Convert]::ToBase64String($ms.ToArray()) }"
-    const image = await command("powershell.exe", ["-NonInteractive", "-NoProfile", "-command", script]).catch(() =>
-      Buffer.alloc(0),
+    const image = await command("powershell.exe", ["-NonInteractive", "-NoProfile", "-command", script]).catch(
+      (error) => {
+        log.warn("clipboard read command failed", { error })
+        return Buffer.alloc(0)
+      },
     )
     if (image.length) return { data: image.toString().trim(), mime: "image/png" }
   }
 
   if (platform() === "linux") {
-    const wayland = await command("wl-paste", ["-t", "image/png"]).catch(() => Buffer.alloc(0))
+    const wayland = await command("wl-paste", ["-t", "image/png"]).catch((error) => {
+      log.warn("clipboard read command failed", { error })
+      return Buffer.alloc(0)
+    })
     if (wayland.length) return { data: wayland.toString("base64"), mime: "image/png" }
-    const x11 = await command("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"]).catch(() =>
-      Buffer.alloc(0),
-    )
+    const x11 = await command("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"]).catch((error) => {
+      log.warn("clipboard read command failed", { error })
+      return Buffer.alloc(0)
+    })
     if (x11.length) return { data: x11.toString("base64"), mime: "image/png" }
   }
 
   const { default: clipboardy } = await import("clipboardy")
-  const text = await clipboardy.read().catch(() => undefined)
+  const text = await clipboardy.read().catch((error) => {
+    log.warn("clipboard read command failed", { error })
+    return undefined
+  })
   if (text) return { data: text, mime: "text/plain" }
 }
 
@@ -103,17 +190,23 @@ function getCopyMethod() {
     if (native?.[0] === "osascript") {
       return async (text: string) => {
         const escaped = text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
-        await command("osascript", ["-e", `set the clipboard to "${escaped}"`]).catch(() => undefined)
+        await command("osascript", ["-e", `set the clipboard to "${escaped}"`]).catch((error) => {
+          log.warn("clipboard write command failed", { error })
+        })
       }
     }
     if (native) {
       return async (text: string) => {
-        await command(native[0], native.slice(1), text).catch(() => undefined)
+        await command(native[0], native.slice(1), text).catch((error) => {
+          log.warn("clipboard write command failed", { error })
+        })
       }
     }
     return async (text: string) => {
       const { default: clipboardy } = await import("clipboardy")
-      await clipboardy.write(text).catch(() => undefined)
+      await clipboardy.write(text).catch((error) => {
+        log.warn("clipboard write command failed", { error })
+      })
     }
   })())
 }

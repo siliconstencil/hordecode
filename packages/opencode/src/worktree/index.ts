@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@opencode-ai/core/util/credential-env"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { path } from "@opencode-ai/core/effect/app-node-platform"
 import { Global } from "@opencode-ai/core/global"
@@ -153,7 +154,7 @@ const layer: Layer.Layer<
     const project = yield* Project.Service
     const store = yield* InstanceStore.Service
 
-    // Fork: worktree-add lock from packages/worktree/src/index.ts:186-197.
+    // worktree-add lock from packages/worktree/src/index.ts:186-197.
     const locks = new Map<string, Semaphore.Semaphore>()
     const lock = (key: string) => {
       const hit = locks.get(key)
@@ -166,7 +167,7 @@ const layer: Layer.Layer<
     const git = Effect.fnUntraced(
       function* (args: string[], opts?: { cwd?: string }) {
         const result = yield* appProcess.run(
-          ChildProcess.make("git", args, { cwd: opts?.cwd, extendEnv: true, stdin: "ignore" }),
+          ChildProcess.make("git", ["-c", "core.fsmonitor=false", ...args], { cwd: opts?.cwd, extendEnv: true, stdin: "ignore" }), // Hordecode R6
         )
         return {
           code: result.exitCode,
@@ -480,7 +481,12 @@ const layer: Layer.Layer<
       function* (directory: string, cmd: string) {
         const [shell, args] = process.platform === "win32" ? ["cmd", ["/c", cmd]] : ["bash", ["-lc", cmd]]
         const result = yield* appProcess.run(
-          ChildProcess.make(shell, args as string[], { cwd: directory, extendEnv: true, stdin: "ignore" }),
+          ChildProcess.make(shell, args as string[], {
+            cwd: directory,
+            env: withoutCredentials(process.env),
+            extendEnv: false,
+            stdin: "ignore",
+          }),
         )
         return { code: result.exitCode, stderr: result.stderr.toString("utf8") }
       },
@@ -628,7 +634,7 @@ const layer: Layer.Layer<
       return true
     })
 
-    // Fork: head/isPristine from packages/worktree/src/index.ts:607-618.
+    // Head/isPristine from packages/worktree/src/index.ts:607-618.
     const head = Effect.fn("Worktree.head")(function* (directory: string) {
       const res = yield* git(["rev-parse", "HEAD"], { cwd: directory })
       return res.text.trim()

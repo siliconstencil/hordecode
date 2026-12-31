@@ -22,11 +22,11 @@
 
 - Sources: academic/official > industry-primary > industry-secondary > blog
 - UNCORROBORATED: any claim without verifiable source is flagged
-- Freshness: web sources 2026 Q2/Q3; older flagged as stale
+- Freshness: web sources from the last 6 months (counted from today); older flagged as stale
 
-## Decision Axes (S1 -- grill-me, scope gate)
+## Decision Axes (scope gate)
 
-<!-- One-question interview output: 5 axes, facts vs decisions split. Required for scope gate. -->
+<!-- Decision axes output: facts vs decisions split. Required for scope gate. -->
 - **Requirements**: `<what must hold>`
 - **Scope**: `<boundaries>`
 - **Architecture**: `<constraints/interfaces>`

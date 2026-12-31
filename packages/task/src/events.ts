@@ -26,3 +26,24 @@ export const Updated = BusEvent.define(
     kind: UpdatedKind,
   }),
 )
+
+// Hordecode-own (UXEYE G12): compact on-screen state of a session's /contract, mirroring session.goal.
+// No evidence, hashes or command output; `contract` is absent once the contract is cleared.
+export const ContractUpdated = BusEvent.define(
+  "session.contract",
+  z.object({
+    sessionID: SessionID.zod,
+    contract: z
+      .object({
+        id: z.string(),
+        objective: z.string(),
+        status: z.string(),
+        reason: z.string().optional(),
+        passed: z.number(),
+        total: z.number(),
+        reentries: z.number(),
+        unattended: z.boolean(),
+      })
+      .optional(),
+  }),
+)

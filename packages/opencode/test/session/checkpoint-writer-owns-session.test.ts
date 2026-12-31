@@ -13,7 +13,7 @@ import { Effect, ManagedRuntime } from "effect"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 
 const { AppLayer } = await import("@/effect/app-runtime")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { Supervisor } = await import("@opencode-ai/supervisor/spawn")
 const { SupervisorRegistryService } = await import("@opencode-ai/supervisor/registry")
 const { ProjectID } = await import("@opencode-ai/project/schema")

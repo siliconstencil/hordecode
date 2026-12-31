@@ -9,8 +9,10 @@ import { parseReturnHeader, type ReturnStatus } from "./return-header"
 import { lookupOutcome } from "./outcome-ref"
 import type { AgentOutcome } from "./spawn"
 
+// A finished child reports its terminal outcome as the status (success/failure/
+// cancelled), not "idle": idle only means no turn is executing right now.
 export interface WaitResult {
-  status: Supervisor["status"] | "timeout" | "unknown"
+  status: Supervisor["status"] | NonNullable<Supervisor["lastOutcome"]> | "timeout" | "unknown"
   supervisor_id: string
   description?: string
   agent?: string
@@ -87,13 +89,16 @@ export const layer: Layer.Layer<Service, never, Bus.Service | SupervisorRegistry
           (p): p is Extract<(typeof last.parts)[number], { type: "text" }> => p.type === "text",
         )
         return { result: textPart?.text, structured: undefined }
-      })
+      }).pipe(
+        // The session was deleted meanwhile. The registry row still says how the run ended; failing here would
+        // leave a waiter without an answer until its timeout.
+        Effect.catchTag("NotFoundError", () => Effect.succeed({ result: undefined, structured: undefined })),
+      )
 
     // Builds the wait result from the work's final outcome (the same value `run`
     // returns), with the registry row supplying the descriptive fields.
     const fromOutcome = (supervisorID: string, row: Supervisor | undefined, outcome: AgentOutcome): WaitResult => {
-      const base: WaitResult = {
-        status: "idle",
+      const base = {
         supervisor_id: supervisorID,
         description: row?.description,
         agent: row?.agent,
@@ -107,7 +112,8 @@ export const layer: Layer.Layer<Service, never, Bus.Service | SupervisorRegistry
           const reported = parseReturnHeader(outcome.finalText)
           return {
             ...base,
-            lastOutcome: "success",
+            status: "success" as const,
+            lastOutcome: "success" as const,
             ...(outcome.structured !== undefined
               ? { structured: outcome.structured }
               : outcome.finalText !== undefined
@@ -120,9 +126,9 @@ export const layer: Layer.Layer<Service, never, Bus.Service | SupervisorRegistry
           }
         }
         case "failure":
-          return { ...base, lastOutcome: "failure", error: outcome.error }
+          return { ...base, status: "failure" as const, lastOutcome: "failure" as const, error: outcome.error }
         case "cancelled":
-          return { ...base, lastOutcome: "cancelled" }
+          return { ...base, status: "cancelled" as const, lastOutcome: "cancelled" as const }
         case "timeout":
           return { ...base, status: "timeout" }
       }
@@ -136,7 +142,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | SupervisorRegistry
             : { result: undefined, structured: undefined }
         const reported = parseReturnHeader(extracted.result)
         return {
-          status: entry.status,
+          status: entry.status === "idle" && entry.lastOutcome ? entry.lastOutcome : entry.status,
           supervisor_id: entry.supervisorID,
           description: entry.description,
           agent: entry.agent,
@@ -228,14 +234,6 @@ export const layer: Layer.Layer<Service, never, Bus.Service | SupervisorRegistry
 
     return Service.of({ wait })
   }),
-)
-
-export const defaultLayer = Layer.suspend(() =>
-  layer.pipe(
-    Layer.provide(Bus.defaultLayer),
-    Layer.provide(SupervisorRegistryService.defaultLayer),
-    Layer.provide(Session.defaultLayer),
-  ),
 )
 
 export * as SupervisorWaiter from "./waiter"

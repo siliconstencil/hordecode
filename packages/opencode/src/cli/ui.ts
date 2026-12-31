@@ -46,7 +46,17 @@ export function println(...message: string[]) {
 
 export function print(...message: string[]) {
   blank = false
-  process.stderr.write(message.join(" "))
+  const text = message.join(" ")
+  process.stderr.write(colored(process.env, process.stderr.isTTY) ? text : text.replace(/\x1b\[[\d;]*m/g, ""))
+}
+
+// Hordecode-own: line output carries no color codes with NO_COLOR (https://no-color.org) or into a file or pipe;
+// FORCE_COLOR keeps them there. opencode 1.19.6 and 2.5.0 cli/ui.ts always write them. The full screen keeps its
+// theme colors, which carry meaning.
+export function colored(env: Record<string, string | undefined>, tty: boolean | undefined) {
+  if (env.NO_COLOR) return false
+  if (env.FORCE_COLOR) return env.FORCE_COLOR !== "0"
+  return tty === true
 }
 
 let blank = false

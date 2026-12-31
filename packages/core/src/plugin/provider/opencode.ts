@@ -1,4 +1,4 @@
-import { Duration, Effect, Schema, Semaphore, Stream } from "effect"
+import { Clock, Duration, Effect, Schema, Semaphore, Stream } from "effect"
 import type { Scope } from "effect"
 import type { IntegrationOAuthMethodRegistration } from "@opencode-ai/plugin/v2/effect/integration"
 import { define } from "@opencode-ai/plugin/v2/effect/plugin"
@@ -15,6 +15,9 @@ import { ConfigV1 } from "../../v1/config/config"
 
 const defaultServer = "https://opencode.ai/console"
 const clientID = "opencode-cli"
+const authRequestTimeout = Duration.seconds(30)
+// Reference: opencode 1.19.6 packages/opencode/src/plugin/xai.ts:25 uses 5 * 60 * 1000.
+const deviceCodeDefaultExpiresMs = 5 * 60 * 1000
 const methodID = Integration.MethodID.make("device")
 const RemoteResponse = Schema.Struct({ config: ConfigV1.Info })
 const Device = Schema.Struct({
@@ -58,7 +61,13 @@ function oauth(http: HttpClient.HttpClient) {
           mode: "auto" as const,
           url: verification.href,
           instructions: `Enter code: ${device.user_code}`,
-          callback: poll(http, defaultServer, device.device_code, Duration.seconds(device.interval)),
+          callback: poll(
+            http,
+            defaultServer,
+            device.device_code,
+            Duration.seconds(Math.max(device.interval, 1)),
+            positiveSeconds(device.expires_in, deviceCodeDefaultExpiresMs),
+          ),
         }
       }),
     refresh: (credential) =>
@@ -197,6 +206,19 @@ export const OpencodePlugin = define<HttpClient.HttpClient | EventV2.Service | S
   }),
 })
 
+function authTimeout() {
+  return Effect.timeoutOrElse({
+    duration: authRequestTimeout,
+    orElse: () => Effect.fail(new Error("OpenCode sign-in request timed out. Run /connect opencode or check your network.")),
+  })
+}
+
+function positiveSeconds(value: unknown, fallbackMs: number) {
+  const seconds = typeof value === "string" ? Number(value) : value
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return fallbackMs
+  return seconds * 1000
+}
+
 function fetchProviders(http: HttpClient.HttpClient, value: CredentialValue) {
   const metadata = value.metadata
   const server = typeof metadata?.server === "string" ? metadata.server : defaultServer
@@ -218,6 +240,7 @@ function fetchProviders(http: HttpClient.HttpClient, value: CredentialValue) {
           Effect.map((remote) => remote.config.provider),
         )
       }),
+      authTimeout(),
     )
 }
 
@@ -246,10 +269,24 @@ function remoteCost(input: NonNullable<(typeof ConfigProviderV1.Model.Type)["cos
   ]
 }
 
-function poll(http: HttpClient.HttpClient, server: string, deviceCode: string, interval: Duration.Duration) {
-  const loop = (wait: Duration.Duration): Effect.Effect<Credential.OAuth, unknown> =>
+function poll(
+  http: HttpClient.HttpClient,
+  server: string,
+  deviceCode: string,
+  interval: Duration.Duration,
+  expiresInMs: number,
+) {
+  const loop = (wait: Duration.Duration, deadline: number): Effect.Effect<Credential.OAuth, unknown> =>
     Effect.gen(function* () {
-      yield* Effect.sleep(wait)
+      const now = yield* Clock.currentTimeMillis
+      const remaining = deadline - now
+      if (remaining <= 0) {
+        return yield* Effect.fail(new Error("OpenCode device authorization expired. Run /connect opencode again."))
+      }
+      yield* Effect.sleep(Duration.millis(Math.min(Duration.toMillis(wait), remaining)))
+      if ((yield* Clock.currentTimeMillis) >= deadline) {
+        return yield* Effect.fail(new Error("OpenCode device authorization expired. Run /connect opencode again."))
+      }
       const result = yield* post(
         http,
         `${server}/auth/device/token`,
@@ -262,13 +299,24 @@ function poll(http: HttpClient.HttpClient, server: string, deviceCode: string, i
         false,
       )
       if ("access_token" in result) return yield* credential(http, server, result)
-      if (result.error === "authorization_pending") return yield* loop(wait)
+      if (result.error === "authorization_pending") return yield* loop(wait, deadline)
       if (result.error === "slow_down") {
-        return yield* loop(Duration.sum(wait, Duration.seconds(5)))
+        return yield* loop(Duration.sum(wait, Duration.seconds(5)), deadline)
       }
-      return yield* Effect.fail(new Error(`Device authorization failed: ${result.error}`))
+      if (result.error === "expired_token") {
+        return yield* Effect.fail(new Error("OpenCode device authorization expired. Run /connect opencode again."))
+      }
+      if (result.error === "access_denied" || result.error === "authorization_denied") {
+        return yield* Effect.fail(new Error("OpenCode device authorization was denied. Run /connect opencode again."))
+      }
+      return yield* Effect.fail(
+        new Error(`OpenCode device authorization failed: ${result.error}. Run /connect opencode again.`),
+      )
     })
-  return loop(interval)
+  return Effect.gen(function* () {
+    const deadline = (yield* Clock.currentTimeMillis) + expiresInMs
+    return yield* loop(interval, deadline)
+  })
 }
 
 function credential(http: HttpClient.HttpClient, server: string, token: typeof Token.Type) {
@@ -301,7 +349,10 @@ function credential(http: HttpClient.HttpClient, server: string, token: typeof T
 function get<S extends Schema.Top>(http: HttpClient.HttpClient, url: string, token: string, schema: S) {
   return HttpClient.filterStatusOk(http)
     .execute(HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson, HttpClientRequest.bearerToken(token)))
-    .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)))
+    .pipe(
+      authTimeout(),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
+    )
 }
 
 function post<S extends Schema.Top>(
@@ -315,6 +366,7 @@ function post<S extends Schema.Top>(
     HttpClientRequest.acceptJson,
     HttpClientRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.String))(body),
     Effect.flatMap((request) => http.execute(request)),
+    authTimeout(),
     Effect.flatMap((response) => (statusOk ? HttpClientResponse.filterStatusOk(response) : Effect.succeed(response))),
     Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
   )

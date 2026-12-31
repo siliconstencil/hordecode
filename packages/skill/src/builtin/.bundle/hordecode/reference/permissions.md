@@ -59,6 +59,39 @@ Ask before every file edit:
 { "permission": { "edit": "ask" } }
 ```
 
+## Recipe: a critical project
+
+For a repository where a wrong command is expensive (production, customer data). Put this in the project's `hordecode.json`, or in
+your user config to have it everywhere:
+```jsonc
+{
+  "permission": {
+    "*": "ask",
+    "read": "allow", "grep": "allow", "glob": "allow", "list": "allow",
+    "bash": {
+      "*": "ask",
+      "git status*": "allow", "git diff*": "allow", "git log*": "allow",
+      "git push*": "deny", "rm -rf *": "deny", "sudo *": "deny"
+    },
+    "webfetch": "ask",
+    "external_directory": "deny"
+  },
+  "experimental": { "switches": { "permission_audit": true } }
+}
+```
+- In a project file the `ask` and `deny` lines always work; the `allow` lines and the audit switch work only after you trust the
+  project (answer the trust question, or start once with `--trust`). In your user config everything works at once.
+- Choose the `careful` guardrail profile (palette, Agent); it is remembered for the project.
+- On Linux start with `HORDECODE_SANDBOX=required horde`: shell commands run in the sandbox or not at all.
+- Do not combine it with `--auto`, `--never-ask` or `--dangerously-skip-permissions`.
+- `horde debug audit-verify` checks the decision log afterwards.
+- Shell rules and the delete question also look inside `bash -c`, `eval`, a here-document or `echo ... | sh`, `find -exec`, and a command held in a
+  variable set on the same line. They cannot see what a script file, `$(...)` or an environment variable will run.
+- Pattern rules reduce accidents; they are not a wall against a program that itself does harm. Use the sandbox, a separate
+  account or a container for that.
+
+For a throwaway project the opposite is fine: keep the defaults, or start with `--auto`.
+
 ## Skipping permission prompts
 
 For trusted, disposable environments (containers, sandboxes, CI) you can auto-approve everything the agent does.
@@ -75,6 +108,15 @@ Semantics: an **allow-all base is injected UNDER your config**, so a tool with *
 - A tool disabled via the `tools` key (`"tools": { "websearch": false }`) is re-enabled by allow-all, since that toggle is weaker than a real `permission` rule. Use `permission: { websearch: "deny" }` if you need it to stay off.
 
 In the TUI the flag is gated by a one-time red confirmation on startup (you must explicitly accept the risk); the prompt is skipped when there is no TTY, so in CI / piped-stdin the dangerous mode activates with no confirmation. This is dangerous — a malicious prompt, file, or plugin can then run arbitrary commands without confirmation. Only use it where you fully trust the workspace.
+
+## Taking back "Allow always"
+
+"Allow always" is kept in memory for the current folder until Hordecode is restarted; it is never written to a file.
+
+- `/approvals` lists what is allowed that way. Enter on a row withdraws it, "Withdraw all" withdraws everything. Hordecode asks
+  again from the next request on. Work that was already done is not undone.
+- `/reload` reads the settings again, rebuilds tools and MCP connections and clears all such approvals. It waits for running
+  sessions and keeps the screen and the conversation. A new Hordecode version still needs a restart.
 
 ## Notes
 

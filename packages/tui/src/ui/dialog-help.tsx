@@ -1,14 +1,14 @@
 import { TextAttributes } from "@opentui/core"
 import { useTheme } from "../context/theme"
 import { useDialog } from "./dialog"
-import { useBindings } from "../keymap"
-import { useKeybind } from "../context/keybind"
+import { useBindings, useCommandShortcut } from "../keymap"
 import { useLanguage } from "../context/language"
 
 export function DialogHelp() {
   const dialog = useDialog()
   const { theme } = useTheme()
-  const keybind = useKeybind()
+  // The old key name "command_list" was printed as it stands.
+  const palette = useCommandShortcut("command.palette.show")
   const t = useLanguage().t
 
   useBindings(() => ({
@@ -30,7 +30,7 @@ export function DialogHelp() {
       </box>
       <box paddingBottom={1}>
         <text fg={theme.textMuted}>
-          {t("tui.dialog.help.command_list", { keybind: keybind.print("command_list") })}
+          {t("tui.dialog.help.command_list", { keybind: palette() || "/" })}
         </text>
       </box>
       <box flexDirection="row" justifyContent="flex-end" paddingBottom={1}>

@@ -107,7 +107,7 @@ const handlePluginAuth = Effect.fn("Cli.providers.pluginAuth")(function* (
       yield* spinner.start("Waiting for authorization...")
       const result = yield* cliTry("Failed to authorize: ", () => authorize.callback())
       if (result.type === "failed") {
-        yield* spinner.stop("Failed to authorize", 1)
+        yield* spinner.stop(result.message ?? "Failed to authorize", 1)
       }
       if (result.type === "success") {
         const saveProvider = result.provider ?? provider
@@ -140,7 +140,7 @@ const handlePluginAuth = Effect.fn("Cli.providers.pluginAuth")(function* (
       const authorizationCode = yield* promptValue(code)
       const result = yield* cliTry("Failed to authorize: ", () => authorize.callback(authorizationCode))
       if (result.type === "failed") {
-        yield* Prompt.log.error("Failed to authorize")
+        yield* Prompt.log.error(result.message ?? "Failed to authorize")
       }
       if (result.type === "success") {
         const saveProvider = result.provider ?? provider
@@ -234,6 +234,12 @@ export function resolvePluginProviders(input: {
   }
 
   return result
+}
+
+export function matchProviderInput(input: string, catalog: Record<string, { name?: string }>): string | undefined {
+  return Object.entries(catalog).find(
+    ([id, entry]) => id === input || entry.name?.toLowerCase() === input.toLowerCase(),
+  )?.[0]
 }
 
 export const ProvidersCommand = cmd({
@@ -415,9 +421,13 @@ export const ProvidersLoginCommand = effectCmd({
       const byName = options.find((x) => x.label.toLowerCase() === input.toLowerCase())
       const match = byID ?? byName
       if (!match) {
-        return yield* fail(`Unknown provider "${input}"`)
+        const resolved = matchProviderInput(input, allProviders) ?? input
+        const notice = Config.providerFilterNotice(config, resolved)
+        if (!notice) return yield* fail(`Unknown provider "${input}"`)
+        provider = resolved
+      } else {
+        provider = match.value
       }
-      provider = match.value
     } else {
       provider = yield* promptValue(
         yield* Prompt.autocomplete({
@@ -434,7 +444,8 @@ export const ProvidersLoginCommand = effectCmd({
       if (handled) return
     }
 
-    if (provider === "other") {
+    const isOther = provider === "other"
+    if (isOther) {
       provider = (yield* promptValue(
         yield* Prompt.text({
           message: "Enter provider id",
@@ -447,7 +458,12 @@ export const ProvidersLoginCommand = effectCmd({
         const handled = yield* handlePluginAuth({ auth: customPlugin.auth! }, provider, args.method)
         if (handled) return
       }
+    }
 
+    const filterNotice = Config.providerFilterNotice(config, provider)
+    if (filterNotice) {
+      yield* Prompt.log.warn(filterNotice)
+    } else if (isOther) {
       yield* Prompt.log.warn(
         `This only stores a credential for ${provider} - you will need configure it in opencode.json, check the docs for examples.`,
       )

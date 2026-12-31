@@ -117,7 +117,7 @@ export const WorkspaceApi = HttpApi.make("workspace")
         HttpApiEndpoint.post("warp", WorkspacePaths.warp, {
           query: WorkspaceRoutingQuery,
           payload: WarpPayload,
-          success: described(HttpApiSchema.NoContent, "Session warped"),
+          success: described(Workspace.SessionWarpOutput, "Session warped"),
           error: [ApiWorkspaceWarpError, ApiVcsApplyError, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({

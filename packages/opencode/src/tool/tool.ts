@@ -7,7 +7,7 @@ import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { fromSchema } from "./json-schema"
-import { repairScalarStrings } from "./input-repair"
+import { repairScalarStrings, repairSupervisorNumbers } from "./input-repair"
 import { Agent } from "@/agent/agent"
 
 interface Metadata {
@@ -36,6 +36,18 @@ export class InvalidArgumentsError extends Schema.TaggedErrorClass<InvalidArgume
   }
 }
 
+// A policy refusal: the arguments are well-formed, the caller just has to choose a
+// different value. The text is already the complete model-facing message, so no
+// schema-rewrite suffix is appended.
+export class RefusalError extends Schema.TaggedErrorClass<RefusalError>()("ToolRefusalError", {
+  detail: Schema.String,
+}) {
+  readonly recoverable = true as const
+  override get message() {
+    return this.detail
+  }
+}
+
 export type Context<M extends Metadata = Metadata> = {
   sessionID: SessionID
   messageID: MessageID
@@ -52,6 +64,8 @@ export type Context<M extends Metadata = Metadata> = {
   messages: SessionV1.WithParts[]
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>
   ask(input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
+  /** Hordecode-own: called when a permission question for this call is really shown to the user (not auto-allowed). */
+  onQuestionShown?(listener: () => void): void
   /**
    * Whether a human is attached to answer interactive permission/approval
    * prompts this turn. Computed once per tool-call by decideAskRouting in
@@ -97,6 +111,12 @@ export interface Def<
   parseOptions?: SchemaAST.ParseOptions
   execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
   formatValidationError?(error: unknown): string
+  // Follows MiMo 0.1.12 packages/opencode/src/tool/shell-wrap.ts:24-27
+  shell?: {
+    description: string
+    parse(script: string): Effect.Effect<unknown[], unknown>
+    recover?(rawArgs: unknown): unknown
+  }
 }
 export type DefWithoutID<
   Parameters extends Schema.Decoder<unknown> = Schema.Decoder<unknown>,
@@ -175,7 +195,8 @@ function coerceFlatOperation(value: unknown, toolName?: string): unknown {
 }
 
 export function normalizeToolInput(value: unknown, toolName?: string, schema?: unknown): unknown {
-  const normalized = coerceFlatOperation(coerceStringifiedJSON(value), toolName)
+  const coerced = coerceFlatOperation(coerceStringifiedJSON(value), toolName)
+  const normalized = toolName === "supervisor" ? repairSupervisorNumbers(coerced) : coerced
   return schema === undefined ? normalized : repairScalarStrings(normalized, schema)
 }
 
@@ -251,12 +272,13 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
                 return repaired
               }),
             ),
-            Effect.mapError(
-              (error) =>
-                new InvalidArgumentsError({
-                  tool: id,
-                  detail: toolInfo.formatValidationError ? toolInfo.formatValidationError(error) : String(error),
-                }),
+            Effect.mapError((error) =>
+              error instanceof InvalidArgumentsError
+                ? error
+                : new InvalidArgumentsError({
+                    tool: id,
+                    detail: toolInfo.formatValidationError ? toolInfo.formatValidationError(error) : String(error),
+                  }),
             ),
           )
           const result = yield* execute(decoded as Schema.Schema.Type<Parameters>, ctx)

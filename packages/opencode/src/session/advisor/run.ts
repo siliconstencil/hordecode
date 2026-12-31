@@ -10,10 +10,14 @@ import type { LLM } from "../llm"
 import { currentTurn } from "./facts"
 import { EmissionGuard, type Note, type Severity } from "./emission-guard"
 import type { TriggerState } from "./trigger"
+import { newChainState, type ChainState } from "./chain"
 
 export interface AdvisorConfig {
   enabled?: boolean
   model?: string
+  // Optional backup model (a model or model-group value, resolved like `model`). The session's own model
+  // always serves last.
+  fallback?: string
   triggers?: {
     files_touched?: number
     tool_failures?: number
@@ -34,7 +38,7 @@ export function isActive(cfg: AdvisorConfig | undefined): cfg is AdvisorConfig &
 
 // Per-session state, least recently used evicted first (a read moves the session to the end).
 const SESSION_LIMIT = 256
-const sessions = new Map<string, { trigger: TriggerState; guard: EmissionGuard; turnID?: string; emitted: string[] }>()
+const sessions = new Map<string, { trigger: TriggerState; guard: EmissionGuard; turnID?: string; emitted: string[]; chain: ChainState }>()
 
 export function stateFor(sessionID: string, maxNotes?: number) {
   const existing = sessions.get(sessionID)
@@ -48,10 +52,11 @@ export function stateFor(sessionID: string, maxNotes?: number) {
     const oldest = sessions.keys().next().value
     if (oldest !== undefined) sessions.delete(oldest)
   }
-  const created: { trigger: TriggerState; guard: EmissionGuard; turnID?: string; emitted: string[] } = {
+  const created: { trigger: TriggerState; guard: EmissionGuard; turnID?: string; emitted: string[]; chain: ChainState } = {
     trigger: { lastFiredStep: undefined, lastReasons: [] } as TriggerState,
     guard: new EmissionGuard({ maxNotes }),
     emitted: [],
+    chain: newChainState(),
   }
   sessions.set(sessionID, created)
   return created
@@ -66,7 +71,7 @@ const TRANSCRIPT_LIMIT = 12000
 const OMITTED = "...(earlier steps omitted)\n"
 const SEVERITIES: ReadonlySet<string> = new Set(["nit", "concern", "blocker"])
 const NOTE_LIMIT = 400
-const ADVISOR_TIMEOUT = Duration.seconds(60)
+export const ADVISOR_TIMEOUT = Duration.seconds(60)
 
 function text(value: unknown) {
   return typeof value === "string" ? value : undefined
@@ -151,10 +156,12 @@ export function renderReminder(notes: Note[], reasons: string[]): string {
 
 // Plain-text form of a review for the user's screen. It is stored on the step's assistant message
 // as an ignored part (never replayed to a model); clients without an advisor view show this text.
-export function renderDisplay(notes: Note[], reasons: string[], failed?: string): string {
-  if (failed) return `Advisor review failed (${reasons.join(", ")}): ${failed}`
-  if (notes.length === 0) return `Advisor reviewed this step (${reasons.join(", ")}): no notes.`
-  return [`Advisor (${reasons.join(", ")}):`, ...notes.map((n) => `- [${n.severity}] ${n.note}`)].join("\n")
+// `info` are the chain notes (a fallback taken, a model skipped); they come first.
+export function renderDisplay(notes: Note[], reasons: string[], failed?: string, info: string[] = []): string {
+  const head = info.length > 0 ? `${info.join("\n")}\n` : ""
+  if (failed) return `${head}Advisor review failed (${reasons.join(", ")}): ${failed}`
+  if (notes.length === 0) return `${head}Advisor reviewed this step (${reasons.join(", ")}): no notes.`
+  return head + [`Advisor (${reasons.join(", ")}):`, ...notes.map((n) => `- [${n.severity}] ${n.note}`)].join("\n")
 }
 
 export const ADVISOR_SYSTEM = [
@@ -178,7 +185,9 @@ export const advise = (input: {
   transcript: string
   reasons: string[]
   earlierNotes?: string[]
-}): Effect.Effect<{ notes: Note[]; usage?: Usage; failed?: string }> =>
+  // Wait limit for this call (default 60 s). The chain passes the budget that is left.
+  timeout?: Duration.Input
+}): Effect.Effect<{ notes: Note[]; usage?: Usage; failed?: string; error?: unknown }> =>
   Effect.gen(function* () {
     // Keep the block bounded: a long turn can emit many notes, and every one is prompt input.
     const recent = (input.earlierNotes ?? [])
@@ -212,25 +221,41 @@ export const advise = (input: {
     })
     return { notes: parseNotes(out), usage }
   }).pipe(
-    Effect.timeout(ADVISOR_TIMEOUT),
-    Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause)
-        ? Effect.interrupt
-        : Effect.logWarning("advisor call failed", {
-            sessionID: input.sessionID,
-            provider: input.model.providerID,
-            model: String(input.model.id),
-            error: errorMessage(Cause.squash(cause)),
-          }).pipe(
-            Effect.as({
-              notes: [] as Note[],
-              usage: undefined as Usage | undefined,
-              failed: errorMessage(Cause.squash(cause)).slice(0, 200) as string | undefined,
-            }),
-          ),
-    ),
+    Effect.timeout(input.timeout ?? ADVISOR_TIMEOUT),
+    Effect.catchCause((cause) => {
+      if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+      const error = Cause.squash(cause)
+      const message = errorMessage(error)
+      return Effect.logWarning("advisor call failed", {
+        sessionID: input.sessionID,
+        provider: input.model.providerID,
+        model: String(input.model.id),
+        error: message,
+      }).pipe(
+        Effect.as({
+          notes: [] as Note[],
+          usage: undefined as Usage | undefined,
+          failed: message.slice(0, 200) as string | undefined,
+          error: error as unknown,
+        }),
+      )
+    }),
   )
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
+// An Effect TimeoutError has no message of its own, so fall back to its name; the result is always a string.
+export function errorMessage(error: unknown) {
+  if (error instanceof Error) {
+    if (typeof error.message === "string" && error.message) return error.message
+    if (typeof error.name === "string" && error.name) return error.name
+    return "error"
+  }
+  if (typeof error === "string") return error || "error"
+  if (error && typeof error === "object") {
+    const record = error as { message?: unknown; name?: unknown }
+    if (typeof record.message === "string" && record.message) return record.message
+    if (typeof record.name === "string" && record.name) return record.name
+    return "error"
+  }
+  if (error === undefined || error === null) return "error"
+  return String(error)
 }

@@ -2,7 +2,7 @@ Writes a file to the local filesystem.
 
 Usage:
 - This tool will overwrite the existing file if there is one at the provided path.
-- If this is an existing file, prefer reading it first so you know what will be overwritten; this tool does not enforce a prior read.
+- If this is an existing non-empty file, you MUST read it first: the tool refuses with a message naming this file until it was read in this conversation (a file you wrote or edited earlier in the session counts). An empty existing file can be written without a read.
 - ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.
 - NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.
 - Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.

@@ -4,11 +4,12 @@
 // https://github.com/cline/cline/blob/main/evals/diff-edits/diff-apply/diff-06-26-25.ts
 
 import * as path from "path"
-import { Effect, Schema, Semaphore } from "effect"
+import { permissionPaths } from "@/project/instance-context"
+import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffLines } from "diff"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/edit.txt:1; the
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/edit.txt:1; the
 // read-first requirement and error text follow this edit tool's behavior.
 import DESCRIPTION from "./edit.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
@@ -21,7 +22,17 @@ import { Snapshot } from "@/snapshot"
 import { assertWriteAllowed, askEditUnlessMemory } from "./external-directory"
 import { assertFileRead } from "./read-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import {
+  MEMORY_LOCK_TIMEOUT_MS,
+  isMemoryPath,
+  memoryLockKey,
+  memoryRootLockKey,
+  memoryLockMessage,
+} from "@opencode-ai/core/tool/memory-path-guard"
+import { RecoverableError } from "@opencode-ai/core/tool/recoverable"
 import * as Bom from "@/util/bom"
+import { watchFile, withFileLock } from "./file-lock"
 
 function normalizeLineEndings(text: string): string {
   return text.replaceAll("\r\n", "\n")
@@ -34,18 +45,6 @@ function detectLineEnding(text: string): "\n" | "\r\n" {
 function convertToLineEnding(text: string, ending: "\n" | "\r\n"): string {
   if (ending === "\n") return text
   return text.replaceAll("\n", "\r\n")
-}
-
-const locks = new Map<string, Semaphore.Semaphore>()
-
-function lock(filePath: string) {
-  const resolvedFilePath = FSUtil.resolve(filePath)
-  const hit = locks.get(resolvedFilePath)
-  if (hit) return hit
-
-  const next = Semaphore.makeUnsafe(1)
-  locks.set(resolvedFilePath, next)
-  return next
 }
 
 export const Parameters = Schema.Struct({
@@ -66,6 +65,7 @@ export const EditTool = Tool.define(
     const afs = yield* FSUtil.Service
     const format = yield* Format.Service
     const events = yield* EventV2Bridge.Service
+    const flock = yield* EffectFlock.Service
 
     return {
       description: DESCRIPTION,
@@ -87,18 +87,22 @@ export const EditTool = Tool.define(
               path.join(SessionCwd.get(ctx.sessionID, instance.directory), params.filePath)
           yield* assertWriteAllowed(ctx, filePath)
 
-          // The "create new file" branch (oldString === "") is effectively a
-          // write, so a prior Read isn't meaningful there. For real edits we
-          // require Read first so the model is operating on current contents.
-          if (params.oldString !== "") {
-            assertFileRead(ctx, filePath, "edit", instance.directory)
-          }
-
           let diff = ""
           let contentOld = ""
           let contentNew = ""
-          yield* lock(filePath).withPermits(1)(
-            Effect.gen(function* () {
+          // Hold the cross-process memory lock from read-guard through write/format
+          const memory = isMemoryPath(filePath)
+          const run = Effect.gen(function* () {
+            // The "create new file" branch (oldString === "") is effectively a
+            // write, so a prior Read isn't meaningful there. For real edits we
+            // require Read first so the model is operating on current contents.
+            if (params.oldString !== "") {
+              assertFileRead(ctx, filePath, "edit", instance.directory)
+            }
+
+            yield* withFileLock([filePath])(
+              Effect.gen(function* () {
+              const unchanged = yield* watchFile(afs, filePath)
               if (params.oldString === "") {
                 const existed = yield* afs.existsSafe(filePath)
                 if (existed) {
@@ -113,9 +117,10 @@ export const EditTool = Tool.define(
                 // MiMo v0.1.17 tool/edit.ts:95,108 publishes the untrimmed patch so it applies; trim only the permission preview.
                 diff = createTwoFilesPatch(filePath, filePath, contentOld, contentNew)
                 yield* askEditUnlessMemory(ctx, filePath, {
-                  patterns: [path.relative(instance.worktree, filePath)],
+                  patterns: permissionPaths(filePath, instance),
                   diff: trimDiff(diff),
                 })
+                yield* unchanged
                 yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
                 if (yield* format.file(filePath)) {
                   contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
@@ -131,7 +136,7 @@ export const EditTool = Tool.define(
               const info = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
               if (!info) throw new Error(`File ${filePath} not found`)
               if (info.type === "Directory") throw new Error(`Path is a directory, not a file: ${filePath}`)
-              const source = yield* Bom.readFile(afs, filePath)
+              const source = yield* Bom.readText(afs, filePath)
               contentOld = source.text
 
               const ending = detectLineEnding(contentOld)
@@ -150,10 +155,11 @@ export const EditTool = Tool.define(
                 normalizeLineEndings(contentNew),
               )
               yield* askEditUnlessMemory(ctx, filePath, {
-                patterns: [path.relative(instance.worktree, filePath)],
+                patterns: permissionPaths(filePath, instance),
                 diff: trimDiff(diff),
               })
 
+              yield* unchanged
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
               if (yield* format.file(filePath)) {
                 contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
@@ -171,7 +177,28 @@ export const EditTool = Tool.define(
                 normalizeLineEndings(contentNew),
               )
             }).pipe(Effect.orDie),
-          )
+            )
+          })
+          if (!memory) {
+            yield* run
+          } else {
+            // Hordecode-own; extends the file-tool memory lock to shell: shared root lock, then the file key.
+            yield* flock
+              .withSharedLock(
+                flock.withLock(run, memoryLockKey(filePath), undefined, MEMORY_LOCK_TIMEOUT_MS),
+                memoryRootLockKey(),
+                undefined,
+                MEMORY_LOCK_TIMEOUT_MS,
+              )
+              .pipe(
+              Effect.catchTag("LockTimeoutError", (e) =>
+                Effect.die(new RecoverableError(memoryLockMessage("edit", filePath, e))),
+              ),
+              Effect.catchTag("LockCompromisedError", (e) =>
+                Effect.die(new RecoverableError(memoryLockMessage("edit", filePath, e))),
+              ),
+            )
+          }
 
           let additions = 0
           let deletions = 0
@@ -680,6 +707,61 @@ export function trimDiff(diff: string): string {
   return trimmedLines.join("\n")
 }
 
+// opencode 2.5.0 packages/core/src/tool/plugin/edit.ts:206-257
+const hintLines = 12
+const hintLineLength = 200
+
+const normalizeForMatch = (value: string) =>
+  value
+    .replace(/[‘’‚‛]/g, "'")
+    .replace(/[“”„‟]/g, '"')
+    .replace(/[‐‑‒–—―−]/g, "-")
+    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ")
+
+function missHint(source: string, oldString: string, newString: string): string | undefined {
+  const view = source.replaceAll("\r\n", "\n")
+  const replacement = newString.replaceAll("\r\n", "\n")
+  if (replacement.trim().length >= 20 && normalizeForMatch(view).includes(normalizeForMatch(replacement)))
+    return "newString is already in the file, so this edit may already be applied."
+  const key = (line: string) => normalizeForMatch(line).replace(/\s+/g, " ").trim()
+  const distinct = (line: string) => /[\p{L}\p{N}]/u.test(line)
+  const lines = view.split("\n")
+  const search = oldString.replaceAll("\r\n", "\n").split("\n")
+  const positions = new Map<string, number[]>()
+  lines.forEach((line, index) => {
+    const value = key(line)
+    if (!distinct(value)) return
+    const found = positions.get(value)
+    if (found) found.push(index)
+    else positions.set(value, [index])
+  })
+  const votes = new Map<number, number>()
+  const wanted = search.filter((line, offset) => {
+    const value = key(line)
+    if (!distinct(value)) return false
+    for (const index of positions.get(value) ?? []) votes.set(index - offset, (votes.get(index - offset) ?? 0) + 1)
+    return true
+  }).length
+  const [start, count] = [...votes].reduce((best, vote) => (vote[1] > best[1] ? vote : best), [0, 0])
+  if (count === 0 || count * 2 < wanted) return
+  const matched = search.flatMap((line, offset) => {
+    const value = key(line)
+    const index = start + offset
+    return value !== "" && index >= 0 && index < lines.length && key(lines[index]) === value ? [index] : []
+  })
+  const from = matched[0]
+  const to = Math.min(matched.at(-1)! + 1, from + hintLines)
+  return [
+    "The closest lines in the file:",
+    ...lines
+      .slice(from, to)
+      .map(
+        (line, index) =>
+          `${from + index + 1}: ${line.length > hintLineLength ? `${line.slice(0, hintLineLength)}…` : line}`,
+      ),
+  ].join("\n")
+}
+
 export function replace(content: string, oldString: string, newString: string, replaceAll = false): string {
   if (oldString === newString) {
     throw new Error("No changes to apply: oldString and newString are identical.")
@@ -713,7 +795,8 @@ export function replace(content: string, oldString: string, newString: string, r
         )
       }
       if (replaceAll) {
-        return content.replaceAll(search, newString)
+        // A function, so "$$" or "$&" in newString is written as it is.
+        return content.replaceAll(search, () => newString)
       }
       const lastIndex = content.lastIndexOf(search)
       if (index !== lastIndex) continue
@@ -722,8 +805,10 @@ export function replace(content: string, oldString: string, newString: string, r
   }
 
   if (notFound) {
+    // opencode 2.5.0 packages/core/src/tool/plugin/edit.ts:359
+    const hint = missHint(content, oldString, newString)
     throw new Error(
-      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
+      `Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.${hint ? `\n\n${hint}` : ""}`,
     )
   }
   throw new Error("Found multiple matches for oldString. Provide more surrounding context to make the match unique.")

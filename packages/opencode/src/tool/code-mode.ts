@@ -1,5 +1,5 @@
 import * as Tool from "./tool"
-import { CallToolResultSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { Cause, Effect, Schema } from "effect"
 import { CodeMode, Tool as SandboxTool, toolError } from "@opencode-ai/codemode"
 import { MCP } from "@/mcp"
@@ -11,7 +11,7 @@ import { Plugin } from "@/plugin"
 
 export const CODE_MODE_TOOL = "execute"
 
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/tool-script.txt:1,
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/tool-script.txt:1,
 // narrowed to the MCP-only tool tree this execute tool exposes.
 const DESCRIPTION = [
   "Execute JavaScript to orchestrate the MCP tools available to this execution.",
@@ -151,17 +151,20 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
   )
   const result: CallToolResult = yield* Effect.gen(function* () {
     yield* input.ctx.ask({ permission: input.entry.key, metadata: {}, patterns: ["*"], always: ["*"] })
-    // Deliberately mirrors McpCatalog.convertTool's transport call so the MCP service stays free of tool-loop concerns.
+    // Upstream opencode 2.2.5 packages/core/src/mcp/client.ts:414-436 bounds execution only;
+    // Hordecode uses the same bounded call as McpCatalog.convertTool so idle and execution limits cannot diverge.
     return yield* Effect.promise(async () => {
-      const raw = await input.entry.tool.client.callTool(
-        { name: input.entry.tool.def.name, arguments: input.args },
-        CallToolResultSchema,
+      const raw = await McpCatalog.callTool(
+        input.entry.tool.client,
+        input.entry.tool.def.name,
+        input.args,
         {
-          resetTimeoutOnProgress: true,
+          server: input.entry.tool.server,
+          tool: input.entry.tool.def.name,
           signal: input.ctx.abort,
-          timeout: input.entry.tool.timeout,
-          // The MCP SDK only sends a progress token when this hook is present, enabling timeout resets.
-          onprogress: () => {},
+          idle: input.entry.tool.timeouts.idle,
+          execution: input.entry.tool.timeouts.execution,
+          live: input.entry.tool.live,
         },
       )
       if (raw.isError)

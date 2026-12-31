@@ -7,13 +7,11 @@ export const InstallationVersion = typeof HORDECODE_VERSION === "string" ? HORDE
 export const InstallationChannel = typeof HORDECODE_CHANNEL === "string" ? HORDECODE_CHANNEL : "local"
 export const InstallationLocal = InstallationChannel === "local"
 
-// OpenCode SDK/API version this fork's plugin loader code was written
-// against -- the version third-party `@opencode-ai/plugin` consumers need
-// installed. Pinned to the frozen upstream base (see `baseline/v1.17.18` tag,
-// `packages/plugin/package.json`); re-derive at each future upstream merge,
-// not at every build. Distinct from `InstallationVersion` (Hordecode product
-// version) and `InstallationPluginVersion` (publishability-gated channel pin).
-export const OpenCodePluginApiVersion = "1.17.18"
+// The published `@opencode-ai/plugin` version whose interface this plugin loader carries: the opencode
+// base of the code (`hordecodeBase` in packages/opencode/package.json; a test keeps the two equal).
+// Both background installs use it (config/config.ts, config/tui.ts). It is not the product version,
+// which does not exist on npm under that package name.
+export const OpenCodePluginApiVersion = "1.19.6"
 
 // True when `v` looks like something npm can resolve as a concrete package
 // version (strict semver X.Y.Z with optional pre-release/build, or a known

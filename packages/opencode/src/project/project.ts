@@ -4,6 +4,7 @@ import os from "os"
 import path from "path"
 import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
+import { projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { migrateProjectMemoryKey } from "@opencode-ai/memory/migrate-project"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProjectDirectoryTable, ProjectTable } from "@opencode-ai/core/project/sql"
@@ -157,6 +158,7 @@ const layer = Layer.effect(
       if (oldID === ProjectV2.ID.global) return
       if (oldID === newID) return
 
+      // Upstream opencode v1.19.6 packages/opencode/src/project/project.ts:161 has no transaction label.
       yield* db
         .transaction(
           (d) =>
@@ -193,13 +195,17 @@ const layer = Layer.effect(
 
               if (oldProject) yield* d.delete(ProjectTable).where(eq(ProjectTable.id, oldID)).run()
             }),
-          { behavior: "immediate" },
+          { behavior: "immediate", label: "project.migrateProjectId" },
         )
         .pipe(Effect.orDie)
 
-      // The project row and sessions now point at newID. Move the memory rows
-      // and files with them; a failure is logged because the id change is
-      // already committed and `hordecode memory migrate-project` can repair it.
+      // The project row and sessions now point at newID.
+      yield* moveMemory(oldID, newID)
+    })
+
+    // Move the memory rows and files with the project; a failure is logged because the id change is
+    // already committed and `hordecode memory migrate-project` can repair it.
+    const moveMemory = Effect.fn("Project.moveMemory")(function* (oldID: string, newID: string) {
       const cfg = yield* config.get()
       const cc = cfg.memory?.cc_index ? path.join(os.homedir(), ".claude", "projects") : undefined
       yield* Effect.tryPromise({
@@ -242,7 +248,9 @@ const layer = Layer.effect(
       yield* Effect.logInfo("fromDirectory", { directory })
 
       const data = yield* projectV2.resolve(AbsolutePath.make(directory))
-      const worktree = data.id === ProjectV2.ID.make("global") && !data.vcs ? "/" : data.directory
+      // Follows MiMo 0.1.12 packages/opencode/src/project/project.ts:203
+      const worktree =
+        data.id === ProjectV2.ID.make("global") && !data.vcs && !Flag.HORDECODE_DISABLE_GIT ? "/" : data.directory
 
       // Phase 2: upsert
       const projectID = ProjectV2.ID.make(data.id)
@@ -323,6 +331,13 @@ const layer = Layer.effect(
           .where(and(eq(SessionTable.project_id, ProjectV2.ID.global), eq(SessionTable.directory, data.directory)))
           .run()
           .pipe(Effect.orDie)
+      }
+
+      // A folder without git keeps its memory under a key made from its path (core checkpoint-paths.ts projectMemoryKey).
+      // After `git init` and the first commit that key changes, and what was remembered before was not found any more.
+      if (projectID !== ProjectV2.ID.global) {
+        const before = projectMemoryKey({ projectID: ProjectV2.ID.global, directory })
+        if (yield* fs.isDir(path.join(Global.Path.memory, "projects", before))) yield* moveMemory(before, projectID)
       }
 
       yield* saveProjectDirectory({

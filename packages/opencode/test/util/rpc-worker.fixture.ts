@@ -15,6 +15,7 @@ const rpc = {
   emptyWithCause: () => {
     throw new Error("", { cause: new Error("port 4096 is in use") })
   },
+  quit: () => process.exit(0),
   announce: (input: { event: string; data: unknown }) => {
     Rpc.emit(input.event, input.data)
     return true

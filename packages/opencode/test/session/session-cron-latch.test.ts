@@ -53,16 +53,30 @@ describe("cron tick after cancel does not fire; user-source clear restores fire"
 
     const program = Effect.gen(function* () {
       const sched = yield* Scheduler
-      yield* sched.start({
-        workspaceRoot: "/tmp",
-        sessionID,
-        isLoading: () => false,
-        isKilled: () => false,
-        onFire: (t) => {
-          if (!gate(sessionID)) fires.push(t.id)
-        },
-        onLoopEnded: () => {},
-      })
+
+      // Scheduler is a process-wide singleton whose 1s ticker may still be
+      // live from an earlier test file. A background tick overlapping the
+      // manual tickOnce() calls below while Date.now is globally faked would
+      // double-fire the loop: tick() has no cross-invocation latch and loop
+      // tasks never enter inFlight. Stop any inherited ticker and keep
+      // start() from arming a new one, so this test alone drives ticks.
+      yield* sched.stop()
+      const realSetInterval = globalThis.setInterval
+      globalThis.setInterval = (() => 0) as unknown as typeof setInterval
+      try {
+        yield* sched.start({
+          workspaceRoot: "/tmp",
+          sessionID,
+          isLoading: () => false,
+          isKilled: () => false,
+          onFire: (t) => {
+            if (!gate(sessionID)) fires.push(t.id)
+          },
+          onLoopEnded: () => {},
+        })
+      } finally {
+        globalThis.setInterval = realSetInterval
+      }
 
       // Arm a loop 60s out. armLoop pins nextFireAt exactly, no jitter math.
       const arm = yield* sched.armLoop({
@@ -111,6 +125,7 @@ describe("cron tick after cancel does not fire; user-source clear restores fire"
 
       // Cleanup
       clearInterrupted(sessionID as any)
+      yield* sched.stop()
     })
 
     await Effect.runPromise(Effect.provide(program, schedLayer) as any)

@@ -317,3 +317,25 @@ describe("permission.task with real config files", () => {
     },
   )
 })
+
+test("disabled - a narrower deny after a full deny keeps the tool hidden", () => {
+  const edit = (pattern: string, action: "deny" | "allow" | "ask") => ({ permission: "edit", pattern, action })
+  expect([...Permission.disabled(["edit"], [edit("*", "deny"), edit("secret/*", "deny")])]).toEqual(["edit"])
+  expect([...Permission.disabled(["edit"], [edit("*", "deny"), edit("docs/*", "allow")])]).toEqual([])
+  expect([...Permission.disabled(["edit"], [edit("*", "allow"), edit("secret/*", "deny")])]).toEqual([])
+})
+
+test("fromConfig - a restriction named after a file changing tool is enforced", () => {
+  const edit = (config: Parameters<typeof Permission.fromConfig>[0], file = "a.txt") =>
+    Permission.evaluate("edit", file, Permission.fromConfig(config)).action
+  const tools = ["edit", "write", "apply_patch"]
+  for (const key of ["write", "multiedit", "apply_patch", "patch"])
+    expect(edit({ "*": "allow", [key]: "deny" })).toBe("deny")
+  expect(edit({ "*": "allow", write: { "secret/*": "deny" } }, "secret/a")).toBe("deny")
+  expect(edit({ "*": "allow", write: { "secret/*": "deny" } })).toBe("allow")
+  expect(edit({ "*": "allow", write: "ask" })).toBe("ask")
+  expect(edit({ edit: "deny", write: "allow" })).toBe("deny")
+  expect([...Permission.disabled(tools, Permission.fromConfig({ write: "deny" }))]).toEqual(tools)
+  expect([...Permission.disabled(tools, Permission.fromConfig({ write: "deny", edit: "allow" }))]).toEqual(["write"])
+  expect([...Permission.disabled(tools, Permission.fromConfig({ "*": "deny", edit: "allow" }))]).toEqual([])
+})

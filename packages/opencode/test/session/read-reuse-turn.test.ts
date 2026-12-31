@@ -5,11 +5,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
 import { Config } from "@/config/config"
+import { TaskRegistryNode } from "@/effect/shared-nodes"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
@@ -92,10 +94,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -135,8 +135,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in task-gate tests"),
       authenticate: () => Effect.die("unexpected MCP auth in task-gate tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in task-gate tests"),
@@ -289,7 +289,7 @@ const useServerConfig = Effect.fn("task-gate.useServerConfig")(function* () {
 
 const allowAll = [{ permission: "*", pattern: "*", action: "allow" as const }]
 
-const withTasks = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(TaskRegistry.defaultLayer))
+const withTasks = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(LayerNode.compile(TaskRegistryNode)))
 
 const nudges = Effect.fn("task-gate.nudges")(function* (sessionID: SessionID) {
   const msgs = yield* MessageV2.filterCompactedEffect(sessionID)

@@ -10,7 +10,7 @@ export function DialogSubagent(props: { sessionID: string }) {
 
   const actors = createMemo(() =>
     (sync.data.supervisor[props.sessionID] ?? [])
-      // SX1: same admission as the sidebar and the list; peers stay conversations.
+      // Same admission as the sidebar and the list; peers stay conversations.
       .filter((a) => (a.mode === "subagent" || a.mode === "peer") && (a.mode === "peer" || !isSystemSpawnedAgent(a.agent)))
       .toSorted((a, b) => a.time_created - b.time_created),
   )

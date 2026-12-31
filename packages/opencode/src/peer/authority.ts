@@ -1,7 +1,7 @@
 import path from "node:path"
 import { Global } from "@opencode-ai/core/global"
 
-// XH slice 3 (authority): configuration and agent-instruction files are a hard
+// Configuration and agent-instruction files are a hard
 // deny for peer-origin turns. The list is deliberately about identity, not
 // content: a peer message must never rewrite the rules the receiver runs under.
 const NAMES = new Set([
@@ -14,7 +14,7 @@ const NAMES = new Set([
   ".mcp.json",
 ])
 
-const DIRECTORIES = new Set([".hordecode", ".opencode", ".claude", ".agents", ".limina"])
+const DIRECTORIES = new Set([".hordecode", ".opencode", ".claude", ".agents"])
 
 function within(root: string, target: string): boolean {
   const rel = path.relative(root, target)

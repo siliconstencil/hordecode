@@ -16,6 +16,7 @@ import {
   type JsonSchema,
   type LLMEvent,
 } from "@opencode-ai/llm"
+import { ProviderError } from "@/provider/error"
 import type { LLMClientShape } from "@opencode-ai/llm/route"
 import { LLMNative } from "./native-request"
 
@@ -25,6 +26,10 @@ export type RuntimeStatus =
 export type StreamResult =
   | { readonly type: "supported"; readonly stream: Stream.Stream<LLMEvent, unknown> }
   | { readonly type: "unsupported"; readonly reason: string }
+
+type ToolCall = Extract<LLMEvent, { type: "tool-call" }>
+// Parts that prove the provider moved past the previous tool call.
+const BLOCK_START: ReadonlySet<LLMEvent["type"]> = new Set(["text-start", "reasoning-start", "tool-input-start"])
 
 type StreamInput = {
   readonly model: Provider.Model
@@ -112,6 +117,39 @@ export function stream(input: StreamInput): StreamResult {
       Effect.gen(function* () {
         const settlements = yield* FiberSet.make<void>()
         const results = yield* Queue.unbounded<LLMEvent, Cause.Done>()
+        const held: ToolCall[] = []
+        let ran = false
+        // The reply ended, or started a tool call, without ever saying how it finished.
+        let finished = false
+        let started = false
+        const broken = () =>
+          Stream.fail(
+            new ProviderError.ResponseStreamError(
+              "Provider stream ended without a usable finish_reason; tool calls were not run. " +
+                "For a provider that never sends one, set options.requireFinishReason to false.",
+            ),
+          )
+        // As in tool-release.ts. The openai-chat protocol builds no call without a finish_reason, so a started
+        // tool input is all that shows one was lost; the option cannot recover those.
+        const atEnd = Stream.suspend((): Stream.Stream<LLMEvent, ProviderError.ResponseStreamError> => {
+          if (finished || ran) return Stream.empty
+          if (held.length > 0 && input.provider.options["requireFinishReason"] === false)
+            return Stream.fromIterable(held.splice(0)).pipe(Stream.flatMap(dispatch))
+          return held.splice(0).length > 0 || started ? broken() : Stream.empty
+        })
+        const dispatch = (call: ToolCall) =>
+          Stream.make<[LLMEvent]>(call).pipe(
+            Stream.concat(
+              Stream.fromEffectDrain(
+                ToolRuntime.dispatch(tools, call).pipe(
+                  Effect.flatMap((dispatched) => Queue.offerAll(results, dispatched.events)),
+                  Effect.catchCause((cause) => Queue.failCause(results, cause)),
+                  Effect.asVoid,
+                  FiberSet.run(settlements, { startImmediately: true }),
+                ),
+              ),
+            ),
+          )
         const provider = input.llmClient
           .stream(
             LLMRequest.update(request, {
@@ -119,22 +157,27 @@ export function stream(input: StreamInput): StreamResult {
             }),
           )
           .pipe(
-            Stream.flatMap((event) =>
-              event.type !== "tool-call" || event.providerExecuted
-                ? Stream.make(event)
-                : Stream.make(event).pipe(
-                    Stream.concat(
-                      Stream.fromEffectDrain(
-                        ToolRuntime.dispatch(tools, event).pipe(
-                          Effect.flatMap((dispatched) => Queue.offerAll(results, dispatched.events)),
-                          Effect.catchCause((cause) => Queue.failCause(results, cause)),
-                          Effect.asVoid,
-                          FiberSet.run(settlements, { startImmediately: true }),
-                        ),
-                      ),
-                    ),
-                  ),
-            ),
+            // opencode 82ee0a4ed (#75447), 132d6f2c8 (#75446) pendingCalls: the same release rule as
+            // tool-release.ts, over native events. A held call is neither emitted nor dispatched.
+            Stream.flatMap((event): Stream.Stream<LLMEvent, ProviderError.ResponseStreamError> => {
+              if (event.type === "tool-input-start") started = true
+              if (event.type === "finish") finished = true
+              if (event.type === "tool-call" && !event.providerExecuted) {
+                held.push(event)
+                return Stream.empty
+              }
+              const ended = event.type === "step-finish" || event.type === "finish"
+              const confirmed = ended && (event.reason === "stop" || event.reason === "tool-calls")
+              if (confirmed || BLOCK_START.has(event.type)) {
+                const released = held.splice(0)
+                ran ||= released.length > 0
+                return Stream.fromIterable(released).pipe(Stream.flatMap(dispatch), Stream.concat(Stream.make(event)))
+              }
+              if (ended && held.splice(0).length > 0 && event.reason === "unknown" && !ran)
+                return broken()
+              return Stream.make(event)
+            }),
+            Stream.concat(atEnd),
             Stream.concat(
               Stream.fromEffectDrain(
                 FiberSet.awaitEmpty(settlements).pipe(Effect.andThen(Queue.end(results)), Effect.asVoid),

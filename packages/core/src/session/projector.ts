@@ -35,10 +35,11 @@ type Usage = {
 function usage(part: (typeof SessionV1.Event.PartUpdated.Type)["data"]["part"] | unknown): Usage | undefined {
   if (typeof part !== "object" || part === null) return undefined
   const value = part as Record<string, unknown>
-  // Hordecode: the advisor display part carries the advisor call's usage so the
+  // Hordecode: the advisor display part and the goal check part carry their call's usage so the
   // session cost is projected, and removed with the message on revert (FORK_DELTA).
-  const advisor = (value.metadata as { advisor?: { usage?: Usage } } | undefined)?.advisor?.usage
-  if (advisor) return advisor
+  const metadata = value.metadata as { advisor?: { usage?: Usage }; goalCheck?: { usage?: Usage } } | undefined
+  const side = metadata?.advisor?.usage ?? metadata?.goalCheck?.usage
+  if (side) return side
   if (value.type !== "step-finish") return undefined
   if (!("cost" in value) || !("tokens" in value)) return undefined
   return { cost: value.cost as Usage["cost"], tokens: value.tokens as Usage["tokens"] }
@@ -50,6 +51,9 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     project_id: info.projectID,
     workspace_id: info.workspaceID ?? null,
     parent_id: info.parentID,
+    // Fork provenance; undefined leaves the column untouched on update.
+    context_from: info.contextFrom,
+    context_watermark: info.contextWatermark,
     slug: info.slug,
     directory: info.directory,
     path: info.path,
@@ -81,7 +85,7 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
 function messageData(
   info: (typeof SessionV1.Event.MessageUpdated.Type)["data"]["info"],
 ): typeof MessageTable.$inferInsert.data {
-  const { id: _, sessionID: __, ...rest } = info
+  const { id: _, sessionID: __, agentID: ___, ...rest } = info
   return rest as DeepMutable<typeof rest>
 }
 
@@ -266,11 +270,12 @@ const layer = Layer.effectDiscard(
         const time_created = event.data.info.time.created
         const id = event.data.info.id
         const sessionID = event.data.info.sessionID
+        const agentID = event.data.info.agentID ?? "main"
         const data = messageData(event.data.info)
         yield* db
           .insert(MessageTable)
-          .values({ id, session_id: sessionID, time_created, data })
-          .onConflictDoUpdate({ target: MessageTable.id, set: { data } })
+          .values({ id, session_id: sessionID, agent_id: agentID, time_created, data })
+          .onConflictDoUpdate({ target: MessageTable.id, set: { agent_id: agentID, data } })
           .run()
           .pipe(Effect.orDie)
       }),

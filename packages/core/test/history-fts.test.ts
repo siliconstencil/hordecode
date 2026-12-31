@@ -100,6 +100,17 @@ describe("history FTS storage", () => {
     expect(rows[0]!.body).toBe("two")
   })
 
+  test("a metadata-only rewrite does not reindex an unchanged body", () => {
+    Database.use((db) => {
+      upsertHistoryBody(db, { ...base, part_id: "prt_h3", body: "stable", body_idx: "stable", time_created: 10 })
+      upsertHistoryBody(db, { ...base, part_id: "prt_h3", body: "stable", body_idx: "stable", time_created: 20 })
+    })
+    const row = Database.use((db) =>
+      db.select().from(HistoryFtsTable).where(sql`${HistoryFtsTable.part_id} = 'prt_h3'`).get(),
+    )
+    expect(row?.time_created).toBe(10)
+  })
+
   test("index migration is idempotent and indexes CJK body_idx", () => {
     Database.use((db) => {
       db.run(sql`PRAGMA foreign_keys = OFF`)

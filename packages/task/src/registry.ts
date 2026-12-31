@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect"
+import { waitIdle as waitWriterIdle } from "@opencode-ai/core/database/writer-gate"
 import { Database, and, eq, isNull, or, gt, type SQL } from "@opencode-ai/core/storage"
 import { Bus } from "@opencode-ai/bus"
 import { Config } from "@opencode-ai/core/config/index"
@@ -128,6 +129,10 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       parent_id?: string
       owner?: string
     }) {
+      // Task writes are sync legacy writes on every task tool call: wait for an open
+      // Effect-client transaction before the read-then-write stretch, never between
+      // them (create derives the id from the sibling read).
+      yield* waitWriterIdle("task.create")
       const now = Date.now()
       const siblings = Database.use((db) =>
         db
@@ -226,6 +231,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       id: string
       event_summary?: string
     }) {
+      yield* waitWriterIdle("task.block")
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
       const now = Date.now()
@@ -248,6 +254,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       id: string
       event_summary?: string
     }) {
+      yield* waitWriterIdle("task.unblock")
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
       const now = Date.now()
@@ -271,6 +278,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       owner?: string
       event_summary?: string
     }) {
+      yield* waitWriterIdle("task.start")
       const now = Date.now()
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
@@ -320,6 +328,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       id: string
       event_summary?: string
     }) {
+      yield* waitWriterIdle("task.done")
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
       const now = Date.now()
@@ -348,6 +357,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       id: string
       event_summary?: string
     }) {
+      yield* waitWriterIdle("task.abandon")
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
       const now = Date.now()
@@ -376,6 +386,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
       id: string
       summary: string
     }) {
+      yield* waitWriterIdle("task.rename")
       const existing = yield* get({ session_id: input.session_id, id: input.id })
       if (!existing) return yield* Effect.die(new RecoverableError(notFoundMessage(input.id)))
       const now = Date.now()
@@ -407,7 +418,5 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Config.Service> = 
     })
   }),
 )
-
-export const defaultLayer = Layer.suspend(() => layer.pipe(Layer.provide(Bus.layer), Layer.provide(Config.defaultLayer)))
 
 export * as TaskRegistry from "./registry"

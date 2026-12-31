@@ -248,6 +248,53 @@ describe("Instruction.system", () => {
   )
 })
 
+describe("Instruction.systemPaths sparse AGENTS fallback", () => {
+  it.live("also loads CLAUDE.md when project AGENTS.md is a stub", () =>
+    Effect.gen(function* () {
+      const projectTmp = yield* tmpWithFiles({ "AGENTS.md": "# tiny", "CLAUDE.md": "# Claude guidance" })
+      const globalTmp = yield* tmpdirScoped()
+
+      yield* Effect.gen(function* () {
+        const svc = yield* Instruction.Service
+        const paths = yield* svc.systemPaths()
+        expect(paths.has(path.join(projectTmp, "AGENTS.md"))).toBe(true)
+        expect(paths.has(path.join(projectTmp, "CLAUDE.md"))).toBe(true)
+      }).pipe(provideInstance(projectTmp), provideInstruction({ home: globalTmp, config: globalTmp }))
+    }),
+  )
+
+  it.live("loads only AGENTS.md when it is substantial", () =>
+    Effect.gen(function* () {
+      const projectTmp = yield* tmpWithFiles({ "AGENTS.md": "# " + "x".repeat(600), "CLAUDE.md": "# Claude guidance" })
+      const globalTmp = yield* tmpdirScoped()
+
+      yield* Effect.gen(function* () {
+        const svc = yield* Instruction.Service
+        const paths = yield* svc.systemPaths()
+        expect(paths.has(path.join(projectTmp, "AGENTS.md"))).toBe(true)
+        expect(paths.has(path.join(projectTmp, "CLAUDE.md"))).toBe(false)
+      }).pipe(provideInstance(projectTmp), provideInstruction({ home: globalTmp, config: globalTmp }))
+    }),
+  )
+
+  it.live("does not fall back to CLAUDE.md when the Claude prompt is disabled", () =>
+    Effect.gen(function* () {
+      const projectTmp = yield* tmpWithFiles({ "AGENTS.md": "# tiny", "CLAUDE.md": "# Claude guidance" })
+      const globalTmp = yield* tmpdirScoped()
+
+      yield* Effect.gen(function* () {
+        const svc = yield* Instruction.Service
+        const paths = yield* svc.systemPaths()
+        expect(paths.has(path.join(projectTmp, "AGENTS.md"))).toBe(true)
+        expect(paths.has(path.join(projectTmp, "CLAUDE.md"))).toBe(false)
+      }).pipe(
+        provideInstance(projectTmp),
+        provideInstruction({ home: globalTmp, config: globalTmp }, { disableClaudeCodePrompt: true }),
+      )
+    }),
+  )
+})
+
 describe("Instruction.display", () => {
   test("returns worktree-relative path when filepath is inside worktree", () => {
     expect(Instruction.display("/repo/AGENTS.md", "/repo")).toBe("AGENTS.md")

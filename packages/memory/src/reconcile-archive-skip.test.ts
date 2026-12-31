@@ -5,6 +5,10 @@
 // pins the fix: the memory-root archive subtree is not walked, so it is neither
 // indexed nor logged. A nested .archive directory is NOT the archive root and
 // stays visible, because memory_add accepts free-form type path segments.
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { describe, expect, test, spyOn } from "bun:test"
 import { Effect, Layer } from "effect"
 import { mkdtemp, mkdir, rm, writeFile } from "fs/promises"
@@ -15,6 +19,7 @@ import { Config } from "@opencode-ai/core/config/index"
 import * as MemoryModule from "./service"
 import { reconcileMemory } from "./reconcile"
 import { MemoryFtsTable } from "./fts.sql"
+const lockLayer = AppNodeBuilder.build(LayerNode.group([FSUtil.node, EffectFlock.node]))
 
 const Memory = { Service: MemoryModule.Service, layer: MemoryModule.layer }
 
@@ -48,7 +53,7 @@ describe("reconcile archive skip", () => {
 
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer()
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {})

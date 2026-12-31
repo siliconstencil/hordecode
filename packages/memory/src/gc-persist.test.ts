@@ -6,6 +6,7 @@ import { tmpdir } from "os"
 import path from "path"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { reconcileMemory } from "./reconcile"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
@@ -27,7 +28,7 @@ const config = Layer.succeed(Config.Service, {
 
 const run = <A>(fn: (memory: MemoryService.Interface, db: any) => Effect.Effect<A, any, any>) => {
   const dbLayer = Database.layerFromPath(":memory:") as Layer.Layer<Database.Service, never, never>
-  const mem = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(Layer.provide(dbLayer), Layer.provide(config))
+  const mem = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(Layer.provide(dbLayer), Layer.provide(config), Layer.provide(memoryLockDeps))
   return Effect.runPromise(
     Effect.gen(function* () {
       const memory = yield* MemoryService

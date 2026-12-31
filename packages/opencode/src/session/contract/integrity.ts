@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
+import { safeGitArgs } from "@opencode-ai/core/git-safe"
 
 const TEST_FILE = [
   /(^|\/)(tests?|__tests__|spec|specs)\//,
@@ -47,7 +48,7 @@ async function walk(dir: string, rel = "", skip = SKIP): Promise<string[]> {
 }
 
 export async function listFiles(dir: string): Promise<string[]> {
-  const git = spawnSync("git", ["-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+  const git = spawnSync("git", [...safeGitArgs([]), "-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   })
@@ -172,7 +173,7 @@ export async function warnings(dir: string, named: string[]): Promise<string[]> 
   const root = path.resolve(dir)
   return named
     .map((n) => relative(root, n))
-    .filter((n) => spawnSync("git", ["-C", root, "check-ignore", "-q", "--", n]).status === 0)
+    .filter((n) => spawnSync("git", [...safeGitArgs([]), "-C", root, "check-ignore", "-q", "--", n]).status === 0)
     .map((n) => `protect path "${n}" is ignored by git; it is hashed anyway, but git tooling will not show changes there`)
 }
 

@@ -2,9 +2,6 @@ import { beforeEach, describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import { Bus } from "@opencode-ai/bus"
 import { AppFileSystem } from "@opencode-ai/shared/filesystem"
-import { Auth } from "../../src/auth"
-import { Config } from "../../src/config/index"
-import { Provider } from "../../src/provider/index"
 import { Storage } from "../../src/storage"
 import { Goal } from "../../src/session/goal"
 import { SessionID } from "../../src/session/schema"
@@ -26,9 +23,6 @@ beforeEach(() => {
 
 const testLayer = Goal.layer.pipe(
   Layer.provide(failingStorage),
-  Layer.provide(Layer.mock(Provider.Service, {})),
-  Layer.provide(Layer.mock(Auth.Service, {})),
-  Layer.provide(Layer.mock(Config.Service, {})),
   Layer.provide(
     Layer.mock(Bus.Service, {
       publish: () => Effect.void,

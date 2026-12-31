@@ -440,6 +440,23 @@ describe("tool.read truncation", () => {
     }),
   )
 
+  it.live("a negative offset reads the last lines", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const file = path.join(dir, "tail.txt")
+      const read = (offset: number, limit?: number) =>
+        Effect.map(exec(dir, { filePath: file, offset, ...(limit ? { limit } : {}) }), (result) =>
+          result.output.split("\n").filter((line) => /^\d+: /.test(line)),
+        )
+      yield* put(file, Array.from({ length: 100 }, (_, i) => `line${i + 1}`).join("\n"))
+      expect(yield* read(-3)).toEqual(["98: line98", "99: line99", "100: line100"])
+      expect(yield* read(-3, 1)).toEqual(["98: line98"])
+      expect(yield* read(-500, 2)).toEqual(["1: line1", "2: line2"])
+      yield* put(file, "a\nb\nc\n")
+      expect(yield* read(-1)).toEqual(["3: c"])
+    }),
+  )
+
   it.live("throws when offset is beyond end of file", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
@@ -670,6 +687,28 @@ describe("tool.read vision gating", () => {
       const result = yield* exec(dir, { filePath: path.join(dir, "img.png") }, visionCtx)
       expect(result.output).toBe("Image read successfully")
       expect(result.attachments?.[0].mime).toBe("image/png")
+    }),
+  )
+
+  it.live("says that the file appeared meanwhile instead of suggesting the same path", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const file = path.join(dir, "late.txt")
+      const ask = () => Effect.promise(() => Bun.write(file, "late\n")).pipe(Effect.asVoid)
+      const error = yield* fail(dir, { filePath: file }, { ...ctx, ask })
+      expect(error.message).toContain("exists now")
+      expect(error.message).not.toContain("Did you mean")
+      expect((yield* fail(dir, { filePath: path.join(dir, "late") })).message).toContain("Did you mean")
+    }),
+  )
+
+  it.live("tells the model when a file is not valid UTF-8, and only then", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* put(path.join(dir, "legacy.txt"), Buffer.from([0x68, 0x69, 0x20, 0xfe, 0xf0, 0x0a]))
+      yield* put(path.join(dir, "real.txt"), "a real \uFFFD character\n")
+      expect((yield* exec(dir, { filePath: path.join(dir, "legacy.txt") })).output).toContain("not valid UTF-8")
+      expect((yield* exec(dir, { filePath: path.join(dir, "real.txt") })).output).not.toContain("not valid UTF-8")
     }),
   )
 })

@@ -43,7 +43,7 @@ jobs:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.4"
+          bun-version: "1.4.5"
       - name: Install
         run: bun install
       - name: Build platform package
@@ -80,18 +80,24 @@ jobs:
           BIN="$PWD/dist/hordecode-${{ matrix.target }}/bin/${{ matrix.bin }}"
           mkdir -p "$HORDECODE_HOME" "${{ runner.temp }}/proj"
           cd "${{ runner.temp }}/proj"
+          # Every listener requires a password; this one lives only as long as the job.
+          export HORDECODE_SERVER_USERNAME=smoke HORDECODE_SERVER_PASSWORD="smoke-$RANDOM$RANDOM$RANDOM"
+          login="$HORDECODE_SERVER_USERNAME:$HORDECODE_SERVER_PASSWORD"
           "$BIN" serve --port 4097 --hostname 127.0.0.1 > serve.log 2>&1 &
           SERVE=$!
           n=0
           until curl -s -o /dev/null --max-time 2 http://127.0.0.1:4097/doc || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4097/doc)
-          echo "serve /doc http=$code after ${n}s"
-          providers=$(curl -s --max-time 10 http://127.0.0.1:4097/config/providers)
+          open=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4097/doc)
+          code=$(curl -s -u "$login" -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4097/doc)
+          echo "serve /doc http=$code after ${n}s, without login http=$open"
+          providers=$(curl -s -u "$login" --max-time 10 http://127.0.0.1:4097/config/providers)
           echo "providers: $providers"
           kill $SERVE || true
+          [ "$open" = "401" ] || { echo "a request without a login must be refused"; exit 1; }
           [ "$code" = "200" ] || { echo "serve did not answer"; cat serve.log; exit 1; }
           set +e
-          out=$("$BIN" run "say hi" 2>&1)
+          # Without a key the free opencode models are offered, so they are switched off to reach the message.
+          out=$(HORDECODE_CONFIG_CONTENT='{"disabled_providers":["opencode"]}' "$BIN" run "say hi" 2>&1 </dev/null)
           rc=$?
           set -e
           echo "run exit=$rc"
@@ -122,11 +128,16 @@ jobs:
           hordecode --version
           horde --version
           cd "$TEMP_DIR"
+          # Every listener requires a password; this one lives only as long as the job.
+          export HORDECODE_SERVER_USERNAME=smoke HORDECODE_SERVER_PASSWORD="smoke-$RANDOM$RANDOM$RANDOM"
+          login="$HORDECODE_SERVER_USERNAME:$HORDECODE_SERVER_PASSWORD"
           hordecode serve --port 4098 --hostname 127.0.0.1 > serve2.log 2>&1 &
           SERVE=$!
           n=0
           until curl -s -o /dev/null --max-time 2 http://127.0.0.1:4098/doc || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4098/doc)
-          echo "installed serve /doc http=$code after ${n}s"
+          open=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4098/doc)
+          code=$(curl -s -u "$login" -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:4098/doc)
+          echo "installed serve /doc http=$code after ${n}s, without login http=$open"
           kill $SERVE || true
+          [ "$open" = "401" ] || { echo "a request without a login must be refused"; exit 1; }
           [ "$code" = "200" ] || { cat serve2.log; exit 1; }

@@ -20,10 +20,14 @@ export interface Result {
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore", propertyOrder: "original" } as const
 const Record = Schema.Record(Schema.String, Schema.Unknown)
+// Upstream opencode 2.2.5 packages/schema/src/mcp.ts:7-17 timeout object is forwarded to V1;
+// idle is Hordecode's extension, deprecated request aliases execution, and global mcp.timeout lowers to experimental.mcp_timeout.
 const Timeout = Schema.Struct({
   startup: Schema.optional(PositiveInt),
   catalog: Schema.optional(PositiveInt),
+  idle: Schema.optional(PositiveInt),
   execution: Schema.optional(PositiveInt),
+  request: Schema.optional(PositiveInt),
 })
 const OAuth = Schema.Struct({
   client_id: Schema.optional(Schema.String),
@@ -249,12 +253,13 @@ function normalizeMcp(input: Record<string, unknown>, result: Record<string, unk
   const envelope = Option.isSome(nested) && !isDirectServer(nested.value)
   const timeoutRecord = decodeRecord(mcp.value.timeout)
   const timeout = Schema.decodeUnknownOption(Timeout, decodeOptions)(mcp.value.timeout)
+  // Deprecated request alias participates in global timeout detection.
   const globalTimeout =
     Option.isSome(timeout) &&
     Option.isSome(timeoutRecord) &&
     !isDirectServer(timeoutRecord.value) &&
     (Object.keys(timeoutRecord.value).length === 0 ||
-      ["startup", "catalog", "execution"].some((key) => Object.hasOwn(timeoutRecord.value, key)))
+      ["startup", "catalog", "idle", "execution", "request"].some((key) => Object.hasOwn(timeoutRecord.value, key)))
 
   for (const [name, value] of Object.entries(mcp.value)) {
     if (name === "servers" && envelope) continue
@@ -322,8 +327,6 @@ function normalizeServer(input: unknown, path: string[], diagnostics: Diagnostic
   const server = decodeValue(Server, input, path, diagnostics)
   if (server === undefined) return
   if (server.codemode !== undefined) unsupported([...path, "codemode"], diagnostics)
-  if (server.timeout && lowerTimeout(server.timeout) === undefined && Object.keys(server.timeout).length)
-    unsupported([...path, "timeout"], diagnostics)
   const raw = decodeRecord(input)
   if (Option.isNone(raw) || !Object.hasOwn(raw.value, "enabled")) return lowerServer(server)
   if (server.disabled !== undefined && raw.value.enabled === server.disabled)
@@ -360,9 +363,12 @@ function lowerSelection(input: Schema.Schema.Type<typeof Selection>) {
 }
 
 function lowerTimeout(input: Schema.Schema.Type<typeof Timeout>) {
+  // Deprecated request aliases execution; explicit execution wins.
+  const execution = input.execution ?? input.request
   if (input.startup !== undefined) return undefined
-  if (input.catalog === undefined || input.execution === undefined) return undefined
-  if (input.catalog !== input.execution) return undefined
+  if (input.idle !== undefined) return undefined
+  if (input.catalog === undefined || execution === undefined) return undefined
+  if (input.catalog !== execution) return undefined
   return input.catalog
 }
 
@@ -376,8 +382,14 @@ function lowerServer(input: Schema.Schema.Type<typeof Server>) {
   delete result.timeout
 
   if (input.timeout) {
-    const timeout = lowerTimeout(input.timeout)
-    if (timeout !== undefined) result.timeout = timeout
+    // Lower deprecated timeout.request to execution; explicit execution wins.
+    const timeout: Record<string, unknown> = {}
+    for (const key of ["startup", "catalog", "idle"] as const) {
+      if (input.timeout[key] !== undefined) timeout[key] = input.timeout[key]
+    }
+    const execution = input.timeout.execution ?? input.timeout.request
+    if (execution !== undefined) timeout.execution = execution
+    if (Object.keys(timeout).length) result.timeout = timeout
   }
 
   if (input.type === "remote" && input.oauth && typeof input.oauth === "object") {

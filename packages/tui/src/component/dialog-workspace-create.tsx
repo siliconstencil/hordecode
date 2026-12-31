@@ -130,6 +130,14 @@ export async function warpWorkspaceSession(input: {
     return false
   }
 
+  if (result.data.skipped.length) {
+    input.toast.show({
+      title: "Session warped",
+      message: `Skipped descendants: ${result.data.skipped.join(", ")}`,
+      variant: "warning",
+    })
+  }
+
   input.project.workspace.set(input.workspaceID)
 
   await input.sync.bootstrap({ fatal: false }).catch(() => undefined)

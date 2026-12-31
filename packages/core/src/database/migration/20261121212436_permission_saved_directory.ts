@@ -5,7 +5,7 @@ export default {
   id: "20261121212436_permission_saved_directory",
   up(tx) {
     return Effect.gen(function* () {
-      // SX2: additive + nullable only; existing rows keep their values and
+      // Additive + nullable only; existing rows keep their values and
       // gain a NULL directory (legacy project-wide grant).
       yield* tx.run(`ALTER TABLE \`permission_saved\` ADD \`directory\` text;`)
       // Drizzle-kit does not emit a drop/recreate when only an index WHERE

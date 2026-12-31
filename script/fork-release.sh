@@ -118,7 +118,9 @@ phase_build() {
     local d="$dist/hordecode-$p" bin
     [ -d "$d" ] || fail "missing $d"
     case "$p" in windows-*) bin="$d/bin/hordecode.exe" ;; *) bin="$d/bin/hordecode" ;; esac
-    local n; n="$(grep -a -c "$HOME" "$bin" || true)"
+    # The bundle holds some chunks as UTF-16, so the path is counted in both encodings.
+    local n wide; wide="$(printf '%s' "$HOME" | sed 's/./&\\x00/g')"
+    n=$(( $(grep -a -c "$HOME" "$bin" || true) + $(LC_ALL=C grep -a -c -P "$wide" "$bin" || true) ))
     printf 'hordecode-%s: %s\n' "$p" "$n" >> "$OUT/home-strings.txt"
     [ "$n" -eq 0 ] || leaks=$((leaks + 1))
     tar czf "$OUT/packages/hordecode-$p-$VER.tar.gz" -C "$dist" "hordecode-$p"

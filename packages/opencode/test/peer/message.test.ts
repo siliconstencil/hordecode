@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, test } from "bun:test"
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { migrateTestDatabase } from "../fixture/db"
 import { sql } from "drizzle-orm"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
@@ -6,6 +7,7 @@ import { Session } from "../../src/session/session"
 import { PeerInstanceTable, PeerMessageTable, PeerAuditTable } from "../../src/peer/sql"
 import { PeerMessage, PEER_ENVELOPE, resetRateLimits, textBytes } from "../../src/peer/message"
 import { Config } from "../../src/config/config"
+import { PeerExchange } from "../../src/peer/exchange"
 import { PeerIdentity } from "../../src/peer/identity"
 import { peerDrainRef } from "@opencode-ai/core/session/peer-ref"
 
@@ -75,12 +77,12 @@ function run<Eff extends Effect.Effect<any, any, any>, A>(p: {
 
 const now = () => Date.now()
 
-function insertInstance(db: Db, id: string, directory: string, options: { protocol?: string; state?: string; heartbeat?: number } = {}) {
+function insertInstance(db: Db, id: string, directory: string, options: { protocol?: string; state?: string; heartbeat?: number; pid?: number } = {}) {
   return db
     .insert(PeerInstanceTable)
     .values({
       id,
-      pid: process.pid,
+      pid: options.pid ?? process.pid,
       directory,
       protocol: options.protocol ?? "peer-db/1",
       version: "test",
@@ -155,6 +157,7 @@ const base = (overrides: Partial<Parameters<typeof sendInput>[0]> = {}) => sendI
 function sendInput(overrides: Partial<{
   senderInstanceId: string
   senderDirectory: string
+  senderSessionId: string
   receiverInstanceId: string
   receiverSessionId: string
   messageId: string
@@ -175,6 +178,13 @@ function sendInput(overrides: Partial<{
 
 beforeEach(() => resetRateLimits())
 
+// A pid that has exited: spawn and reap a short process.
+const deadPid = Bun.spawnSync(["true"]).pid
+
+
+// PeerExchange writes go to the storage world's shared test file; migrate it (see fixture/db.ts).
+beforeAll(() => migrateTestDatabase())
+
 describe("peer message send", () => {
   test("queues once and dedups the same message id", async () => {
     const result = await run(
@@ -192,6 +202,67 @@ describe("peer message send", () => {
     expect(result.second.duplicate).toBe(true)
     expect(result.second.id).toBe(result.first.id)
     expect(result.rows).toHaveLength(1)
+  })
+
+  test("a retry with the same message id from a new sender instance of the same session delivers once", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, "B", "/work")
+        yield* insertSession(db, "ses_b", "/work")
+        const first = yield* messages.send(base({ senderInstanceId: "A1", senderSessionId: "ses_a" }))
+        const second = yield* messages.send(base({ senderInstanceId: "A2", senderSessionId: "ses_a" }))
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return { first, second, rows }
+      }),
+    )
+    expect(result.second.duplicate).toBe(true)
+    expect(result.second.id).toBe(result.first.id)
+    expect(result.rows).toHaveLength(1)
+  })
+
+  test("a retry from a new session-less sender instance in the same directory delivers once", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, "B", "/work")
+        yield* insertSession(db, "ses_b", "/work")
+        yield* messages.send(base({ senderInstanceId: "A1" }))
+        const second = yield* messages.send(base({ senderInstanceId: "A2" }))
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return { second, rows }
+      }),
+    )
+    expect(result.second.duplicate).toBe(true)
+    expect(result.rows).toHaveLength(1)
+  })
+
+  test("different senders with the same message id and text are both delivered", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, "B", "/work")
+        yield* insertSession(db, "ses_b", "/work")
+        const a = yield* messages.send(base({ senderInstanceId: "A1", senderSessionId: "ses_a" }))
+        const b = yield* messages.send(base({ senderInstanceId: "A2", senderSessionId: "ses_c" }))
+        const c = yield* messages.send(base({ senderInstanceId: "A3", senderDirectory: "/other" }))
+        const d = yield* messages.send(base({ senderInstanceId: "A4", senderDirectory: "/other2" }))
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return { dups: [a, b, c, d].map((x) => x.duplicate), rows }
+      }),
+    )
+    expect(result.dups).toEqual([false, false, false, false])
+    expect(result.rows).toHaveLength(4)
+  })
+
+  test("a session sender and a session-less sender in one directory do not collide", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, "B", "/work")
+        yield* insertSession(db, "ses_b", "/work")
+        const a = yield* messages.send(base({ senderInstanceId: "A1", senderSessionId: "ses_a" }))
+        const b = yield* messages.send(base({ senderInstanceId: "A2" }))
+        return [a.duplicate, b.duplicate]
+      }),
+    )
+    expect(result).toEqual([false, false])
   })
 
   test("writes one send audit row and one dedup audit row", async () => {
@@ -361,6 +432,39 @@ describe("peer message drain", () => {
     expect(result.uniqueMessages).toBe(1)
   })
 
+  test("sweep re-addresses rows queued for a dead instance to the live instance of the same directory", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, PeerIdentity.id, "/work")
+        yield* insertInstance(db, "OLD", "/work", { state: "stale", heartbeat: now() - 120_000 })
+        yield* insertInstance(db, "LIVE", "/work")
+        yield* insertSession(db, "ses_b", "/work")
+        yield* insertQueued(db, { id: "01A", messageId: "a", sender: "A", session: "ses_b", receiver: "OLD", body: "stranded" })
+        yield* insertQueued(db, { id: "01B", messageId: "b", sender: "A", session: "ses_b", receiver: "LIVE", body: "kept" })
+        yield* insertQueued(db, { id: "01C", messageId: "c", sender: "A", session: "ses_b", receiver: "GONE", body: "no row at all" })
+        yield* messages.sweep()
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return Object.fromEntries(rows.map((row: { id: string; receiver_instance_id: string }) => [row.id, row.receiver_instance_id]))
+      }),
+    )
+    expect(result).toEqual({ "01A": PeerIdentity.id, "01B": "LIVE", "01C": PeerIdentity.id })
+  })
+
+  test("sweep leaves rows of a dead instance in another directory alone", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, PeerIdentity.id, "/other")
+        yield* insertInstance(db, "OLD", "/work", { state: "stale", heartbeat: now() - 120_000 })
+        yield* insertSession(db, "ses_b", "/work")
+        yield* insertQueued(db, { id: "01A", messageId: "a", sender: "A", session: "ses_b", receiver: "OLD", body: "stay" })
+        yield* messages.sweep()
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return rows.map((row: { receiver_instance_id: string }) => row.receiver_instance_id)
+      }),
+    )
+    expect(result).toEqual(["OLD"])
+  })
+
   test("respects the 64 KiB per-drain byte cap and expires past TTL", async () => {
     const result = await run(
       program(function* ({ messages, db }) {
@@ -452,7 +556,8 @@ describe("peer drain admission", () => {
   })
 
   test("holds the first cross-directory message, then delivers after the instance id is admitted", async () => {
-    const peer = { enabled: true, accept: "allowlist", allowlist: ["/other"] }
+    // inbound auto: without it a sender from another directory also needs the receiver's approval.
+    const peer = { enabled: true, accept: "allowlist", allowlist: ["/other"], inbound: "auto" }
     const started = Date.now()
     const result = await run(
       program(
@@ -489,6 +594,32 @@ describe("peer drain admission", () => {
     expect(result.released.state).toBe("queued")
     expect(result.second.delivered).toBe(1)
     expect(result.final.state).toBe("delivered")
+  })
+
+  test.each([
+    [undefined, "held", "hold", "inbound-approval"],
+    ["deny", "refused", "refuse", "inbound-deny"],
+  ])("peer.inbound %s: an admitted sender from another directory is %s", async (inbound, state, action, reason) => {
+    const peer = { enabled: true, accept: "allowlist", allowlist: ["A"], inbound }
+    const id = `01IN${state}${Date.now()}`
+    const result = await run(
+      program(
+        function* ({ messages, db }) {
+          yield* insertInstance(db, "B", "/work")
+          yield* insertSession(db, "ses_b", "/work")
+          yield* insertQueued(db, { id, messageId: id, sender: "A", senderDirectory: "/other", session: "ses_b", body: "hi" })
+          const drained = yield* messages.drain({ instanceId: "B", sessionId: "ses_b" })
+          const row = (yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie))[0]
+          const audit = yield* db.select().from(PeerAuditTable).all().pipe(Effect.orDie)
+          return { drained, row, audit }
+        },
+        { peer },
+      ),
+    )
+    expect(result.drained.delivered).toBe(0)
+    expect(result.row.state).toBe(state as never)
+    expect(result.audit.some((entry: any) => entry.action === action && entry.reason === reason)).toBe(true)
+    expect(PeerExchange.byRef(id)?.state).toBe(state === "held" ? "pending" : "refused")
   })
 
   test("wraps the body in the untrusted envelope and keeps the content inert", async () => {
@@ -558,5 +689,51 @@ describe("peer drain admission", () => {
     expect(same.find((row) => row.id === "D")?.stale).toBe(true)
     const allowed = await list({ enabled: true, accept: "allowlist", allowlist: ["/other"] })
     expect(allowed.map((row) => row.id).sort()).toEqual(["B", "C", "D"])
+  })
+})
+
+// An exited instance inside the 90 s heartbeat window.
+describe("peer liveness of an exited instance", () => {
+  test("listPeers marks an instance with a dead pid stale", async () => {
+    const rows = await run(
+      program(
+        function* ({ messages, db }) {
+          yield* insertInstance(db, PeerIdentity.id, "/work")
+          yield* insertInstance(db, "B", "/work")
+          yield* insertInstance(db, "DEAD", "/work", { pid: deadPid })
+          return yield* messages.listPeers()
+        },
+        { peer: { enabled: true, accept: "same-directory" } },
+      ),
+    )
+    expect(rows.find((row) => row.id === "B")?.stale).toBe(false)
+    expect(rows.find((row) => row.id === "DEAD")?.stale).toBe(true)
+  })
+
+  test("send refuses a receiver whose pid has exited", async () => {
+    const error = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, "B", "/work", { pid: deadPid })
+        yield* insertSession(db, "ses_b", "/work")
+        return yield* messages.send(base()).pipe(Effect.flip)
+      }),
+    )
+    expect(error.reason).toBe("unknown-instance")
+  })
+
+  test("sweep re-addresses to this instance but never this instance's own message", async () => {
+    const result = await run(
+      program(function* ({ messages, db }) {
+        yield* insertInstance(db, PeerIdentity.id, "/work")
+        yield* insertInstance(db, "DEAD", "/work", { pid: deadPid })
+        yield* insertSession(db, "ses_b", "/work")
+        yield* insertQueued(db, { id: "01A", messageId: "a", sender: "A", session: "ses_b", receiver: "DEAD", body: "other sender" })
+        yield* insertQueued(db, { id: "01B", messageId: "b", sender: PeerIdentity.id, session: "ses_b", receiver: "DEAD", body: "mine" })
+        yield* messages.sweep()
+        const rows = yield* db.select().from(PeerMessageTable).all().pipe(Effect.orDie)
+        return Object.fromEntries(rows.map((row: { id: string; receiver_instance_id: string }) => [row.id, row.receiver_instance_id]))
+      }),
+    )
+    expect(result).toEqual({ "01A": PeerIdentity.id, "01B": "DEAD" })
   })
 })

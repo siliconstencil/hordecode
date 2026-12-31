@@ -1,5 +1,4 @@
-import { Effect, Fiber, ScopedCache, Scope, Context } from "effect"
-import * as EffectLogger from "./logger"
+import { Cause, Context, Duration, Effect, Exit, Fiber, ScopedCache, Scope } from "effect"
 import { Instance, type InstanceContext } from "@opencode-ai/project/instance"
 import { LocalContext } from "@opencode-ai/core/util"
 import { InstanceRef, WorkspaceRef } from "./instance-ref"
@@ -25,44 +24,37 @@ export const bind = <F extends (...args: any[]) => any>(fn: F): F => {
   return ((...args: any[]) => Instance.restore(ctx, () => fn(...args))) as F
 }
 
+let warnedMissingInstance = false
+
 export const context = Effect.gen(function* () {
-  const ref = yield* InstanceRef
-  if (ref) return ref
-  const fromALS = (() => {
-    try {
-      return Instance.current
-    } catch (e) {
-      if (e instanceof LocalContext.NotFound) return undefined
-      throw e
+  const ctx = yield* InstanceRef
+  if (!ctx) {
+    // Upstream dies here (instance-state.ts:16). The fork falls back to the process cwd so the
+    // TUI worker can start; warn once so any other caller that runs without an instance shows
+    // up in the log instead of writing rows under a made-up project id.
+    if (!warnedMissingInstance) {
+      warnedMissingInstance = true
+      yield* Effect.logWarning("InstanceRef not provided; falling back to the process cwd as instance")
     }
-  })()
-  if (fromALS) return fromALS
-  const cwd = process.cwd()
-  return {
-    directory: cwd,
-    worktree: cwd,
-    project: {
-      id: "global" as any,
+    const cwd = process.cwd()
+    const now = Date.now()
+    return {
+      directory: cwd,
       worktree: cwd,
-      time: { created: Date.now(), updated: Date.now() },
-      sandboxes: [],
-    } as any,
-  } as InstanceContext
+      project: {
+        id: cwd,
+        directory: cwd,
+        worktree: cwd,
+        time: { created: now, updated: now },
+        sandboxes: [],
+      },
+    } as unknown as InstanceContext
+  }
+  return ctx
 })
 
 export const workspaceID = Effect.gen(function* () {
-  const ref = yield* WorkspaceRef
-  if (ref !== undefined) return ref
-  const fromALS = (() => {
-    try {
-      return WorkspaceContext.workspaceID
-    } catch (e) {
-      if (e instanceof LocalContext.NotFound) return undefined
-      throw e
-    }
-  })()
-  if (fromALS) return fromALS
-  return "global" as any
+  return (yield* WorkspaceRef) ?? WorkspaceContext.workspaceID
 })
 
 export const directory = Effect.map(context, (ctx) => ctx.directory)
@@ -72,8 +64,11 @@ export const make = <A, E = never, R = never>(
   opts?: { phase?: "normal" | "late" },
 ): Effect.Effect<InstanceState<A, E, Exclude<R, Scope.Scope>>, never, R | Scope.Scope> =>
   Effect.gen(function* () {
-    const cache = yield* ScopedCache.make<string, A, E, R>({
+    const cache = yield* ScopedCache.makeWith<string, A, E, R>({
       capacity: Number.POSITIVE_INFINITY,
+      // The cache keeps every exit; an interrupted build says nothing about the next one.
+      timeToLive: (exit) =>
+        Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) ? Duration.zero : Duration.infinity,
       lookup: () =>
         Effect.gen(function* () {
           return yield* init(yield* context)
@@ -81,8 +76,8 @@ export const make = <A, E = never, R = never>(
     })
 
     const off = registerDisposer(
-      (directory) => Effect.runPromise(ScopedCache.invalidate(cache, directory).pipe(Effect.provide(EffectLogger.layer))),
-      { phase: opts?.phase },
+      (directory) => Effect.runPromise(ScopedCache.invalidate(cache, directory)),
+      opts,
     )
     yield* Effect.addFinalizer(() => Effect.sync(off))
 
@@ -94,7 +89,12 @@ export const make = <A, E = never, R = never>(
 
 export const get = <A, E, R>(self: InstanceState<A, E, R>) =>
   Effect.gen(function* () {
-    return yield* ScopedCache.get(self.cache, yield* directory)
+    const key = yield* directory
+    if (yield* ScopedCache.has(self.cache, key)) return yield* ScopedCache.get(self.cache, key)
+    // Hordecode-own: the build runs in its own fiber. It used to run in the first caller's, so one aborted HTTP request
+    // during a slow start (an MCP server that never answers) interrupted the service for that folder until a restart.
+    const build = yield* ScopedCache.get(self.cache, key).pipe(Effect.forkDetach({ startImmediately: true }))
+    return yield* Fiber.join(build)
   })
 
 export const use = <A, E, R, B>(self: InstanceState<A, E, R>, select: (value: A) => B) => Effect.map(get(self), select)
@@ -113,3 +113,5 @@ export const invalidate = <A, E, R>(self: InstanceState<A, E, R>) =>
   Effect.gen(function* () {
     return yield* ScopedCache.invalidate(self.cache, yield* directory)
   })
+
+export * as InstanceState from "./instance-state"

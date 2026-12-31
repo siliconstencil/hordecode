@@ -58,7 +58,8 @@ export function computeNextCronRun(expr: string, from: Date, tz?: string): Date 
   const f = parseCronExpression(expr)
   if (!f) return null
   const limit = from.getTime() + 365 * 24 * 60 * 60 * 1000
-  if (tz) return computeNextCronRunTz(f, from.getTime(), limit, tz)
+  const zone = tz && tz !== "UTC" && tz !== "Etc/UTC" ? tz : undefined
+  if (zone) return computeNextCronRunTz(f, from.getTime(), limit, zone)
   const d = new Date(from.getTime())
   d.setUTCSeconds(0, 0)
   d.setUTCMinutes(d.getUTCMinutes() + 1)
@@ -114,22 +115,97 @@ const formatToWall = (fmt: Intl.DateTimeFormat, date: Date): WallParts => {
 // (fall-back) matches twice -- the same behavior as most cron daemons.
 function computeNextCronRunTz(f: CronFields, fromMs: number, limitMs: number, tz: string): Date | null {
   const fmt = makeZonedFormatter(tz)
+  const offsetAt = (ms: number) => {
+    const w = formatToWall(fmt, new Date(ms))
+    return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute) - ms
+  }
   let utc = Math.floor(fromMs / 60_000) * 60_000 + 60_000
+  let hourStart = -1
+  let hourOffset = 0
+  let perMinute = false
   while (utc <= limitMs) {
-    const w = formatToWall(fmt, new Date(utc))
-    const weekday = new Date(Date.UTC(w.year, w.month - 1, w.day)).getUTCDay()
+    const hour = Math.floor(utc / 3_600_000) * 3_600_000
+    if (hour !== hourStart) {
+      hourStart = hour
+      const startOffset = offsetAt(hour)
+      perMinute = startOffset !== offsetAt(hour + 3_600_000)
+      hourOffset = startOffset
+    }
+    const d = perMinute ? new Date(utc + offsetAt(utc)) : new Date(utc + hourOffset)
+    const day = d.getUTCDate()
+    const weekday = d.getUTCDay()
     const dayMatches =
       f.domStar || f.dowStar
-        ? f.dom.includes(w.day) && f.dow.includes(weekday)
-        : f.dom.includes(w.day) || f.dow.includes(weekday)
+        ? f.dom.includes(day) && f.dow.includes(weekday)
+        : f.dom.includes(day) || f.dow.includes(weekday)
     if (
-      f.month.includes(w.month) &&
+      f.month.includes(d.getUTCMonth() + 1) &&
       dayMatches &&
-      f.hour.includes(w.hour) &&
-      f.minute.includes(w.minute)
+      f.hour.includes(d.getUTCHours()) &&
+      f.minute.includes(d.getUTCMinutes())
     )
       return new Date(utc)
     utc += 60_000
+  }
+  return null
+}
+
+export function findLatestCronRun(expr: string, from: Date, min: Date, tz?: string): Date | null {
+  const f = parseCronExpression(expr)
+  if (!f) return null
+  const minMs = min.getTime()
+  let utc = Math.floor(from.getTime() / 60_000) * 60_000
+  const zone = tz && tz !== "UTC" && tz !== "Etc/UTC" ? tz : undefined
+  if (zone) {
+    const fmt = makeZonedFormatter(zone)
+    const offsetAt = (ms: number) => {
+      const w = formatToWall(fmt, new Date(ms))
+      return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute) - ms
+    }
+    let hourStart = -1
+    let hourOffset = 0
+    let perMinute = false
+    while (utc >= minMs) {
+      const hour = Math.floor(utc / 3_600_000) * 3_600_000
+      if (hour !== hourStart) {
+        hourStart = hour
+        const startOffset = offsetAt(hour)
+        perMinute = startOffset !== offsetAt(hour + 3_600_000)
+        hourOffset = startOffset
+      }
+      const d = perMinute ? new Date(utc + offsetAt(utc)) : new Date(utc + hourOffset)
+      const month = d.getUTCMonth() + 1
+      const day = d.getUTCDate()
+      const weekday = d.getUTCDay()
+      const dayMatches =
+        f.domStar || f.dowStar
+          ? f.dom.includes(day) && f.dow.includes(weekday)
+          : f.dom.includes(day) || f.dow.includes(weekday)
+      if (
+        f.month.includes(month) &&
+        dayMatches &&
+        f.hour.includes(d.getUTCHours()) &&
+        f.minute.includes(d.getUTCMinutes())
+      )
+        return new Date(utc)
+      utc -= 60_000
+    }
+    return null
+  }
+  while (utc >= minMs) {
+    const d = new Date(utc)
+    const dayMatches =
+      f.domStar || f.dowStar
+        ? f.dom.includes(d.getUTCDate()) && f.dow.includes(d.getUTCDay())
+        : f.dom.includes(d.getUTCDate()) || f.dow.includes(d.getUTCDay())
+    if (
+      f.month.includes(d.getUTCMonth() + 1) &&
+      dayMatches &&
+      f.hour.includes(d.getUTCHours()) &&
+      f.minute.includes(d.getUTCMinutes())
+    )
+      return d
+    utc -= 60_000
   }
   return null
 }

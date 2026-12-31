@@ -2,6 +2,7 @@
 // never deleted, and named in one warning.
 import { describe, expect, test } from "bun:test"
 import { Effect, Option } from "effect"
+import { extractBuiltinBundle } from "../src/builtin/extract"
 import { extractHarnessBundle } from "../src/harness/extract"
 import { extractResearchBundle } from "../src/research/extract"
 
@@ -9,6 +10,7 @@ function memoryFs() {
   const files = new Map<string, string>()
   const mtimes = new Map<string, number>()
   const writes: string[] = []
+  const modes = new Map<string, number | undefined>()
   let tick = 1
   let marker: string | undefined
   const fsys = {
@@ -23,7 +25,8 @@ function memoryFs() {
         : Effect.fail(new Error(`missing ${path}`)),
     readFileString: (path: string) =>
       files.has(path) ? Effect.succeed(files.get(path)!) : Effect.fail(new Error(`missing ${path}`)),
-    writeWithDirs: (path: string, content: string) => {
+    writeWithDirs: (path: string, content: string, mode?: number) => {
+      modes.set(path, mode)
       writes.push(path)
       files.set(path, content)
       mtimes.set(path, tick++)
@@ -31,7 +34,7 @@ function memoryFs() {
       return Effect.void
     },
   }
-  return { files, writes, touch: (path: string) => mtimes.set(path, tick++), fsys: fsys as never }
+  return { files, writes, modes, touch: (path: string) => mtimes.set(path, tick++), fsys: fsys as never }
 }
 
 async function withStderr<T>(run: () => Promise<T>) {
@@ -82,5 +85,18 @@ describe("skill bundle extraction integrity", () => {
     expect(files.get(target)).toBe(bundled)
     expect(writes.slice(before)).toEqual([target])
     expect(stderr).toContain(target)
+  })
+})
+
+describe("bundled scripts", () => {
+  test("every file with a shebang is written executable, every other file is not", async () => {
+    for (const extract of [extractHarnessBundle, extractResearchBundle, extractBuiltinBundle]) {
+      const memory = memoryFs()
+      await Effect.runPromise(extract(memory.fsys) as Effect.Effect<unknown>)
+      const scripts = [...memory.files].filter(([, content]) => content.startsWith("#!"))
+      expect(scripts.length).toBeGreaterThan(0)
+      for (const [file, content] of memory.files)
+        expect([file, memory.modes.get(file)]).toEqual([file, content.startsWith("#!") ? 0o755 : undefined])
+    }
   })
 })

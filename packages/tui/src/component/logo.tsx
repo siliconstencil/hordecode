@@ -2,60 +2,13 @@ import { BoxRenderable, MouseButton, MouseEvent, RGBA, TextAttributes } from "@o
 import { useRenderer } from "@opentui/solid"
 import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { useTheme, tint } from "../context/theme"
-import { go, logo, hordecode, type LogoPart } from "../logo"
+import { logo, hordecode, type LogoPart } from "../logo"
 import * as Sound from "../util/sound"
+import { useVisualMode } from "../context/visual"
 
 export type LogoShape = {
   left: string[]
   right: string[]
-}
-
-type ShimmerConfig = {
-  period: number
-  rings: number
-  sweepFraction: number
-  coreWidth: number
-  coreAmp: number
-  softWidth: number
-  softAmp: number
-  tail: number
-  tailAmp: number
-  haloWidth: number
-  haloOffset: number
-  haloAmp: number
-  breathBase: number
-  noise: number
-  ambientAmp: number
-  ambientCenter: number
-  ambientWidth: number
-  shadowMix: number
-  primaryMix: number
-  originX: number
-  originY: number
-}
-
-const shimmerConfig: ShimmerConfig = {
-  period: 4600,
-  rings: 2,
-  sweepFraction: 1,
-  coreWidth: 1.2,
-  coreAmp: 1.9,
-  softWidth: 10,
-  softAmp: 1.6,
-  tail: 5,
-  tailAmp: 0.64,
-  haloWidth: 4.3,
-  haloOffset: 0.6,
-  haloAmp: 0.16,
-  breathBase: 0.04,
-  noise: 0.1,
-  ambientAmp: 0.36,
-  ambientCenter: 0.5,
-  ambientWidth: 0.34,
-  shadowMix: 0.1,
-  primaryMix: 0.3,
-  originX: 4.5,
-  originY: 13.5,
 }
 
 // Shadow markers (rendered chars in parens):
@@ -87,8 +40,10 @@ const TRACE = 0.033
 const TAIL = 1.8
 const TRACE_IN = 200
 const GLOW_OUT = 1600
-const SWEEP_INTERVAL = 10000
 const SWEEP_DURATION = 1900
+// A hold whose release never reaches the logo (button let go outside it) ends here, so the
+// looping charge hum cannot outlive the gesture.
+const HUM_MAX = CHARGE * 2
 const SWEEP_BAND = 4.5
 const SWEEP_AMP = 1.5
 const PEAK = RGBA.fromInts(255, 255, 255)
@@ -330,7 +285,6 @@ function buildParts(parts: LogoPart[]): LogoContext {
 }
 
 const DEFAULT = build(logo)
-const GO = build(go)
 
 function shimmer(x: number, y: number, frame: Frame, ctx: LogoContext) {
   return frame.list.reduce((best, item) => {
@@ -468,55 +422,6 @@ function trace(x: number, y: number, frame: Frame, ctx: LogoContext) {
   return (core + glow + trail) * appear * fade
 }
 
-function idle(
-  x: number,
-  pixelY: number,
-  frame: Frame,
-  ctx: LogoContext,
-  state: IdleState,
-): { glow: number; peak: number; primary: number } {
-  const cfg = state.cfg
-  const dx = x + 0.5 - cfg.originX
-  const dy = pixelY - cfg.originY
-  const dist = Math.hypot(dx, dy)
-  const angle = Math.atan2(dy, dx)
-  const wob1 = noise(x * 0.32, pixelY * 0.25, frame.t * 0.0005) - 0.5
-  const wob2 = noise(x * 0.12, pixelY * 0.08, frame.t * 0.00022) - 0.5
-  const ripple = Math.sin(angle * 3 + frame.t * 0.0012) * 0.3
-  const jitter = (wob1 * 0.55 + wob2 * 0.32 + ripple * 0.18) * cfg.noise
-  const traveled = dist + jitter
-  let glow = 0
-  let peak = 0
-  let halo = 0
-  let primary = 0
-  let ambient = 0
-  for (const active of state.active) {
-    const head = active.head
-    const eased = active.eased
-    const delta = traveled - head
-    // Use shallower exponent (1.6 vs 2) for softer edges on the Gaussians
-    // so adjacent pixels have smaller brightness deltas
-    const core = Math.exp(-(Math.abs(delta / cfg.coreWidth) ** 1.8))
-    const soft = Math.exp(-(Math.abs(delta / cfg.softWidth) ** 1.6))
-    const tailRange = cfg.tail * 2.6
-    const tail = delta < 0 && delta > -tailRange ? (1 + delta / tailRange) ** 2.6 : 0
-    const haloDelta = delta + cfg.haloOffset
-    const haloBand = Math.exp(-(Math.abs(haloDelta / cfg.haloWidth) ** 1.6))
-    glow += (soft * cfg.softAmp + tail * cfg.tailAmp) * eased
-    peak += core * cfg.coreAmp * eased
-    halo += haloBand * cfg.haloAmp * eased
-    // Primary-tinted fringe follows the halo (which trails behind the core) and the tail
-    primary += (haloBand + tail * 0.6) * eased
-    ambient += active.ambient
-  }
-  ambient /= state.rings
-  return {
-    glow: glow / state.rings,
-    peak: cfg.breathBase + ambient + (peak + halo) / state.rings,
-    primary: (primary / state.rings) * cfg.primaryMix,
-  }
-}
-
 function bloom(x: number, y: number, frame: Frame, ctx: LogoContext) {
   const item = frame.glow
   if (!item) return 0
@@ -548,53 +453,7 @@ function sweepGlow(x: number, y: number, frame: Frame, ctx: LogoContext) {
   return (band * 0.7 + core) * env * SWEEP_AMP * wobble
 }
 
-type IdleState = {
-  cfg: ShimmerConfig
-  reach: number
-  rings: number
-  active: Array<{
-    head: number
-    eased: number
-    ambient: number
-  }>
-}
-
-function buildIdleState(t: number, ctx: LogoContext): IdleState {
-  const cfg = shimmerConfig
-  const w = ctx.FULL[0]?.length ?? 1
-  const h = ctx.FULL.length * 2
-  const corners: [number, number][] = [
-    [0, 0],
-    [w, 0],
-    [0, h],
-    [w, h],
-  ]
-  let maxCorner = 0
-  for (const [cx, cy] of corners) {
-    const d = Math.hypot(cx - cfg.originX, cy - cfg.originY)
-    if (d > maxCorner) maxCorner = d
-  }
-  const reach = maxCorner + cfg.tail * 2
-  const rings = Math.max(1, Math.floor(cfg.rings))
-  const active = [] as IdleState["active"]
-  for (let i = 0; i < rings; i++) {
-    const offset = i / rings
-    const cyclePhase = (t / cfg.period + offset) % 1
-    if (cyclePhase >= cfg.sweepFraction) continue
-    const phase = cyclePhase / cfg.sweepFraction
-    const envelope = Math.sin(phase * Math.PI)
-    const eased = envelope * envelope * (3 - 2 * envelope)
-    const d = (phase - cfg.ambientCenter) / cfg.ambientWidth
-    active.push({
-      head: phase * reach,
-      eased,
-      ambient: Math.abs(d) < 1 ? (1 - d * d) ** 2 * cfg.ambientAmp : 0,
-    })
-  }
-  return { cfg, reach, rings, active }
-}
-
-export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA; idle?: boolean; sweep?: boolean } = {}) {
+export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA; sweep?: boolean } = {}) {
   const ctx = props.parts ? buildParts(props.parts) : props.shape ? build(props.shape) : DEFAULT
   const { theme } = useTheme()
   const renderer = useRenderer()
@@ -607,7 +466,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
   let box: BoxRenderable | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let sweepStart: ReturnType<typeof setTimeout> | undefined
-  let sweepTimer: ReturnType<typeof setInterval> | undefined
   let hum = false
 
   const stop = () => {
@@ -625,6 +483,10 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
     const t = performance.now()
     setNow(t)
     const item = hold()
+    if (item && t - item.at >= HUM_MAX) {
+      burst(item.x, item.y)
+      return
+    }
     if (item && !hum && t - item.at >= HOLD) {
       hum = true
       Sound.start()
@@ -648,7 +510,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
     }
     if (!live) setRelease(undefined)
     if (live || hold() || release() || glow() || sweep()) return
-    if (props.idle) return
     stop()
   }
 
@@ -663,24 +524,15 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       clearTimeout(sweepStart)
       sweepStart = undefined
     }
-    if (sweepTimer) {
-      clearInterval(sweepTimer)
-      sweepTimer = undefined
-    }
     hum = false
     Sound.dispose()
   })
 
   onMount(() => {
-    if (props.idle) {
-      setNow(performance.now())
-      start()
-    }
+    // One sweep when the logo opens, not every 10 s; the
+    // repeating sweep cost ~2 s of a full core every 10 s on an idle home screen.
     if (props.sweep) {
-      sweepStart = setTimeout(() => {
-        fireSweep()
-        sweepTimer = setInterval(fireSweep, SWEEP_INTERVAL)
-      }, 1500)
+      sweepStart = setTimeout(fireSweep, 1500)
     }
   })
 
@@ -724,6 +576,9 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
     ])
     setNow(t)
     start()
+    // The looping charge hum ends with the press (MiMo v0.1.11 logo.tsx burst never
+    // stopped it, so it ran until the TUI exited).
+    Sound.stop()
     Sound.pulse(lerp(0.8, 1, level))
   }
 
@@ -756,7 +611,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
     }
   })
 
-  const idleState = createMemo(() => (props.idle ? buildIdleState(frame().t, ctx) : undefined))
   const useSubpixelBlocks = () => renderer.capabilities?.rgb === true
 
   const renderLine = (
@@ -767,7 +621,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
     off: number,
     frame: Frame,
     dusk: Frame,
-    state: IdleState | undefined,
   ): JSX.Element[] => {
     const shadow = tint(theme.background, ink, 0.25)
     const attrs = bold ? TextAttributes.BOLD : undefined
@@ -783,36 +636,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
 
       const h = field(off + i, y, frame, ctx)
       const charLit = lit(char)
-      // Sub-pixel sampling: cells are 2 pixels tall. Sample at top (y*2) and bottom (y*2+1) pixel rows.
-      const pulseTop = state ? idle(off + i, y * 2, frame, ctx, state) : { glow: 0, peak: 0, primary: 0 }
-      const pulseBot = state ? idle(off + i, y * 2 + 1, frame, ctx, state) : { glow: 0, peak: 0, primary: 0 }
-      const peakMixTop = charLit ? Math.min(1, pulseTop.peak) : 0
-      const peakMixBot = charLit ? Math.min(1, pulseBot.peak) : 0
-      const primaryMixTop = charLit ? Math.min(1, pulseTop.primary) : 0
-      const primaryMixBot = charLit ? Math.min(1, pulseBot.primary) : 0
-      // Layer primary tint first, then white peak on top — so the halo/tail pulls toward primary,
-      // while the bright core stays pure white
-      const inkTopTint = primaryMixTop > 0 ? tint(ink, theme.primary, primaryMixTop) : ink
-      const inkBotTint = primaryMixBot > 0 ? tint(ink, theme.primary, primaryMixBot) : ink
-      const inkTop = peakMixTop > 0 ? tint(inkTopTint, PEAK, peakMixTop) : inkTopTint
-      const inkBot = peakMixBot > 0 ? tint(inkBotTint, PEAK, peakMixBot) : inkBotTint
-      // For the non-peak-aware brightness channels, use the average of top/bot
-      const pulse = {
-        glow: (pulseTop.glow + pulseBot.glow) / 2,
-        peak: (pulseTop.peak + pulseBot.peak) / 2,
-        primary: (pulseTop.primary + pulseBot.primary) / 2,
-      }
-      const peakMix = charLit ? Math.min(1, pulse.peak) : 0
-      const primaryMix = charLit ? Math.min(1, pulse.primary) : 0
-      const inkPrimary = primaryMix > 0 ? tint(ink, theme.primary, primaryMix) : ink
-      const inkTinted = peakMix > 0 ? tint(inkPrimary, PEAK, peakMix) : inkPrimary
-      const shadowMixCfg = state?.cfg.shadowMix ?? shimmerConfig.shadowMix
-      const shadowMixTop = Math.min(1, pulseTop.peak * shadowMixCfg)
-      const shadowMixBot = Math.min(1, pulseBot.peak * shadowMixCfg)
-      const shadowTop = shadowMixTop > 0 ? tint(shadow, PEAK, shadowMixTop) : shadow
-      const shadowBot = shadowMixBot > 0 ? tint(shadow, PEAK, shadowMixBot) : shadow
-      const shadowMix = Math.min(1, pulse.peak * shadowMixCfg)
-      const shadowTinted = shadowMix > 0 ? tint(shadow, PEAK, shadowMix) : shadow
       const n = wave(off + i, y, frame, charLit, ctx) + h + (charLit ? sweepGlow(off + i, y, frame, ctx) : 0)
       const s = wave(off + i, y, dusk, false, ctx) + h
       const p = charLit ? pick(off + i, y, frame, ctx) : 0
@@ -823,8 +646,8 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       if (char === "_") {
         return (
           <text
-            fg={shade(inkTinted, theme, s * 0.08)}
-            bg={shade(shadowTinted, theme, ghost(s, 0.24) + ghost(q, 0.06))}
+            fg={shade(ink, theme, s * 0.08)}
+            bg={shade(shadow, theme, ghost(s, 0.24) + ghost(q, 0.06))}
             attributes={attrs}
             selectable={false}
           >
@@ -836,8 +659,8 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       if (char === "^") {
         return (
           <text
-            fg={shade(inkTop, theme, n + p + e + b)}
-            bg={shade(shadowBot, theme, ghost(s, 0.18) + ghost(q, 0.05) + ghost(b, 0.08))}
+            fg={shade(ink, theme, n + p + e + b)}
+            bg={shade(shadow, theme, ghost(s, 0.18) + ghost(q, 0.05) + ghost(b, 0.08))}
             attributes={attrs}
             selectable={false}
           >
@@ -848,7 +671,7 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
 
       if (char === "~") {
         return (
-          <text fg={shade(shadowTop, theme, ghost(s, 0.22) + ghost(q, 0.05))} attributes={attrs} selectable={false}>
+          <text fg={shade(shadow, theme, ghost(s, 0.22) + ghost(q, 0.05))} attributes={attrs} selectable={false}>
             ▀
           </text>
         )
@@ -856,7 +679,7 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
 
       if (char === ",") {
         return (
-          <text fg={shade(shadowBot, theme, ghost(s, 0.22) + ghost(q, 0.05))} attributes={attrs} selectable={false}>
+          <text fg={shade(shadow, theme, ghost(s, 0.22) + ghost(q, 0.05))} attributes={attrs} selectable={false}>
             ▄
           </text>
         )
@@ -866,8 +689,8 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       if (char === "█" && useSubpixelBlocks()) {
         return (
           <text
-            fg={shade(inkTop, theme, n + p + e + b)}
-            bg={shade(inkBot, theme, n + p + e + b)}
+            fg={shade(ink, theme, n + p + e + b)}
+            bg={shade(ink, theme, n + p + e + b)}
             attributes={attrs}
             selectable={false}
           >
@@ -879,7 +702,7 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       // ▀ top-half-lit: fg uses top-pixel sample, bg stays transparent/panel
       if (char === "▀") {
         return (
-          <text fg={shade(inkTop, theme, n + p + e + b)} attributes={attrs} selectable={false}>
+          <text fg={shade(ink, theme, n + p + e + b)} attributes={attrs} selectable={false}>
             ▀
           </text>
         )
@@ -888,14 +711,14 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
       // ▄ bottom-half-lit: fg uses bottom-pixel sample
       if (char === "▄") {
         return (
-          <text fg={shade(inkBot, theme, n + p + e + b)} attributes={attrs} selectable={false}>
+          <text fg={shade(ink, theme, n + p + e + b)} attributes={attrs} selectable={false}>
             ▄
           </text>
         )
       }
 
       return (
-        <text fg={shade(inkTinted, theme, n + p + e + b)} attributes={attrs} selectable={false}>
+        <text fg={shade(ink, theme, n + p + e + b)} attributes={attrs} selectable={false}>
           {char}
         </text>
       )
@@ -942,7 +765,7 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
             {(line, index) => (
               <box flexDirection="row" gap={1}>
                 <box flexDirection="row">
-                  {renderLine(line, index(), props.ink ?? theme.textMuted, !!props.ink, 0, frame(), dusk(), idleState())}
+                  {renderLine(line, index(), props.ink ?? theme.textMuted, !!props.ink, 0, frame(), dusk())}
                 </box>
                 <box flexDirection="row">
                   {renderLine(
@@ -953,7 +776,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
                     ctx.LEFT + GAP,
                     frame(),
                     dusk(),
-                    idleState(),
                   )}
                 </box>
               </box>
@@ -976,7 +798,6 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
                         part.offset,
                         frame(),
                         dusk(),
-                        idleState(),
                       )}
                     </box>
                   )}
@@ -990,12 +811,8 @@ export function Logo(props: { shape?: LogoShape; parts?: LogoPart[]; ink?: RGBA;
   )
 }
 
-export function GoLogo() {
-  const { theme } = useTheme()
-  const base = tint(theme.background, theme.text, 0.62)
-  return <Logo shape={go} ink={base} idle />
-}
-
 export function HordecodeLogo() {
-  return <Logo parts={hordecode} sweep />
+  // The sweep follows the motion setting (visual_mode / animations_enabled) like the rest of the home screen.
+  const visual = useVisualMode()
+  return <Logo parts={hordecode} sweep={visual.motion()} />
 }

@@ -30,7 +30,9 @@ export function ide() {
 }
 
 export function alreadyInstalled() {
-  return process.env["OPENCODE_CALLER"] === "vscode" || process.env["OPENCODE_CALLER"] === "vscode-insiders"
+  // HORDECODE_ first per docs/NETWORK.md:6
+  const caller = process.env["HORDECODE_CALLER"] ?? process.env["OPENCODE_CALLER"]
+  return caller === "vscode" || caller === "vscode-insiders"
 }
 
 export async function install(ide: (typeof SUPPORTED_IDES)[number]["name"]) {

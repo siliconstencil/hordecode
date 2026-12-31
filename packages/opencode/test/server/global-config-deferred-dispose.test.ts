@@ -144,7 +144,7 @@ describe("global config update disposal", () => {
         expect.objectContaining({ source: "test", timeoutMs: 50, busySessions: ["ses_stuck"] }),
       ])
       expect(messages).toContainEqual([
-        "instance disposal requested by a global config write",
+        "instance disposal requested",
         expect.objectContaining({ source: "test" }),
       ])
     }),

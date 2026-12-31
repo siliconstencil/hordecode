@@ -1,13 +1,10 @@
-// DBF: writes shaped like a turn (session, message, part through SyncEvent) plus
+// DBF: writes shaped like a turn (session, message, part) plus
 // a spawn-shaped fork-context row, from one of two real processes on one data
 // home. Prints one JSON line on success; any unhandled error exits nonzero.
 import { Effect, Fiber } from "effect"
 import { sql } from "drizzle-orm"
 import { Database as Storage } from "@opencode-ai/core/storage"
 import { Database } from "@opencode-ai/core/database/database"
-import { SyncEvent } from "@opencode-ai/core/sync/index"
-import { Event as SessionEvent } from "@opencode-ai/core/session/session"
-import { MessageV2 } from "@opencode-ai/core/session/message-v2"
 import { SessionID, MessageID, PartID } from "@opencode-ai/core/session/schema"
 import { waitIdle } from "@opencode-ai/core/database/writer-gate"
 
@@ -19,31 +16,19 @@ const spawn = spawnArg === "spawn"
 const directory = process.env.DBF_DIRECTORY ?? process.cwd()
 const now = () => Date.now()
 
-SyncEvent.init({
-  projectors: [
-    SyncEvent.project(SessionEvent.Created, (db, data) => {
-      const info = (data as any).info
-      db.run(
-        sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
-            VALUES (${info.id}, ${info.projectID}, ${info.slug}, ${info.directory}, ${info.title}, ${info.version}, ${info.time.created}, ${info.time.updated})`,
-      )
-    }),
-    SyncEvent.project(MessageV2.Event.Updated, (db, data) => {
-      const info = (data as any).info
-      db.run(
-        sql`INSERT INTO message (id, session_id, agent_id, time_created, time_updated, data)
-            VALUES (${info.id}, ${info.sessionID}, ${info.agent ?? "main"}, ${info.time.created}, ${now()}, ${JSON.stringify(info)})`,
-      )
-    }),
-    SyncEvent.project(MessageV2.Event.PartUpdated, (db, data) => {
-      const { part } = data as any
-      db.run(
-        sql`INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
-            VALUES (${part.id}, ${part.messageID}, ${part.sessionID}, ${now()}, ${now()}, ${JSON.stringify(part)})`,
-      )
-    }),
-  ],
-})
+// One immediate transaction per write, the way the legacy client writes in the product.
+const write = (query: ReturnType<typeof sql>) =>
+  Effect.sync(() => Storage.transaction((tx: any) => tx.run(query), { behavior: "immediate" }))
+
+const insertSession = (info: any) =>
+  write(sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+            VALUES (${info.id}, ${info.projectID}, ${info.slug}, ${info.directory}, ${info.title}, ${info.version}, ${info.time.created}, ${info.time.updated})`)
+const insertMessage = (info: any) =>
+  write(sql`INSERT INTO message (id, session_id, agent_id, time_created, time_updated, data)
+            VALUES (${info.id}, ${info.sessionID}, ${info.agent ?? "main"}, ${info.time.created}, ${now()}, ${JSON.stringify(info)})`)
+const insertPart = (part: any) =>
+  write(sql`INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+            VALUES (${part.id}, ${part.messageID}, ${part.sessionID}, ${now()}, ${now()}, ${JSON.stringify(part)})`)
 
 const program = Effect.gen(function* () {
   const { db } = yield* Database.Service
@@ -91,7 +76,7 @@ const program = Effect.gen(function* () {
       time,
     }
     yield* idle("dbf.session")
-    yield* Effect.sync(() => SyncEvent.run(SessionEvent.Created, { sessionID, info } as any, { publish: false }))
+    yield* insertSession(info)
 
     const messageID = MessageID.ascending()
     const message = {
@@ -103,9 +88,7 @@ const program = Effect.gen(function* () {
       time,
     }
     yield* idle("dbf.message")
-    yield* Effect.sync(() =>
-      SyncEvent.run(MessageV2.Event.Updated, { sessionID, info: message } as any, { publish: false }),
-    )
+    yield* insertMessage(message)
 
     for (let p = 0; p < parts; p++) {
       const part = {
@@ -116,9 +99,7 @@ const program = Effect.gen(function* () {
         text: `${role}-${s}-${p}`,
       }
       yield* idle("dbf.part")
-      yield* Effect.sync(() =>
-        SyncEvent.run(MessageV2.Event.PartUpdated, { sessionID, part, time: now() } as any, { publish: false }),
-      )
+      yield* insertPart(part)
     }
   }
 
@@ -135,7 +116,7 @@ const program = Effect.gen(function* () {
       time,
     }
     yield* idle("dbf.spawn")
-    yield* Effect.sync(() => SyncEvent.run(SessionEvent.Created, { sessionID, info } as any, { publish: false }))
+    yield* insertSession(info)
     const body = "x".repeat(512 * 1024)
     yield* Effect.sync(() =>
       Storage.transaction((tx: any) =>

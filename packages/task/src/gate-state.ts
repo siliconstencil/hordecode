@@ -15,6 +15,13 @@ export interface Interface {
   /** Increment counter, return new value. */
   readonly bump: (sessionID: SessionID) => Effect.Effect<number>
   readonly clear: (sessionID: SessionID) => Effect.Effect<void>
+  /**
+   * Hordecode-own: the unfinished-task set the agent already stopped over after a nudge.
+   * The gate stays quiet while the board still holds exactly that set (for example the
+   * user asked to leave the tasks open) and nudges again once the set changes.
+   */
+  readonly acknowledged: (sessionID: SessionID) => Effect.Effect<string | undefined>
+  readonly acknowledge: (sessionID: SessionID, key: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/TaskGateState") {}
@@ -24,7 +31,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const state = yield* InstanceState.make(
       Effect.fn("TaskGateState.state")(function* () {
-        return { counts: new Map<string, number>() }
+        return { counts: new Map<string, number>(), acks: new Map<string, string>() }
       }),
     )
 
@@ -45,7 +52,17 @@ export const layer = Layer.effect(
       data.counts.delete(sessionID)
     })
 
-    return Service.of({ get, bump, clear })
+    const acknowledged = Effect.fn("TaskGateState.acknowledged")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      return data.acks.get(sessionID)
+    })
+
+    const acknowledge = Effect.fn("TaskGateState.acknowledge")(function* (sessionID: SessionID, key: string) {
+      const data = yield* InstanceState.get(state)
+      data.acks.set(sessionID, key)
+    })
+
+    return Service.of({ get, bump, clear, acknowledged, acknowledge })
   }),
 )
 

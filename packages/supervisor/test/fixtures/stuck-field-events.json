@@ -1,0 +1,582 @@
+[
+ {
+  "id": "18a58c4e-6aaf-4146-b655-5d5b1763c981",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 312550,
+  "modelAgeMs": 314906,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 1800000
+  }
+ },
+ {
+  "id": "fdb845de-c409-4518-adc6-5908be5428ee",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": null,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "c8db9c04-82f4-4b55-ab7f-7b5242022133",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 303390,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "d5c56449-263a-4c3d-ad9e-fe54e3e93712",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 300350,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "8c6d6cc8-90ee-4b43-a12b-b9cb6bf31282",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 304359,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "5f88e92b-0d95-42da-9ebc-99db88b1ea29",
+  "truth": "FP",
+  "tool": "supervisor",
+  "toolAgeMs": 289759,
+  "modelAgeMs": 301342,
+  "ownerDead": false,
+  "childSessions": 1,
+  "toolInput": {
+   "operation": {
+    "action": "run"
+   }
+  }
+ },
+ {
+  "id": "fe902c20-9805-4640-a2d1-59da4cfc2f82",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 300172,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "c767114f-89d2-4d6c-8522-423366937d13",
+  "truth": "FP",
+  "tool": "supervisor",
+  "toolAgeMs": 286730,
+  "modelAgeMs": 300621,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {
+   "operation": {
+    "action": "run"
+   }
+  }
+ },
+ {
+  "id": "0a0939e8-8fbe-4862-a719-15c64e4805c4",
+  "truth": "FP",
+  "tool": "supervisor",
+  "toolAgeMs": 302322,
+  "modelAgeMs": 306829,
+  "ownerDead": false,
+  "childSessions": 1,
+  "toolInput": {
+   "operation": {
+    "action": "wait",
+    "timeout_ms": 420000
+   }
+  }
+ },
+ {
+  "id": "2b5678c9-cf32-4bad-8bb9-847699e42f6e",
+  "truth": "TP",
+  "tool": "supervisor",
+  "toolAgeMs": 312937,
+  "modelAgeMs": 314424,
+  "ownerDead": false,
+  "childSessions": 1,
+  "toolInput": {
+   "operation": {
+    "action": "wait",
+    "timeout_ms": 540000
+   }
+  }
+ },
+ {
+  "id": "386fe396-ad44-4170-862f-60efded0b178",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 308415,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "e69197d4-3cc6-44fd-91cf-090b7a2a0f05",
+  "truth": "TP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 308811,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "55b74048-0d1b-47c8-aac0-9a810b69c361",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 316233,
+  "modelAgeMs": 320842,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 580000
+  }
+ },
+ {
+  "id": "703e6b24-ab20-445a-882e-9646775dd184",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 299066,
+  "modelAgeMs": 306698,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 2400000
+  }
+ },
+ {
+  "id": "8b723e5d-f063-44dd-948c-d1ca676d728f",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 295602,
+  "modelAgeMs": 301645,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 540000
+  }
+ },
+ {
+  "id": "90467f4d-e4b1-4bd4-ba89-06613f5cc2d0",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 307372,
+  "modelAgeMs": 310972,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 1800000
+  }
+ },
+ {
+  "id": "fda27a68-3374-4afa-b87f-f00508e49ac5",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 320001,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "0f2ead1f-5850-453a-a22b-fa611a272f23",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 313311,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "20349501-b476-416d-9549-b71df6f04300",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 305950,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "1cdf47bf-6442-476d-8c06-21c8a2d24b38",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 301897,
+  "ownerDead": false,
+  "childSessions": 0,
+  "toolInput": null
+ },
+ {
+  "id": "212cea3a-37e8-4ae9-8c96-f1a15f390ab8",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 305769,
+  "modelAgeMs": 308059,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 150000
+  }
+ },
+ {
+  "id": "181249c3-4041-4515-9c7f-fc0982fa10d5",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 315243,
+  "modelAgeMs": 322651,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 130000
+  }
+ },
+ {
+  "id": "8ae1cea4-587c-436d-a5e4-e341883d8238",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 314304,
+  "modelAgeMs": 323424,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 600000
+  }
+ },
+ {
+  "id": "56ffaaae-bf94-4f1e-b216-72583e2270ca",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 310591,
+  "modelAgeMs": 322726,
+  "ownerDead": false,
+  "childSessions": 5,
+  "toolInput": {
+   "timeout": 1300000
+  }
+ },
+ {
+  "id": "31f030db-be6b-4213-afda-d201969bb16e",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 321192,
+  "modelAgeMs": 337353,
+  "ownerDead": false,
+  "childSessions": 5,
+  "toolInput": {
+   "timeout": 1500000
+  }
+ },
+ {
+  "id": "c8bc3f2d-4f3c-4b31-b32a-18d12f75089d",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 315736,
+  "modelAgeMs": 319496,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 180000
+  }
+ },
+ {
+  "id": "ccc749c1-f922-4a45-bef1-6a8b11a2fefa",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 303665,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": null
+ },
+ {
+  "id": "81abfb75-193b-4cdc-b1e3-6044c6cf0a4d",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 317461,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": null
+ },
+ {
+  "id": "17058742-94cb-4d4e-958d-60253be30e57",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 300698,
+  "modelAgeMs": 307584,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 180000
+  }
+ },
+ {
+  "id": "95834216-7ffe-45b2-805d-601e3b9f7730",
+  "truth": "FP",
+  "tool": "question",
+  "toolAgeMs": 305347,
+  "modelAgeMs": 308677,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {}
+ },
+ {
+  "id": "bce31125-2014-4586-a1c7-eea3350a2b1c",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 312602,
+  "modelAgeMs": 317208,
+  "ownerDead": true,
+  "childSessions": 0,
+  "toolInput": {
+   "timeout": 180000
+  }
+ },
+ {
+  "id": "ec5ee870-25f0-41a7-ac96-853ea68efce5",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 489640,
+  "modelAgeMs": 511942,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 2700000
+  }
+ },
+ {
+  "id": "5434f016-4f5d-4125-a33b-01df8d28dce7",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 301785,
+  "modelAgeMs": 305341,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 620000
+  }
+ },
+ {
+  "id": "657c5b36-d68d-4023-affb-7d34a3bed50c",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 311785,
+  "modelAgeMs": 315668,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {
+   "timeout": 620000
+  }
+ },
+ {
+  "id": "a5bf89fb-2d8e-4c06-9834-721c79886d7b",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 305865,
+  "modelAgeMs": 311365,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 1900000
+  }
+ },
+ {
+  "id": "a89a6a9d-bd57-4b39-a5c6-79fa4a2f99d3",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 328832,
+  "modelAgeMs": 335803,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {
+   "timeout": 660000
+  }
+ },
+ {
+  "id": "1fe7c52f-bc37-4bc0-919b-39092dcaa281",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 336410,
+  "modelAgeMs": 344623,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {
+   "timeout": 620000
+  }
+ },
+ {
+  "id": "f514b942-cfc7-4618-8719-d64912624223",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 328307,
+  "modelAgeMs": 333273,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": {
+   "timeout": 620000
+  }
+ },
+ {
+  "id": "e322ae3d-4b00-4d0f-8fbb-b971cb72243e",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 310075,
+  "modelAgeMs": 325875,
+  "ownerDead": false,
+  "childSessions": 1,
+  "toolInput": {
+   "timeout": 1800000
+  }
+ },
+ {
+  "id": "9a4ef0ec-753d-457f-8b27-fb50e43b08d7",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 330884,
+  "modelAgeMs": 334439,
+  "ownerDead": false,
+  "childSessions": 1,
+  "toolInput": {
+   "timeout": 1800000
+  }
+ },
+ {
+  "id": "fcb2cd10-d3fb-4a38-8824-39f766efe9aa",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 348100,
+  "modelAgeMs": 350135,
+  "ownerDead": true,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 660000
+  }
+ },
+ {
+  "id": "50097a95-dae7-4d4c-b717-7cd1b0498f81",
+  "truth": "TP",
+  "tool": "bash",
+  "toolAgeMs": 337506,
+  "modelAgeMs": 348859,
+  "ownerDead": true,
+  "childSessions": 6,
+  "toolInput": {
+   "timeout": 360000
+  }
+ },
+ {
+  "id": "c1738849-a9d7-4ccd-a470-e86b99ffb79a",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 343593,
+  "modelAgeMs": 346442,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 1600000
+  }
+ },
+ {
+  "id": "d20c7629-3e27-4e20-91f0-343495de9f4b",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 315536,
+  "modelAgeMs": 319232,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 1880000
+  }
+ },
+ {
+  "id": "f4367048-dac7-45bb-8f16-c54b214e8848",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 308245,
+  "modelAgeMs": 311866,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 2550000
+  }
+ },
+ {
+  "id": "2c2cd3ad-db1e-4278-a399-c4755ab5e4c6",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 313493,
+  "modelAgeMs": 330866,
+  "ownerDead": false,
+  "childSessions": 17,
+  "toolInput": {
+   "timeout": 1800000
+  }
+ },
+ {
+  "id": "8a3bef58-e526-4095-b3a0-d74a5fcee632",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 314920,
+  "modelAgeMs": 319953,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 420000
+  }
+ },
+ {
+  "id": "22f5e038-a44e-412b-8889-1b0db9cc02ac",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 344176,
+  "modelAgeMs": 347730,
+  "ownerDead": false,
+  "childSessions": 7,
+  "toolInput": {
+   "timeout": 1600000
+  }
+ },
+ {
+  "id": "119c7785-f078-4eed-918b-d0c1b5414285",
+  "truth": "FP",
+  "tool": null,
+  "toolAgeMs": null,
+  "modelAgeMs": 303733,
+  "ownerDead": false,
+  "childSessions": 3,
+  "toolInput": null
+ },
+ {
+  "id": "07a23900-3052-4ba2-97ea-06b1726a919e",
+  "truth": "FP",
+  "tool": "bash",
+  "toolAgeMs": 311954,
+  "modelAgeMs": 313826,
+  "ownerDead": false,
+  "childSessions": 2,
+  "toolInput": {
+   "timeout": 320000
+  }
+ }
+]

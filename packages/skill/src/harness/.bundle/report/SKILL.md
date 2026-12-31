@@ -44,6 +44,7 @@ Standard step after implementation is complete and verified — write a final re
 6.5. **Write stage summaries** — for each harness skill invoked in this pipeline, write a brief summary to `<harness-docs>/stages/<pipeline-id>/<skill-name>.md` containing: skill name, input summary (1 line), output summary (1 line), any issues encountered, timestamp. Template at `<harness:report>/stage-template.md`.
 7. **Mark specs and plans** — prepend NOTE header to each spec and plan file
 8. **Commit** — commit report + markers
+8.5. **Conditional deliberation** — if this run has at least 3 alternatives, confidence below 0.9, or a conflict above 0.3, invoke `harness:deliberate` and ensure `<harness-evidence>/<run-id>/seqthink-evidence.md` records the trigger values, hypotheses, `Branch:`/`Revision:`, and reversal test. Otherwise record `SKIPPED: <reason>` in the same file before step 9.
 9. **Pipeline eval** — invoke harness:eval to measure pipeline quality (MANDATORY, do not skip).
    "MANDATORY" is not self-enforcing — prove it happened:
    - Write real eval output (scores, recurring_failures JSON) to

@@ -57,7 +57,7 @@ const layer = Layer.mergeAll(
     get: () => Effect.succeed(undefined as never),
   }),
   Layer.mock(Agent.Service, {
-    get: () => Effect.succeed({ name: "main" } as unknown as Agent.Info),
+    get: (name: string) => Effect.succeed({ name } as unknown as Agent.Info),
   }),
   Layer.mock(Truncate.Service, {
     output: (text: string) => Effect.succeed({ content: text, truncated: false } as const),
@@ -319,7 +319,7 @@ const sendLayer = Layer.mergeAll(
     get: () => Effect.succeed(undefined as never),
   }),
   Layer.mock(Agent.Service, {
-    get: () => Effect.succeed({ name: "main" } as unknown as Agent.Info),
+    get: (name: string) => Effect.succeed({ name } as unknown as Agent.Info),
   }),
   Layer.mock(Truncate.Service, {
     output: (text: string) => Effect.succeed({ content: text, truncated: false } as const),
@@ -414,24 +414,146 @@ describe("supervisor context:state checkpoint injection", () => {
     }),
   )
 
-  it.live("a missing subagent_type names the field and one complete run example", () =>
+  it.live("a missing required field names it once with one valid example", () =>
     Effect.gen(function* () {
       const info = yield* SupervisorTool
       const def = yield* info.init()
       const execute = def.execute as unknown as (args: unknown, ctx: Context) => ReturnType<typeof def.execute>
 
-      const exit = yield* execute({ operation: { action: "run", description: "Inspect", prompt: "Read the file" } }, ctx).pipe(
-        Effect.exit,
-      )
+      const exit = yield* execute({ operation: { action: "run", prompt: "Read the file" } }, ctx).pipe(Effect.exit)
 
       expect(Exit.isFailure(exit)).toBe(true)
       if (!Exit.isFailure(exit)) return
       const die = exit.cause.reasons.find(Cause.isDieReason)
       expect(die?.defect).toBeInstanceOf(InvalidArgumentsError)
       const message = (die?.defect as InvalidArgumentsError).message
-      expect(message).toContain("subagent_type")
+      expect(message.match(/called with invalid arguments/g)?.length).toBe(1)
+      expect(message).toContain("operation.description")
       expect(message).toContain('"action":"run"')
       expect(message).toContain('"subagent_type":"general"')
+      expect(message).not.toContain("Valid fields")
+    }),
+  )
+
+  it.live("a run without subagent_type uses the general agent and says so", () =>
+    Effect.gen(function* () {
+      const outcome = yield* Deferred.make<AgentOutcome>()
+      mockSpawn(outcome)
+      yield* Deferred.succeed(outcome, { status: "success", finalText: "deliverable text" })
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const execute = def.execute as unknown as (args: unknown, ctx: Context) => ReturnType<typeof def.execute>
+
+      const result = yield* execute({ operation: { action: "run", description: "Inspect", prompt: "Read the file" } }, ctx)
+
+      expect(spawnCallCount).toBe(1)
+      expect(lastSpawnInput?.agentType).toBe("general")
+      expect(result.output).toContain("subagent_type omitted")
+      expect(result.output).toContain("general")
+    }),
+  )
+})
+
+// The cancel result must state the child's real final state. A child can finish
+// between the tool's status read and the cancel call; spawn cancel then returns
+// at its terminal guard without touching the row, so the tool has to report the
+// outcome that already happened (and was already notified), not a "cancelled"
+// result that disagrees with the success notice.
+describe("supervisor cancel result states the real final outcome", () => {
+  const cancellingTo = (next: Supervisor) => {
+    spawnRef.current = {
+      ...spawnRef.current!,
+      cancel: (sessionID: string, supervisorID: string, mode: "graceful" | "forced") => {
+        cancelCalls.push({ sessionID, supervisorID, mode })
+        registryGetResult = next
+        return Effect.void
+      },
+    }
+  }
+
+  it.live("reports success when the child finished before the cancel landed", () =>
+    Effect.gen(function* () {
+      const outcome = yield* Deferred.make<AgentOutcome>()
+      registryGetResult = makeSupervisor("supervisor-1", { status: "running" })
+      mockSpawn(outcome)
+      cancellingTo(makeSupervisor("supervisor-1", { status: "idle", lastOutcome: "success" }))
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "cancel", supervisor_id: "supervisor-1" } }, ctx)
+      const body = JSON.parse(result.output)
+
+      expect(cancelCalls).toHaveLength(1)
+      expect(body.status).toBe("success")
+      expect(body.lastOutcome).toBe("success")
+    }),
+  )
+
+  it.live("reports cancelled when the cancel won", () =>
+    Effect.gen(function* () {
+      const outcome = yield* Deferred.make<AgentOutcome>()
+      registryGetResult = makeSupervisor("supervisor-1", { status: "running" })
+      mockSpawn(outcome)
+      cancellingTo(makeSupervisor("supervisor-1", { status: "idle", lastOutcome: "cancelled" }))
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "cancel", supervisor_id: "supervisor-1" } }, ctx)
+      const body = JSON.parse(result.output)
+
+      expect(cancelCalls).toHaveLength(1)
+      expect(body.status).toBe("cancelled")
+      expect(body.lastOutcome).toBe("cancelled")
+    }),
+  )
+
+  it.live("reports the terminal outcome of an already-idle child without cancelling", () =>
+    Effect.gen(function* () {
+      const outcome = yield* Deferred.make<AgentOutcome>()
+      registryGetResult = makeSupervisor("supervisor-1", { status: "idle", lastOutcome: "failure" })
+      mockSpawn(outcome)
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "cancel", supervisor_id: "supervisor-1" } }, ctx)
+      const body = JSON.parse(result.output)
+
+      expect(cancelCalls).toHaveLength(0)
+      expect(body.status).toBe("failure")
+      expect(body.lastOutcome).toBe("failure")
+    }),
+  )
+})
+
+// A resumed child that has finished its woken turn must not read "idle".
+describe("supervisor status reports the terminal outcome", () => {
+  it.live("reports success plus lastOutcome for a finished child", () =>
+    Effect.gen(function* () {
+      registryGetResult = makeSupervisor("supervisor-1", { status: "idle", lastOutcome: "success", turnCount: 2 })
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", supervisor_id: "supervisor-1" } }, ctx)
+      const body = JSON.parse(result.output)
+
+      expect(body.status).toBe("success")
+      expect(body.lastOutcome).toBe("success")
+      expect(body.turnCount).toBe(2)
+    }),
+  )
+
+  it.live("keeps idle when the child has no outcome yet", () =>
+    Effect.gen(function* () {
+      registryGetResult = makeSupervisor("supervisor-1", { status: "idle", lastOutcome: undefined })
+
+      const info = yield* SupervisorTool
+      const def = yield* info.init()
+      const result = yield* def.execute({ operation: { action: "status", supervisor_id: "supervisor-1" } }, ctx)
+      const body = JSON.parse(result.output)
+
+      expect(body.status).toBe("idle")
+      expect(body.lastOutcome).toBeUndefined()
     }),
   )
 })

@@ -8,11 +8,23 @@ import { DialogVariant } from "./dialog-variant"
 import * as fuzzysort from "fuzzysort"
 import { useConnected } from "./use-connected"
 import { useSync } from "../context/sync"
+import { useTheme } from "../context/theme"
+import { providerFilterNotice } from "../util/provider-filter"
+
+/**
+ * A price of 0 alone does not mean free: plans and unpriced catalog entries have it too. Outside opencode the id must say
+ * so as well (`x:free`, `x-free`).
+ */
+export function freeLabel(providerID: string, modelID: string, inputCost: number | undefined) {
+  if (inputCost !== 0) return undefined
+  return providerID === "opencode" || /[:-]free$/.test(modelID) ? "Free" : undefined
+}
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
   const sync = useSync()
   const dialog = useDialog()
+  const { theme } = useTheme()
   const [query, setQuery] = createSignal("")
 
   const connected = useConnected()
@@ -41,7 +53,7 @@ export function DialogModel(props: { providerID?: string }) {
             description: provider.name,
             category,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
-            footer: model.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined,
+            footer: freeLabel(provider.id, model.id, model.cost?.input),
             onSelect: () => {
               onSelect(provider.id, model.id)
             },
@@ -79,7 +91,7 @@ export function DialogModel(props: { providerID?: string }) {
               : undefined,
             category: connected() ? provider.name : undefined,
             disabled: provider.id === "opencode" && model.includes("-nano"),
-            footer: info.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined,
+            footer: freeLabel(provider.id, model, info.cost?.input),
             onSelect() {
               onSelect(provider.id, model)
             },
@@ -119,7 +131,7 @@ export function DialogModel(props: { providerID?: string }) {
     if (needle) {
       return [
         ...sortModelOptions(
-          fuzzysort.go(needle, providerOptions, { keys: ["title", "category"] }).map((x) => x.obj),
+          fuzzysort.go(needle, providerOptions, { keys: ["title", "category", "footer"] }).map((x) => x.obj),
           false,
         ),
         ...fuzzysort.go(needle, popularProviders, { keys: ["title"] }).map((x) => x.obj),
@@ -131,6 +143,10 @@ export function DialogModel(props: { providerID?: string }) {
 
   const provider = createMemo(() =>
     props.providerID ? sync.data.provider.find((item) => item.id === props.providerID) : null,
+  )
+
+  const filterNotice = createMemo(() =>
+    props.providerID ? providerFilterNotice(sync.data.config, props.providerID) : undefined,
   )
 
   const title = createMemo(() => {
@@ -178,6 +194,13 @@ export function DialogModel(props: { providerID?: string }) {
       flat={true}
       skipFilter={true}
       title={title()}
+      emptyView={
+        filterNotice() ? (
+          <box paddingLeft={4} paddingRight={4} paddingTop={1}>
+            <text fg={theme.textMuted}>{filterNotice()}</text>
+          </box>
+        ) : undefined
+      }
       current={local.model.current()}
     />
   )

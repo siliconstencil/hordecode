@@ -69,6 +69,7 @@ describe("dialog advisor", () => {
     ).toEqual({
       enabled: "tui.advisor.enabled.on",
       model: 'tui.advisor.model|{"value":"openai/gpt-5"}',
+      fallback: "tui.advisor.fallback_not_set",
       sensitivity: 'tui.advisor.sensitivity|{"value":"tui.advisor.sensitivity.high.title"}',
       notes: "tui.advisor.notes.all",
     })

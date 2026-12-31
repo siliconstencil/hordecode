@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { createStore } from "solid-js/store"
 import { QueryClient } from "@tanstack/solid-query"
-import type { Config, OpencodeClient, Project } from "@opencode-ai/sdk/v2/client"
-import type { AgentApi, CatalogApi, CommandApi, ReferenceApi } from "@opencode-ai/client/promise"
+import type { Config, OpencodeClient, PermissionRequest, Project, Session } from "@opencode-ai/sdk/v2/client"
+import type { AgentApi, CatalogApi, CommandApi, ReferenceApi, SessionApi } from "@opencode-ai/client/promise"
 import type { NormalizedProviderListResponse } from "@opencode-ai/session-ui/context"
 import {
   bootstrapDirectory,
@@ -13,10 +13,12 @@ import {
   loadProjectsQuery,
   loadProvidersQuery,
   loadReferencesQuery,
+  warmSessions,
 } from "./bootstrap"
 import type { State, VcsCache } from "./types"
 import { ServerScope } from "@/utils/server-scope"
 import type { ServerApi } from "@/utils/server"
+import { sessionPermissionRequest } from "@/pages/session/composer/session-request-tree"
 
 type ProjectApi = ServerApi["project"]
 
@@ -326,5 +328,56 @@ describe("query keys", () => {
 
     expect(calls).toEqual([{ location: { directory: "/repo" } }])
     expect(result).toHaveLength(1)
+  })
+})
+
+const sessionInfo = (input: { id: string; parentID?: string }) =>
+  ({
+    id: input.id,
+    parentID: input.parentID,
+    time: { created: 1, updated: 1 },
+  }) as Session
+
+describe("warmSessions", () => {
+  test("fetches an ask session and its missing ancestors so the request tree resolves", async () => {
+    const reads: string[] = []
+    const known = {
+      root: sessionInfo({ id: "root" }),
+      child: sessionInfo({ id: "child", parentID: "root" }),
+      grandchild: sessionInfo({ id: "grandchild", parentID: "child" }),
+    }
+    const sessionApi = {
+      get: async (input: { sessionID: string }) => {
+        reads.push(input.sessionID)
+        return known[input.sessionID as keyof typeof known]
+      },
+    } as unknown as SessionApi
+    const [store, setStore] = directoryState()
+    setStore("session", [known.root])
+    const permission = { id: "perm_1", sessionID: "grandchild" } as PermissionRequest
+
+    await warmSessions({ ids: ["grandchild"], store, setStore, api: sessionApi })
+
+    expect(reads.sort()).toEqual(["child", "grandchild"])
+    expect(store.session.map((item) => item.id)).toEqual(["child", "grandchild", "root"])
+    expect(sessionPermissionRequest(store.session, { grandchild: [permission] }, "root")).toBe(permission)
+  })
+
+  test("keeps a root's own ask resolvable without loading a child", async () => {
+    const reads: string[] = []
+    const sessionApi = {
+      get: async (input: { sessionID: string }) => {
+        reads.push(input.sessionID)
+        throw new Error("unexpected session read")
+      },
+    } as unknown as SessionApi
+    const [store, setStore] = directoryState()
+    setStore("session", [sessionInfo({ id: "root" })])
+    const permission = { id: "perm_1", sessionID: "root" } as PermissionRequest
+
+    await warmSessions({ ids: ["root"], store, setStore, api: sessionApi })
+
+    expect(reads).toEqual([])
+    expect(sessionPermissionRequest(store.session, { root: [permission] }, "root")).toBe(permission)
   })
 })

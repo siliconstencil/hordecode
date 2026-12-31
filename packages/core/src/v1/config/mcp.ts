@@ -3,6 +3,30 @@ export * as ConfigMCPV1 from "./mcp"
 import { Schema } from "effect"
 import { PositiveInt } from "../../schema"
 
+// Upstream opencode 1.19.6 packages/core/src/v1/config/mcp.ts:20 accepts only a bare number;
+// Hordecode adopts the per-server timeout object from opencode 2.2.5 packages/schema/src/mcp.ts:7-17 with idle.
+export const Timeout = Schema.Union([
+  PositiveInt,
+  Schema.Struct({
+    startup: Schema.optional(PositiveInt).annotate({
+      description: "Maximum time in milliseconds to establish and initialize the MCP server.",
+    }),
+    catalog: Schema.optional(PositiveInt).annotate({
+      description: "Maximum time in milliseconds to wait for MCP discovery requests such as tools/list and prompts/list.",
+    }),
+    idle: Schema.optional(PositiveInt).annotate({
+      description: "Maximum idle time in milliseconds between progress notifications for an MCP tool call.",
+    }),
+    execution: Schema.optional(PositiveInt).annotate({
+      description: "Maximum total time in milliseconds to wait for MCP tool and prompt execution.",
+    }),
+  }),
+]).annotate({
+  identifier: "McpTimeoutConfig",
+  description: "Timeout in ms, or an object with startup, catalog, idle, and execution limits.",
+})
+export type Timeout = Schema.Schema.Type<typeof Timeout>
+
 export const Local = Schema.Struct({
   type: Schema.Literal("local").annotate({ description: "Type of MCP server connection" }),
   command: Schema.mutable(Schema.Array(Schema.String)).annotate({
@@ -17,8 +41,10 @@ export const Local = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean).annotate({
     description: "Enable or disable the MCP server on startup",
   }),
-  timeout: Schema.optional(PositiveInt).annotate({
-    description: "Timeout in ms for MCP server requests. Defaults to 5000 (5 seconds) if not specified.",
+  // Accepts the object timeout shape; a bare number keeps the idle meaning.
+  timeout: Schema.optional(Timeout).annotate({
+    description:
+      "Timeout in ms for MCP server requests, or an object with startup, catalog, idle, and execution limits. A bare number sets idle. Defaults are 30000, 30000, 60000, and 3600000 ms.",
   }),
 }).annotate({ identifier: "McpLocalConfig" })
 export type Local = Schema.Schema.Type<typeof Local>
@@ -53,8 +79,10 @@ export const Remote = Schema.Struct({
   oauth: Schema.optional(Schema.Union([OAuth, Schema.Literal(false)])).annotate({
     description: "OAuth authentication configuration for the MCP server. Set to false to disable OAuth auto-detection.",
   }),
-  timeout: Schema.optional(PositiveInt).annotate({
-    description: "Timeout in ms for MCP server requests. Defaults to 5000 (5 seconds) if not specified.",
+  // Accepts the object timeout shape; a bare number keeps the idle meaning.
+  timeout: Schema.optional(Timeout).annotate({
+    description:
+      "Timeout in ms for MCP server requests, or an object with startup, catalog, idle, and execution limits. A bare number sets idle. Defaults are 30000, 30000, 60000, and 3600000 ms.",
   }),
 }).annotate({ identifier: "McpRemoteConfig" })
 export type Remote = Schema.Schema.Type<typeof Remote>

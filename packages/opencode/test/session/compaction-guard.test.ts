@@ -45,3 +45,26 @@ describe("CompactionGuard.failure", () => {
     expect(CompactionGuard.failure([])).toBeUndefined()
   })
 })
+
+describe("CompactionGuard.overflowed", () => {
+  test("grows only while the first step after each overflow handling overflows again", () => {
+    const state = CompactionGuard.make()
+    const s1 = assistant("msg_1", { finish: "tool-calls" })
+    expect(CompactionGuard.overflowed(state, [s1], "msg_1")).toBe(1)
+    const sum = assistant("msg_2", { finish: "stop", summary: true })
+    const s3 = assistant("msg_3", { finish: "tool-calls" })
+    expect(CompactionGuard.overflowed(state, [s1, sum, s3], "msg_3")).toBe(2)
+    // the step in `id` may be missing from msgs (provider-signalled site passes pre-step history)
+    expect(CompactionGuard.overflowed(state, [s1, sum, s3, sum], "msg_5")).toBe(3)
+    expect(CompactionGuard.MAX_STUCK).toBe(2)
+  })
+
+  test("resets when a real step finished without overflowing in between", () => {
+    const state = CompactionGuard.make()
+    const s1 = assistant("msg_1", { finish: "tool-calls" })
+    expect(CompactionGuard.overflowed(state, [s1], "msg_1")).toBe(1)
+    const ok = assistant("msg_2", { finish: "tool-calls" })
+    const s3 = assistant("msg_3", { finish: "tool-calls" })
+    expect(CompactionGuard.overflowed(state, [s1, ok, s3], "msg_3")).toBe(1)
+  })
+})

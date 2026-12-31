@@ -95,6 +95,33 @@ test("resolveZedDbPath skips candidates that cannot be stated", async () => {
   }
 })
 
+test("resolveZedDbPath reads HORDECODE_ZED_DB first and falls back to OPENCODE_ZED_DB", async () => {
+  await using tmp = await tmpdir()
+  const hc = path.join(tmp.path, "hc.sqlite")
+  const oc = path.join(tmp.path, "oc.sqlite")
+  await Bun.write(hc, "")
+  await Bun.write(oc, "")
+  const previousHC = process.env.HORDECODE_ZED_DB
+  const previousOC = process.env.OPENCODE_ZED_DB
+
+  try {
+    delete process.env.HORDECODE_ZED_DB
+    delete process.env.OPENCODE_ZED_DB
+    process.env.HORDECODE_ZED_DB = hc
+    expect(resolveZedDbPath()).toBe(hc)
+    delete process.env.HORDECODE_ZED_DB
+    process.env.OPENCODE_ZED_DB = oc
+    expect(resolveZedDbPath()).toBe(oc)
+    process.env.HORDECODE_ZED_DB = hc
+    expect(resolveZedDbPath()).toBe(hc)
+  } finally {
+    if (previousHC === undefined) delete process.env.HORDECODE_ZED_DB
+    else process.env.HORDECODE_ZED_DB = previousHC
+    if (previousOC === undefined) delete process.env.OPENCODE_ZED_DB
+    else process.env.OPENCODE_ZED_DB = previousOC
+  }
+})
+
 test("isZedTerminal only returns true for Zed terminal environments", () => {
   delete process.env.ZED_TERM
   delete process.env.TERM_PROGRAM

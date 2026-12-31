@@ -76,7 +76,7 @@ export interface Interface {
   readonly list: () => Effect.Effect<ReadonlyArray<InteractiveRequest>>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@hordecode/BashInteractive") {}
+export class Service extends Context.Service<Service, Interface>()("@hordecode/v2/BashInteractive") {}
 
 export const layer = Layer.effect(
   Service,

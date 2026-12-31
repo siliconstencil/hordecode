@@ -16,8 +16,9 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CurrentWorkingDirectory } from "./tui-cwd"
 import { ConfigPlugin } from "@/config/plugin"
 import { TrustGate } from "@/project/trust-gate"
+import { findUnknownKeysOf } from "./unknown-keys"
 import { TuiKeybind } from "@opencode-ai/tui/config/keybind"
-import { InstallationLocal, InstallationPluginVersion } from "@opencode-ai/core/installation/version"
+import { InstallationLocal, OpenCodePluginApiVersion } from "@opencode-ai/core/installation/version"
 import { makeRuntime } from "@opencode-ai/core/effect/runtime"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigVariable } from "@/config/variable"
@@ -97,6 +98,9 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
   const mayWrite = (target: string) => TrustGate.mayRunFrom(target)
   const afs = yield* FSUtil.Service
   let appliedOrder = 0
+  // Hordecode-own: what the person should know about these files; the screen shows it after the start. opencode
+  // 1.19.6 and 2.5.0 only log a file they skip and drop an unknown setting without a word.
+  const problems: string[] = []
 
   const resolvePlugins = (config: Info, configFilepath: string): Effect.Effect<Info> =>
     Effect.gen(function* () {
@@ -112,14 +116,32 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
 
   const load = (text: string, configFilepath: string): Effect.Effect<Info> =>
     Effect.gen(function* () {
+      // Hordecode-own: an untrusted project file gets no environment value and no file content.
+      const refused: string[] = []
+      const custom = Flag.HORDECODE_TUI_CONFIG ?? Flag.OPENCODE_TUI_CONFIG
       const expanded = yield* Effect.promise(() =>
-        ConfigVariable.substitute({ text, type: "path", path: configFilepath, missing: "empty" }),
+        ConfigVariable.substitute({
+          text,
+          type: "path",
+          path: configFilepath,
+          missing: "empty",
+          confine:
+            configFilepath === custom || TrustGate.mayRunFrom(configFilepath)
+              ? undefined
+              : { refused: (token) => refused.push(token) },
+        }),
       )
+      if (refused.length) TrustGate.warnSkippedKeys(configFilepath, refused)
       const data = ConfigParse.jsonc(expanded, configFilepath)
       if (!isRecord(data)) return {} as Info
       // Flatten a nested "tui" key so users who wrote `{ "tui": { ... } }` inside tui.json
       // (mirroring the old opencode.json shape) still get their settings applied.
-      const normalized = dropUnknownKeybinds(normalize(data))
+      const flat = normalize(data)
+      for (const key of findUnknownKeysOf(Info, flat))
+        problems.push(
+          `${path.basename(configFilepath)}: unknown key "${key.path}"${key.suggestion ? ` (did you mean "${key.suggestion}"?)` : ""}`,
+        )
+      const normalized = dropUnknownKeybinds(flat)
       const parsed = ConfigParse.schema(Info, normalized, configFilepath)
       const validated = parsed.attention?.sounds
         ? {
@@ -134,12 +156,20 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
     }).pipe(
       // catchCause (not tapErrorCause + orElseSucceed) because JSONC parsing and validation
       // can sync-throw — those become defects, which orElseSucceed wouldn't catch.
-      Effect.catchCause((cause) =>
-        Effect.logWarning("skipping invalid tui config", {
-          path: configFilepath,
-          reason: FormatError(Cause.squash(cause)) ?? FormatUnknownError(Cause.squash(cause)),
-        }).pipe(Effect.as({} as Info)),
-      ),
+      Effect.catchCause((cause) => {
+        const reason = FormatError(Cause.squash(cause)) ?? FormatUnknownError(Cause.squash(cause))
+        // The log keeps the full reason; it can hold the whole file. The screen gets the lines that name the fault.
+        const detail = (reason.split("--- Errors ---").pop() ?? reason)
+          .split("\n")
+          .map((line) => line.replace(/^\s*\u21b3\s*/, "").trim())
+          .filter((line) => line && !line.includes(configFilepath) && !line.startsWith("---") && line !== "^")
+          .slice(0, 2)
+          .join("; ")
+        problems.push(`None of the settings in ${configFilepath} are used${detail ? `: ${detail}` : ""}`)
+        return Effect.logWarning("skipping invalid tui config", { path: configFilepath, reason }).pipe(
+          Effect.as({} as Info),
+        )
+      }),
     )
 
   const loadFile = (filepath: string): Effect.Effect<Info> =>
@@ -247,7 +277,7 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
   )
 
   return {
-    config: result,
+    config: problems.length ? { ...result, problems } : result,
     pluginOrigins: acc.plugin_origins,
     // K4 (ruling 4): the install list is the same gate: a project directory is
     // dropped while untrusted, a user-owned directory is kept.
@@ -270,7 +300,7 @@ const layer = Layer.effect(
             add: [
               {
                 name: "@opencode-ai/plugin",
-                version: InstallationPluginVersion,
+                version: OpenCodePluginApiVersion,
               },
             ],
           })

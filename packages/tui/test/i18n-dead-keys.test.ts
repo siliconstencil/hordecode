@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
-// UW-4 guard. Same rules as reports/0.1.7/uwc-scripts/count-i18n-keys.ts:
+// Dead translation key guard. Rules:
 // a key is alive only if it is a string literal in the TUI source or tests, or
 // one of the known composers can produce it. Add a key here only when it is
 // deliberately staged for a feature that has not landed.

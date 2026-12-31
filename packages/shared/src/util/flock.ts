@@ -130,7 +130,7 @@ export namespace Flock {
 
   type OwnerState = "alive" | "dead" | "unknown"
 
-  // MRACE: pid liveness is opt-in (ownerLiveness). The migration lock needs it:
+  // Pid liveness is opt-in (ownerLiveness). The migration lock needs it:
   // a live owner inside the synchronous VACUUM INTO cannot refresh the heartbeat,
   // so age alone would let a second process break it. Default callers keep the
   // pre-MRACE age rule, which also recovers a same-process holder at staleMs.

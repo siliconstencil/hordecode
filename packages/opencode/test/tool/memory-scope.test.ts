@@ -5,7 +5,7 @@ import path from "path"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { Session } from "../../src/session/session"
 import { Parameters } from "../../src/tool/memory-add"
-import { currentProjectKey, resolveAddScope } from "../../src/tool/memory-scope"
+import { currentProjectKey, currentProjectScope, resolveAddScope } from "../../src/tool/memory-scope"
 
 const base = {
   sessionID: "ses_current",
@@ -31,6 +31,16 @@ describe("current project key", () => {
     )
     expect(key).toBe(dirKey("/scratch/row-dir"))
     expect(key).not.toBe(dirKey("/scratch/live-dir"))
+  })
+
+  test("returns the session project row both the key and the session filter need", async () => {
+    const sessions = {
+      get: () => Effect.succeed({ projectID: "global", directory: "/scratch/row-dir" } as never),
+    } as unknown as Session.Interface
+    const scope = await Effect.runPromise(currentProjectScope("ses_row" as never, sessions))
+    expect(String(scope.projectID)).toBe("global")
+    expect(scope.directory).toBe("/scratch/row-dir")
+    expect(scope.key).toBe(dirKey("/scratch/row-dir"))
   })
 
   test("uses the row project id for a git session", async () => {

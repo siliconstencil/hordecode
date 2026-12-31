@@ -1,6 +1,6 @@
 ---
 name: research:deliberate
-description: Gated deliberate wrapper over sequential-thinking (standardized MCP call, conditional).
+description: Gated written deliberation (conditional, no external tooling required).
 trigger: synthesize/decide when alternatives>=3 or confidence<0.9 or conflict>0.3
 ---
 
@@ -13,14 +13,16 @@ Run ONLY when at least one holds:
 - confidence < 0.9
 - conflict > 0.3
 
-Otherwise record `findings/<run-id>/seqthink-evidence.md` as `SKIPPED: <reason>` -- gate passes without MCP call.
+Otherwise record `findings/<run-id>/seqthink-evidence.md` as `SKIPPED: <reason>` -- gate passes without deliberation.
 
 ## Invocation (when triggered)
 
-Call `sequential-thinking` MCP with:
-- `total_thoughts`: 5-7
-- require `branchFromThought` or `isRevision` at least once (trace branches)
-- output hypothesis list + reversal test per hypothesis
+No MCP is required. Write the deliberation directly as a structured decision record:
+- list at least two hypotheses that could explain the evidence
+- state the branch point or revision that changed your assessment
+- run a reversal test per hypothesis: what evidence would overturn it, and does the evidence rule that out?
+
+An optional external reasoning tool may assist, but the written artifact below is sufficient on its own.
 
 ## Artifact
 
@@ -30,7 +32,7 @@ Call `sequential-thinking` MCP with:
 - At least one `Branch:` or `Revision:` marker
 - Reversal test sentence per hypothesis
 
-Failure to produce artifact -> `research-gate.sh` SYNTHESIZE/DECIDE exits 1 (Section 21).
+Failure to produce artifact -> `research-gate.sh` SYNTHESIZE/DECIDE exits 1.
 
 ## Budget
 

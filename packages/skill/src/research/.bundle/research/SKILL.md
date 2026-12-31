@@ -20,6 +20,12 @@ ASK -> SCOPE -> PLAN -> GATHER -> VERIFY -> FILTER -> SYNTHESIZE -> DECIDE -> EV
 - Complex analysis requiring evidence, citation audit, and a decision
 - Any task that needs a structured research document
 
+## Triage
+
+- Simple factual question with one verifiable answer: answer directly or use the `deep-research` skill; do not start the nine-phase pipeline.
+- Narrow single-source lookup: answer directly and cite the source.
+- Multi-source analysis, evidence audit, or decision record: run the nine-phase pipeline below.
+
 ## Workflow
 
 1. **ASK**: Clarify user intent via `research:ask`. Never assume. Record verbatim intent.
@@ -27,7 +33,7 @@ ASK -> SCOPE -> PLAN -> GATHER -> VERIFY -> FILTER -> SYNTHESIZE -> DECIDE -> EV
 3. **PLAN**: Create run manifest via `research:plan`. Declare `execution_mode`, `execution_reason` and `max_subagents`, then assign agents, budgets, gates.
 4. **GATHER**: Execute parallel research via `research:execute` + `research:parallel`. Each sub-agent writes `evidence.md` with source + confidence.
 5. **VERIFY**: Audit evidence via `research:review`. Check citations, flag UNCORROBORATED, surface conflicts.
-6. **FILTER**: Compress via `research:verify`. Keep source+confidence only. Enforce token budget.
+6. **FILTER**: Compress via `research:verify`. Keep claim + source reference + confidence + flags, and enforce token budget.
 7. **SYNTHESIZE**: Write ONE-SHOT report via `research:report`. Citation table required.
 8. **DECIDE**: Produce decision record via `research:merge`. ADOPT/DEFER/REJECT + reason + milestone.
 9. **EVAL**: Score the run via `research:tdd`. Record metrics. Then reconcile the declared
@@ -44,9 +50,14 @@ Format: `<YYYY-MM-DD>-<topic-kebab>-<seq>`. Example: `2026-07-31-db-metadata-tax
 Every run writes to `findings/<run-id>/`, relative to the project root where the research scripts run:
 - `brief.md` (SCOPE output)
 - `evidence.md` (GATHER output, per-phase)
+- `gather.evidence` with Gate A evidence records (source URL, quote, support verdict, method)
 - `report.md` (SYNTHESIZE output)
 - `decision.md` (DECIDE output)
+- `cite-audit.md` and `cite-gate-a.txt` / `cite-gate-b.txt` (live citation gate output)
 - `<phase>.gate` (gate pass/fail record)
+
+This is the single output root for research runs. Legacy outputs under `docs/<pipeline>/reports`
+remain readable; new runs never write there.
 
 ## Methodology
 
@@ -58,7 +69,7 @@ before starting a series; FINAL promotion of a series is blocked until its manda
 
 - Sources: academic/official > industry-primary > industry-secondary > blog
 - UNCORROBORATED: any claim without verifiable source is flagged
-- Freshness: web 2026 Q2/Q3; older flagged stale
+- Freshness: web sources from the last 6 months (counted from today) preferred; older flagged stale
 
 ## Parallelism
 
@@ -83,8 +94,7 @@ Sequential: evidence -> citation -> token. Each gate must pass before next phase
 
 ## Integration
 
-- QUEUE.md: add Decision column per finding (when the project keeps a QUEUE.md)
-- ADR-LOG.md: decision records from DECIDE phase (when the project keeps an ADR log)
+- Decision log: add a decision row per finding when the project keeps one
 - Project memory: every run records a timestamped decision entry with the `memory_add` tool
 
 ## Scripts
@@ -94,6 +104,4 @@ Sequential: evidence -> citation -> token. Each gate must pass before next phase
   children counted; verify/audit exempt; checkpoint-writer excluded)
 - `scripts/research-score.sh` -- per-phase keyword scoring
 - `scripts/research-aggregate.sh` -- run-level aggregation
-- `scripts/research-cite.sh` -- citation audit
-- `scripts/research-index.sh` -- INDEX.md maintenance
-- `scripts/research-distill.sh` -- monthly distillation
+- `scripts/research-cite.sh` -- live citation gate: Gate A (URL status for every URL, quote/support/numeric checks on evidence records) and Gate B (report marker resolution, sentence support, unverified labels, ALCE-style citation recall/precision)

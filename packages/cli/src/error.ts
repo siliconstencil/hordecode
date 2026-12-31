@@ -28,6 +28,9 @@ export function FormatError(input: unknown) {
   // ProviderModelNotFoundError: { providerID: string, modelID: string, suggestions?: string[] }
   if (NamedError.hasName(input, "ProviderModelNotFoundError")) {
     const data = (input as ErrorLike).data
+    if (data?.needsCredentials === true) {
+      return `Model ${data.providerID}/${data.modelID} needs credentials. Run /connect ${data.providerID}.`
+    }
     const suggestions: string[] = Array.isArray(data?.suggestions) ? data.suggestions : []
     return [
       `Model not found: ${data?.providerID}/${data?.modelID}`,

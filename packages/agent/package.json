@@ -20,11 +20,6 @@
     "@typescript/native-preview": "catalog:"
   },
   "dependencies": {
-    "@effect/opentelemetry": "catalog:",
-    "@opencode-ai/core": "workspace:*",
-    "ai": "catalog:",
-    "effect": "catalog:",
-    "remeda": "catalog:",
-    "zod": "catalog:"
+    "effect": "catalog:"
   }
 }

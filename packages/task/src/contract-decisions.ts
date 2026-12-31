@@ -1,7 +1,6 @@
 /**
- * Owner decisions for the task contract slice. Each value is the most conservative option; flip
- * the value here, nothing else reads a literal. Numbers are the open-decision numbers of the
- * design note.
+ * Defaults of the task contract. Each value is the most conservative option; flip
+ * the value here, nothing else reads a literal.
  */
 export const CONTRACT_DECISIONS = {
   /** 1. Where the record lives. Only "session" (process memory, not agent-editable) is implemented. */

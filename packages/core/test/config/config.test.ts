@@ -4,8 +4,6 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Layer, Schema } from "effect"
 import { FastCheck } from "effect/testing"
 import { Config } from "@opencode-ai/core/config"
-import { withPruneDefault } from "@opencode-ai/core/config/config"
-import { thirdPartyPluginPackages } from "@opencode-ai/core/config/config"
 import { ConfigProvider } from "@opencode-ai/core/config/provider"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -15,6 +13,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { Location } from "@opencode-ai/core/location"
 import { Policy } from "@opencode-ai/core/policy"
+import { markTrusted } from "@opencode-ai/project/workspace-trust"
 import { Project } from "@opencode-ai/core/project"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { location } from "../fixture/location"
@@ -38,10 +37,32 @@ function testLayer(
       ),
     ),
   )
-  return AppNodeBuilder.build(LayerNode.group([Config.node, Policy.node]), [
+  const layer = AppNodeBuilder.build(LayerNode.group([Config.node, Policy.node]), [
     [Location.node, locationLayer],
     [Global.node, Global.layerWith({ config: globalDirectory })],
   ])
+  // These tests are about loading; an untrusted project's keys are covered by untrusted-provider.test.ts.
+  return Layer.unwrap(Effect.promise(() => markTrusted(projectDirectory)).pipe(Effect.as(layer)))
+}
+
+function withEnv<A, E, R>(values: Record<string, string | undefined>, effect: Effect.Effect<A, E, R>) {
+  return Effect.acquireRelease(
+    Effect.sync(() => {
+      const saved = new Map(Object.keys(values).map((key) => [key, process.env[key]]))
+      for (const [key, value] of Object.entries(values)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      return saved
+    }),
+    (saved) =>
+      Effect.sync(() => {
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+      }),
+  ).pipe(Effect.flatMap(() => effect))
 }
 
 const provider = {
@@ -86,6 +107,32 @@ describe("Config", () => {
         }),
         { numRuns: 100 },
       )
+    }),
+  )
+
+  it.effect("migrates v1 MCP timeout values into the v2 timeout shape", () =>
+    Effect.sync(() => {
+      const migrated = ConfigMigrateV1.migrate({
+        experimental: { mcp_timeout: 7000 },
+        mcp: {
+          bare: { type: "local", command: ["node", "server.js"], timeout: 5000 },
+          object: {
+            type: "remote",
+            url: "https://mcp.example.com",
+            timeout: { startup: 1000, catalog: 2000, idle: 3000, execution: 4000 },
+          },
+        },
+      })
+
+      expect(migrated.mcp?.timeout).toEqual({ catalog: 7000, execution: 7000 })
+      expect(migrated.mcp?.servers?.bare?.timeout).toEqual({ idle: 5000 })
+      expect(migrated.mcp?.servers?.object?.timeout).toEqual({
+        startup: 1000,
+        catalog: 2000,
+        idle: 3000,
+        execution: 4000,
+      })
+      Schema.decodeUnknownSync(Config.Info)(migrated, { errors: "all" })
     }),
   )
 
@@ -163,18 +210,7 @@ describe("Config", () => {
     ),
   )
 
-  // The published prune default must match the effective default. The fork
-  // turns pruning on (packages/opencode/src/config/config.ts:872-875), so the
-  // schema text and the core loader must not claim or default to "false".
-  it.effect("defaults compaction.prune to true when the user sets nothing", () =>
-    Effect.sync(() => {
-      const base: { compaction?: { prune?: boolean } } = {}
-      expect(withPruneDefault(base).compaction?.prune).toBe(true)
-      expect(withPruneDefault({ compaction: { prune: false } }).compaction?.prune).toBe(false)
-      expect(withPruneDefault({ compaction: { prune: true } }).compaction?.prune).toBe(true)
-    }),
-  )
-
+  // The published prune default must match the effective one: packages/opencode/src/config/config.ts turns it on.
   it.effect("publishes the effective prune default in the v1 schema", () =>
     Effect.sync(() => {
       const ast = ConfigV1.Info.ast as unknown as {
@@ -246,25 +282,68 @@ describe("Config", () => {
     ),
   )
 
-  it.live("does not load legacy config.json files", () =>
+  // The runtime loader reads config.json from the global directory below the
+  // other global files, so the location loader now does the same instead of ignoring it.
+  it.live("loads legacy config.json files from the global directory", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ).pipe(
-      Effect.flatMap((tmp) =>
-        Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            fs.writeFile(path.join(tmp.path, "config.json"), JSON.stringify({ $schema: "legacy" })),
-          )
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        return Effect.promise(() => fs.mkdir(global, { recursive: true })).pipe(
+          Effect.flatMap(() =>
+            Effect.promise(() =>
+              fs.writeFile(path.join(global, "config.json"), JSON.stringify({ $schema: "legacy", username: "legacy" })),
+            ),
+          ),
+          Effect.flatMap(() =>
+            Effect.gen(function* () {
+              const config = yield* Config.Service
+              const entries = yield* config.entries()
+              const documents = entries.filter((entry) => entry.type === "document")
 
-          return yield* Effect.gen(function* () {
-            const config = yield* Config.Service
-            const documents = (yield* config.entries()).filter((entry) => entry.type === "document")
+              expect(documents.map((document) => document.path)).toEqual([path.join(global, "config.json")])
+              expect(documents[0]?.info.$schema).toBe("legacy")
+              expect(Config.latest(entries, "username")).toBe("legacy")
+            }).pipe(Effect.provide(testLayer(tmp.path))),
+          ),
+        )
+      }),
+    ),
+  )
 
-            expect(documents).toHaveLength(0)
-          }).pipe(Effect.provide(testLayer(tmp.path)))
-        }),
-      ),
+  it.live("lets a global hordecode file win over global config.json", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        return Effect.promise(() => fs.mkdir(global, { recursive: true })).pipe(
+          Effect.flatMap(() =>
+            Effect.promise(() =>
+              Promise.all([
+                fs.writeFile(path.join(global, "config.json"), JSON.stringify({ username: "config-json" })),
+                fs.writeFile(path.join(global, "hordecode.json"), JSON.stringify({ username: "hordecode-json" })),
+              ]),
+            ),
+          ),
+          Effect.flatMap(() =>
+            Effect.gen(function* () {
+              const config = yield* Config.Service
+              const entries = yield* config.entries()
+              const documents = entries.filter((entry) => entry.type === "document")
+
+              expect(documents.map((document) => document.path)).toEqual([
+                path.join(global, "config.json"),
+                path.join(global, "hordecode.json"),
+              ])
+              expect(Config.latest(entries, "username")).toBe("hordecode-json")
+            }).pipe(Effect.provide(testLayer(tmp.path))),
+          ),
+        )
+      }),
     ),
   )
 
@@ -353,14 +432,14 @@ describe("Config", () => {
                 },
                 tool_output: { max_lines: 1000, max_bytes: 32768 },
                 mcp: {
-                  timeout: { startup: 5000, request: 60000 },
+                  timeout: { startup: 5000, execution: 60000 },
                   servers: {
                     local: {
                       type: "local",
                       command: ["node", "./mcp/server.js"],
                       environment: { API_KEY: "secret" },
                       disabled: false,
-                      timeout: { request: 10000 },
+                      timeout: { idle: 10000 },
                     },
                     remote: {
                       type: "remote",
@@ -439,14 +518,14 @@ describe("Config", () => {
             })
             expect(documents[0]?.info.tool_output).toEqual({ max_lines: 1000, max_bytes: 32768 })
             expect(documents[0]?.info.mcp).toEqual({
-              timeout: { startup: 5000, request: 60000 },
+              timeout: { startup: 5000, execution: 60000 },
               servers: {
                 local: {
                   type: "local",
                   command: ["node", "./mcp/server.js"],
                   environment: { API_KEY: "secret" },
                   disabled: false,
-                  timeout: { request: 10000 },
+                  timeout: { idle: 10000 },
                 },
                 remote: {
                   type: "remote",
@@ -681,19 +760,19 @@ describe("Config", () => {
               buffer: 10000,
             })
             expect(documents[0]?.info.mcp).toMatchObject({
-              timeout: { request: 5000 },
+              timeout: { catalog: 5000, execution: 5000 },
               servers: {
                 local: {
                   type: "local",
                   command: ["node", "server.js"],
                   disabled: true,
-                  timeout: { request: 10000 },
+                  timeout: { idle: 10000 },
                 },
                 remote: {
                   type: "remote",
                   url: "https://mcp.example.com",
                   oauth: { client_id: "client", callback_port: 19876 },
-                  timeout: { request: 20000 },
+                  timeout: { idle: 20000 },
                 },
               },
             })
@@ -833,50 +912,293 @@ describe("Config", () => {
     ),
   )
 
-  // Background plugin install: startup should never fetch
-  // workspace-bundled packages from npm. Third-party plugins declared in
-  // config are still installed, but path-based / built-in packages are
-  // skipped. The dedupe is by package name.
-  describe("thirdPartyPluginPackages", () => {
-    test("returns an empty list when plugin is undefined or empty", () => {
-      expect(thirdPartyPluginPackages(undefined)).toEqual([])
-      expect(thirdPartyPluginPackages([])).toEqual([])
-    })
+  it.live("reads only the paired family in each project config directory", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        const directory = tmp.path
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.mkdir(path.join(directory, ".opencode"), { recursive: true })
+            await fs.mkdir(path.join(directory, ".hordecode"), { recursive: true })
+            await Promise.all([
+              fs.writeFile(path.join(global, "opencode.json"), JSON.stringify({ $schema: "global-opencode" })),
+              fs.writeFile(path.join(global, "hordecode.json"), JSON.stringify({ $schema: "global-hordecode" })),
+              fs.writeFile(path.join(directory, "opencode.json"), JSON.stringify({ $schema: "project-opencode" })),
+              fs.writeFile(path.join(directory, "hordecode.json"), JSON.stringify({ $schema: "project-hordecode" })),
+              fs.writeFile(
+                path.join(directory, ".opencode", "opencode.json"),
+                JSON.stringify({ $schema: "dot-opencode-opencode" }),
+              ),
+              fs.writeFile(
+                path.join(directory, ".opencode", "opencode.jsonc"),
+                JSON.stringify({ $schema: "dot-opencode-opencode-jsonc" }),
+              ),
+              // Cross-named files: the V1 loader ignores these inside the opposite directory.
+              fs.writeFile(
+                path.join(directory, ".opencode", "hordecode.json"),
+                JSON.stringify({ $schema: "dot-opencode-hordecode" }),
+              ),
+              fs.writeFile(
+                path.join(directory, ".hordecode", "hordecode.json"),
+                JSON.stringify({ $schema: "dot-hordecode-hordecode" }),
+              ),
+              fs.writeFile(
+                path.join(directory, ".hordecode", "opencode.json"),
+                JSON.stringify({ $schema: "dot-hordecode-opencode" }),
+              ),
+            ])
+          })
 
-    test("excludes path-based plugin specs (file://, absolute, ./local)", () => {
-      expect(
-        thirdPartyPluginPackages([
-          "./local-plugin.js",
-          "/abs/path/plugin.ts",
-          "file:///abs/plugin.js",
-        ]),
-      ).toEqual([])
-    })
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const entries = yield* config.entries()
+            const documents = entries.filter((entry) => entry.type === "document")
 
-    test("resolves a single third-party plugin spec to its npm package name", () => {
-      expect(thirdPartyPluginPackages(["some-npm-plugin"])).toEqual(["some-npm-plugin"])
-      expect(thirdPartyPluginPackages(["some-npm-plugin@^1.0.0"])).toEqual(["some-npm-plugin"])
-      expect(thirdPartyPluginPackages([{ package: "another-plugin", options: {} }])).toEqual([
-        "another-plugin",
-      ])
-    })
+            // Exactly the file set the V1 runtime loader reads from the same tree.
+            expect(documents.map((document) => document.info.$schema)).toEqual([
+              "global-opencode",
+              "global-hordecode",
+              "project-opencode",
+              "project-hordecode",
+              "dot-opencode-opencode",
+              "dot-opencode-opencode-jsonc",
+              "dot-hordecode-hordecode",
+            ])
+            const paths = documents.map((document) => document.path)
+            expect(paths).not.toContain(path.join(directory, ".opencode", "hordecode.json"))
+            expect(paths).not.toContain(path.join(directory, ".hordecode", "opencode.json"))
+          }).pipe(Effect.provide(testLayer(directory, global)))
+        })
+      }),
+    ),
+  )
 
-    test("deduplicates by package name across mixed specs", () => {
-      expect(
-        thirdPartyPluginPackages(["foo", "foo@2.0.0", { package: "bar" }, { package: "bar", options: {} }]),
-      ).toEqual(["foo", "bar"])
-    })
+  // Core loader B must read the same env-supplied and managed inputs
+  // as the runtime loader A (packages/opencode/src/config/config.ts:646-808).
+  describe("environment inputs", () => {
+    const isolated = {
+      HORDECODE_CONFIG: undefined,
+      HORDECODE_CONFIG_DIR: undefined,
+      HORDECODE_CONFIG_CONTENT: undefined,
+      HORDECODE_TEST_MANAGED_CONFIG_DIR: undefined,
+      OPENCODE_CONFIG: undefined,
+      OPENCODE_CONFIG_DIR: undefined,
+      OPENCODE_CONFIG_CONTENT: undefined,
+      OPENCODE_TEST_MANAGED_CONFIG_DIR: undefined,
+    }
 
-    test("includes @opencode-ai/plugin when declared (always installed upstream-side, pinned to OpenCodePluginApiVersion)", () => {
-      // Third-party OpenCode plugins import `@opencode-ai/plugin` and need it
-      // present in their config dir's `node_modules`. The background install
-      // below always pins it to `OpenCodePluginApiVersion` (= the upstream
-      // base SDK/API version this fork's plugin loader is written against),
-      // never to the Hordecode product version. Returning it from
-      // thirdPartyPluginPackages is intentional -- the install layer treats it
-      // uniformly with other declared plugins.
-      expect(thirdPartyPluginPackages(["@opencode-ai/plugin"])).toEqual(["@opencode-ai/plugin"])
-      expect(thirdPartyPluginPackages(["@opencode-ai/plugin@1.17.18"])).toEqual(["@opencode-ai/plugin"])
-    })
+    it.live("loads a config file from HORDECODE_CONFIG", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const file = path.join(tmp.path, "explicit.json")
+          return Effect.promise(() =>
+            fs.writeFile(file, JSON.stringify({ $schema: "env-file", username: "env-file" })),
+          ).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                { ...isolated, HORDECODE_CONFIG: file },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+                  const documents = (yield* config.entries()).filter((entry) => entry.type === "document")
+
+                  expect(documents.map((document) => document.path)).toEqual([file])
+                  expect(documents[0]?.info.$schema).toBe("env-file")
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+
+    it.live("loads both config families from HORDECODE_CONFIG_DIR", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const directory = path.join(tmp.path, "env-dir")
+          return Effect.promise(async () => {
+            await fs.mkdir(directory, { recursive: true })
+            await Promise.all([
+              fs.writeFile(path.join(directory, "opencode.json"), JSON.stringify({ $schema: "env-dir-opencode" })),
+              fs.writeFile(path.join(directory, "hordecode.json"), JSON.stringify({ $schema: "env-dir-hordecode" })),
+            ])
+          }).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                { ...isolated, HORDECODE_CONFIG_DIR: directory },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+                  const entries = yield* config.entries()
+                  const documents = entries.filter((entry) => entry.type === "document")
+
+                  expect(documents.map((document) => document.path)).toEqual([
+                    path.join(directory, "opencode.json"),
+                    path.join(directory, "hordecode.json"),
+                  ])
+                  expect(entries).toContainEqual(
+                    new Config.Directory({ type: "directory", path: AbsolutePath.make(directory) }),
+                  )
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+
+    it.live("loads inline config from HORDECODE_CONFIG_CONTENT", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) =>
+          withEnv(
+            { ...isolated, HORDECODE_CONFIG_CONTENT: JSON.stringify({ $schema: "env-content", username: "env-content" }) },
+            Effect.gen(function* () {
+              const config = yield* Config.Service
+              const documents = (yield* config.entries()).filter((entry) => entry.type === "document")
+
+              expect(documents).toHaveLength(1)
+              expect(documents[0]?.path).toBeUndefined()
+              expect(documents[0]?.info.$schema).toBe("env-content")
+            }).pipe(Effect.provide(testLayer(tmp.path))),
+          ),
+        ),
+      ),
+    )
+
+    it.live("loads managed config from HORDECODE_TEST_MANAGED_CONFIG_DIR", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const directory = path.join(tmp.path, "managed")
+          return Effect.promise(async () => {
+            await fs.mkdir(directory, { recursive: true })
+            await fs.writeFile(path.join(directory, "opencode.json"), JSON.stringify({ $schema: "managed" }))
+          }).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                { ...isolated, HORDECODE_TEST_MANAGED_CONFIG_DIR: directory },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+                  const entries = yield* config.entries()
+                  const documents = entries.filter((entry) => entry.type === "document")
+
+                  expect(documents.map((document) => document.path)).toEqual([
+                    path.join(directory, "opencode.json"),
+                  ])
+                  expect(entries).not.toContainEqual(
+                    new Config.Directory({ type: "directory", path: AbsolutePath.make(directory) }),
+                  )
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+
+    it.live("resolves the same five-input winner as the runtime loader", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const global = path.join(tmp.path, "global")
+          const managed = path.join(tmp.path, "managed")
+          const file = path.join(tmp.path, "explicit.json")
+          return Effect.promise(async () => {
+            await Promise.all([fs.mkdir(global, { recursive: true }), fs.mkdir(managed, { recursive: true })])
+            await Promise.all([
+              fs.writeFile(path.join(global, "opencode.json"), JSON.stringify({ username: "global" })),
+              fs.writeFile(path.join(tmp.path, "opencode.json"), JSON.stringify({ username: "project" })),
+              fs.writeFile(file, JSON.stringify({ username: "env-file" })),
+              fs.writeFile(path.join(managed, "opencode.json"), JSON.stringify({ username: "managed" })),
+            ])
+          }).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                {
+                  ...isolated,
+                  HORDECODE_CONFIG: file,
+                  HORDECODE_CONFIG_CONTENT: JSON.stringify({ username: "env-content" }),
+                  HORDECODE_TEST_MANAGED_CONFIG_DIR: managed,
+                },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+
+                  expect(Config.latest(yield* config.entries(), "username")).toBe("managed")
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+
+    it.live("lets project files override the env file, matching runtime loader order", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const file = path.join(tmp.path, "explicit.json")
+          return Effect.promise(async () => {
+            await Promise.all([
+              fs.writeFile(path.join(tmp.path, "opencode.json"), JSON.stringify({ username: "project" })),
+              fs.writeFile(file, JSON.stringify({ username: "env-file", shell: "/bin/zsh" })),
+            ])
+          }).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                { ...isolated, HORDECODE_CONFIG: file },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+
+                  expect(Config.latest(yield* config.entries(), "username")).toBe("project")
+                  expect(Config.latest(yield* config.entries(), "shell")).toBe("/bin/zsh")
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+
+    it.live("lets env content override project files, matching runtime loader order", () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) =>
+          Effect.promise(() =>
+            fs.writeFile(path.join(tmp.path, "opencode.json"), JSON.stringify({ username: "project" })),
+          ).pipe(
+            Effect.flatMap(() =>
+              withEnv(
+                { ...isolated, HORDECODE_CONFIG_CONTENT: JSON.stringify({ username: "env-content" }) },
+                Effect.gen(function* () {
+                  const config = yield* Config.Service
+
+                  expect(Config.latest(yield* config.entries(), "username")).toBe("env-content")
+                }).pipe(Effect.provide(testLayer(tmp.path))),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
   })
 })

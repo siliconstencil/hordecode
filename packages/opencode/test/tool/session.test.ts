@@ -17,6 +17,7 @@ import { Bus } from "@opencode-ai/bus"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { Worktree } from "../../src/worktree"
 import { Config } from "../../src/config/config"
+import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
 import type { Context } from "../../src/tool/tool"
 import { testEffect } from "../lib/effect"
 import type { SpawnInput } from "@opencode-ai/supervisor/spawn"
@@ -35,7 +36,7 @@ let lastSpawnInput: SpawnInput | undefined
 // cancel action can remove its isolated worktree. Capture both the resolved
 // child directory and the Worktree.Service.remove input to assert the fix.
 let sessionGetDir: string | undefined
-let sessionRows: Record<string, { directory: string; parentID?: string }> | undefined
+let sessionRows: Record<string, { directory: string; parentID?: string; title?: string }> | undefined
 let worktreeRemoveCalls: string[] = []
 let worktreeListResult: { directory: string; branch?: string }[] = []
 
@@ -64,9 +65,10 @@ const layer = Layer.mergeAll(
           id,
           directory: row.directory,
           parentID: row.parentID ? SessionID.make(row.parentID) : undefined,
+          title: row.title,
         } as unknown as Session.Info)
       return sessionGetDir
-        ? Effect.succeed({ id: "ses-child", directory: sessionGetDir } as unknown as Session.Info)
+        ? Effect.succeed({ id: "ses-child", directory: sessionGetDir, parentID: "ses-test" } as unknown as Session.Info)
         : Effect.fail(new Error("no sessionGetDir set in this test"))
     },
   } as unknown as Session.Interface),
@@ -137,6 +139,7 @@ afterEach(() => {
   sessionRows = undefined
   worktreeRemoveCalls = []
   worktreeListResult = []
+  forwardRef.clearGrantsForParent("ses-test")
 })
 
 function mockSpawn() {
@@ -175,6 +178,8 @@ describe("session tool", () => {
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "send", sessionID: "ses-child", task: "continue the work" } }, ctx)
       expect(result.output).toContain("not found or has no inbox receiver")
+      expect(result.output).toContain("reaches only child sessions")
+      expect(result.output).toContain("peer_send")
     }),
   )
 
@@ -184,6 +189,8 @@ describe("session tool", () => {
       const def = yield* info.init()
       const result = yield* def.execute({ operation: { action: "send", sessionID: "ses-missing", task: "go" } }, ctx)
       expect(result.output).toContain("not found or has no inbox receiver")
+      expect(result.output).toContain("peer_send")
+      expect(result.output).toContain("session ask")
     }),
   )
 
@@ -363,6 +370,238 @@ describe("session create model forwarding", () => {
 // session tool created it (see ownsWorktree / removeOwnedWorktree in
 // src/tool/session.ts). A child in a plain instance directory is never removed:
 // Worktree.remove falls back to deleting non-worktree directories.
+// Consent boundary: only the session that started another one may stop, merge, change or approve for it.
+describe("sessions this session did not start", () => {
+  it.live("cancel, merge, setmode, approve and grant-approval refuse them", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-other": { directory: process.cwd() }, "ses-other-child": { directory: process.cwd(), parentID: "ses-other" } }
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      for (const target of ["ses-other", "ses-other-child"])
+        for (const operation of [
+          { action: "cancel", sessionID: target },
+          { action: "merge", sessionID: target },
+          { action: "setmode", sessionID: target, mode: "plan" },
+          { action: "approve", sessionID: target },
+          { action: "grant-approval", target },
+        ] as const) {
+          const exit = yield* def.execute({ operation }, ctx).pipe(Effect.exit)
+          expect(exit._tag).toBe("Failure")
+          if (exit._tag === "Failure") expect(Cause.pretty(exit.cause)).toContain("was not started by this session")
+        }
+    }),
+  )
+
+  it.live("ask and send reach them only after the user agrees, for this pair of trees", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-other": { directory: process.cwd() }, "ses-test": { directory: process.cwd() } }
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      {
+        const operation = { action: "send", sessionID: "ses-other", task: "go" } as const
+        const asked: unknown[] = []
+        const exit = yield* def
+          .execute(
+            { operation },
+            {
+              ...ctx,
+              ask: (req) => {
+                asked.push([req.permission, req.patterns, req.always])
+                return Effect.die(new Error("refused by the user"))
+              },
+            },
+          )
+          .pipe(Effect.exit)
+        expect(exit._tag).toBe("Failure")
+        expect(asked).toEqual([["session_contact", ["ses-test:ses-other"], ["ses-test:ses-other"]]])
+      }
+    }),
+  )
+})
+
+describe("session approval consent", () => {
+  it.live("grant-approval asks the user and a rejection leaves the grant untouched", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-child": { directory: process.cwd(), parentID: "ses-test", title: "Worker" } }
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const asked: unknown[] = []
+      const exit = yield* def
+        .execute(
+          { operation: { action: "grant-approval", target: "ses-child" } },
+          {
+            ...ctx,
+            ask: (req) => {
+              asked.push([req.permission, req.patterns, req.metadata])
+              return Effect.die(new Error("user rejected"))
+            },
+          },
+        )
+        .pipe(Effect.exit)
+      expect(exit._tag).toBe("Failure")
+      expect(asked).toEqual([
+        [
+          "session_approval",
+          ["ses-child"],
+          { action: "grant-approval", child: "ses-child", title: "Worker", target: "ses-child" },
+        ],
+      ])
+      expect(forwardRef.grantAllowed("ses-test", "ses-child")).toBe(false)
+      expect(forwardRef.grantAllowed("ses-test", "*")).toBe(false)
+    }),
+  )
+
+  it.live("grant-approval for all asks about any child and grants after the user allows", () =>
+    Effect.gen(function* () {
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const asked: unknown[] = []
+      const result = yield* def.execute(
+        { operation: { action: "grant-approval", target: "all" } },
+        {
+          ...ctx,
+          ask: (req) => {
+            asked.push([req.permission, req.patterns, req.metadata])
+            return Effect.void
+          },
+        },
+      )
+      expect(asked).toEqual([
+        [
+          "session_approval",
+          ["*"],
+          { action: "grant-approval", child: "all", title: "any child", target: "all" },
+        ],
+      ])
+      expect(forwardRef.grantAllowed("ses-test", "any-child-id")).toBe(true)
+      expect(result.output).toContain("ANY child")
+    }),
+  )
+
+  it.live("approve asks about the child's pending permission and resolves it when allowed", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-child": { directory: process.cwd(), parentID: "ses-test", title: "Worker" } }
+      const decisions: string[] = []
+      forwardRef.addPending("req-1", {
+        childSessionID: "ses-child",
+        parentSessionID: "ses-test",
+        permission: "bash_delete",
+        patterns: ["rm -r notes"],
+        resolve: (decision) => decisions.push(decision),
+      })
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const asked: unknown[] = []
+      const result = yield* def.execute(
+        { operation: { action: "approve", sessionID: "ses-child" } },
+        {
+          ...ctx,
+          ask: (req) => {
+            asked.push([req.permission, req.patterns, req.metadata])
+            return Effect.void
+          },
+        },
+      )
+      expect(asked).toEqual([
+        [
+          "session_approval",
+          ["ses-child"],
+          {
+            action: "approve",
+            child: "ses-child",
+            title: "Worker",
+            permission: "bash_delete",
+            patterns: ["rm -r notes"],
+          },
+        ],
+      ])
+      expect(decisions).toEqual(["allow"])
+      expect(result.output).toContain("Approved child ses-child")
+      expect(forwardRef.findPendingByChild("ses-child")).toBeUndefined()
+    }),
+  )
+
+  it.live("an approval answers only the request the user saw", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-child": { directory: process.cwd(), parentID: "ses-test", title: "Worker" } }
+      const decisions: string[] = []
+      const pend = (id: string) =>
+        forwardRef.addPending(id, {
+          childSessionID: "ses-child",
+          parentSessionID: "ses-test",
+          permission: "bash",
+          patterns: [id],
+          resolve: (decision) => decisions.push(`${id} ${decision}`),
+        })
+      pend("req-seen")
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const result = yield* def.execute(
+        { operation: { action: "approve", sessionID: "ses-child" } },
+        {
+          ...ctx,
+          // While the question is open the child's request ends and it asks for something else.
+          ask: () =>
+            Effect.sync(() => {
+              forwardRef.removePending("req-seen")
+              pend("req-other")
+            }),
+        },
+      )
+      expect(decisions).toEqual([])
+      expect(result.output).toContain("no pending permission request")
+      forwardRef.removePending("req-other")
+    }),
+  )
+
+  it.live("approve without a pending request asks nothing", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-child": { directory: process.cwd(), parentID: "ses-test", title: "Worker" } }
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const asked: unknown[] = []
+      const result = yield* def.execute(
+        { operation: { action: "approve", sessionID: "ses-child" } },
+        {
+          ...ctx,
+          ask: (req) => {
+            asked.push(req)
+            return Effect.void
+          },
+        },
+      )
+      expect(asked).toEqual([])
+      expect(result.output).toContain("no pending permission request")
+    }),
+  )
+
+  it.live("a rejected approve leaves the child's pending request open", () =>
+    Effect.gen(function* () {
+      sessionRows = { "ses-child": { directory: process.cwd(), parentID: "ses-test", title: "Worker" } }
+      const decisions: string[] = []
+      forwardRef.addPending("req-2", {
+        childSessionID: "ses-child",
+        parentSessionID: "ses-test",
+        permission: "bash_delete",
+        patterns: ["rm -r notes"],
+        resolve: (decision) => decisions.push(decision),
+      })
+      const info = yield* SessionTool
+      const def = yield* info.init()
+      const exit = yield* def
+        .execute(
+          { operation: { action: "approve", sessionID: "ses-child" } },
+          { ...ctx, ask: () => Effect.die(new Error("user rejected")) },
+        )
+        .pipe(Effect.exit)
+      expect(exit._tag).toBe("Failure")
+      expect(decisions).toEqual([])
+      expect(forwardRef.findPendingByChild("ses-child")).toBeDefined()
+      forwardRef.resolve("ses-child", "allow")
+    }),
+  )
+})
+
 describe("cancel worktree removal", () => {
   it.instance("cancel does not remove a plain child directory", () =>
     Effect.gen(function* () {
@@ -441,7 +680,7 @@ describe("isolated child worktrees", () => {
   it.live("merge asks permission, then merges a clean branch into the checked-out target", () =>
     Effect.gen(function* () {
       const { base, repo, wt } = repoWithChild()
-      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-test" }, "ses-test": { directory: process.cwd() } }
       const asked: unknown[] = []
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -460,7 +699,7 @@ describe("isolated child worktrees", () => {
   it.live("a denied permission leaves the repository untouched", () =>
     Effect.gen(function* () {
       const { base, repo, wt } = repoWithChild()
-      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-test" }, "ses-test": { directory: process.cwd() } }
       const before = git(repo, "rev-parse", "HEAD")
       const info = yield* SessionTool
       const def = yield* info.init()
@@ -480,7 +719,7 @@ describe("isolated child worktrees", () => {
   it.live("merge on a detached main checkout without a target is refused, with a target it proceeds", () =>
     Effect.gen(function* () {
       const { base, repo, wt } = repoWithChild()
-      sessionRows = { "ses-child": { directory: wt, parentID: "ses-root" }, "ses-root": { directory: process.cwd() } }
+      sessionRows = { "ses-child": { directory: wt, parentID: "ses-test" }, "ses-test": { directory: process.cwd() } }
       git(repo, "checkout", "-q", "--detach")
       const info = yield* SessionTool
       const def = yield* info.init()

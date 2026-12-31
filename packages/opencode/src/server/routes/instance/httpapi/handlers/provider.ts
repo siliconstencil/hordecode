@@ -22,10 +22,13 @@ function mapProviderAuthError<A, R>(self: Effect.Effect<A, ProviderAuth.Error, R
         return new ProviderAuthApiError({ name: error._tag, data: { providerID: error.providerID } })
       }
       if (error instanceof ProviderAuth.OauthCallbackFailed) {
-        return new ProviderAuthApiError({ name: error._tag, data: {} })
+        return new ProviderAuthApiError({ name: error._tag, data: error.message ? { message: error.message } : {} })
       }
       if (error instanceof ProviderAuth.ValidationFailed) {
         return new ProviderAuthApiError({ name: error._tag, data: { field: error.field, message: error.message } })
+      }
+      if (error instanceof Auth.AuthError) {
+        return new ProviderAuthApiError({ name: "ProviderAuthStorageFailed", data: { message: error.message } })
       }
       return new ProviderAuthApiError({ name: "BadRequest", data: {} })
     }),
@@ -39,7 +42,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     const svc = yield* ProviderAuth.Service
     const authStore = yield* Auth.Service
 
-    const list = Effect.fn("ProviderHttpApi.list")(function* () {
+    const list = Effect.fn("ProviderHttpApi.list")(function* (ctx: { query: { models?: "true" | "false" } }) {
       const config = yield* cfg.get()
       const all = yield* ModelsDev.Service.use((s) => s.get())
       const disabled = new Set(config.disabled_providers ?? [])
@@ -48,11 +51,14 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
       for (const [key, value] of Object.entries(all)) {
         if ((enabled ? enabled.has(key) : true) && !disabled.has(key)) filtered[key] = value
       }
+      // FORK_DELTA: upstream 1.19.6 always sends every model of every provider, 9 MB with today's catalog. The TUI needs
+      // the names only, and decoding the list took a second of its start.
+      const names = ctx.query.models === "false"
       const connected = yield* provider.list()
       const credentials = yield* authStore.all().pipe(Effect.orDie)
       const providers = Object.assign(
-        mapValues(filtered, (item) => Provider.fromModelsDevProvider(item)),
-        connected,
+        mapValues(filtered, (item) => Provider.fromModelsDevProvider(names ? { ...item, models: {} } : item)),
+        names ? mapValues(connected, (item) => ({ ...item, models: {} })) : connected,
       )
       return {
         all: Object.values(providers).map(Provider.toPublicInfo),

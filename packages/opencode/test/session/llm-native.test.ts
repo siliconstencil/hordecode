@@ -600,6 +600,82 @@ describe("session.llm-native.request", () => {
     }),
   )
 
+  // opencode 132d6f2c8 (#75446) pendingCalls: a cut-off, refused or unconfirmed reply runs no call.
+  for (const reason of ["length", "content-filter", "unknown", undefined] as const)
+    it.effect(`native runtime runs no tool when the reply ends with ${reason ?? "no finish event"}`, () =>
+      Effect.gen(function* () {
+        const started: string[] = []
+        const observed: string[] = []
+        const lookup = {
+          description: "Lookup data",
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: async (_args: unknown, options: { toolCallId: string }) => {
+            started.push(options.toolCallId)
+            return { output: "ran" }
+          },
+        } satisfies Tool
+        const native = LLMNativeRuntime.stream({
+          model: baseModel,
+          provider: providerInfo,
+          auth: undefined,
+          llmClient: {
+            prepare: () => Effect.die("unused"),
+            stream: () =>
+              Stream.fromIterable([
+                LLMEvent.toolCall({ id: "call-1", name: "lookup", input: {} }),
+                ...(reason ? [LLMEvent.finish({ reason })] : []),
+              ]),
+            generate: () => Effect.die("unused"),
+          } as LLMClientShape,
+          messages: [],
+          tools: { lookup },
+          headers: {},
+          abort: new AbortController().signal,
+        })
+        if (native.type === "unsupported") throw new Error(native.reason)
+        const exit = yield* native.stream.pipe(
+          Stream.runForEach((event) => Effect.sync(() => observed.push(event.type))),
+          Effect.exit,
+        )
+        expect(started).toEqual([])
+        expect(observed).not.toContain("tool-call")
+        expect(exit._tag).toBe(reason === "unknown" || reason === undefined ? "Failure" : "Success")
+      }),
+    )
+
+  for (const [name, events, options, runs, outcome] of [
+    ["a lost tool input fails the stream", [LLMEvent.toolInputStart({ id: "c", name: "lookup" })] as LLMEvent[], {}, 0, "Failure"],
+    ["requireFinishReason false runs a held call", [LLMEvent.toolCall({ id: "c", name: "lookup", input: {} })] as LLMEvent[], { requireFinishReason: false }, 1, "Success"],
+  ] as const)
+    it.effect(`native runtime without a finish event: ${name}`, () =>
+      Effect.gen(function* () {
+        let count = 0
+        const lookup = {
+          description: "Lookup data",
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: async () => ({ output: String(++count) }),
+        } satisfies Tool
+        const native = LLMNativeRuntime.stream({
+          model: baseModel,
+          provider: { ...providerInfo, options: { ...providerInfo.options, ...options } },
+          auth: undefined,
+          llmClient: {
+            prepare: () => Effect.die("unused"),
+            stream: () => Stream.fromIterable(events),
+            generate: () => Effect.die("unused"),
+          } as LLMClientShape,
+          messages: [],
+          tools: { lookup },
+          headers: {},
+          abort: new AbortController().signal,
+        })
+        if (native.type === "unsupported") throw new Error(native.reason)
+        const exit = yield* native.stream.pipe(Stream.runDrain, Effect.exit)
+        expect(exit._tag).toBe(outcome)
+        expect(count).toBe(runs)
+      }),
+    )
+
   it.effect("compiles through the native OpenAI Responses route", () =>
     expectOpenAIResponsesRequest({
       history: [storedSession.user("hello")],

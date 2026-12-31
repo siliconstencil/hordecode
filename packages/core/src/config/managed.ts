@@ -4,7 +4,6 @@ import { existsSync } from "fs"
 import os from "os"
 import path from "path"
 import { Log, Process } from "@opencode-ai/core/util"
-import { warn } from "console"
 
 const log = Log.create({ service: "config" })
 
@@ -32,7 +31,12 @@ function systemManagedConfigDir(): string {
 }
 
 export function managedConfigDir() {
-  return process.env.HORDECODE_TEST_MANAGED_CONFIG_DIR || systemManagedConfigDir()
+  // HORDECODE_* is the primary name; OPENCODE_* is the compatibility fallback.
+  return (
+    process.env.HORDECODE_TEST_MANAGED_CONFIG_DIR ||
+    process.env.OPENCODE_TEST_MANAGED_CONFIG_DIR ||
+    systemManagedConfigDir()
+  )
 }
 
 export function parseManagedPlist(json: string): string {
@@ -46,7 +50,13 @@ export function parseManagedPlist(json: string): string {
 export async function readManagedPreferences() {
   if (process.platform !== "darwin") return
 
-  const user = os.userInfo().username
+  const user = (() => {
+    try {
+      return os.userInfo().username || "user"
+    } catch {
+      return "user"
+    }
+  })()
   const paths = [
     path.join("/Library/Managed Preferences", user, `${MANAGED_PLIST_DOMAIN}.plist`),
     path.join("/Library/Managed Preferences", `${MANAGED_PLIST_DOMAIN}.plist`),

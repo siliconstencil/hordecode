@@ -62,6 +62,13 @@ class Index extends Schema.Class<Index>("SkillDiscovery.Index")({
   skills: Schema.Array(IndexSkill),
 }) {}
 
+interface PlannedSkill {
+  skill: IndexSkill
+  root: string
+  versionFile: string
+  files: { url: string; destination: string; file: string }[]
+}
+
 export interface Interface {
   readonly pull: (url: string) => Effect.Effect<AbsolutePath[]>
 }
@@ -111,45 +118,62 @@ const layer = Layer.effect(
         if (!data) return []
 
         const sourceRoot = path.resolve(global.cache, "skills", Bun.hash(base).toString(16))
-        return yield* Effect.forEach(
-          data.skills.flatMap((skill) => {
-            if (!isSafeSegment(skill.name)) {
-              return []
-            }
-            if (!skill.files.includes("SKILL.md") && !skill.files.includes(`${skill.name}.md`)) {
-              return []
-            }
-
-            const root = path.resolve(sourceRoot, skill.name)
-            if (!FSUtil.contains(sourceRoot, root) || root === sourceRoot) {
-              return []
-            }
-
-            const skillUrl = new URL(`${encodeURIComponent(skill.name)}/`, source)
-            const versionFile = path.join(root, ".opencode-version")
-            const files = skill.files.map((file) => {
-              if (!isSafeRelativePath(file)) return undefined
-              let resource: URL
-              try {
-                resource = new URL(file, skillUrl)
-              } catch {
+        const plans = yield* Effect.forEach(
+          data.skills,
+          (skill) =>
+            Effect.gen(function* () {
+              // Hordecode: log rejected entries so unsafe or incomplete indexes stay observable.
+              if (!isSafeSegment(skill.name)) {
+                yield* Effect.logWarning("skipping skill with unsafe name", { skill: skill.name })
                 return undefined
               }
-              if (resource.origin !== source.origin) return undefined
-
-              const destination = path.resolve(root, file)
-              if (!FSUtil.contains(root, destination) || destination === root) return undefined
-              return {
-                url: resource.href,
-                destination,
-                file,
+              if (!skill.files.includes("SKILL.md") && !skill.files.includes(`${skill.name}.md`)) {
+                yield* Effect.logWarning("skill entry missing SKILL.md", { skill: skill.name })
+                return undefined
               }
-            })
-            if (files.some((file) => file === undefined)) {
-              return []
-            }
-            return [{ skill, root, versionFile, files: files as { url: string; destination: string; file: string }[] }]
-          }),
+
+              const root = path.resolve(sourceRoot, skill.name)
+              if (!FSUtil.contains(sourceRoot, root) || root === sourceRoot) {
+                yield* Effect.logWarning("skipping skill outside the cache root", { skill: skill.name })
+                return undefined
+              }
+
+              const skillUrl = new URL(`${encodeURIComponent(skill.name)}/`, source)
+              const versionFile = path.join(root, ".opencode-version")
+              const files = skill.files.map((file) => {
+                if (!isSafeRelativePath(file)) return undefined
+                let resource: URL
+                try {
+                  resource = new URL(file, skillUrl)
+                } catch {
+                  return undefined
+                }
+                if (resource.origin !== source.origin) return undefined
+
+                const destination = path.resolve(root, file)
+                if (!FSUtil.contains(root, destination) || destination === root) return undefined
+                return {
+                  url: resource.href,
+                  destination,
+                  file,
+                }
+              })
+              if (files.some((file) => file === undefined)) {
+                yield* Effect.logWarning("skipping skill with unsafe file", { skill: skill.name })
+                return undefined
+              }
+              return {
+                skill,
+                root,
+                versionFile,
+                files: files as { url: string; destination: string; file: string }[],
+              } satisfies PlannedSkill
+            }),
+          { concurrency: skillConcurrency },
+        )
+
+        return yield* Effect.forEach(
+          plans.filter((plan): plan is PlannedSkill => plan !== undefined),
           ({ skill, root, versionFile, files }) =>
             Effect.gen(function* () {
               const version = skill.version

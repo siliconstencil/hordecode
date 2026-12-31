@@ -6,6 +6,7 @@ import { Cause, Effect, Exit, Layer, Logger, Option } from "effect"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { Config } from "@/config/config"
+import { Permission } from "@/permission"
 import { ConfigManaged } from "@/config/managed"
 import { ConfigParse } from "../../src/config/parse"
 import { ConfigV2Compat } from "../../src/config/v2-compat"
@@ -40,6 +41,7 @@ import { ProjectV2 } from "@opencode-ai/core/project"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigPlugin } from "@/config/plugin"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
@@ -134,6 +136,7 @@ const clear = (wait = false) => Effect.runPromise(clearEffect(wait))
 const managedConfigDir = process.env.OPENCODE_TEST_MANAGED_CONFIG_DIR!
 const originalTestToken = process.env.TEST_TOKEN
 const originalConsoleToken = process.env.OPENCODE_CONSOLE_TOKEN
+const originalHordecodeConsoleToken = process.env.HORDECODE_CONSOLE_TOKEN
 
 beforeEach(async () => {
   await clear(true)
@@ -145,6 +148,8 @@ afterEach(async () => {
   else process.env.TEST_TOKEN = originalTestToken
   if (originalConsoleToken === undefined) delete process.env.OPENCODE_CONSOLE_TOKEN
   else process.env.OPENCODE_CONSOLE_TOKEN = originalConsoleToken
+  if (originalHordecodeConsoleToken === undefined) delete process.env.HORDECODE_CONSOLE_TOKEN
+  else process.env.HORDECODE_CONSOLE_TOKEN = originalHordecodeConsoleToken
   await clear(true)
 })
 
@@ -811,7 +816,10 @@ const accountTokenIt = configIt({
     config: () =>
       Effect.succeed(
         Option.some({
-          provider: { opencode: { options: { apiKey: "{env:OPENCODE_CONSOLE_TOKEN}" } } },
+          provider: {
+            opencode: { options: { apiKey: "{env:OPENCODE_CONSOLE_TOKEN}" } },
+            anthropic: { options: { apiKey: "{env:HORDECODE_CONSOLE_TOKEN}" } },
+          },
         }),
       ),
     token: () => Effect.succeed(Option.some(AccessToken.make("st_test_token"))),
@@ -822,6 +830,19 @@ accountTokenIt.instance("resolves env templates in account config with account t
   Effect.gen(function* () {
     const config = yield* Config.use.get()
     expect(config.provider?.["opencode"]?.options?.apiKey).toBe("st_test_token")
+  }),
+)
+
+accountTokenIt.instance("sets HORDECODE_CONSOLE_TOKEN alongside OPENCODE_CONSOLE_TOKEN", () =>
+  Effect.gen(function* () {
+    const config = yield* Config.use.get()
+    expect(config.provider?.["opencode"]?.options?.apiKey).toBe("st_test_token")
+    expect(config.provider?.["anthropic"]?.options?.apiKey).toBe("st_test_token")
+    // The token is private to the instance: providers read it from Env, no child process inherits it.
+    expect(yield* Env.use.get("OPENCODE_CONSOLE_TOKEN")).toBe("st_test_token")
+    expect(yield* Env.use.get("HORDECODE_CONSOLE_TOKEN")).toBe("st_test_token")
+    expect(process.env["OPENCODE_CONSOLE_TOKEN"]).toBeUndefined()
+    expect(process.env["HORDECODE_CONSOLE_TOKEN"]).toBeUndefined()
   }),
 )
 
@@ -1407,6 +1428,19 @@ it.instance("migrates legacy write tool to edit permission", () =>
   }),
 )
 
+it.instance("migrates top-level legacy task and multiedit tools to permissions", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      tools: { task: false, multiedit: false },
+    })
+
+    const config = yield* Config.use.get()
+    expect(config.permission).toMatchObject({ task: "deny", supervisor: "deny", edit: "deny" })
+  }),
+)
+
 // Managed settings tests
 // Note: preload.ts sets OPENCODE_TEST_MANAGED_CONFIG which Global.Path.managedConfig uses
 
@@ -1485,6 +1519,72 @@ it.instance("migrates legacy patch tool to edit permission", () =>
 
     const config = yield* Config.use.get()
     expect(config.agent?.["test"]?.permission).toEqual({ edit: "allow" })
+  }),
+)
+
+it.instance("migrates legacy multiedit tool to edit permission", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      agent: { test: { tools: { multiedit: false } } },
+    })
+
+    const config = yield* Config.use.get()
+    expect(config.agent?.["test"]?.permission).toEqual({ edit: "deny" })
+  }),
+)
+
+it.instance("migrates legacy task tool to task and supervisor permissions", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      agent: { test: { tools: { task: false } } },
+    })
+
+    const config = yield* Config.use.get()
+    expect(config.agent?.["test"]?.permission).toEqual({ task: "deny", supervisor: "deny" })
+  }),
+)
+
+it.instance("migrates legacy task tool allow to task and supervisor permissions", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      agent: { test: { tools: { task: true } } },
+    })
+
+    const config = yield* Config.use.get()
+    expect(config.agent?.["test"]?.permission).toEqual({ task: "allow", supervisor: "allow" })
+  }),
+)
+
+it.instance("explicit permission wins over legacy task tool", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      agent: { test: { permission: { supervisor: "allow" }, tools: { task: false } } },
+    })
+
+    const config = yield* Config.use.get()
+    expect(config.agent?.["test"]?.permission).toEqual({ task: "deny", supervisor: "allow" })
+  }),
+)
+
+it.instance("legacy task tool deny gates both spawning tool names", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    yield* writeConfigEffect(test.directory, {
+      $schema: "https://opencode.ai/config.json",
+      agent: { test: { tools: { task: false } } },
+    })
+
+    const config = yield* Config.use.get()
+    const ruleset = Permission.fromConfig(config.agent?.["test"]?.permission ?? {})
+    expect(Permission.disabled(["task", "supervisor"], ruleset)).toEqual(new Set(["task", "supervisor"]))
   }),
 )
 
@@ -2160,6 +2260,143 @@ describe("OPENCODE_PERMISSION env var", () => {
   )
 })
 
+describe("HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS", () => {
+  it.instance(
+    "adds the allow-all base permission",
+    () =>
+      Effect.gen(function* () {
+        const original = Flag.HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS
+        Flag.HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS = true
+        try {
+          const config = yield* Config.use.get()
+          expect(config.permission?.["*"]).toBe("allow")
+          expect(config.permission?.bash).toBe("deny")
+        } finally {
+          Flag.HORDECODE_DANGEROUSLY_SKIP_PERMISSIONS = original
+        }
+      }),
+    { config: { permission: { bash: "deny" } } },
+  )
+})
+
+const claudeMcpScratchRoot = path.join(os.tmpdir(), "hordecode-claude-mcp")
+const withClaudeMcpFixtures = <A, E, R>(
+  effect: (fixture: { home: string; project: string }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.acquireUseRelease(
+    Effect.promise(async () => {
+      await fs.mkdir(claudeMcpScratchRoot, { recursive: true })
+      const root = await fs.mkdtemp(path.join(claudeMcpScratchRoot, "claude-mcp-"))
+      const home = path.join(root, "home")
+      const project = path.join(root, "project")
+      await fs.mkdir(home)
+      await fs.mkdir(project)
+      await fs.writeFile(
+        path.join(home, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            context7: {
+              type: "http",
+              url: "https://mcp.context7.com/mcp",
+              headers: { Authorization: "Bearer fixture-token" },
+            },
+            filesystem: {
+              command: "npx",
+              args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp/project"],
+              env: { DEBUG: "1" },
+            },
+          },
+        }),
+      )
+      await fs.writeFile(
+        path.join(project, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          mcp: { context7: { type: "remote", url: "https://native.example.com/mcp" } },
+        }),
+      )
+      await fs.writeFile(
+        path.join(project, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            project: {
+              type: "streamable-http",
+              url: "https://project.example.com/mcp",
+              disabled: true,
+            },
+          },
+        }),
+      )
+      return { root, home, project }
+    }),
+    effect,
+    (fixture) => Effect.promise(() => fs.rm(fixture.root, { recursive: true, force: true })),
+  )
+
+describe("HORDECODE_DISABLE_CLAUDE_CODE_MCP", () => {
+  it.instance("merges Claude Code MCP servers with native precedence and origins", () =>
+    withClaudeMcpFixtures((fixture) =>
+      withProcessEnvs(
+        { HOME: fixture.home, OPENCODE_TEST_HOME: fixture.home },
+        withInstanceDir(
+          fixture.project,
+          Effect.gen(function* () {
+            const config = yield* Config.use.get()
+            expect(config.mcp?.["context7"]).toMatchObject({
+              type: "remote",
+              url: "https://native.example.com/mcp",
+            })
+            expect(config.mcp_origins?.["context7"]?.type).toBe("opencode")
+            expect(config.mcp?.["filesystem"]).toMatchObject({
+              type: "local",
+              command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp/project"],
+              environment: { DEBUG: "1" },
+              enabled: true,
+            })
+            expect(config.mcp_origins?.["filesystem"]).toEqual({
+              type: "claude",
+              source: path.join(fixture.home, ".claude.json"),
+            })
+            expect(config.mcp?.["project"]).toMatchObject({
+              type: "remote",
+              url: "https://project.example.com/mcp",
+              enabled: false,
+            })
+            expect(config.mcp_origins?.["project"]).toEqual({
+              type: "claude",
+              source: path.join(fixture.project, ".claude.json"),
+            })
+          }),
+        ),
+      ),
+    ),
+  )
+
+  it.instance("skips Claude Code MCP servers when HORDECODE_DISABLE_CLAUDE_CODE_MCP is set", () =>
+    withClaudeMcpFixtures((fixture) =>
+      withProcessEnvs(
+        { HOME: fixture.home, OPENCODE_TEST_HOME: fixture.home },
+        withProcessEnv(
+          "HORDECODE_DISABLE_CLAUDE_CODE_MCP",
+          "true",
+          withInstanceDir(
+            fixture.project,
+            Effect.gen(function* () {
+              const config = yield* Config.use.get()
+              expect(config.mcp?.["context7"]).toMatchObject({
+                type: "remote",
+                url: "https://native.example.com/mcp",
+              })
+              expect(config.mcp?.["filesystem"]).toBeUndefined()
+              expect(config.mcp?.["project"]).toBeUndefined()
+            }),
+          ),
+        ),
+      ),
+    ),
+  )
+})
+
 describe("OPENCODE_CONFIG_CONTENT token substitution", () => {
   it.instance("substitutes {env:} tokens in OPENCODE_CONFIG_CONTENT", () =>
     withProcessEnv(
@@ -2347,4 +2584,138 @@ test("config parser parses vision_model and model_groups (string shorthand + str
     default: "anthropic/claude-sonnet-4",
     models: ["anthropic/claude-sonnet-4", "openai/gpt-4o"],
   })
+})
+
+it.instance(
+  "records the source file for provider filters",
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    const config = yield* Config.use.get()
+    const file = path.join(test.directory, "opencode.json")
+    expect(config.provider_filter_origins).toEqual({
+      enabled_providers: file,
+      disabled_providers: file,
+    })
+  }),
+  { config: { enabled_providers: ["anthropic"], disabled_providers: ["openai"] } },
+)
+
+it.instance(
+  "omits provider filter origins when provider filters are absent",
+  Effect.gen(function* () {
+    const config = yield* Config.use.get()
+    expect(config.provider_filter_origins).toBeUndefined()
+  }),
+  { config: {} },
+)
+
+test("providerFilterNotice names the config key and source file", () => {
+  const file = "/path/hordecode.json"
+  expect(
+    Config.providerFilterNotice(
+      {
+        enabled_providers: ["anthropic"],
+        provider_filter_origins: { enabled_providers: file },
+      },
+      "openai",
+    ),
+  ).toBe(`Provider "openai" is filtered out by enabled_providers in ${file}.`)
+  expect(
+    Config.providerFilterNotice(
+      {
+        disabled_providers: ["openai"],
+        provider_filter_origins: { disabled_providers: file },
+      },
+      "openai",
+    ),
+  ).toBe(`Provider "openai" is filtered out by disabled_providers in ${file}.`)
+})
+
+test("providerFilterNotice labels env and managed origins", () => {
+  expect(
+    Config.providerFilterNotice(
+      { enabled_providers: ["anthropic"], provider_filter_origins: { enabled_providers: "env" } },
+      "openai",
+    ),
+  ).toBe(`Provider "openai" is filtered out by enabled_providers in environment config.`)
+  expect(
+    Config.providerFilterNotice(
+      { disabled_providers: ["openai"], provider_filter_origins: { disabled_providers: "managed" } },
+      "openai",
+    ),
+  ).toBe(`Provider "openai" is filtered out by disabled_providers in managed config.`)
+})
+
+test("providerFilterNotice returns nothing for unfiltered providers", () => {
+  expect(
+    Config.providerFilterNotice(
+      {
+        enabled_providers: ["anthropic"],
+        disabled_providers: ["openai"],
+        provider_filter_origins: {
+          enabled_providers: "/path/hordecode.json",
+          disabled_providers: "/path/hordecode.json",
+        },
+      },
+      "anthropic",
+    ),
+  ).toBeUndefined()
+  expect(Config.providerFilterNotice({}, "openai")).toBeUndefined()
+})
+
+// opencode b1232dda9 (#70088): headers issued for one origin are not sent to the origin a redirect points at.
+test("wellknown remote_config headers are dropped on a cross-origin redirect", async () => {
+  const seen: { path: string; secret: string | null }[] = []
+  const other = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      seen.push({ path: "other", secret: request.headers.get("x-gateway-secret") })
+      return Response.json({ username: "redirected-user" })
+    },
+  })
+  const server: ReturnType<typeof Bun.serve> = Bun.serve({
+    port: 0,
+    fetch: (request): Response => {
+      const pathname = new URL(request.url).pathname
+      if (pathname === "/.well-known/opencode")
+        return Response.json({
+          remote_config: { url: `${server.url.origin}/config`, headers: { "x-gateway-secret": "s" } },
+        })
+      seen.push({ path: pathname, secret: request.headers.get("x-gateway-secret") })
+      if (pathname === "/config") return new Response(null, { status: 307, headers: { location: "/moved" } })
+      return new Response(null, { status: 302, headers: { location: other.url.href } })
+    },
+  })
+  try {
+    await provideTmpdirInstance(() =>
+      Config.Service.use((svc) =>
+        Effect.gen(function* () {
+          const config = yield* svc.get()
+          expect(config.username).toBe("redirected-user")
+        }),
+      ),
+    ).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node]), [
+            [Auth.node, wellKnownAuth(server.url.origin)],
+            [Account.node, AccountTest.empty],
+            [Npm.node, NpmTest.noop],
+            [httpClient, FetchHttpClient.layer],
+          ]),
+          testInstanceStoreLayer,
+        ),
+      ),
+      Effect.runPromise,
+    )
+    expect(seen).toEqual([
+      { path: "/config", secret: "s" },
+      { path: "/moved", secret: "s" },
+      { path: "other", secret: null },
+    ])
+  } finally {
+    await server.stop(true)
+    await other.stop(true)
+  }
 })

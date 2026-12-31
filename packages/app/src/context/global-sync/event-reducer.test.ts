@@ -555,6 +555,59 @@ describe("applyDirectoryEvent", () => {
     expect(store.question[sessionID]?.map((x) => x.id)).toEqual(["q_1", "q_3"])
   })
 
+  test("warms a session missing from the store when a permission is asked", () => {
+    const warmed: string[] = []
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })] }))
+
+    applyDirectoryEvent({
+      event: { type: "permission.asked", properties: permissionRequest("perm_1", "child") },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+      warmSession: (sessionID) => warmed.push(sessionID),
+    })
+
+    expect(warmed).toEqual(["child"])
+  })
+
+  test("warms a session missing from the store when a question is asked", () => {
+    const warmed: string[] = []
+    const [store, setStore] = createStore(baseState({ session: [rootSession({ id: "root" })] }))
+
+    applyDirectoryEvent({
+      event: { type: "question.asked", properties: questionRequest("q_1", "grandchild") },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+      warmSession: (sessionID) => warmed.push(sessionID),
+    })
+
+    expect(warmed).toEqual(["grandchild"])
+  })
+
+  test("does not warm a session already present in the store", () => {
+    const warmed: string[] = []
+    const [store, setStore] = createStore(
+      baseState({ session: [rootSession({ id: "root" }), rootSession({ id: "child", parentID: "root" })] }),
+    )
+
+    applyDirectoryEvent({
+      event: { type: "permission.asked", properties: permissionRequest("perm_1", "child") },
+      store,
+      setStore,
+      push() {},
+      directory: "/tmp",
+      loadLsp() {},
+      warmSession: (sessionID) => warmed.push(sessionID),
+    })
+
+    expect(warmed).toEqual([])
+  })
+
   test("updates vcs branch in store and cache", () => {
     const [store, setStore] = createStore(baseState({ vcs: { branch: "main", default_branch: "main" } }))
     const [cacheStore, setCacheStore] = createStore({

@@ -21,7 +21,7 @@ export const ControlPlaneApi = HttpApi.make("controlPlane").add(
     .add(
       HttpApiEndpoint.post("moveSession", `${root}/move-session`, {
         payload: MoveSessionPayload,
-        success: described(HttpApiSchema.NoContent, "Session moved"),
+        success: described(MoveSession.Output, "Session moved"),
         error: ApiMoveSessionError,
       }).annotateMerge(
         OpenApi.annotations({

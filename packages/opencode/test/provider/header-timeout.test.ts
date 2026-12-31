@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { createServer, type Server } from "node:http"
 import { streamText } from "ai"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -13,6 +13,7 @@ import { testProviderConfig } from "../lib/test-provider"
 import { Env } from "@/env"
 import { Plugin } from "@/plugin"
 import { Provider } from "@/provider/provider"
+import { defaultHeaderTimeout, timeoutFetch } from "@/provider/provider"
 import { ProviderError } from "@/provider/error"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionRetry } from "@/session/retry"
@@ -311,6 +312,120 @@ it.live("cloudflare-ai-gateway applies headerTimeout when response headers do no
 
 // Routes the gateway provider's requests to `respond` through the configured custom fetch, which
 // the timeout wrapper calls instead of the global fetch. Returns the requested URLs.
+test("deepseek and gemini families default to a 10 minute header timeout", () => {
+  expect(defaultHeaderTimeout("deepseek-flash")).toBe(600_000)
+  expect(defaultHeaderTimeout("gemini-pro")).toBe(600_000)
+  expect(defaultHeaderTimeout("claude-sonnet")).toBe(300_000)
+  expect(defaultHeaderTimeout(undefined)).toBe(300_000)
+})
+
+test("timeoutFetch retries once without sampling parameters named by a 400", async () => {
+  const bodies: string[] = []
+  let calls = 0
+  const wrapped = timeoutFetch({
+    headerTimeout: false,
+    chunkTimeout: false,
+    fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1
+      bodies.push(String(init?.body))
+      if (calls === 1)
+        return new Response(JSON.stringify({ error: { message: "Unsupported parameter: temperature" } }), {
+          status: 400,
+        })
+      return new Response("ok")
+    },
+  })
+  const response = await wrapped("https://example.test/v1/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", temperature: 0.3, top_p: 0.9, top_k: 5, messages: [] }),
+  })
+  expect(response.status).toBe(200)
+  expect(calls).toBe(2)
+  expect(JSON.parse(bodies[1]!)).toEqual({ model: "m", messages: [] })
+})
+
+test("timeoutFetch does not retry a 400 that names no sampling parameter", async () => {
+  let calls = 0
+  const wrapped = timeoutFetch({
+    headerTimeout: false,
+    chunkTimeout: false,
+    fetch: async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { message: "Unknown model" } }), { status: 400 })
+    },
+  })
+  const response = await wrapped("https://example.test/v1/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", temperature: 0.3, messages: [] }),
+  })
+  expect(response.status).toBe(400)
+  expect(calls).toBe(1)
+})
+
+test("the sampling-parameter retry keeps its own header timeout", async () => {
+  let calls = 0
+  const signals: AbortSignal[] = []
+  const wrapped = timeoutFetch({
+    headerTimeout: 40,
+    chunkTimeout: false,
+    fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1
+      signals.push(init!.signal as AbortSignal)
+      if (calls === 1)
+        return new Response(JSON.stringify({ error: { message: "Unsupported parameter: temperature" } }), {
+          status: 400,
+        })
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init!.signal as AbortSignal
+        signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")))
+      })
+    },
+  })
+  const outcome = await Promise.race([
+    wrapped("https://example.test/v1/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", temperature: 0.3 }),
+    }).then(
+      () => "resolved",
+      () => "rejected",
+    ),
+    new Promise<string>((resolve) => setTimeout(() => resolve("no-abort"), 1_000)),
+  ])
+  expect(calls).toBe(2)
+  expect(outcome).toBe("rejected")
+  expect(signals[1]?.aborted).toBe(true)
+})
+
+test("the sampling-parameter retry strips generationConfig keys", async () => {
+  const bodies: string[] = []
+  let calls = 0
+  const wrapped = timeoutFetch({
+    headerTimeout: false,
+    chunkTimeout: false,
+    fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1
+      bodies.push(String(init?.body))
+      if (calls === 1)
+        return new Response(JSON.stringify({ error: { message: "temperature is not supported" } }), { status: 400 })
+      return new Response("ok")
+    },
+  })
+  const response = await wrapped("https://example.test/v1/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gemini-pro",
+      generationConfig: { temperature: 0.2, topP: 0.9, topK: 5, candidateCount: 1 },
+    }),
+  })
+  expect(response.status).toBe(200)
+  expect(calls).toBe(2)
+  expect(JSON.parse(bodies[1]!)).toEqual({ model: "gemini-pro", generationConfig: { candidateCount: 1 } })
+})
+
 function setupGateway(respond: (init?: RequestInit) => Promise<Response>) {
   return Effect.gen(function* () {
     yield* Env.use.set("CLOUDFLARE_ACCOUNT_ID", "test-account")

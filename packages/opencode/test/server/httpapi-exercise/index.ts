@@ -115,6 +115,18 @@ const scenarios: Scenario[] = [
       },
       "status",
     ),
+  http.protected
+    .post("/global/reload", "global.reload")
+    .global()
+    .mutating()
+    .json(
+      200,
+      (body) => {
+        object(body)
+        check(typeof body.running === "number", "global reload should say how many sessions it waits for")
+      },
+      "status",
+    ),
   http.protected.get("/path", "path.get").json(200, (body, ctx) => {
     object(body)
     check(body.directory === ctx.directory, "directory should resolve from x-opencode-directory")

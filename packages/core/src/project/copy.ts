@@ -241,6 +241,7 @@ const layer = Layer.effect(
         Effect.map((sets) => new Map(sets.flat(2).map((item) => [item.directory, item] as const)).values().toArray()),
       )
       const removed = checked.filter((item) => !item.exists).map((item) => item.directory)
+      // Upstream opencode v1.19.6 packages/core/src/project/copy.ts:245 has no transaction label.
       const result = yield* db
         .transaction((tx) =>
           Effect.all({
@@ -259,6 +260,7 @@ const layer = Layer.effect(
               directories.remove({ projectID: input.projectID, directory }, tx),
             ),
           }),
+          { label: "project.copy" },
         )
         .pipe(Effect.orDie)
       const changes = {

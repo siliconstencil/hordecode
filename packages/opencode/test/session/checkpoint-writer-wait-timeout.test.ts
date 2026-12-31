@@ -24,17 +24,20 @@
 //      absent for cancelled, per fork's WriterSettlement contract).
 //   6. waitForWriterSettlement surfaces the same classification as waitForWriter
 //      and adds a "no-writer" path with no failure field.
-//   7. A writer that settled and left the map (G3-D7) still answers with its
+//   7. A writer that settled and left the map still answers with its
 //      outcome and classification instead of "no-writer".
 
 delete process.env["OPENCODE_DB"]
 
 import { it } from "bun:test"
 import { Effect } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import {
   useCheckpointHarness,
   resetCheckpointHarness,
   runWithCheckpoint,
+  runWithCheckpointAtTestClock,
+  cancelledWriters,
   seedParent,
   promptOps,
   lastSpawned,
@@ -45,6 +48,8 @@ import {
   expect,
   describe,
 } from "../lib/checkpoint-harness"
+import { recentCheckpointNotices } from "@opencode-ai/core/session/checkpoint"
+import { GlobalBus } from "@/bus/global"
 import type { AgentOutcome, FailureInfo } from "@opencode-ai/supervisor/spawn"
 
 const makeFailure = (overrides: Partial<FailureInfo> = {}): FailureInfo => ({
@@ -159,7 +164,7 @@ describe("checkpoint waitForWriter + waitForWriterSettlement", () => {
     )
   })
 
-  // G3-D7: prune calls tryStartCheckpointWriter and only then
+  // Prune calls tryStartCheckpointWriter and only then
   // waitForWriterSettlement. A fast writer can settle and leave the writers
   // map in that window; the settlement must still be its real outcome (with
   // its failure classification), not "no-writer".
@@ -211,5 +216,50 @@ describe("checkpoint waitForWriter + waitForWriterSettlement", () => {
         expect(outcome).toBe("failure")
       }),
     )
+  })
+})
+
+describe("checkpoint writer timeout cancellation", () => {
+  beforeAll(() => {
+    useCheckpointHarness()
+  })
+  afterEach(() => {
+    resetCheckpointHarness()
+  })
+
+  it("timeout cancels the writer child, records the failure, and settles as timeout", async () => {
+    const errors: string[] = []
+    const onEvent = (event: { payload: { type: string; properties?: { error?: { data?: { message?: string } } } } }) => {
+      if (event.payload.type === "session.error") errors.push(event.payload.properties?.error?.data?.message ?? "")
+    }
+    GlobalBus.on("event", onEvent)
+    let parent = ""
+    const settled = await runWithCheckpointAtTestClock((svc) =>
+      Effect.gen(function* () {
+        const { sessionID } = yield* Effect.sync(() => seedParent())
+        parent = sessionID
+        const started = yield* svc.tryStartCheckpointWriter({
+          sessionID,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: promptOps as never,
+        })
+        expect(started).toBe("started")
+        yield* TestClock.adjust("11 minutes")
+        // Let the watcher finish its cleanup on the live runtime.
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 100)))
+        return yield* svc.waitForWriterSettlement(sessionID)
+      }),
+    )
+    expect(cancelledWriters).toHaveLength(1)
+    expect(cancelledWriters[0]?.mode).toBe("forced")
+    expect(cancelledWriters[0]?.supervisorID).toBe("sup-1")
+    expect(settled.outcome).toBe("timeout")
+    expect(settled.failure).toEqual({ kind: "other", retryable: true, name: "TimeoutError" })
+    // Background work is not an error of the user's turn: `horde run` exits 1 on session.error.
+    GlobalBus.off("event", onEvent)
+    expect(errors).toEqual([])
+    expect(recentCheckpointNotices.get(parent as never)).toEqual([
+      "Checkpoint writer could not save the latest work; it will try again on the next checkpoint.",
+    ])
   })
 })

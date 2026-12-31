@@ -302,6 +302,8 @@ export type TuiAttention = {
 
 export type TuiThemeCurrent = {
   readonly primary: RGBA
+  /** Text-safe form of primary (themes whose primary fails text contrast set it); fall back to primary. */
+  readonly primaryText?: RGBA
   readonly secondary: RGBA
   readonly accent: RGBA
   readonly error: RGBA
@@ -400,6 +402,7 @@ export type TuiState = {
     permission: (sessionID: string) => ReadonlyArray<PermissionRequest>
     question: (sessionID: string) => ReadonlyArray<QuestionRequest>
     goal: (sessionID: string) => TuiSidebarGoalSync | undefined
+    contract?: (sessionID: string) => TuiSidebarContractSync | undefined
     task: (sessionID: string) => ReadonlyArray<TuiSidebarTaskItem>
     instructions: (sessionID: string) => ReadonlyArray<string> | undefined
   }
@@ -466,6 +469,17 @@ export type TuiSidebarGoalVerdict = {
   attempt: number
 }
 
+export type TuiSidebarContractSync = {
+  id: string
+  objective: string
+  status: string
+  reason?: string
+  passed: number
+  total: number
+  reentries: number
+  unattended: boolean
+}
+
 export type TuiSidebarGoalSync = {
   condition?: string
   verdicts: Record<string, TuiSidebarGoalVerdict>
@@ -478,6 +492,8 @@ export type TuiSidebarTaskItem = {
   summary: string
   owner: string | null
   ended_at: number | null
+  created_at?: number
+  last_event_at?: number
 }
 
 export type TuiSidebarFileItem = {

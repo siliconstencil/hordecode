@@ -13,6 +13,7 @@ export type ProviderModelNotFoundError = {
     providerID: string
     modelID: string
     suggestions?: string[]
+    needsCredentials?: boolean
   }
 }
 
@@ -96,6 +97,9 @@ export function parseReadableConfigInvalidError(errorInput: ConfigInvalidError, 
 function parseReadableProviderModelNotFoundError(errorInput: ProviderModelNotFoundError, translator?: Translator) {
   const p = errorInput.data.providerID.trim()
   const m = errorInput.data.modelID.trim()
+  if (errorInput.data.needsCredentials === true) {
+    return `Model ${p}/${m} needs credentials. Run /connect ${p}.`
+  }
   const list = (errorInput.data.suggestions ?? []).map((v) => v.trim()).filter(Boolean)
   const body = tr(translator, "error.chain.modelNotFound", `Model not found: ${p}/${m}`, { provider: p, model: m })
   const tail = tr(translator, "error.chain.checkConfig", "Check your config (opencode.json) provider/model names")

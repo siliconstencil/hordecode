@@ -8,6 +8,7 @@ import { Process } from "../util/process"
 const AZURE_COGNITIVE_SERVICES_SCOPE = "https://cognitiveservices.azure.com/.default"
 const AZURE_FOUNDRY_SCOPE = "https://ai.azure.com/.default"
 const AZURE_TOKEN_REFRESH_BUFFER = 60_000
+const AZURE_CLI_TIMEOUT_MS = 30_000
 
 const AzureCliToken = Schema.Struct({
   accessToken: Schema.NonEmptyString,
@@ -15,7 +16,7 @@ const AzureCliToken = Schema.Struct({
   expiresOn: Schema.optional(Schema.NonEmptyString),
 })
 const decodeAzureCliToken = Schema.decodeUnknownPromise(AzureCliToken)
-type AzureCommand = (args: string[]) => Promise<unknown>
+type AzureCommand = (args: string[], signal?: AbortSignal) => Promise<unknown>
 
 export async function AzureAuthPlugin(): Promise<Hooks> {
   const available = Boolean(which("az"))
@@ -26,14 +27,27 @@ export function createAzureAuthHooks(
   run: AzureCommand,
   request: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
   available: boolean,
+  timeoutMs = AZURE_CLI_TIMEOUT_MS,
 ): Hooks {
   const tokens = new Map<string, { token: string; expires: number }>()
   async function token(scope: string) {
     const cached = tokens.get(scope)
     if (cached && cached.expires - Date.now() > AZURE_TOKEN_REFRESH_BUFFER) return cached.token
 
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        reject(new Error("Azure CLI token request timed out. Run /connect azure or check your Azure CLI sign-in."))
+      }, timeoutMs)
+      timer.unref?.()
+    })
     const result = await decodeAzureCliToken(
-      await run(["account", "get-access-token", "--scope", scope, "--output", "json"]),
+      await Promise.race([
+        run(["account", "get-access-token", "--scope", scope, "--output", "json"], controller.signal),
+        timeout,
+      ]).finally(() => clearTimeout(timer)),
     )
     const expires = result.expires_on !== undefined ? result.expires_on * 1000 : Date.parse(result.expiresOn ?? "")
     if (!Number.isFinite(expires)) throw new Error("Azure CLI returned an invalid token expiration")
@@ -109,8 +123,8 @@ export function createAzureAuthHooks(
   return hooks
 }
 
-async function runAzure(args: string[]): Promise<unknown> {
-  const result = await Process.run([which("az") ?? "az", ...args])
+async function runAzure(args: string[], signal?: AbortSignal): Promise<unknown> {
+  const result = await Process.run([which("az") ?? "az", ...args], { abort: signal })
   return JSON.parse(result.stdout.toString())
 }
 

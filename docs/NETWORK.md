@@ -23,15 +23,20 @@ value wins when both are set.
 | Your model providers | Each agent turn with that provider's model | The conversation, tool results and your key, as for any API client. The default `User-Agent` is `hordecode/<version>`; some providers also receive attribution headers naming Hordecode |
 | ChatGPT sign-in (`auth.openai.com`, `chatgpt.com`), GitHub Copilot (`github.com`, `api.githubcopilot.com`) | After you sign in with that provider | The sign-in flow, then model requests |
 | opencode Zen and opencode Go (`opencode.ai`) | When you use those providers with your API key | Model requests |
-| Any URL the model fetches (`webfetch`) | A tool call; the build agent asks before each fetch by default | The request for that URL |
+| Any URL the model fetches (`webfetch`) | A tool call; the build agent asks before each fetch by default. Denying `webfetch` removes the tool only; shell commands (`curl`, `wget`) follow the `bash` permission | The request for that URL |
 | `mcp.exa.ai`, `search.parallel.ai` | The `websearch` tool, with `HORDECODE_ENABLE_EXA=1` or `HORDECODE_ENABLE_PARALLEL=1` | The search query |
 | `huggingface.co` | First semantic memory search with `memory.embedding` enabled | The embedding model download, about 133 MB, once |
+| `huggingface.co` | A project is opened, or memory is searched, with `memory.rerank` enabled and no cached model | The reranker model download, about 296 MB, once |
 | npm registry | Plugins listed in `plugin`; provider SDK packages for the providers you use | Package downloads |
 | npm registry, GitHub releases | Language servers (`lsp`) and formatters (`formatter`) you enable, installed on first use | Package and archive downloads; `HORDECODE_DISABLE_LSP_DOWNLOAD=1` stops those downloads and installs, so a server with no warm cache does not start. A managed server already cached still starts |
 | URLs in `instructions`, `skills.urls` and remote `references` | Loading the config, skills or references you list | Plain GETs |
 | Your MCP servers and remote workspaces | When configured | MCP and workspace traffic |
 | Your GitHub token broker (`OIDC_BASE_URL`) | `horde github run` in GitHub Actions, when configured | The Actions OIDC token |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | When you set it | Logs and traces |
+
+Model files are pinned by revision and hash. Before any request the cache directory, the transformers package cache and the
+Hugging Face hub cache are searched; a file that is present and matches is used as it is. A missing or mismatching file is
+downloaded to a temporary name, checked and renamed, with two attempts per file and a notice for each download or failure.
 
 ## Install script
 

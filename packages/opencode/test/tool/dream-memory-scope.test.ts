@@ -82,6 +82,11 @@ const memoryLayer = Layer.succeed(
       Effect.succeed(
         rows.filter((row) => scopeMatch(row, input)).map(({ body: _body, ...rest }) => ({ ...rest })),
       ),
+    searchWithMode: (input: { scope?: string; scope_id?: string; defaultProjectId?: string }) =>
+      Effect.succeed({
+        mode: "bm25",
+        hits: rows.filter((row) => scopeMatch(row, input)).map(({ body: _body, ...rest }) => ({ ...rest })),
+      }),
     status: () => Effect.succeed({ total: rows.length }),
     dump: (input?: { limit?: number; offset?: number }) =>
       Effect.succeed({

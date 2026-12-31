@@ -2,7 +2,14 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
 import { Session } from "@/session/session"
-import { assertDreamScopeTarget, currentProjectKey, dreamMemoryScope, resolveAddScope, WRITE_SCOPES } from "./memory-scope"
+import {
+  assertDreamScopeTarget,
+  currentProjectKey,
+  dreamMemoryScope,
+  resolveAddScope,
+  sessionChain,
+  WRITE_SCOPES,
+} from "./memory-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 export const Parameters = Schema.Struct({
@@ -42,19 +49,7 @@ export const MemoryAddTool = Tool.define(
             )
           const sessionIDs =
             input.scope === "sessions" && input.scope_id
-              ? yield* Effect.gen(function* () {
-                  const ids = new Set<string>([ctx.sessionID])
-                  let cursor = ctx.sessionID
-                  for (let i = 0; i < 32; i++) {
-                    const info = yield* sessions
-                      .get(cursor)
-                      .pipe(Effect.catch(() => Effect.succeed(undefined)))
-                    if (!info?.parentID || ids.has(info.parentID)) break
-                    ids.add(info.parentID)
-                    cursor = info.parentID
-                  }
-                  return [...ids]
-                })
+              ? yield* sessionChain(ctx.sessionID, sessions)
               : undefined
           const resolved = resolveAddScope({
             scope: input.scope,

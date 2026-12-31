@@ -8,6 +8,17 @@ import type { Kind } from "@opencode-ai/core/history/extract"
 
 const AROUND_MAX_BYTES = 20 * 1024
 
+// Hordecode: times in the output are local with the UTC offset, the cron notice format
+// (packages/cron/src/scheduler.ts localTime) plus seconds, so the expanded TUI row matches the rest of
+// the TUI and the model still reads an unambiguous instant. Upstream opencode 1.19.6 has no history tool.
+export function localStamp(ms: number) {
+  const d = new Date(ms)
+  const pad = (n: number) => String(Math.abs(n)).padStart(2, "0")
+  const off = -d.getTimezoneOffset()
+  const zone = `${off >= 0 ? "+" : "-"}${pad(Math.trunc(off / 60))}:${pad(off % 60)}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${zone}`
+}
+
 export const Parameters = Schema.Struct({
   operation: Schema.String.annotate({
     description: "search: FTS BM25; around: pull message context; get: read one part by id",
@@ -24,6 +35,9 @@ export const Parameters = Schema.Struct({
   time_after: Schema.optional(Schema.Number).annotate({ description: "Unix ms" }),
   time_before: Schema.optional(Schema.Number),
   limit: Schema.optional(Schema.Number).annotate({ description: "Max 50, default 10" }),
+  archive: Schema.optional(Schema.Boolean).annotate({
+    description: "search=true also searches inside archived (cold or sealed) months; slower",
+  }),
   message_id: Schema.optional(Schema.String).annotate({
     description: "Anchor message id. Required for operation=around.",
   }),
@@ -57,8 +71,10 @@ export const HistoryTool = Tool.define<typeof Parameters, { count?: number; trun
                 metadata: { count: 0 },
               }
             }
+            const asked = ctx.messages.findLast((message) => message.info.role === "user")?.info.time.created
             const hits = yield* history.search({
               query: args.query,
+              ...(asked === undefined ? {} : { current: { session_id: ctx.sessionID, since: asked } }),
               scope: args.scope as "project" | "global" | undefined,
               session_id: args.session_id,
               kind: args.kind as Kind[] | undefined,
@@ -67,25 +83,65 @@ export const HistoryTool = Tool.define<typeof Parameters, { count?: number; trun
               time_before: args.time_before,
               limit: args.limit,
             })
-            if (hits.length === 0) {
+            // Fork addition: upstream opencode v1.19.6 has no archive tiers. The catalogue
+            // (small, always hot) is searched on every call; month files only with archive=true.
+            const archived = yield* history
+              .searchArchive({
+                query: args.query,
+                scope: args.scope as "project" | "global" | undefined,
+                session_id: args.session_id,
+                time_after: args.time_after,
+                time_before: args.time_before,
+                limit: args.limit,
+                deep: args.archive === true,
+              })
+              .pipe(Effect.catchCause(() => Effect.succeed({ catalog: [], deep: [], unread: ["the archive"] })))
+            const all = [...hits, ...archived.deep]
+            // "0 matches" from a file that could not be read is not an answer.
+            const unread = archived.unread.length
+              ? `Not searched, could not be read: ${archived.unread.join(", ")}. A match there is not shown.`
+              : ""
+            if (all.length === 0 && archived.catalog.length === 0) {
               return {
                 title: "History search: 0 matches",
-                output: `0 matches for "${args.query}". Try memory search if you haven't, or broaden the query.`,
+                output: `0 matches for "${args.query}". Try memory search if you haven't, or broaden the query.${args.archive ? "" : " Pass archive=true to search archived months too."}${unread ? ` ${unread}` : ""}`,
                 metadata: { count: 0 },
               }
             }
-            const lines = [`Found ${hits.length} match${hits.length === 1 ? "" : "es"}:`, ""]
+            const lines = [`Found ${all.length} match${all.length === 1 ? "" : "es"}:`, ""]
             for (const h of hits) {
               const kindLabel = h.tool_name ? `${h.kind} . ${h.tool_name}` : h.kind
               lines.push(`### ${h.session_id} ${h.message_id}  (${kindLabel})`)
-              lines.push(`Time: ${new Date(h.time_created).toISOString()}, Score: ${h.score.toFixed(3)}`)
+              lines.push(`Time: ${localStamp(h.time_created)}, Score: ${h.score.toFixed(3)}`)
               lines.push(h.snippet)
               lines.push("")
             }
+            for (const h of archived.deep) {
+              const kindLabel = h.tool_name ? `${h.kind} . ${h.tool_name}` : h.kind
+              lines.push(`### ${h.session_id} ${h.message_id}  (${kindLabel}, archived)`)
+              lines.push(`Time: ${localStamp(h.time_created)}, Score: ${h.score.toFixed(3)}`)
+              lines.push(h.snippet)
+              lines.push("")
+            }
+            if (archived.catalog.length > 0) {
+              lines.push(`Archived sessions matching (catalogue, ${archived.catalog.length}):`)
+              for (const c of archived.catalog) {
+                const month = c.time_to ? localStamp(c.time_to).slice(0, 7) : "?"
+                lines.push(`- ${c.session_id} "${c.title}" ${month}, ${c.part_rows} parts${c.sealed ? ", sealed" : ""}`)
+                const topic = c.topics.split("\n")[0]
+                if (topic) lines.push(`  ${topic.slice(0, 160)}`)
+              }
+              lines.push(
+                args.archive
+                  ? "Use around with a message id above, or open the session, to restore it."
+                  : "Pass archive=true to search inside them; around or opening a session restores it.",
+              )
+            }
+            if (unread) lines.push(unread)
             return {
-              title: `History search: ${hits.length} match${hits.length === 1 ? "" : "es"}`,
+              title: `History search: ${all.length} match${all.length === 1 ? "" : "es"}${archived.catalog.length ? `, ${archived.catalog.length} archived` : ""}`,
               output: lines.join("\n"),
-              metadata: { count: hits.length },
+              metadata: { count: all.length },
             }
           }
 
@@ -153,7 +209,7 @@ export const HistoryTool = Tool.define<typeof Parameters, { count?: number; trun
           ]
           for (const m of around.messages) {
             const prefix = m.matched ? ">>>" : "---"
-            lines.push(`${prefix} ${m.message_id} (${new Date(m.time_created).toISOString()})`)
+            lines.push(`${prefix} ${m.message_id} (${localStamp(m.time_created)})`)
             for (const p of m.parts) {
               const head = p.tool_name ? `${p.type} (${p.tool_name})` : p.type
               lines.push(`  ${p.role} . ${head}:`)

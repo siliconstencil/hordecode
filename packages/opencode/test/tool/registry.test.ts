@@ -9,6 +9,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { memoMap } from "@opencode-ai/core/effect/memo-map"
 import { Database } from "@opencode-ai/core/database/database"
 import { ToolRegistry } from "@/tool/registry"
+import { PERMISSION_NAMES } from "@/permission/names"
 import { Tool } from "@/tool/tool"
 import { disposeAllInstances, TestInstance, trackTmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -27,6 +28,7 @@ import { MCP } from "@/mcp"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import { InstanceStore } from "@/project/instance-store"
 import { InstanceBootstrap } from "@/project/bootstrap"
+import { Permission } from "@/permission"
 
 const configLayer = TestConfig.layer({
   directories: () => InstanceState.directory.pipe(Effect.map((dir) => [path.join(dir, ".opencode")])),
@@ -118,6 +120,8 @@ const withCodeMode = testEffect(
                 inputSchema: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
               } as MCPToolDef,
               client: {} as MCP.McpTool["client"],
+              server: "weather",
+              timeouts: { startup: 30_000, catalog: 30_000, idle: 60_000, execution: 3_600_000 },
             },
           }),
         clients: () => Effect.succeed({ weather: {} as any }),
@@ -159,6 +163,30 @@ const withPeer = testEffect(
   ]),
 )
 
+// Permissive user permissions, used to prove hidden agent toolAllowlist ceilings hold.
+const permissiveHiddenConfigLayer = TestConfig.layer({
+  directories: () => InstanceState.directory.pipe(Effect.map((dir) => [path.join(dir, ".opencode")])),
+  get: () =>
+    Effect.succeed({
+      permission: { "*": "allow" as const },
+      agent: {
+        title: { permission: { "*": "allow" as const } },
+        summary: { permission: { "*": "allow" as const } },
+        compaction: { permission: { "*": "allow" as const } },
+        dream: { permission: { "*": "allow" as const } },
+        distill: { permission: { "*": "allow" as const } },
+      },
+    }),
+})
+const withPermissiveHidden = testEffect(
+  AppNodeBuilder.build(root, [
+    [Config.node, permissiveHiddenConfigLayer],
+    [RuntimeFlags.node, RuntimeFlags.layer()],
+    [Database.node, databaseLayer],
+    [InstanceStore.bootstrapNode, noopBootstrap],
+  ]),
+)
+
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -168,6 +196,8 @@ describe("tool.registry", () => {
     Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service
       const ids = yield* registry.ids()
+      // permission/names.ts must know every built-in tool, or a correct permission rule is reported as a typo.
+      expect(ids.filter((id) => !PERMISSION_NAMES.includes(id))).toEqual([])
 
       expect(ids).not.toContain("task_status")
     }),
@@ -181,6 +211,25 @@ describe("tool.registry", () => {
       expect(ids).not.toContain("execute")
     }),
   )
+
+  for (const [name, tool] of [
+    ["HORDECODE_EXPERIMENTAL_WORKFLOW_TOOL", "workflow"],
+    ["HORDECODE_EXPERIMENTAL_CRON", "cron"],
+  ] as const) {
+    it.instance(`a feature switched off keeps no ${tool} tool`, () =>
+      Effect.gen(function* () {
+        const saved = process.env[name]
+        process.env[name] = "false"
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (saved === undefined) delete process.env[name]
+            else process.env[name] = saved
+          }),
+        )
+        expect(yield* (yield* ToolRegistry.Service).ids()).not.toContain(tool)
+      }),
+    )
+  }
 
   it.instance("does not expose hashline tools by default", () =>
     Effect.gen(function* () {
@@ -217,10 +266,11 @@ describe("tool.registry", () => {
 
       expect(ids).not.toContain("peer_send")
       expect(ids).not.toContain("peer_receipt")
+      expect(ids).not.toContain("peer_list")
     }),
   )
 
-  withPeer.instance("exposes exactly two peer tools when peer.enabled is true", () =>
+  withPeer.instance("exposes exactly three peer tools when peer.enabled is true", () =>
     Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service
       const agents = yield* Agent.Service
@@ -233,12 +283,73 @@ describe("tool.registry", () => {
 
       expect(ids).toContain("peer_send")
       expect(ids).toContain("peer_receipt")
-      const withoutPeer = tools.filter((tool) => tool.id !== "peer_send" && tool.id !== "peer_receipt")
-      expect(tools.length - withoutPeer.length).toBe(2)
+      expect(ids).toContain("peer_list")
+      const peerIds = new Set(["peer_send", "peer_receipt", "peer_list"])
+      const withoutPeer = tools.filter((tool) => !peerIds.has(tool.id))
+      expect(tools.length - withoutPeer.length).toBe(3)
       const bytes = tools
-        .filter((tool) => tool.id === "peer_send" || tool.id === "peer_receipt")
+        .filter((tool) => peerIds.has(tool.id))
         .reduce((total, tool) => total + tool.description.length + JSON.stringify(ToolJsonSchema.fromTool(tool)).length, 0)
       console.log(`peer tool schema bytes=${bytes}`)
+    }),
+  )
+
+  // MiMo 0.1.12 tool/registry.ts:387-392; invalid and mcp_tool_search always stay.
+  it.instance("agent toolAllowlist limits the tools the agent sees", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const base = yield* agents.defaultInfo()
+      const all = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ModelV2.ID.make("test"),
+        agent: base,
+      })
+      const limited = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ModelV2.ID.make("test"),
+        agent: { ...base, toolAllowlist: ["read", "grep"] },
+      })
+      const ids = limited.map((tool) => tool.id).toSorted()
+      expect(all.length).toBeGreaterThan(ids.length)
+      expect(ids.filter((id) => id !== "invalid" && id !== "mcp_tool_search")).toEqual(["grep", "read"])
+    }),
+  )
+
+  // MiMo 0.1.12 agent/agent.ts:310,326,342,400-411,439-450; registry.ts:387-392.
+  withPermissiveHidden.instance("user permission cannot widen hidden agent toolAllowlist ceilings", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const list = yield* agents.list()
+      const byName = (name: string) => list.find((agent) => agent.name === name)
+      const visible = (ids: string[]) => ids.filter((id) => id !== "invalid" && id !== "mcp_tool_search")
+      const model = { providerID: ProviderV2.ID.opencode, modelID: ModelV2.ID.make("test") }
+
+      for (const name of ["title", "summary", "compaction"]) {
+        const agent = byName(name)!
+        expect(Permission.evaluate("bash", "*", Agent.runtimePermission(agent)).action).toBe("allow")
+        const tools = yield* registry.tools({ ...model, agent })
+        expect(visible(tools.map((tool) => tool.id))).toEqual([])
+      }
+
+      const dream = byName("dream")!
+      expect(Permission.evaluate("bash", "*", Agent.runtimePermission(dream)).action).toBe("allow")
+      const dreamTools = yield* registry.tools({ ...model, agent: dream })
+      const dreamIds = visible(dreamTools.map((tool) => tool.id))
+      expect(dreamIds).toContain("bash")
+      expect(dreamIds).toContain("read")
+      expect(dreamIds.every((id) => dream!.toolAllowlist!.includes(id))).toBe(true)
+    }),
+  )
+
+  // MiMo 0.1.12 tool/registry.ts:261,294 registers plan_exit unconditionally; plan_enter is Hordecode-only.
+  it.instance("exposes plan_exit by default and keeps plan_enter behind experimentalPlanMode", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const ids = yield* registry.ids()
+      expect(ids).toContain("plan_exit")
+      expect(ids).not.toContain("plan_enter")
     }),
   )
 

@@ -137,13 +137,17 @@ export const InstanceApi = HttpApi.make("instance")
           }),
         ),
         HttpApiEndpoint.get("command", InstancePaths.command, {
-          query: WorkspaceRoutingQuery,
+          query: Schema.Struct({
+            ...WorkspaceRoutingQueryFields,
+            wait: Schema.optional(Schema.Literals(["true", "false"])),
+          }),
           success: described(Schema.Array(Command.Info), "List of commands"),
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "command.list",
             summary: "List commands",
-            description: "Get a list of all available commands in the OpenCode system.",
+            description: 
+              "Get a list of all available commands in the OpenCode system. With wait=false the prompts of MCP servers that are still starting are left out.",
           }),
         ),
         HttpApiEndpoint.get("agent", InstancePaths.agent, {

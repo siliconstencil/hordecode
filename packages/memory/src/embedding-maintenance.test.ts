@@ -8,6 +8,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { BACKFILL_BATCH, BACKFILL_MAX_PER_PASS, backfillEmbeddings, reconcileMemory } from "./reconcile"
 import { Service as EmbeddingService } from "./embedding/service"
 import { Service as VectorStoreService, createTestStore, encodeEmbedding } from "./embedding/vector-store"
@@ -55,7 +56,7 @@ async function withStack<A>(fn: (ctx: Record<string, any>) => Effect.Effect<A, a
   const config = { embedding: true }
   const dbLayer = Database.layerFromPath(":memory:")
   const deps = Layer.mergeAll(dbLayer, makeConfigLayer(config), emb.layer, Layer.succeed(VectorStoreService, store))
-  const all = Layer.merge(memoryLayer.pipe(Layer.provide(deps)), deps)
+  const all = Layer.merge(memoryLayer.pipe(Layer.provide(Layer.mergeAll(deps, memoryLockDeps))), deps)
   const program = Effect.gen(function* () {
     const mem = yield* MemoryService
     const database = yield* Database.Service

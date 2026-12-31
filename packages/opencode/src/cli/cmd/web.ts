@@ -2,7 +2,6 @@ import { Effect } from "effect"
 import { UI } from "../ui"
 import { effectCmd, fail } from "../effect-cmd"
 import { withNetworkOptions, resolveNetworkOptions } from "../network"
-import { Flag } from "@opencode-ai/core/flag/flag"
 import { openUrl } from "@opencode-ai/core/open"
 import { networkInterfaces } from "os"
 
@@ -47,14 +46,24 @@ export const WebCommand = effectCmd({
     }
 
     const { Server } = yield* Effect.promise(() => import("../../server/server"))
-    if (!Flag.HORDECODE_SERVER_PASSWORD) {
-      UI.println(UI.Style.TEXT_WARNING_BOLD + "!  HORDECODE_SERVER_PASSWORD is not set; server is unsecured.")
-    }
     const opts = yield* resolveNetworkOptions(args)
     const server = yield* Effect.promise(() => Server.listen(opts))
     UI.empty()
     UI.println(UI.logo("  "))
     UI.empty()
+    // Fork delta: the browser opens with ?auth_token (consumed by app/src/entry.tsx);
+    // a generated password is printed so a reload or another browser can sign in.
+    const withToken = (link: string) => {
+      const target = new URL(link)
+      target.searchParams.set("auth_token", Buffer.from(`${server.auth.username}:${server.auth.password}`).toString("base64"))
+      return target.toString()
+    }
+    if (server.auth.generated)
+      UI.println(
+        UI.Style.TEXT_INFO_BOLD + "  Sign in:          ",
+        UI.Style.TEXT_NORMAL,
+        `username ${server.auth.username} password ${server.auth.password} (set HORDECODE_SERVER_PASSWORD to choose your own)`,
+      )
 
     if (opts.hostname === "0.0.0.0") {
       // Show localhost for local access
@@ -82,11 +91,11 @@ export const WebCommand = effectCmd({
       }
 
       // Open localhost in browser
-      openUrl(localhostUrl).catch(() => {})
+      openUrl(withToken(localhostUrl)).catch(() => {})
     } else {
       const displayUrl = server.url.toString()
       UI.println(UI.Style.TEXT_INFO_BOLD + "  Web interface:    ", UI.Style.TEXT_NORMAL, displayUrl)
-      openUrl(displayUrl).catch(() => {})
+      openUrl(withToken(displayUrl)).catch(() => {})
     }
 
     yield* Effect.never

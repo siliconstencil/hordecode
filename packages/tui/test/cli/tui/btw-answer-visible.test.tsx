@@ -11,6 +11,7 @@ import { TestTuiContexts } from "../../fixture/tui-environment"
 import {
   askSideQuestion,
   BTW_NO_SESSION,
+  btwHandoffText,
   isBtwQuestionRefused,
   matchBtwInput,
   type SideQuestionClient,
@@ -185,4 +186,34 @@ test("inline /btw /btw asks for a real question instead of sending the token", a
   } finally {
     await mounted.cleanup()
   }
+})
+
+// 11q: a side answer can be taken back to the session; it is offered, never sent.
+test("with a handoff target the answer dialog offers Use In Prompt", async () => {
+  await using tmp = await tmpdir()
+  const calls: string[] = []
+  const mounted = await mount({
+    root: tmp.path,
+    run: (dialog) =>
+      void askSideQuestion({
+        dialog,
+        client: client(calls),
+        sessionID: "ses_test",
+        question: "plan the fix",
+        onHandoff: () => {},
+      }),
+  })
+  try {
+    await waitFor(mounted.frame, "SIDE-ANSWER-42")
+    await waitFor(mounted.frame, "Use In Prompt")
+    expect(mounted.frame()).toContain("Close")
+  } finally {
+    await mounted.cleanup()
+  }
+})
+
+test("handoff text carries the question and the answer", () => {
+  const text = btwHandoffText("why?", "because")
+  expect(text).toContain("why?")
+  expect(text).toContain("because")
 })

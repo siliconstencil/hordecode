@@ -36,11 +36,16 @@ const AgentSchema = Schema.StructWithRest(
     }),
     maxSteps: Schema.optional(PositiveInt).annotate({ description: "@deprecated Use 'steps' field instead." }),
     permission: Schema.optional(ConfigPermissionV1.Info),
+    // MiMo 0.1.12 config/agent.ts:59-61. Was only in the unmounted twin
+    // core/src/config/agent.ts, so the key fell into `options` and reached the provider.
+    tool_allowlist: Schema.optional(Schema.mutable(Schema.Array(Schema.String))).annotate({
+      description: "Optional list of tool IDs allowed for this agent. When set, only these tools are available.",
+    }),
   }),
   [Schema.Record(Schema.String, Schema.Any)],
 )
 
-const KNOWN_KEYS = new Set([
+export const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "name",
   "model",
   "variant",
@@ -57,7 +62,31 @@ const KNOWN_KEYS = new Set([
   "permission",
   "disable",
   "tools",
+  "tool_allowlist",
 ])
+
+// Legacy `tools` -> permission mapping. write/edit/patch/multiedit collapse onto `edit`;
+// `task` gates both the task tool and the spawning supervisor tool. Callers merge an
+// explicit `permission` map on top so it wins over `tools`.
+export const toolsToPermission = (tools: Record<string, boolean> | undefined): ConfigPermissionV1.Info => {
+  const permission: ConfigPermissionV1.Info = {}
+  for (const [tool, enabled] of Object.entries(tools ?? {})) {
+    const action: ConfigPermissionV1.Action = enabled ? "allow" : "deny"
+    // MiMo 0.1.11/0.1.12 config/agent.ts:104-109 routes multiedit to edit and task to the spawning
+    // tool's permission; upstream core/src/v1/config/agent.ts:71 maps only write, edit and patch.
+    if (tool === "write" || tool === "edit" || tool === "patch" || tool === "multiedit") {
+      permission.edit = action
+      continue
+    }
+    if (tool === "task") {
+      permission.task = action
+      permission.supervisor = action
+      continue
+    }
+    permission[tool] = action
+  }
+  return permission
+}
 
 const normalize = (agent: Schema.Schema.Type<typeof AgentSchema>): Schema.Schema.Type<typeof AgentSchema> => {
   const options: Record<string, unknown> = { ...agent.options }
@@ -65,15 +94,7 @@ const normalize = (agent: Schema.Schema.Type<typeof AgentSchema>): Schema.Schema
     if (!KNOWN_KEYS.has(key)) options[key] = value
   }
 
-  const permission: ConfigPermissionV1.Info = {}
-  for (const [tool, enabled] of Object.entries(agent.tools ?? {})) {
-    const action = enabled ? "allow" : "deny"
-    if (tool === "write" || tool === "edit" || tool === "patch") {
-      permission.edit = action
-      continue
-    }
-    permission[tool] = action
-  }
+  const permission = toolsToPermission(agent.tools)
   globalThis.Object.assign(permission, agent.permission)
 
   const steps = agent.steps ?? agent.maxSteps

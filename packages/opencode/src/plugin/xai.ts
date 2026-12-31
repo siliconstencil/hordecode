@@ -22,8 +22,10 @@ const SCOPE = "openid profile email offline_access grok-cli:access api:access"
 const DEVICE_CODE_DEFAULT_INTERVAL_MS = 5_000
 const DEVICE_CODE_MIN_INTERVAL_MS = 1_000
 const DEVICE_CODE_SLOW_DOWN_INCREMENT_MS = 5_000
+// Reference: opencode 1.19.6 packages/opencode/src/plugin/xai.ts:25 uses 5 * 60 * 1000.
 const DEVICE_CODE_DEFAULT_EXPIRES_MS = 5 * 60 * 1000
 const OAUTH_POLLING_SAFETY_MARGIN_MS = 3_000
+const AUTH_REQUEST_TIMEOUT_MS = 30_000
 
 // Refresh the access token a little before it actually expires so a single
 // long-running tool call doesn't have to recover from a mid-flight 401.
@@ -32,6 +34,7 @@ const ACCESS_TOKEN_REFRESH_SKEW_MS = 120_000
 interface XaiAuthPluginOptions {
   tokenUrl?: string
   deviceAuthorizationUrl?: string
+  timeoutMs?: number
 }
 
 interface TokenResponse {
@@ -75,8 +78,16 @@ export function accessTokenIsExpiring(
   }
 }
 
+function requestTimeout(options: XaiAuthPluginOptions) {
+  return options.timeoutMs ?? AUTH_REQUEST_TIMEOUT_MS
+}
+
+function isTimeout(error: unknown) {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+}
+
 async function refreshAccessToken(refreshToken: string, options: XaiAuthPluginOptions = {}): Promise<TokenResponse> {
-  const response = await fetch(options.tokenUrl ?? TOKEN_URL, {
+  const init: RequestInit = {
     method: "POST",
     headers: authHeaders(),
     body: new URLSearchParams({
@@ -84,10 +95,23 @@ async function refreshAccessToken(refreshToken: string, options: XaiAuthPluginOp
       refresh_token: refreshToken,
       client_id: CLIENT_ID,
     }).toString(),
+  }
+  const response = await fetch(options.tokenUrl ?? TOKEN_URL, {
+    ...init,
+    signal: AbortSignal.timeout(requestTimeout(options)),
+  }).catch((error) => {
+    if (isTimeout(error)) {
+      throw new Error("xAI sign-in refresh timed out. Run /connect xai or check your network.")
+    }
+    throw new Error(
+      `xAI token refresh failed: ${error instanceof Error ? error.message : String(error)}. Run /connect xai or check your network.`,
+    )
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => "")
-    throw new Error(`xAI token refresh failed (${response.status})${detail ? `: ${detail}` : ""}`)
+    throw new Error(
+      `xAI token refresh failed (${response.status})${detail ? `: ${detail}` : ""}. Run /connect xai or check your network.`,
+    )
   }
   return response.json() as Promise<TokenResponse>
 }
@@ -116,6 +140,10 @@ export async function requestDeviceCode(options: XaiAuthPluginOptions = {}): Pro
       // FORK_DELTA: upstream opencode 1.19.6 packages/opencode/src/plugin/xai.ts:115 sends referrer opencode.
       referrer: "hordecode",
     }).toString(),
+    signal: AbortSignal.timeout(requestTimeout(options)),
+  }).catch((error) => {
+    if (isTimeout(error)) throw new Error("xAI device code request timed out. Check your network and try /connect xai again.")
+    throw error
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => "")
@@ -169,6 +197,10 @@ export async function pollDeviceCodeToken(
         client_id: CLIENT_ID,
         device_code: device.device_code,
       }).toString(),
+      signal: AbortSignal.timeout(requestTimeout(options)),
+    }).catch((error) => {
+      if (isTimeout(error)) throw new Error("xAI device authorization poll timed out - please re-run login")
+      throw error
     })
     if (response.ok) return (await response.json()) as TokenResponse
 
@@ -247,22 +279,18 @@ export async function XaiAuthPlugin(input: PluginInput, options: XaiAuthPluginOp
                   .then(async (tokens) => {
                     const refreshedExpires = Date.now() + (tokens.expires_in ?? 3600) * 1000
                     const refreshedRefresh = tokens.refresh_token || refreshToken
-                    // Persist the rotated pair as best-effort. xAI has already consumed the
-                    // old refresh_token by the time we get here; an auth.set failure leaves
-                    // the on-disk state stale but the in-memory result is still valid for
-                    // this turn. The next live refresh against the stale disk state will
-                    // 4xx and force re-login — a known cross-process limitation.
-                    await input.client.auth
-                      .set({
-                        path: { id: "xai" },
-                        body: {
-                          type: "oauth",
-                          access: tokens.access_token,
-                          refresh: refreshedRefresh,
-                          expires: refreshedExpires,
-                        },
-                      })
-                      .catch(() => {})
+                    // xAI has already consumed the old refresh_token by the time we get
+                    // here, so a persistence failure must fail the refresh instead of
+                    // leaving the caller to continue with an unpersisted rotated pair.
+                    await input.client.auth.set({
+                      path: { id: "xai" },
+                      body: {
+                        type: "oauth",
+                        access: tokens.access_token,
+                        refresh: refreshedRefresh,
+                        expires: refreshedExpires,
+                      },
+                    })
                     return { access: tokens.access_token, refresh: refreshedRefresh, expires: refreshedExpires }
                   })
                   .finally(() => {
@@ -325,7 +353,7 @@ export async function XaiAuthPlugin(input: PluginInput, options: XaiAuthPluginOp
                     expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
                   }
                 } catch (err) {
-                  return { type: "failed" as const }
+                  return { type: "failed" as const, message: err instanceof Error ? err.message : String(err) }
                 }
               },
             }

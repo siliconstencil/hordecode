@@ -18,8 +18,8 @@ EVAL_DIR="${1:-${HORDECODE_HARNESS_DOCS:-docs/harness}/eval}"
 
 # Unique temp files to avoid race condition when multiple instances run
 UNIQUE_ID="$$_$(date +%s)"
-STAGES_TMP="/tmp/harness_eval_stages_${UNIQUE_ID}.txt"
-FAILURES_TMP="/tmp/harness_eval_failures_${UNIQUE_ID}.txt"
+STAGES_TMP="${TMPDIR:-/tmp}/harness_eval_stages_${UNIQUE_ID}.txt"
+FAILURES_TMP="${TMPDIR:-/tmp}/harness_eval_failures_${UNIQUE_ID}.txt"
 trap 'rm -f "$STAGES_TMP" "$FAILURES_TMP"' EXIT
 
 if [ ! -d "$EVAL_DIR" ]; then

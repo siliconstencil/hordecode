@@ -15,7 +15,7 @@ export const InboxTable = sqliteTable(
     sender_supervisor_id: text(),
     type: text().notNull().default("text"),
     content: text({ mode: "json" }).$type<unknown>().notNull(),
-    state: text().$type<"queued" | "delivered">().notNull().default("queued"),
+    state: text().$type<"queued" | "delivered" | "expired">().notNull().default("queued"),
     delivery_message_id: text().$type<MessageID>(),
     delivered_at: integer(),
     created_at: integer().notNull(),

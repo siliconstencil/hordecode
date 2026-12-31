@@ -5,8 +5,9 @@ import { tmpdir } from "./fixture/tmpdir"
 const fixture = path.join(import.meta.dir, "fixture", "fts-open.ts")
 const N = 8
 const ROUNDS = 8
+const BARRIER_MS = 60_000
 
-// FTS1: concurrent first starts raced at the memory FTS rebuild. The rebuild ran
+// Concurrent first starts raced at the memory FTS rebuild. The rebuild ran
 // outside the migration Flock, so one process could prepare it while another was
 // changing the same schema and die with
 // `SQLiteError: vtable constructor failed: memory_fts_idx`.
@@ -52,19 +53,48 @@ describe("concurrent memory FTS init on one fresh database", () => {
           ),
         )
 
+        // A child that dies (or exits) before writing its marker must fail the round with its
+        // stderr, not hang the barrier until the test timeout.
+        const stuck: string[] = []
         const waitFor = async (prefix: string) => {
+          const deadline = Date.now() + BARRIER_MS
           for (let i = 0; i < N; i++) {
             const marker = path.join(tmp.path, `${prefix}-${round}-${i}`)
-            while (!(await Bun.file(marker).exists())) await Bun.sleep(5)
+            while (!(await Bun.file(marker).exists())) {
+              if (children[i].exitCode !== null) return false
+              if (Date.now() > deadline) {
+                stuck.push(`${prefix}-${i}`)
+                return false
+              }
+              await Bun.sleep(5)
+            }
           }
+          return true
         }
 
-        await waitFor("ready")
+        const barriers = (await waitFor("ready")) && (await Bun.write(gate, ""), await waitFor("dbready"))
         await Bun.write(gate, "")
-        await waitFor("dbready")
         await Bun.write(gate2, "")
+        if (!barriers) {
+          for (const child of children) if (child.exitCode === null) child.kill()
+          if (stuck.length) failures.push({ round, code: -1, stderr: `barrier stuck at ${stuck.join(",")}` })
+        }
 
-        const codes = await Promise.all(children.map((child) => child.exited))
+        const codes = await Promise.all(
+          children.map((child, i) =>
+            Promise.race([
+              child.exited,
+              Bun.sleep(BARRIER_MS).then(() => {
+                if (child.exitCode !== null) return child.exitCode
+                stuck.push(`exit-${i}`)
+                child.kill()
+                return -1
+              }),
+            ]),
+          ),
+        )
+        if (stuck.some((s) => s.startsWith("exit-")))
+          failures.push({ round, code: -1, stderr: `stuck before exit: ${stuck.join(",")}` })
         const stderr = await Promise.all(children.map((child) => new Response(child.stderr).text()))
         codes.forEach((code, i) => {
           if (code !== 0) failures.push({ round, code, stderr: stderr[i].slice(0, 2000) })

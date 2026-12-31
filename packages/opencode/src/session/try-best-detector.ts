@@ -31,6 +31,7 @@ export type TryBestOptions = {
   edit_similarity?: number
   edit_matches?: number
   action_streak?: number
+  bash_retries?: number
 }
 
 type EditEvent = {
@@ -225,7 +226,8 @@ export class TryBestMonitor {
     if (!success) this.failed.set(normalized, count)
     if (success) this.failed.delete(normalized)
     const retry =
-      count >= TRY_BEST_BASH_RETRIES
+      // Hordecode-own: the config key bash_retries was accepted without effect.
+      count >= (this.options.bash_retries ?? TRY_BEST_BASH_RETRIES)
         ? { reason: "bash_retry" as const, evidence: { tool: part.tool, command: normalized, count } }
         : undefined
     if (!verifying) return retry

@@ -1,11 +1,34 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import path from "path"
 
 const scripts = path.join(import.meta.dir, "../src/research/.bundle/research/scripts")
 const work = mkdtempSync(path.join(process.env.HORDECODE_TEST_TMP || tmpdir(), "research-gate-"))
 afterAll(() => rmSync(work, { recursive: true, force: true }))
+
+const server = Bun.serve({
+  port: 0,
+  fetch(req) {
+    if (new URL(req.url).pathname === "/ok") return new Response("Adoption reached 42 percent in 2026.", { status: 200 })
+    return new Response("missing", { status: 404 })
+  },
+})
+const citeUrl = `http://127.0.0.1:${server.port}/ok`
+afterAll(() => server.stop(true))
+
+const gatherEvidence = (url = citeUrl) =>
+  [
+    "# Gather",
+    "## Tooling Preamble",
+    "read-only",
+    "## Evidence Records (Gate A)",
+    "### [F1] Adoption reached 42 percent in 2026.",
+    `- source: ${url}`,
+    "- quote: \"Adoption reached 42 percent in 2026.\"",
+    "- support: PASS",
+    "- method: exact",
+  ].join("\n") + "\n"
 
 const sh = async (script: string, ...args: string[]) => {
   const proc = Bun.spawn(["bash", path.join(scripts, script), ...args], { cwd: work, stdout: "pipe", stderr: "pipe" })
@@ -102,10 +125,44 @@ describe("research gate: the other phases keep working", () => {
   test("scope, gather and decide pass with minimal valid evidence", async () => {
     run("others", {
       "scope.evidence": "# Scope\nresearch question: what is X\nscope boundary: only X\n",
-      "gather.evidence": "# Gather\n## Tooling Preamble\nread-only\nsource: https://example.com/a high\n",
+      "gather.evidence": gatherEvidence(),
       "decide.evidence": "# Decide\nADOPT because the evidence agrees\n",
     })
     for (const phase of ["scope", "gather", "decide"]) expect((await sh("research-gate.sh", "others", phase)).code).toBe(0)
+  })
+
+  test("gather fails on a keyword-only evidence file with no citation records", async () => {
+    run("gather-kw", {
+      "gather.evidence": "# Gather\n## Tooling Preamble\nread-only\nsource: https://example.com/a high\n",
+    })
+    const result = await sh("research-gate.sh", "gather-kw", "gather")
+    expect(result.code).toBe(1)
+    expect(result.out).toContain("Citation gate: FAIL")
+  })
+
+  test("gather fails on a dead source URL", async () => {
+    run("gather-dead", { "gather.evidence": gatherEvidence(`http://127.0.0.1:${server.port}/dead`) })
+    expect((await sh("research-gate.sh", "gather-dead", "gather")).code).toBe(1)
+  })
+
+  test("synthesize fails when a report citation is unsupported", async () => {
+    run("synth-bad", {
+      "synthesize.evidence": "# Synthesize\ncitation audit run\n",
+      "gather.evidence": gatherEvidence(),
+      "report.md": `# Report\n\nAdoption reached 57 percent in 2026 [1].\n\n## Sources\n\n1. Study — ${citeUrl}\n`,
+    })
+    const result = await sh("research-gate.sh", "synth-bad", "synthesize")
+    expect(result.code).toBe(1)
+    expect(result.err).toContain("Gate B")
+  })
+
+  test("synthesize passes when every marker resolves and is supported", async () => {
+    run("synth-ok", {
+      "synthesize.evidence": "# Synthesize\ncitation audit run\n",
+      "gather.evidence": gatherEvidence(),
+      "report.md": `# Report\n\nAdoption reached 42 percent in 2026 [1].\n\n## Sources\n\n1. Study — ${citeUrl}\n`,
+    })
+    expect((await sh("research-gate.sh", "synth-ok", "synthesize")).code).toBe(0)
   })
 
   test("a phase without its evidence file fails", async () => {
@@ -137,7 +194,7 @@ describe("research score and aggregate include plan", () => {
   })
 })
 
-// HC-22: fixture topics for the Phase 3 requirement and the INDUSTRY-WAIVER.md bypass.
+// Fixture topics for the Phase 3 requirement and the INDUSTRY-WAIVER.md bypass.
 const topic = (name: string, files: Record<string, string>) => {
   const dir = path.join(work, name)
   mkdirSync(dir, { recursive: true })
@@ -213,51 +270,5 @@ describe("research gate: methodology phases", () => {
     })
     const result = await sh("research-gate.sh", "--check-methodology", "flag-bypass", "--final", "--allow-missing-industry-equivalents")
     expect(result.code).toBe(1)
-  })
-})
-
-const seedIndex = () =>
-  writeFileSync(
-    path.join(work, "INDEX.md"),
-    "# Index\n\n## Topic Reports\n\n| File | Topic | Phase | Status |\n|---|---|---|---|\n\n## Historical catalog (pre-2026-11-20)\n\nold\n",
-  )
-
-const indexText = () => readFileSync(path.join(work, "INDEX.md"), "utf8")
-
-describe("research index: one Topic Reports table", () => {
-  test("an unknown topic directory goes to Topic Reports, never Architecture", async () => {
-    seedIndex()
-    topic("newtopic", { "NEWTOPIC-DETAILED-REPORT.md": "# Detailed\n" })
-    const result = await sh("research-index.sh", "newtopic/NEWTOPIC-DETAILED-REPORT.md", "Nov 20", "DRAFT", "topic")
-    expect(result.code).toBe(0)
-    expect(indexText()).toContain("| `newtopic/NEWTOPIC-DETAILED-REPORT.md` | newtopic | DETAILED-REPORT | DRAFT |")
-    expect(indexText()).not.toContain("## Architecture")
-  })
-
-  test("FINAL without Phase 3 is refused and no row is written", async () => {
-    seedIndex()
-    topic("blocked", {
-      "BLOCKED-DETAILED-REPORT.md": "# Detailed\n",
-      "BLOCKED-INDUSTRY-EQUIVALENTS.md": "# Industry\n",
-      "BLOCKED-CONCLUSION.md": "# Conclusion\n",
-      "BLOCKED-VALIDATION.md": "# Validation\n",
-    })
-    const result = await sh("research-index.sh", "blocked/BLOCKED-CONCLUSION.md", "Nov 20", "FINAL", "topic")
-    expect(result.code).toBe(1)
-    expect(indexText()).not.toContain("blocked/BLOCKED-CONCLUSION.md")
-  })
-
-  test("FINAL with a recorded waiver is accepted", async () => {
-    seedIndex()
-    topic("accepted", {
-      "ACCEPTED-DETAILED-REPORT.md": "# Detailed\n",
-      "ACCEPTED-DEEP-DIVE.md": "# Deep dive\n",
-      "ACCEPTED-CONCLUSION.md": "# Conclusion\n",
-      "ACCEPTED-VALIDATION.md": "# Validation\n",
-      "INDUSTRY-WAIVER.md": "# Waiver\nReason: no comparable public work exists.\n",
-    })
-    const result = await sh("research-index.sh", "accepted/ACCEPTED-CONCLUSION.md", "Nov 20", "FINAL", "topic")
-    expect(result.code).toBe(0)
-    expect(indexText()).toContain("| `accepted/ACCEPTED-CONCLUSION.md` | accepted | CONCLUSION | FINAL |")
   })
 })

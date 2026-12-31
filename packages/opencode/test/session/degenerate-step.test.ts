@@ -44,6 +44,14 @@ describe("degenerateStep", () => {
     expect(degenerateStep({ ...base, error: new Error("aborted"), parts: [text("</oldString>")] })).toBeUndefined())
   test("finish length is not degenerate", () =>
     expect(degenerateStep({ ...base, finish: "length", parts: [text("</oldString>")] })).toBeUndefined())
+  test("absent finish with no usable text is degenerate", () =>
+    expect(degenerateStep({ finish: undefined, error: undefined, parts: [] })?.kind).toBe("empty"))
+  test("unknown finish with no usable text is degenerate", () =>
+    expect(degenerateStep({ ...base, finish: "unknown", parts: [] })?.kind).toBe("empty"))
+  test("absent finish with usable text is not degenerate", () =>
+    expect(degenerateStep({ finish: undefined, error: undefined, parts: [text("Here is the answer.")] })).toBeUndefined())
+  test("unknown finish with usable text is not degenerate", () =>
+    expect(degenerateStep({ ...base, finish: "unknown", parts: [text("Here is the answer.")] })).toBeUndefined())
 })
 
 
@@ -79,4 +87,15 @@ describe("degenerateStep repetition cut marker", () => {
     expect(degenerateStep({ ...base, parts: [{ type: "text", text: "", metadata: { repetitionCut: true } }] })?.kind).toBe(
       "repetition",
     ))
+})
+
+describe("toolInputRunaway", () => {
+  const { toolInputRunaway, TOOL_INPUT_MAX_BYTES, TOOL_INPUT_MAX_MS } = require("../../src/session/degenerate-step")
+  test("an ordinary tool input passes", () => expect(toolInputRunaway({ bytes: 200_000, start: 0 }, 60_000)).toBeUndefined())
+  test("a 90 KB write from a slow model (20 min) is not stopped", () =>
+    expect(toolInputRunaway({ bytes: 90_000, start: 0 }, 20 * 60_000)).toBeUndefined())
+  test("over the size cap stops with a message", () =>
+    expect(toolInputRunaway({ bytes: TOOL_INPUT_MAX_BYTES + 1, start: 0 }, 1000)).toContain("kept writing the input"))
+  test("over the time cap stops even when small", () =>
+    expect(toolInputRunaway({ bytes: 10, start: 0 }, TOOL_INPUT_MAX_MS + 1)).toContain("switch model"))
 })

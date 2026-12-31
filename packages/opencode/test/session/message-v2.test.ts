@@ -3,6 +3,8 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
 import { APICallError, generateText, type ModelMessage } from "ai"
 import { MessageV2 } from "../../src/session/message-v2"
+import { interruptedMetadata } from "../../src/session/interrupted-metadata"
+import { INTERRUPTED_TEXT } from "../../src/peer/run-state-owner"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
 
@@ -934,7 +936,7 @@ describe("session.message-v2.toModelMessage", () => {
             type: "tool-result",
             toolCallId: "call-1",
             toolName: "bash",
-            output: { type: "text", value: "[Old tool result content cleared]" },
+            output: { type: "text", value: "[Old tool result cleared to save context: 22 characters. Read or search again if you need it.]" },
           },
         ],
       },
@@ -1152,6 +1154,39 @@ describe("session.message-v2.toModelMessage", () => {
           },
         ],
       },
+    ])
+  })
+
+  // Hordecode: a part settled after its owner process exited must reach the
+  // model as an interruption, not as an empty success (departs from the shape tested above).
+  test("settled interrupted tool call reaches the model as an error, partial output keeps the marker", async () => {
+    const userID = "m-user"
+    const assistantID = "m-assistant"
+    const settled = (callID: string, output: string) => ({
+      ...basePart(assistantID, "a-" + callID),
+      type: "tool",
+      callID,
+      tool: "bash",
+      state: {
+        status: "error",
+        input: { command: "sleep 100" },
+        error: INTERRUPTED_TEXT,
+        metadata: interruptedMetadata({ output, description: "d" }, INTERRUPTED_TEXT),
+        time: { start: 0, end: 1 },
+      },
+    })
+    const input: SessionV1.WithParts[] = [
+      { info: userInfo(userID), parts: [{ ...basePart(userID, "u1"), type: "text", text: "run" }] as SessionV1.Part[] },
+      {
+        info: assistantInfo(assistantID, userID),
+        parts: [settled("c-empty", ""), settled("c-partial", "line1")] as SessionV1.Part[],
+      },
+    ]
+    const messages = await MessageV2.toModelMessages(input, model)
+    const results = messages.flatMap((m) => (m.role === "tool" ? m.content : [])) as any[]
+    expect(results.map((r) => r.output)).toEqual([
+      { type: "error-text", value: INTERRUPTED_TEXT },
+      { type: "text", value: "line1\n\n[" + INTERRUPTED_TEXT + "]" },
     ])
   })
 
@@ -1852,6 +1887,42 @@ describe("session.message-v2.fromError", () => {
     })
   })
 
+  test("serializes a payload-too-large rejection as a non-retryable APIError", () => {
+    const error = new APICallError({
+      message: "payload too large",
+      url: "https://example.com",
+      requestBodyValues: {},
+      statusCode: 400,
+      responseHeaders: { "content-type": "application/json" },
+      isRetryable: false,
+    })
+    const result = MessageV2.fromError(error, { providerID })
+
+    expect(SessionV1.ContextOverflowError.isInstance(result)).toBe(false)
+    expect(result).toMatchObject({
+      name: "APIError",
+      data: { message: expect.stringContaining("Reduce the request size"), isRetryable: false },
+    })
+  })
+
+  test("serializes a media-limit rejection as a non-retryable APIError", () => {
+    const error = new APICallError({
+      message: "too many images in request",
+      url: "https://example.com",
+      requestBodyValues: {},
+      statusCode: 400,
+      responseHeaders: { "content-type": "application/json" },
+      isRetryable: false,
+    })
+    const result = MessageV2.fromError(error, { providerID })
+
+    expect(SessionV1.ContextOverflowError.isInstance(result)).toBe(false)
+    expect(result).toMatchObject({
+      name: "APIError",
+      data: { message: expect.stringContaining("Remove some image"), isRetryable: false },
+    })
+  })
+
   test("detects context overflow from context_length_exceeded code in response body", () => {
     const error = new APICallError({
       message: "Request failed",
@@ -2202,7 +2273,7 @@ describe("MessageV2.filterCompacted checkpoint boundary", () => {
 })
 
 describe("session.message-v2.ignored-user-notice", () => {
-  // F1 regression (reports/0.1.6/usertest-20261109/RESULTS-e85.md): a plugin may
+  // A plugin may
   // insert an out-of-band user message whose only part is ignored text (the DCP
   // compress notice does this via client.session.prompt with noReply and
   // parts:[{type:"text", ignored:true}]). MessageV2.latest must not pick that

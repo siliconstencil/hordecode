@@ -118,7 +118,6 @@ describe("ConfigV2Compat.lower", () => {
         expect.objectContaining({ kind: "unsupported", path: ["experimental", "portable_shell_scanner"] }),
         expect.objectContaining({ kind: "unsupported", path: ["agents", "reviewer", "request", "headers"] }),
         expect.objectContaining({ kind: "unsupported", path: ["mcp", "servers", "remote", "codemode"] }),
-        expect.objectContaining({ kind: "unsupported", path: ["mcp", "servers", "remote", "timeout"] }),
         expect.objectContaining({ kind: "unsupported", path: ["lsp", "custom"] }),
       ]),
     )
@@ -142,6 +141,46 @@ describe("ConfigV2Compat.lower", () => {
     expect(config.command?.review.template).toBe("Legacy review")
     expect(config.mcp?.shared).toEqual({ type: "local", command: ["legacy"] })
     expect(result.diagnostics.filter((item) => item.kind === "conflict")).toHaveLength(3)
+  })
+
+  test("maps deprecated MCP timeout request to execution", () => {
+    const config = lower({
+      mcp: {
+        legacy: { type: "local", command: ["legacy-mcp"], timeout: { request: 5000 } },
+        servers: {
+          native: { type: "remote", url: "https://example.com/mcp", timeout: { request: 6000, execution: 7000 } },
+        },
+      },
+    })
+
+    expect(config.mcp?.legacy).toEqual({
+      type: "local",
+      command: ["legacy-mcp"],
+      enabled: true,
+      timeout: { execution: 5000 },
+    })
+    expect(config.mcp?.native).toEqual({
+      type: "remote",
+      url: "https://example.com/mcp",
+      enabled: true,
+      timeout: { execution: 7000 },
+    })
+  })
+
+  test("maps global MCP timeout request to legacy mcp_timeout", () => {
+    const config = lower({
+      mcp: {
+        timeout: { catalog: 9000, request: 9000 },
+        servers: { native: { type: "remote", url: "https://example.com/mcp" } },
+      },
+    })
+
+    expect(config.experimental?.mcp_timeout).toBe(9000)
+    expect(config.mcp?.native).toEqual({
+      type: "remote",
+      url: "https://example.com/mcp",
+      enabled: true,
+    })
   })
 
   test("does not diagnose ordinary V1 configuration or reject invalid V1 roots early", () => {
@@ -366,6 +405,39 @@ describe("V2 configuration loading", () => {
         variant: "thinking",
       })
       expect(config.subagent_depth).toBe(2)
+    }),
+  )
+
+  it.instance("loads deprecated MCP timeout request as execution", () =>
+    Effect.gen(function* () {
+      const instance = yield* TestInstance
+      const fs = yield* FSUtil.Service
+      yield* fs.writeWithDirs(
+        path.join(instance.directory, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          mcp: {
+            timeout: { catalog: 9000, request: 9000 },
+            servers: {
+              native: {
+                type: "remote",
+                url: "https://native.example.com/mcp",
+                timeout: { request: 5000 },
+              },
+            },
+          },
+        }),
+      )
+
+      const config = yield* Config.use.get()
+
+      expect(config.experimental?.mcp_timeout).toBe(9000)
+      expect(config.mcp?.native).toEqual({
+        type: "remote",
+        url: "https://native.example.com/mcp",
+        enabled: true,
+        timeout: { execution: 5000 },
+      })
     }),
   )
 

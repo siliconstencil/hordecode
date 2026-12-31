@@ -64,7 +64,7 @@ function View(props: { api: TuiPluginApi }) {
       </text>
       <text fg={theme().textMuted}>
         <span style={{ fg: theme().accent }}>•</span>{" "}
-        <span style={{ fg: theme().primary }}>Horde</span>
+        <span style={{ fg: (theme().primaryText ?? theme().primary) }}>Horde</span>
         <span style={{ fg: theme().text }}>Code</span>{" "}
         <span>{props.api.app.version}</span>
       </text>

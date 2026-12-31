@@ -1,4 +1,5 @@
 import { Effect, Deferred, Context, Fiber, Layer, Scope, Cause, Schedule } from "effect"
+import { accessSync, constants, statSync } from "node:fs"
 import type { SessionID, MessageID } from "@opencode-ai/core/session/schema"
 import type { ProviderID, ModelID } from "@opencode-ai/core/provider/schema"
 import type { Tool as AITool, ModelMessage } from "ai"
@@ -10,11 +11,13 @@ import { TaskRegistry } from "@opencode-ai/task/registry"
 import { TaskGate, MAX_TASK_GATE_SUBAGENT_REACT } from "@opencode-ai/task/gate"
 import { Agent } from "@opencode-ai/agent/agent"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "@opencode-ai/agent/config"
-import { disabled, type Ruleset as SessionRuleset } from "@opencode-ai/core/permission/index"
+import type { Ruleset as SessionRuleset } from "@opencode-ai/core/permission/index"
+import { disabled } from "@opencode-ai/core/permission/tool-visibility"
 import { Ruleset } from "@opencode-ai/core/permission"
 import { Config } from "@opencode-ai/core/config/index"
 import type { SpawnMode, ContextMode, ToolWhitelist, Lifecycle, Supervisor } from "./schema"
-import { deriveLiveness, WATCHDOG_SCAN_INTERVAL_MS } from "./schema"
+import { WATCHDOG_SCAN_INTERVAL_MS } from "./schema"
+import { liveness } from "./stuck-evidence"
 import { runTurn } from "./turn"
 import { spawnRef } from "./spawn-ref"
 import { lookupFiber, lookupOutcome, trackFiber, trackOutcome, untrackOutcome } from "./outcome-ref"
@@ -23,9 +26,10 @@ import { SupervisorStalled } from "./events"
 import { rootSessionOf } from "./limits"
 import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import { MessageV2 } from "@opencode-ai/core/session/message-v2"
-import { SessionRetry } from "@opencode-ai/core/session/retry"
+import { FailureClassifier } from "./failure-classifier"
 import { Inbox } from "@opencode-ai/inbox"
-import { renderSupervisorNotification } from "@opencode-ai/inbox/render"
+import { clearInterrupted } from "@opencode-ai/inbox/interrupt-latch"
+import { cleanFailureText, renderSupervisorNotification } from "@opencode-ai/inbox/render"
 import { PluginV2 as Plugin, HookEvent } from "@opencode-ai/core/plugin"
 import { parseReturnHeader, resolveReportedStatus, type ReturnStatus } from "./return-header"
 import { Log } from "@opencode-ai/core/util"
@@ -39,6 +43,26 @@ import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
 import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 
 const log = Log.create({ service: "supervisor.spawn" })
+
+// Hordecode-own: a blocking run whose wait timed out keeps running (no lost work,
+// as mimocode-0.1.12 actor.ts:861) but nobody was told when it finished, since the completion notice is background-only.
+// The tool adds the id here on timeout so the finish lands in the parent inbox like a background run.
+export const handedOffOnTimeout = new Set<string>()
+
+export function assertRequestedCwd(cwd: string) {
+  let stats
+  try {
+    stats = statSync(cwd)
+  } catch {
+    throw new Error(`Cannot spawn: working directory "${cwd}" does not exist or is unavailable`)
+  }
+  if (!stats.isDirectory()) throw new Error(`Cannot spawn: working directory "${cwd}" is not a directory`)
+  try {
+    accessSync(cwd, constants.R_OK | constants.X_OK)
+  } catch {
+    throw new Error(`Cannot spawn: working directory "${cwd}" is not accessible`)
+  }
+}
 
 /**
  * Permission ruleset for a spawned child session. Mirrors upstream opencode
@@ -61,13 +85,21 @@ export function childPermission(input: {
   const present = [...base, ...(input.existing ?? [])]
   const has = (rule: SessionRuleset[number]) =>
     present.some((r) => r.permission === rule.permission && r.pattern === rule.pattern && r.action === rule.action)
-  const denies: SessionRuleset = []
+  const denies: SessionRuleset[number][] = []
   for (const permission of tools) {
     const rule = { permission, pattern: "*", action: "deny" as const }
     if (has(rule) || denies.some((d) => d.permission === permission)) continue
     denies.push(rule)
   }
   return [...base, ...denies]
+}
+
+/** Child ruleset plus the caller's extra rules, appended last so they win over the agent's rules. */
+export function withExtraPermission(
+  base: SessionRuleset | undefined,
+  extra: SessionRuleset | undefined,
+): SessionRuleset | undefined {
+  return extra?.length ? [...(base ?? []), ...extra] : base
 }
 
 /**
@@ -161,8 +193,10 @@ export type AgentOutcome =
       // Task IDs the subagent left non-terminal after the gate's cap. Present
       // only when reportedStatus was downgraded to "partial"/"blocked".
       incompleteTasks?: string[]
+      // The assistant message that ended the work; a later one is not part of this outcome.
+      messageID?: string
     }
-  | { status: "failure"; error: string; failure?: FailureInfo }
+  | { status: "failure"; error: string; failure?: FailureInfo; messageID?: string }
   | { status: "cancelled" }
   | { status: "timeout" }
 
@@ -173,7 +207,7 @@ export type AgentOutcome =
  * already been collapsed upstream by MessageV2.fromError, which runs
  * ProviderError.parseAPICallError / isOverflow / isOpenAiErrorRetryable.
  */
-export type FailureKind = "transient" | "overflow" | "auth" | "aborted" | "other"
+export type FailureKind = "transient" | "overflow" | "auth" | "aborted" | "quota" | "other"
 
 /**
  * Classification carried on a `failure` outcome so a consumer can branch without
@@ -196,19 +230,28 @@ export interface FailureInfo {
   readonly retryable: boolean
   /** The persisted NamedError name, e.g. "APIError" / "ContextOverflowError". */
   readonly name: string
+  /** RFC 3339 reset time for a quota stop when the provider supplied one. */
+  readonly resetAt?: string
 }
 
 /**
  * Classify a settled assistant error where the typed error still exists.
  *
- * Reuses SessionRetry.retryable as the retryability oracle rather than adding a
- * taxonomy: its input type IS this data shape (`Err` === `NamedError.toObject()`)
- * and it already folds in isRetryableTransientError plus every 429 / 5xx / quota
- * special case. `kind` is then read off the named-error identity, which is what
- * MessageV2.fromError derived from ProviderError.parseAPICallError.
+ * The retryability oracle is injected (`FailureClassifier`): the loop that ran the child
+ * turn is the live opencode V1 loop, so its classifier is the one that applies. `kind` is
+ * read off the named-error identity, which is what MessageV2.fromError derived from
+ * ProviderError.parseAPICallError.
+ *
+ * MiMo 0.1.12 packages/opencode/src/actor/spawn.ts:162 reads retryability from the
+ * same loop's retry module; the oracle is injected so that loop supplies it here.
  */
-function classifyAssistantError(err: SessionRetry.Err): FailureInfo {
-  const retryable = !!SessionRetry.retryable(err)
+export function classifyAssistantError(
+  err: FailureClassifier.Err,
+  retryableOf: FailureClassifier.Interface["retryable"],
+): FailureInfo {
+  const metadata = MessageV2.APIError.isInstance(err) ? err.data.metadata : undefined
+  const quota = metadata?.retryClass === "quota"
+  const retryable = quota ? false : retryableOf(err)
   const status = MessageV2.APIError.isInstance(err) ? err.data.statusCode : undefined
   const kind: FailureKind = MessageV2.ContextOverflowError.isInstance(err)
     ? "overflow"
@@ -216,9 +259,12 @@ function classifyAssistantError(err: SessionRetry.Err): FailureInfo {
       ? "auth"
       : MessageV2.AbortedError.isInstance(err)
         ? "aborted"
-        : retryable
-          ? "transient"
-          : "other"
+        : quota
+          ? "quota"
+          : retryable
+            ? "transient"
+            : "other"
+  if (metadata?.resetAt !== undefined) return { kind, retryable, name: err.name, resetAt: metadata.resetAt }
   return { kind, retryable, name: err.name }
 }
 
@@ -247,6 +293,7 @@ class AssistantSettledError extends Error {
   constructor(
     message: string,
     readonly failure: FailureInfo,
+    readonly messageID: string,
   ) {
     super(message)
   }
@@ -268,11 +315,20 @@ export interface SpawnInput {
    */
   parentSessionID?: SessionID
   agentType: string
+  /**
+   * Extra rules appended to the child session ruleset after the inherited ones, so they win
+   * over the agent's own rules (runtimePermission order: agent, then session). Provenance:
+   * MiMo 0.1.12 workflow/builtin/compose.js runs its steps as `general`, which denies the
+   * compose skill namespace; Hordecode lets a pipeline re-allow its own skill namespace here.
+   */
+  permission?: SessionRuleset
   task: string
   description?: string
   context: ContextMode
   tools: ToolWhitelist
   model?: { providerID: ProviderID; modelID: ModelID }
+  /** Reasoning level of `model`, as the caller's session has it. */
+  variant?: string
   /** Hard cap on the child's session-loop steps. */
   steps?: number
   background: boolean
@@ -324,7 +380,7 @@ export interface SpawnInput {
    * the subagent path invokes it (the workflow spawns subagents); spawnPeer does
    * not -- peers are not orchestrated by the workflow runtime.
    */
-  onSupervisorID?: (supervisorID: string) => void
+  onSupervisorID?: (supervisorID: string, sessionID: SessionID) => void
   /**
    * Fired as an Effect before spawn returns (for non-background spawns). Lets the
    * caller emit metadata (sessionId/supervisorId) to the tool part state while the
@@ -371,6 +427,34 @@ export interface Interface {
   readonly scanStalledOnce?: () => Effect.Effect<void>
 }
 
+/**
+ * Body of a background spawn's terminal notification. completed/failed carry the
+ * child's session-tree cost, matching the woken-turn report-back path
+ * (packages/inbox/src/inbox.ts:219-238,); cancelled stays cost-free by
+ * design. The tree sum is scoped to the child so siblings do not leak in.
+ */
+export function spawnNotificationContent(input: {
+  supervisorID: string
+  description: string
+  status: "completed" | "failed" | "cancelled"
+  sessionID: SessionID
+  extra?: { result?: string; error?: string; reportedStatus?: ReturnStatus; reportedSummary?: string }
+}): Effect.Effect<string> {
+  return Effect.gen(function* () {
+    const cost =
+      input.status === "cancelled"
+        ? undefined
+        : Number((yield* Inbox.sessionTreeCost(input.sessionID)).toFixed(4))
+    return renderSupervisorNotification({
+      supervisorID: input.supervisorID,
+      description: input.description,
+      status: input.status,
+      ...(cost !== undefined ? { cost } : {}),
+      ...input.extra,
+    })
+  })
+}
+
 export class Service extends Context.Service<Service, Interface>()("@opencode/Supervisor") {}
 
 export const layer = Layer.effect(
@@ -386,6 +470,7 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const taskRegistry = yield* TaskRegistry.Service
     const config = yield* Config.Service
+    const failureClassifier = yield* FailureClassifier.Service
     const scope = yield* Scope.Scope
 
     // ForkContext snapshot per supervisor, captured at spawn for fork agents
@@ -454,8 +539,9 @@ export const layer = Layer.effect(
           Effect.sync(() => log.warn("persistForkContext failed", { supervisorID, cause: Cause.pretty(cause) })),
         ),
       )
+    // Sync legacy delete on every child completion: wait for an open Effect-client transaction first.
     const deleteForkContextRow = (supervisorID: string) =>
-      Effect.sync(() => Database.use((db) => (db as SQLiteBunDatabase).delete(SupervisorForkContextTable).where(eq(SupervisorForkContextTable.supervisor_id, supervisorID)).run?.() ?? undefined)).pipe(
+      waitWriterIdle("spawn.deleteForkContext").pipe(Effect.andThen(Effect.sync(() => Database.use((db) => (db as SQLiteBunDatabase).delete(SupervisorForkContextTable).where(eq(SupervisorForkContextTable.supervisor_id, supervisorID)).run?.() ?? undefined)))).pipe(
         Effect.catchCause((cause: Cause.Cause<unknown>) =>
           Effect.sync(() => log.warn("deleteForkContextRow failed", { supervisorID, cause: Cause.pretty(cause) })),
         ),
@@ -475,6 +561,7 @@ export const layer = Layer.effect(
       task: string
       task_id?: string
       model?: { providerID: ProviderID; modelID: ModelID }
+      variant?: string
       steps?: number
       source: "spawn" | "hook"
       provenance?: MessageV2.Provenance
@@ -492,6 +579,7 @@ export const layer = Layer.effect(
         agentID: input.supervisorID,
         source: input.source,
         model: input.model,
+        variant: input.variant,
         task_id: input.task_id,
         steps: input.steps,
         parts: [{ type: "text", text: input.task }],
@@ -508,7 +596,8 @@ export const layer = Layer.effect(
           new AssistantSettledError(
             // F6: carry the provider message, not only the error name.
             supervisorFailureText(info.error),
-            classifyAssistantError(info.error),
+            classifyAssistantError(info.error, failureClassifier.retryable),
+            info.id,
           ),
         )
       }
@@ -519,7 +608,7 @@ export const layer = Layer.effect(
           : (result as MessageV2.WithParts | undefined)?.parts.findLast(
               (p): p is Extract<MessageV2.Part, { type: "text" }> => p.type === "text",
             )?.text
-      return { finalText, structured }
+      return { finalText, structured, messageID: info?.id as string | undefined }
     })
 
     const forkWork = (input: {
@@ -532,6 +621,7 @@ export const layer = Layer.effect(
       description?: string
       background: boolean
       model?: { providerID: ProviderID; modelID: ModelID }
+      variant?: string
       lifecycle: "ephemeral" | "persistent"
       task_id?: string
       steps?: number
@@ -577,32 +667,51 @@ export const layer = Layer.effect(
           status: "completed" | "failed" | "cancelled",
           extra: { result?: string; error?: string; reportedStatus?: ReturnStatus; reportedSummary?: string },
         ) =>
-          input.background && input.agentType !== "checkpoint-writer"
-            ? inbox
-                .send({
-                  receiverSessionID: input.parentSessionID,
-                  receiverSupervisorID: input.parentSupervisorID ?? "main",
-                  senderSessionID: input.sessionID,
-                  senderSupervisorID: input.supervisorID,
-                  type: "supervisor_notification",
-                  content: renderSupervisorNotification({
-                    supervisorID: input.supervisorID,
-                    description,
-                    status,
-                    ...extra,
-                  }),
+          (input.background || handedOffOnTimeout.has(input.supervisorID)) && input.agentType !== "checkpoint-writer"
+            ? Effect.gen(function* () {
+                handedOffOnTimeout.delete(input.supervisorID)
+                const content = yield* spawnNotificationContent({
+                  supervisorID: input.supervisorID,
+                  description,
+                  status,
+                  sessionID: input.sessionID,
+                  extra,
                 })
-                .pipe(Effect.ignore)
+                yield* inbox
+                  .send({
+                    receiverSessionID: input.parentSessionID,
+                    receiverSupervisorID: input.parentSupervisorID ?? "main",
+                    senderSessionID: input.sessionID,
+                    senderSupervisorID: input.supervisorID,
+                    type: "supervisor_notification",
+                    content,
+                  })
+                  .pipe(Effect.ignore)
                 // Also give the user a visible signal (the child may be unfocused).
-                .pipe(
-                  Effect.andThen(
-                    bus.publish(TuiEvent.ToastShow, {
-                      message: `Child "${description}" ${status}`,
-                      variant: status === "completed" ? "success" : status === "cancelled" ? "info" : "error",
-                    }).pipe(Effect.ignore),
-                  ),
-                )
+                yield* bus
+                  .publish(TuiEvent.ToastShow, {
+                    message: `Child "${description}" ${status}`,
+                    variant: status === "completed" ? "success" : status === "cancelled" ? "info" : "error",
+                  })
+                  .pipe(Effect.ignore)
+              }).pipe(
+                // Every caller resolves the outcome after notify. Effect.ignore lets a
+                // defect (a synchronous SQLITE_BUSY throw) through, which skips that and
+                // leaves the parent's wait on a pending row. MiMo 0.1.12 actor/spawn.ts:429-442
+                // sends with Effect.ignore on one sync connection.
+                Effect.ignoreCause({ log: "Warn", message: `supervisor ${input.supervisorID} notification failed` }),
+              )
             : Effect.void
+
+        const settleFailure = (error: string) =>
+          Effect.gen(function* () {
+            if (!cancelling.has(cancelKey(input.sessionID, input.supervisorID))) {
+              yield* notify("failed", { error })
+            }
+            yield* Deferred.succeed(outcome, { status: "failure" as const, error })
+            yield* Effect.sync(() => forkContexts.delete(input.supervisorID))
+            yield* deleteForkContextRow(input.supervisorID).pipe(Effect.ignore)
+          })
 
         // Supervisor mode: explicit when the caller provides it (subagents pass
         // "subagent" -- their session is now isolated, so the shape fallback
@@ -628,6 +737,7 @@ export const layer = Layer.effect(
         const work = Effect.gen(function* () {
           let finalText: string | undefined
           let structured: unknown | undefined
+          let messageID: string | undefined
           let iteration = 0
           let lastDecision:
             | { reason: string; contributingPluginNames: readonly string[]; contributingHookIDs: readonly string[] }
@@ -654,6 +764,7 @@ export const layer = Layer.effect(
             )
             finalText = turn.finalText
             structured = turn.structured
+            messageID = turn.messageID
 
             iteration++
             if (iteration > MAX_PRE_REACT) {
@@ -703,11 +814,11 @@ export const layer = Layer.effect(
             }
           }
 
-          return { finalText, structured }
+          return { finalText, structured, messageID }
         }).pipe(
           Effect.provideService(SupervisorRegistryService.Service, supervisorReg),
           Effect.matchCauseEffect({
-            onSuccess: ({ finalText, structured }) =>
+            onSuccess: ({ finalText, structured, messageID }) =>
               Effect.gen(function* () {
                 // === COMPLETION GATE (B) + structured parse (A) ===
                 // Delegates the list/decide step to TaskGate.decide so the
@@ -725,6 +836,9 @@ export const layer = Layer.effect(
                       maxReact: MAX_TASK_GATE_SUBAGENT_REACT,
                       mode: "subagent",
                     }).pipe(Effect.provideService(TaskRegistry.Service, taskRegistry))
+                    if ("error" in decision) {
+                      return yield* settleFailure(`Task gate unavailable: ${decision.error}; stop blocked`)
+                    }
                     if (!decision.needReentry) break
                     gateIter++
                     const gateTurn = yield* runTurn(
@@ -740,7 +854,7 @@ export const layer = Layer.effect(
                       Effect.catch(() =>
                         Effect.gen(function* () {
                           log.error("supervisor.gate runTurn failed", { supervisorID: input.supervisorID })
-                          return { finalText: undefined, structured: undefined }
+                          return { finalText: undefined, structured: undefined, messageID: undefined }
                         }),
                       ),
                       Effect.provideService(SupervisorRegistryService.Service, supervisorReg),
@@ -750,15 +864,28 @@ export const layer = Layer.effect(
                     // delivery below see the latest turn.
                     if (gateTurn.finalText !== undefined) deliveredText = gateTurn.finalText
                     if (gateTurn.structured !== undefined) structured = gateTurn.structured
+                    if (gateTurn.messageID !== undefined) messageID = gateTurn.messageID
                   }
                 }
 
                 // Reconcile: DB truth wins over the model's self-reported header.
-                const remaining = input.gateEligible
+                const reconcileResult = input.gateEligible
                   ? yield* taskRegistry
                       .list({ session_id: taskSessionID, owner: input.supervisorID, include_terminal: false })
-                      .pipe(Effect.orElseSucceed(() => []))
-                  : []
+                      .pipe(
+                        Effect.map((tasks) => ({ ok: true as const, tasks })),
+                        Effect.catchCause((cause) => {
+                          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+                          const squashed = Cause.squash(cause)
+                          const reason = squashed instanceof Error ? squashed.message : String(squashed)
+                          return Effect.succeed({ ok: false as const, error: reason })
+                        }),
+                      )
+                  : { ok: true as const, tasks: [] }
+                if (!reconcileResult.ok) {
+                  return yield* settleFailure(`Task gate unavailable: ${reconcileResult.error}; stop blocked`)
+                }
+                const remaining = reconcileResult.tasks
                 const stillActionable = remaining.filter((t) => t.status === "open" || t.status === "in_progress")
                 const downgrade: ReturnStatus | undefined =
                   stillActionable.length > 0 ? "partial" : remaining.length > 0 ? "blocked" : undefined
@@ -795,6 +922,7 @@ export const layer = Layer.effect(
                   ...(reportedStatus ? { reportedStatus } : {}),
                   ...(parsed.summary ? { reportedSummary: parsed.summary } : {}),
                   ...(incompleteTasks.length > 0 ? { incompleteTasks } : {}),
+                  ...(messageID !== undefined ? { messageID } : {}),
                 })
 
                 // === postStop ReAct loop ===
@@ -883,7 +1011,7 @@ export const layer = Layer.effect(
                         log.error("supervisor.postStop runTurn failed", {
                           supervisorID: input.supervisorID,
                         })
-                        return { finalText: undefined, structured: undefined }
+                        return { finalText: undefined, structured: undefined, messageID: undefined }
                       }),
                     ),
                     Effect.provideService(SupervisorRegistryService.Service, supervisorReg),
@@ -899,9 +1027,9 @@ export const layer = Layer.effect(
             onFailure: (cause) =>
               Effect.gen(function* () {
                 const cancelled = Cause.hasInterruptsOnly(cause)
-                const error = Cause.pretty(cause)
+                const error = cleanFailureText(Cause.pretty(cause))
                 const squashed = Cause.squash(cause)
-                const failure = squashed instanceof AssistantSettledError ? squashed.failure : undefined
+                const settled = squashed instanceof AssistantSettledError ? squashed : undefined
                 if (!cancelling.has(cancelKey(input.sessionID, input.supervisorID))) {
                   yield* notify(cancelled ? "cancelled" : "failed", cancelled ? {} : { error })
                 }
@@ -909,7 +1037,7 @@ export const layer = Layer.effect(
                   outcome,
                   cancelled
                     ? { status: "cancelled" as const }
-                    : { status: "failure" as const, error, ...(failure ? { failure } : {}) },
+                    : { status: "failure" as const, error, ...(settled ? { failure: settled.failure, messageID: settled.messageID } : {}) },
                 )
                 yield* Effect.sync(() => forkContexts.delete(input.supervisorID))
                 yield* deleteForkContextRow(input.supervisorID).pipe(Effect.ignore)
@@ -942,15 +1070,20 @@ export const layer = Layer.effect(
       })
 
     const spawnPeer = Effect.fn("Supervisor.spawnPeer")(function* (input: SpawnInput) {
+      if (input.cwd) yield* Effect.sync(() => assertRequestedCwd(input.cwd!))
       // When the caller gives the child its own directory (e.g. a worktree the
       // session tool created), bind the child's work fiber to that directory's
       // Instance so its file tools / write boundary are isolated there. A
       // worktree is just a directory -- spawn neither knows nor cares how it was
-      // made. Best-effort: a bad/unresolvable dir falls back to the shared dir.
+      // made. A missing or unresolvable dir fails the spawn.
       const instanceRef = input.cwd
-        ? yield* Effect.promise(() => Instance.provide({ directory: input.cwd!, fn: () => Instance.current })).pipe(
-            Effect.catch(() => Effect.succeed(undefined)),
-          )
+        ? yield* Effect.tryPromise({
+            try: () => Instance.provide({ directory: input.cwd!, fn: () => Instance.current }),
+            catch: (error) =>
+              new Error(
+                `Cannot spawn: working directory "${input.cwd}" is unavailable (${error instanceof Error ? error.message : String(error)})`,
+              ),
+          })
         : undefined
 
       const parent = yield* session.get(input.sessionID)
@@ -966,9 +1099,15 @@ export const layer = Layer.effect(
         primaryTools: (yield* config.get()).experimental?.primary_tools,
         agentType: input.agentType,
       })
+      // Fork reuses the full context and watermark path.
+      const watermark =
+        input.context === "full" || input.context === "fork"
+          ? yield* session.lastMainMessageID(input.sessionID)
+          : undefined
       const child = yield* session.create({
         parentID: input.sessionID,
-        contextFrom: input.context === "full" ? input.sessionID : undefined,
+        contextFrom: input.context === "full" || input.context === "fork" ? input.sessionID : undefined,
+        contextWatermark: watermark,
         // Child session title carries the agent marker the TUI footer reads
         // (opencode tool/task.ts:160, consumed at tui subagent-footer.tsx:20).
         title: childSessionTitle(input),
@@ -988,7 +1127,7 @@ export const layer = Layer.effect(
         agent: input.agentType,
         description: input.description ?? input.agentType,
         contextMode: input.context,
-        contextWatermark: undefined,
+        contextWatermark: watermark,
         background: input.background,
         lifecycle: input.lifecycle ?? "persistent",
         tools: input.tools,
@@ -1011,6 +1150,7 @@ export const layer = Layer.effect(
         description: input.description,
         background: input.background,
         model: input.model,
+        variant: input.variant,
         lifecycle: input.lifecycle ?? "persistent",
         task_id: input.task_id,
         steps: input.steps,
@@ -1023,22 +1163,31 @@ export const layer = Layer.effect(
     })
 
     const spawnSubagent = Effect.fn("Supervisor.spawnSubagent")(function* (input: SpawnInput) {
+      if (input.cwd) yield* Effect.sync(() => assertRequestedCwd(input.cwd!))
       const resuming = input.resumeSupervisorID !== undefined
       const supervisorID = resuming
         ? input.resumeSupervisorID!
         : yield* supervisorReg.allocateSupervisorID(input.sessionID, input.agentType)
       yield* Effect.annotateCurrentSpan({ "supervisor.id": supervisorID, "agent.type": input.agentType })
 
-      const watermark = input.context === "full" ? yield* session.lastMainMessageID(input.sessionID) : undefined
+      // Fork reuses the full context and watermark path.
+      const watermark =
+        input.context === "full" || input.context === "fork"
+          ? yield* session.lastMainMessageID(input.sessionID)
+          : undefined
 
       // Resolve InstanceRef for worktree-aware directory isolation when cwd is
       // provided (mirrors spawnPeer). Without this, a resumed supervisor that was
       // originally spawned inside a worktree would lose its workdir and run in
       // the main repo directory.
       const instanceRef = input.cwd
-        ? yield* Effect.promise(() => Instance.provide({ directory: input.cwd!, fn: () => Instance.current })).pipe(
-            Effect.catch(() => Effect.succeed(undefined)),
-          )
+        ? yield* Effect.tryPromise({
+            try: () => Instance.provide({ directory: input.cwd!, fn: () => Instance.current }),
+            catch: (error) =>
+              new Error(
+                `Cannot spawn: working directory "${input.cwd}" is unavailable (${error instanceof Error ? error.message : String(error)})`,
+              ),
+          })
         : undefined
 
       // Isolate the subagent's turn in its own child session, mirroring
@@ -1056,12 +1205,14 @@ export const layer = Layer.effect(
         action: p.effect,
       }))
       const primaryTools = (yield* config.get()).experimental?.primary_tools
-      const permission = childPermission({ inherited: inheritedPermission, primaryTools, agentType: input.agentType })
+      const basePermission = childPermission({ inherited: inheritedPermission, primaryTools, agentType: input.agentType })
+      const permission = withExtraPermission(basePermission, input.permission)
       const child = input.ownsSession || resuming
         ? yield* session.get(input.sessionID)
         : yield* session.create({
             parentID: input.sessionID,
-            contextFrom: input.context === "full" ? input.sessionID : undefined,
+            contextFrom: input.context === "full" || input.context === "fork" ? input.sessionID : undefined,
+            contextWatermark: watermark,
             // Child session title carries the agent marker the TUI footer reads
             // (opencode tool/task.ts:160, consumed at tui subagent-footer.tsx:20).
             title: childSessionTitle(input),
@@ -1098,6 +1249,9 @@ export const layer = Layer.effect(
         // The previous turn's outcome (e.g. "cancelled" or "success") must not survive into
         // the new turn: runTurn refuses to overwrite a "cancelled" outcome, so a stale one
         // would stick. Reset to running with no outcome before the turn starts.
+        // A resume is an explicit new turn for this child: clear its interrupt
+        // latch so a previous user cancel no longer suppresses the wake.
+        clearInterrupted(child.id)
         yield* supervisorReg
           .updateStatus(child.id, supervisorID, { status: "running", clearOutcome: true })
           .pipe(Effect.ignore)
@@ -1120,7 +1274,7 @@ export const layer = Layer.effect(
       // The supervisor now EXISTS in the registry. Hand the caller its id before the
       // work fiber detaches below, so a concurrent reclaim can see it (MR104 #2).
       // Synchronous + best-effort: a throwing callback must not fail the spawn.
-      if (input.onSupervisorID) yield* Effect.sync(() => input.onSupervisorID!(supervisorID)).pipe(Effect.ignore)
+      if (input.onSupervisorID) yield* Effect.sync(() => input.onSupervisorID!(supervisorID, child.id)).pipe(Effect.ignore)
 
       if (input.forkContext) {
         forkContexts.set(supervisorID, input.forkContext)
@@ -1152,6 +1306,7 @@ export const layer = Layer.effect(
         description: input.description,
         background: input.background,
         model: input.model,
+        variant: input.variant,
         lifecycle: input.lifecycle ?? "ephemeral",
         task_id: input.task_id,
         steps: input.steps,
@@ -1222,6 +1377,7 @@ export const layer = Layer.effect(
           discard: true,
         })
         const supervisor = yield* supervisorReg.get(sessionID, supervisorID)
+        if (!supervisor) log.warn("cancel found no such supervisor", { sessionID, supervisorID })
         // A supervisor that already reached a terminal outcome has nothing left to
         // cancel: forkWork has delivered its completed/failed notification, and a
         // "cancelled" write/notification here would contradict it. Only a running
@@ -1349,8 +1505,7 @@ export const layer = Layer.effect(
       const seen = new Set<string>()
       // OC1: announce only the rows this registry instance registered. The
       // scanned rows are shared DB state, so without this filter every live
-      // process emits its own notice for the same episode (reports/0.1.7/
-      // oc1.md section 2.1). Legacy rows with an empty instance_id are left to
+      // process emits its own notice for the same episode. Legacy rows with an empty instance_id are left to
       // the registry's DB-deduped scan (OD-2). A missing local id (test doubles)
       // keeps the old unscoped behaviour.
       const localInstanceID = supervisorReg.instanceID
@@ -1358,7 +1513,7 @@ export const layer = Layer.effect(
         const key = `${supervisor.sessionID}:${supervisor.supervisorID}`
         if (localInstanceID && supervisor.instanceID !== localInstanceID) continue
         seen.add(key)
-        const live = deriveLiveness(supervisor, now)
+        const live = liveness(supervisor, { now, instanceID: localInstanceID })
         if (live === "stalled") {
           if (notified.has(key)) continue // already warned this episode — debounce
           notified.add(key)
@@ -1418,28 +1573,6 @@ export const layer = Layer.effect(
     )
     return impl
   }),
-)
-
-// Wrapped in Layer.suspend so the cross-module `.defaultLayer` reads defer to
-// first use instead of running at module load. Without this, the
-// spawn -> prompt -> app-runtime import cycle hits a load order where
-// AppLayer's mergeAll runs while SessionPrompt is mid-init and throws
-// "Cannot access 'defaultLayer' before initialization", breaking every
-// it.live test harness. Same pattern session/prompt, session/checkpoint,
-// tool/registry, provider, etc. already use.
-export const defaultLayer = Layer.suspend(() =>
-  layer.pipe(
-    Layer.provide(Session.defaultLayer),
-    Layer.provide(SupervisorRegistryService.defaultLayer),
-    Layer.provide(Agent.defaultLayer),
-    Layer.provide(SessionPrompt.defaultLayer),
-    Layer.provide(SessionRunState.defaultLayer),
-    Layer.provide(Inbox.defaultLayer),
-    Layer.provide(Plugin.defaultLayer),
-    Layer.provide(Bus.layer),
-    Layer.provide(TaskRegistry.defaultLayer),
-    Layer.provide(Config.defaultLayer),
-  ),
 )
 
 export * as Supervisor from "./spawn"

@@ -67,7 +67,7 @@ describe("Permission.ask timeout", () => {
           expect(first?._tag).toBe("Fail")
           expect(first?.error?._tag).toBe("PermissionTimeoutError")
           expect((first?.error as { message?: string })?.message).toBe(
-            "Permission request timed out after 300s, command not run.",
+            `Permission request timed out after 300s, command not run. ${PermissionV1.TIMEOUT_ADVICE}`,
           )
         }
 
@@ -96,7 +96,7 @@ describe("Permission.ask timeout", () => {
 
         expect(Exit.isFailure(exit)).toBe(true)
         const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined
-        expect((error as Error).message).toBe("Permission request timed out after 300s, tool call not run.")
+        expect((error as Error).message).toBe(`Permission request timed out after 300s, tool call not run. ${PermissionV1.TIMEOUT_ADVICE}`)
         expect(replies).toEqual([{ sessionID: "ses_perm_test", requestID: "perm_timeout_test", reply: "reject" }])
       }),
   )

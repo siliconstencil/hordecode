@@ -115,6 +115,19 @@ describe("formatServerError", () => {
     )
   })
 
+  test("formats provider model errors that need credentials", () => {
+    const error = {
+      name: "ProviderModelNotFoundError",
+      data: {
+        providerID: "openai",
+        modelID: "gpt-4.1",
+        needsCredentials: true,
+      },
+    } satisfies ProviderModelNotFoundError
+
+    expect(formatServerError(error, language.t)).toBe("Model openai/gpt-4.1 needs credentials. Run /connect openai.")
+  })
+
   test("formats provider model suggestions", () => {
     const error = {
       name: "ProviderModelNotFoundError",

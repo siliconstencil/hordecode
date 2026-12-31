@@ -1,11 +1,10 @@
 export * as ConfigAgent from "./agent"
 
+import path from "path"
 import { Schema } from "effect"
 import z from "zod"
-import { Bus } from "@opencode-ai/bus"
 import { zod, ZodOverride } from "@opencode-ai/core/util/effect-zod"
 import { Log } from "@opencode-ai/core/util"
-import { NamedError } from "@opencode-ai/shared/util/error"
 import { Glob } from "@opencode-ai/core/util/glob"
 import { configEntryNameFromPath } from "./entry-name"
 import { InvalidError } from "./error"
@@ -136,15 +135,13 @@ export async function load(dir: string) {
       const message = ConfigMarkdown.FrontmatterError.isInstance(err)
         ? err.data.message
         : `Failed to parse agent ${item}`
-      const { Session } = await import("../session/index")
-      void Bus.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() })
-      log.error("failed to load agent", { agent: item, err })
+      log.error("failed to load agent", { agent: item, message, err })
       return undefined
     })
     if (!md) continue
 
-    const patterns = ["/.hordecode/agent/", "/.hordecode/agents/", "/agent/", "/agents/"]
-    const name = configEntryNameFromPath(item, patterns)
+    // Follows opencode 1.19.6 packages/opencode/src/config/agent.ts:22: relative path, anchored prefixes.
+    const name = configEntryNameFromPath(path.relative(dir, item), ["agent/", "agents/"])
 
     const config = {
       name,
@@ -173,15 +170,14 @@ export async function loadMode(dir: string) {
       const message = ConfigMarkdown.FrontmatterError.isInstance(err)
         ? err.data.message
         : `Failed to parse mode ${item}`
-      const { Session } = await import("../session/index")
-      void Bus.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() })
-      log.error("failed to load mode", { mode: item, err })
+      log.error("failed to load mode", { mode: item, message, err })
       return undefined
     })
     if (!md) continue
 
     const config = {
-      name: configEntryNameFromPath(item, []),
+      // Follows opencode 1.19.6 packages/opencode/src/config/agent.ts:46: relative path, anchored prefixes.
+      name: configEntryNameFromPath(path.relative(dir, item), ["mode/", "modes/"]),
       ...md.data,
       prompt: md.content.trim(),
     }

@@ -1,5 +1,6 @@
 export * as SessionCompaction from "./compaction"
 
+import { EscapeTags } from "./escape-tags"
 import { LLM, LLMError, LLMEvent, Message, type LLMRequest, type Model } from "@opencode-ai/llm"
 import { Context, DateTime, Effect, Stream } from "effect"
 
@@ -126,6 +127,47 @@ type Input = {
 }
 
 const estimate = (value: unknown) => Token.estimate(JSON.stringify(value))
+
+// Auto-compaction must trigger on the numbers the provider actually billed, not
+// on a char-based guess. Use the last assistant turn's reported usage plus an
+// estimate for anything appended after it; fall back to estimating the whole
+// request only when no turn has reported usage yet.
+// Hordecode CMP row 5a; upstream estimates the whole request.
+export const triggerTokenCount = (input: {
+  readonly entries: readonly Entry[]
+  readonly request: Pick<LLMRequest, "system" | "messages" | "tools">
+}) => {
+  const measured = input.entries.reduce<
+    | {
+        readonly index: number
+        readonly tokens: {
+          readonly input: number
+          readonly output: number
+          readonly reasoning: number
+          readonly cache: { readonly read: number; readonly write: number }
+        }
+      }
+    | undefined
+  >((found, entry, index) => {
+    if (entry.message.type !== "assistant") return found
+    const tokens = entry.message.tokens
+    if (tokens === undefined) return found
+    // A draft assistant can carry a zeroed tokens object before the provider
+    // reports usage; that is not a measurement. Keep looking for a real one.
+    if (tokens.input + tokens.output + tokens.cache.read + tokens.cache.write <= 0) return found
+    return { index, tokens }
+  }, undefined)
+  if (measured === undefined)
+    return estimate({ system: input.request.system, messages: input.request.messages, tools: input.request.tools })
+  const since = input.entries.slice(measured.index + 1).map((entry) => entry.message)
+  return (
+    measured.tokens.input +
+    measured.tokens.output +
+    measured.tokens.cache.read +
+    measured.tokens.cache.write +
+    (since.length === 0 ? 0 : estimate({ messages: since }))
+  )
+}
 
 const truncate = (value: string) =>
   value.length <= TOOL_OUTPUT_MAX_CHARS ? value : `${value.slice(0, TOOL_OUTPUT_MAX_CHARS)}\n[truncated]`
@@ -255,17 +297,18 @@ const select = (
   }
 }
 
+// opencode f03a54b64 (#71620): the three wrapped bodies are escaped.
 export const buildPrompt = (input: {
   readonly previousSummary?: string
   readonly context: readonly string[]
   readonly anchor?: string
   readonly verbatim?: string
 }) => {
-  const conversation = `Here is the conversation so far:\n\n<conversation>\n${input.context.join("\n\n")}\n</conversation>`
+  const conversation = `Here is the conversation so far:\n\n<conversation>\n${EscapeTags.closing(input.context.join("\n\n"))}\n</conversation>`
   // Anchor and verbatim blocks extend the summary suffix (PROMPT_CACHE_BOUNDARY.suffixId).
   const suffix = [
     input.verbatim
-      ? `Preserve the following high-signal content VERBATIM in the summary -- do not paraphrase, summarize, or drop it:\n<retained-verbatim>\n${input.verbatim}\n</retained-verbatim>`
+      ? `Preserve the following high-signal content VERBATIM in the summary -- do not paraphrase, summarize, or drop it:\n<retained-verbatim>\n${EscapeTags.closing(input.verbatim)}\n</retained-verbatim>`
       : "",
     input.anchor ? `The full session state anchor is: ${input.anchor} [${PROMPT_CACHE_BOUNDARY.suffixId}]` : "",
   ].filter(Boolean)
@@ -278,11 +321,105 @@ export const buildPrompt = (input: {
     ].join("\n\n")
   return [
     conversation,
-    `Here is the summary of the conversation before the <conversation> above:\n\n<prior-summary>\n${input.previousSummary}\n</prior-summary>`,
+    `Here is the summary of the conversation before the <conversation> above:\n\n<prior-summary>\n${EscapeTags.closing(input.previousSummary)}\n</prior-summary>`,
     SUMMARY_UPDATE_INSTRUCTIONS,
     SUMMARY_TEMPLATE,
     ...suffix,
   ].join("\n\n")
+}
+
+// Hordecode-own (opencode 1.19.6 and MiMo 0.1.11/0.1.12 summarize
+// the transcript only). A fallback compaction on the main session also gets
+// the session's checkpoint.md as prior state, so decisions, rejected options
+// and constraints the background writer already captured are carried into the
+// summary instead of being re-derived from a 2000-char-cut transcript. Capped
+// so a large checkpoint cannot make the summary request itself overflow.
+export const CHECKPOINT_PRIOR_MAX_CHARS = 32_000
+
+export const mergePriorSummary = (input: {
+  readonly previousSummary?: string
+  readonly checkpoint?: string
+}): string | undefined => {
+  const text = input.checkpoint?.trim()
+  if (!text) return input.previousSummary
+  const clipped =
+    text.length > CHECKPOINT_PRIOR_MAX_CHARS
+      ? `${text.slice(0, CHECKPOINT_PRIOR_MAX_CHARS)}\n[checkpoint truncated at ${CHECKPOINT_PRIOR_MAX_CHARS} characters]`
+      : text
+  const block = `Session checkpoint (checkpoint.md, written by the background checkpoint writer; it covers the session up to an earlier point, so newer facts in the conversation win):\n\n${clipped}`
+  return [input.previousSummary?.trim(), block].filter(Boolean).join("\n\n")
+}
+
+// From MiMo 0.1.18 packages/cli/src/session/compaction.ts:89-158
+// buildFileManifest (FILE_MANIFEST_LIMIT 5): the last files read or edited
+// before the summary, so the next turn knows what to re-read before editing.
+// Shorter header than MiMo's; our tools key the path as filePath.
+export const FILES_TOUCHED_LIMIT = 5
+
+type ManifestPart = {
+  readonly type: string
+  readonly tool?: string
+  readonly files?: readonly string[]
+  readonly state?: { readonly status?: string; readonly input?: unknown; readonly metadata?: unknown }
+}
+
+const stringField = (value: unknown, ...keys: string[]) => {
+  if (!value || typeof value !== "object") return undefined
+  for (const key of keys) {
+    const v = (value as Record<string, unknown>)[key]
+    if (typeof v === "string" && v.length > 0) return v
+  }
+  return undefined
+}
+
+export const filesTouched = (
+  messages: ReadonlyArray<{ readonly parts: ReadonlyArray<ManifestPart> }>,
+  worktree: string,
+): string | undefined => {
+  const touched = new Map<string, string[]>()
+  const rel = (file: string) => {
+    const root = worktree.endsWith("/") ? worktree : `${worktree}/`
+    return file.startsWith(root) ? file.slice(root.length) : file
+  }
+  const add = (file: string | undefined, event: string) => {
+    if (!file) return
+    const key = rel(file)
+    const events = touched.get(key) ?? []
+    if (events.at(-1) !== event) events.push(event)
+    touched.delete(key)
+    touched.set(key, events)
+  }
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === "patch") {
+        for (const file of part.files ?? []) add(file, "edited")
+        continue
+      }
+      if (part.type !== "tool" || part.state?.status !== "completed") continue
+      const file = stringField(part.state.input, "filePath", "file_path", "path")
+      if (part.tool === "read") add(file, "read")
+      else if (part.tool === "write") add(file, "written")
+      else if (part.tool === "edit" || part.tool === "multiedit") add(file, "edited")
+      else if (part.tool === "apply_patch") {
+        const files = (part.state.metadata as { files?: unknown } | undefined)?.files
+        if (Array.isArray(files)) for (const f of files) add(stringField(f, "relativePath", "filePath"), "edited")
+      }
+    }
+  }
+  const list = Array.from(touched.entries()).slice(-FILES_TOUCHED_LIMIT)
+  if (list.length === 0) return undefined
+  return [
+    "Files touched before this summary (re-read before editing):",
+    ...list.map(([file, events]) => `- ${file} (${events.slice(-3).join(", ")})`),
+  ].join("\n")
+}
+
+// A files-touched block from an earlier summary must not pile up through the
+// prior-summary chain; the new summary gets a fresh list.
+export const stripFilesTouched = (summary: string | undefined): string | undefined => {
+  if (!summary) return summary
+  const idx = summary.indexOf("Files touched before this summary (re-read before editing):")
+  return idx >= 0 ? summary.slice(0, idx).trimEnd() : summary
 }
 
 export const make = (dependencies: Dependencies) => {
@@ -369,7 +506,7 @@ export const make = (dependencies: Dependencies) => {
     const context = input.model.route.defaults.limits?.context
     if (context === undefined || context <= 0) return false
     const output = input.request.generation?.maxTokens ?? input.model.route.defaults.limits?.output ?? 0
-    const tokens = estimate({ system: input.request.system, messages: input.request.messages, tools: input.request.tools })
+    const tokens = triggerTokenCount({ entries: input.entries, request: input.request })
     // When compaction.max_context is set (including the schema default), align this
     // runner gate with the subagent/supervisor overflow window (Overflow.contextWindow)
     // so both paths compact at the same threshold. When max_context is unset, keep the

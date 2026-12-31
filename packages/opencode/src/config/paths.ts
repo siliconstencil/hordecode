@@ -1,6 +1,7 @@
 export * as ConfigPaths from "./paths"
 
 import path from "path"
+import { ConfigDiscovery } from "@opencode-ai/core/config/discovery"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Global } from "@opencode-ai/core/global"
 import { unique } from "remeda"
@@ -14,7 +15,7 @@ export const files = Effect.fn("ConfigPaths.projectFiles")(function* (
 ) {
   const afs = yield* FSUtil.Service
   return (yield* afs.up({
-    targets: [`${name}.jsonc`, `${name}.json`],
+    targets: ConfigDiscovery.filesFor(name),
     start: directory,
     stop: worktree,
   })).toReversed()

@@ -42,7 +42,7 @@ const MIGRATION_INTERNAL_TABLES = new Set([
 ])
 
 // Comments are prose, not DDL: a sentence such as "CREATE TABLE IF NOT EXISTS so this is safe"
-// in a migration header produced a phantom table "so" (CI run 35312897688, 2026-09-17).
+// in a migration header produced a phantom table "so" (seen in CI).
 // Strip block and line comments before matching so only code is scanned.
 function stripComments(src: string): string {
   return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/[^\n]*/g, "$1")

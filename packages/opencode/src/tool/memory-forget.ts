@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
 import { Session } from "@/session/session"
-import { currentProjectKey, dreamMemoryScope } from "./memory-scope"
+import { currentProjectKey, dreamMemoryScope, sessionChain } from "./memory-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 import type { DreamMemoryScope } from "@opencode-ai/core/session/dream-scope"
 import { Config } from "@/config/config"
@@ -48,21 +48,14 @@ export const MemoryForgetTool = Tool.define(
           if (!input.dry_run && !isMemoryWriteEnabled(yield* config.get()))
             throw new Error("memory writing disabled via memory.disable_write")
           assertForgetAgent(ctx.agent, yield* dreamMemoryScope(ctx.agent))
-          const ids = new Set<string>([ctx.sessionID])
-          let cursor = ctx.sessionID
-          for (let i = 0; i < 32; i++) {
-            const info = yield* sessions.get(cursor).pipe(Effect.catch(() => Effect.succeed(undefined)))
-            if (!info?.parentID || ids.has(info.parentID)) break
-            ids.add(info.parentID)
-            cursor = info.parentID
-          }
+          const ids = yield* sessionChain(ctx.sessionID, sessions)
           const request = {
             id: input.id,
             mode: input.mode,
             reason: input.reason,
             confirmForeign: input.confirm_foreign,
             projectKey: yield* currentProjectKey(ctx.sessionID, sessions),
-            sessionIDs: [...ids],
+            sessionIDs: ids,
             agent: ctx.agent,
             sessionID: ctx.sessionID,
           }

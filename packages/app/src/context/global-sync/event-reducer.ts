@@ -119,6 +119,8 @@ export function applyDirectoryEvent(input: {
   retainedLimit?: number
   sessionContent?: boolean
   permission?: State["permission"]
+  // fork: opencode-1.19.6 packages/app/src/context/global-sync/event-reducer.ts:109 (warm a missing ask session)
+  warmSession?: (sessionID: string) => void
 }) {
   const event = input.event
   if (input.sessionContent === false && SESSION_CONTENT_EVENTS.has(event.type)) return
@@ -396,6 +398,8 @@ export function applyDirectoryEvent(input: {
     }
     case "permission.asked": {
       const permission = event.properties as PermissionRequest
+      if (!input.store.session.some((item) => item.id === permission.sessionID))
+        input.warmSession?.(permission.sessionID)
       const permissions = input.store.permission[permission.sessionID]
       if (!permissions) {
         input.setStore("permission", permission.sessionID, [permission])
@@ -432,6 +436,7 @@ export function applyDirectoryEvent(input: {
     }
     case "question.asked": {
       const question = event.properties as QuestionRequest
+      if (!input.store.session.some((item) => item.id === question.sessionID)) input.warmSession?.(question.sessionID)
       const questions = input.store.question[question.sessionID]
       if (!questions) {
         input.setStore("question", question.sessionID, [question])

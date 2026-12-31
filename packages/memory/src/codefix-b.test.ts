@@ -6,6 +6,7 @@ import os from "os"
 import path from "path"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { WRITE_SCOPES } from "./paths"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
@@ -32,6 +33,7 @@ async function withMemoryService<A>(
   const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
     Layer.provide(dbLayer),
     Layer.provide(makeConfigLayer(configOverrides)),
+    Layer.provide(memoryLockDeps),
   )
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {

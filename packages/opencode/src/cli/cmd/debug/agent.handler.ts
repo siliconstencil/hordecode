@@ -1,4 +1,6 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { checkpointWriterToolRefusal } from "@opencode-ai/core/tool/memory-path-guard"
+import { toolPermission } from "../../../permission/tool-permission"
 import { EOL } from "os"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { basename } from "path"
@@ -74,7 +76,7 @@ const getAvailableTools = Effect.fn("Cli.debug.agent.getAvailableTools")(functio
         onFailure: (cause) => {
           const error = Cause.squash(cause) as Provider.DefaultModelError
           if (error instanceof Provider.ModelNotFoundError) {
-            return fail(`Model not found: ${error.providerID}/${error.modelID}`)
+                return fail(error.message)
           }
           if (error instanceof Provider.NoModelsError) return fail(`No models found for provider ${error.providerID}`)
           return fail("No providers found")
@@ -84,14 +86,15 @@ const getAvailableTools = Effect.fn("Cli.debug.agent.getAvailableTools")(functio
   return yield* registry.tools({ ...model, agent })
 })
 
+// Base opencode 1.19.6 src/cli/cmd/debug/agent.handler.ts:87-97; evaluates the runtime
+// ruleset (Agent.runtimePermission) and the checkpoint-writer contract
+// (@opencode-ai/core/tool/memory-path-guard.ts:40-47, enforced in session/tools.ts:746-760).
 function resolveTools(agent: Agent.Info, availableTools: { id: string }[]) {
-  const disabled = Permission.disabled(
-    availableTools.map((tool) => tool.id),
-    agent.permission,
-  )
+  const ruleset = Agent.runtimePermission(agent)
   const resolved: Record<string, boolean> = {}
   for (const tool of availableTools) {
-    resolved[tool.id] = !disabled.has(tool.id)
+    const denied = Permission.evaluate(toolPermission(tool.id), "*", ruleset).action === "deny"
+    resolved[tool.id] = !denied && checkpointWriterToolRefusal(agent.name, tool.id) === undefined
   }
   return resolved
 }
@@ -134,7 +137,7 @@ const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(functio
             onFailure: (cause) => {
               const error = Cause.squash(cause) as Provider.DefaultModelError
               if (error instanceof Provider.ModelNotFoundError) {
-                return fail(`Model not found: ${error.providerID}/${error.modelID}`)
+            return fail(error.message)
               }
               if (error instanceof Provider.NoModelsError)
                 return fail(`No models found for provider ${error.providerID}`)
@@ -163,7 +166,8 @@ const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(functio
   }
   yield* sessionSvc.updateMessage(message)
 
-  const ruleset = Permission.merge(agent.permission, session.permission ?? [])
+  // Base opencode 1.19.6 src/cli/cmd/debug/agent.handler.ts:166; runtime ruleset includes hardPermission.
+  const ruleset = Agent.runtimePermission(agent, session.permission ?? [])
 
   return {
     sessionID: session.id,

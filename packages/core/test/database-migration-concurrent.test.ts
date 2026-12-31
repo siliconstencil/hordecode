@@ -6,7 +6,7 @@ const fixture = path.join(import.meta.dir, "fixture", "migrate-open.ts")
 const N = 4
 const ROUNDS = 2
 
-// MRACE: several terminals opening horde at once on one fresh database raced:
+// Several terminals opening horde at once on one fresh database raced:
 // the loser failed at PRAGMA journal_mode = WAL or at a non-idempotent
 // migration (ALTER TABLE ... ADD) before the fix. Each child runs the real
 // production open chain (storage bootstrap + Database layer migrations).

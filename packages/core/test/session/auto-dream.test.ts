@@ -20,7 +20,18 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
 import { sql } from "drizzle-orm"
 import { Database as StorageDatabase } from "@opencode-ai/core/storage"
-import { AUTO_DREAM_TITLE, AUTO_DISTILL_TITLE, shouldAutoDream, shouldAutoDistill, __resetDebounceForTest } from "../../src/session/auto-dream"
+import {
+  AUTO_DREAM_TITLE,
+  AUTO_DISTILL_TITLE,
+  AUTO_DREAM_RUNNING_TITLE,
+  AUTO_DREAM_FAILED_TITLE,
+  AUTO_DISTILL_RUNNING_TITLE,
+  AUTO_DISTILL_FAILED_TITLE,
+  isSystemSession,
+  shouldAutoDream,
+  shouldAutoDistill,
+  __resetDebounceForTest,
+} from "../../src/session/auto-dream"
 import { Effect } from "effect"
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -235,5 +246,38 @@ describe("auto-dream behavioral", () => {
     expect(first).toBe(true)
     const second = await Effect.runPromise(shouldAutoDream({ dream: { auto: true } }))
     expect(second).toBe(false)
+  })
+
+  it("failed and running auto sessions are system sessions and do not consume the interval", async () => {
+    const now = Date.now()
+    seedSession({ id: "ses_dream_ok", title: AUTO_DREAM_TITLE, time_created: now - 10 * DAY_MS })
+    seedSession({ id: "ses_dream_failed", title: AUTO_DREAM_FAILED_TITLE, time_created: now - 2 * DAY_MS })
+    seedSession({ id: "ses_dream_running", title: AUTO_DREAM_RUNNING_TITLE, time_created: now - 2 * DAY_MS })
+    expect(isSystemSession({ title: AUTO_DREAM_FAILED_TITLE })).toBe(true)
+    expect(isSystemSession({ title: AUTO_DREAM_RUNNING_TITLE })).toBe(true)
+    expect(isSystemSession({ title: AUTO_DISTILL_FAILED_TITLE })).toBe(true)
+    expect(isSystemSession({ title: AUTO_DISTILL_RUNNING_TITLE })).toBe(true)
+    const out = await Effect.runPromise(
+      shouldAutoDream({ dream: { auto: true, interval_days: 7, session_interval: 0 } }),
+    )
+    // The 10-day-old successful run is the last marker; the 2-day-old failed
+    // and running rows must not hide it.
+    expect(out).toBe(true)
+  })
+  it("a failed attempt inside the retry cooldown blocks the next run, so a failing pass cannot repeat every turn", async () => {
+    const now = Date.now()
+    seedSession({ id: "ses_dream_ok_old", title: AUTO_DREAM_TITLE, time_created: now - 10 * DAY_MS })
+    seedSession({ id: "ses_dream_failed_recent", title: AUTO_DREAM_FAILED_TITLE, time_created: now - 60 * 60 * 1000 })
+    const out = await Effect.runPromise(
+      shouldAutoDream({ dream: { auto: true, interval_days: 7, session_interval: 0 } }),
+    )
+    expect(out).toBe(false)
+    __resetDebounceForTest()
+    seedSession({ id: "ses_distill_ok_old", title: AUTO_DISTILL_TITLE, time_created: now - 40 * DAY_MS })
+    seedSession({ id: "ses_distill_running_recent", title: AUTO_DISTILL_RUNNING_TITLE, time_created: now - 60 * 60 * 1000 })
+    const distill = await Effect.runPromise(
+      shouldAutoDistill({ distill: { auto: true, interval_days: 30, session_interval: 0 } }),
+    )
+    expect(distill).toBe(false)
   })
 })

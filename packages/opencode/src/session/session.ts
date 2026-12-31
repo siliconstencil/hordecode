@@ -1,3 +1,5 @@
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { GlobalBus } from "@/bus/global"
 import { exec } from "child_process"
 import { HarnessEnv } from "@opencode-ai/core/session/harness-env"
 import { promisify } from "util"
@@ -7,6 +9,8 @@ import { Slug } from "@opencode-ai/shared/util/slug"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { classifySessionListing } from "@opencode-ai/core/session/visibility"
 import { Log } from "@opencode-ai/core/util"
+import { NamedError } from "@opencode-ai/core/util/error"
+import { TuiEvent } from "@/server/tui-event"
 import { Scheduler } from "@opencode-ai/cron"
 import { BusEvent } from "@opencode-ai/bus/bus-event"
 import { SessionStatus } from "./status"
@@ -14,6 +18,10 @@ import { CronLoop } from "./cron-loop"
 import z from "zod"
 
 const asyncExec = promisify(exec)
+
+/** A scheduled command runs in the folder of its session, not in the one the server was started in. */
+export const runCronShell = (command: string, cwd: string) =>
+  asyncExec(command, { encoding: "utf-8", timeout: 30_000, cwd })
 
 export type ScheduledPromptOrigin = {
   kind: "cron"
@@ -35,7 +43,7 @@ export const injectScheduledPrompt = Effect.fn("Session.injectScheduledPrompt")(
 }) {
   const { SessionPrompt } = yield* Effect.promise(() => import("@/session/prompt"))
   const prompt = yield* SessionPrompt.Service
-  yield* prompt.prompt({
+  const result = yield* prompt.prompt({
     sessionID: input.sessionID,
     source: "hook",
     parts: [
@@ -50,6 +58,12 @@ export const injectScheduledPrompt = Effect.fn("Session.injectScheduledPrompt")(
       },
     ],
   })
+  // Hordecode: departs from MiMo 0.1.12 core/src/session/prompt.ts, which reports only that the prompt was taken: a turn
+  // that ended in a model error lost its one-shot job. A turn the user stopped is no failure and is not run again.
+  const error = result.info.role === "assistant" ? result.info.error : undefined
+  if (!error || error.name === "MessageAbortedError") return undefined
+  const message = "message" in error.data && typeof error.data.message === "string" ? error.data.message : error.name
+  return { failed: message.split("\n")[0]?.trim() || error.name }
 })
 
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -59,14 +73,16 @@ import { Decimal } from "decimal.js"
 import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Database } from "@opencode-ai/core/database/database"
+import { ColdStorage } from "@opencode-ai/core/database/cold"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
+import { SupervisorRegistryNode } from "@/effect/registry-nodes"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionV2 } from "@opencode-ai/core/session"
-import * as SessionExecutionLocal from "@opencode-ai/core/session/execution/local"
 // K6 (ruling 4): removed the locationServiceMapLayer import; nothing in this file
 // referenced it (verified by grep before the edit).
 
 import { NotFoundError } from "@/storage/storage"
+import { ReadLedger } from "@/tool/read-ledger"
 import { eq } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { and } from "drizzle-orm"
@@ -92,16 +108,21 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types, Exit } from "effect"
+import { Cause, Effect, Layer, Option, Context, Schema, Types, Exit } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/schema/session-message"
-import { isShellApproved } from "@opencode-ai/cron/shell-approval"
+import { shellFire } from "@opencode-ai/cron/shell-approval"
 
 const parentTitlePrefix = "New session - "
 const childTitlePrefix = "Child session - "
+
+// Log text for a cron catch-up notice: the request is logged, not a catch-up that may never start.
+export function catchUpLogText(message: string) {
+  return message.replace(/; running one catch-up now\.$/, "; one catch-up fire requested.")
+}
 
 export function isDefaultTitle(title: string) {
   return new RegExp(
@@ -138,6 +159,8 @@ export function fromRow(row: SessionRow): Info {
     directory: row.directory,
     path: row.path ?? undefined,
     parentID: row.parent_id ?? undefined,
+    contextFrom: row.context_from ?? undefined,
+    contextWatermark: row.context_watermark ?? undefined,
     title: row.title,
     agent: row.agent ?? undefined,
     model: row.model
@@ -177,8 +200,8 @@ export function fromRow(row: SessionRow): Info {
 // part is a step-finish (r6 A2).
 function partCarriesUsage(part: SessionV1.Part): boolean {
   if (part.type === "step-finish") return true
-  const advisor = (part as { metadata?: { advisor?: { usage?: unknown } } }).metadata?.advisor?.usage
-  return advisor !== undefined
+  const metadata = (part as { metadata?: { advisor?: { usage?: unknown }; goalCheck?: { usage?: unknown } } }).metadata
+  return (metadata?.advisor?.usage ?? metadata?.goalCheck?.usage) !== undefined
 }
 
 export function toRow(info: Info) {
@@ -187,6 +210,8 @@ export function toRow(info: Info) {
     project_id: info.projectID,
     workspace_id: info.workspaceID,
     parent_id: info.parentID,
+    context_from: info.contextFrom,
+    context_watermark: info.contextWatermark,
     slug: info.slug,
     directory: info.directory,
     path: info.path,
@@ -230,6 +255,62 @@ function getForkedTitle(title: string): string {
     return `${base} (fork #${num + 1})`
   }
   return `${title} (fork #1)`
+}
+
+// Session ids reach tool parts through metadata (supervisor spawn/resume) and
+// through tool input (session switch/ask/merge), so a fork rewrites them to the
+// ids of its cloned child sessions.
+const sessionRefKeys = new Set([
+  "sessionID",
+  "sessionId",
+  "session_id",
+  "sessionIDs",
+  "sessionIds",
+  "session_ids",
+  "toSessionID",
+  "toSessionId",
+  "to_session_id",
+  "parentSessionID",
+  "parentSessionId",
+  "parent_session_id",
+  "fromSessionID",
+  "fromSessionId",
+  "from_session_id",
+  "targetSessionID",
+  "targetSessionId",
+  "target_session_id",
+  "rootSessionID",
+  "rootSessionId",
+  "root_session_id",
+  "supervisorID",
+  "supervisorId",
+  "supervisor_id",
+  "contextFrom",
+  "context_from",
+])
+
+function remapSessionRefs(value: unknown, sessionMap: Map<string, SessionID>) {
+  if (!value || typeof value !== "object") return
+  if (Array.isArray(value)) {
+    for (const item of value) remapSessionRefs(item, sessionMap)
+    return
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    const entry = record[key]
+    if (sessionRefKeys.has(key)) {
+      if (typeof entry === "string") {
+        const mapped = sessionMap.get(entry)
+        if (mapped) record[key] = mapped
+        continue
+      }
+      if (Array.isArray(entry)) {
+        record[key] = entry.map((item) => (typeof item === "string" ? (sessionMap.get(item) ?? item) : item))
+        continue
+      }
+    }
+    if (entry && typeof entry === "object") remapSessionRefs(entry, sessionMap)
+  }
 }
 
 function sessionPath(worktree: string, cwd: string) {
@@ -293,6 +374,9 @@ export const Info = Schema.Struct({
   directory: Schema.String,
   path: optional(Schema.String),
   parentID: optional(SessionID),
+  // Fork provenance survives a resume.
+  contextFrom: optional(SessionID),
+  contextWatermark: optional(MessageID),
   summary: optional(Summary),
   cost: optional(Schema.Finite),
   tokens: optional(Tokens),
@@ -331,6 +415,8 @@ export const CreateInput = Schema.optional(
     metadata: Schema.optional(Metadata),
     permission: Schema.optional(PermissionV1.Ruleset),
     workspaceID: Schema.optional(WorkspaceV2.ID),
+    contextFrom: Schema.optional(SessionID),
+    contextWatermark: Schema.optional(MessageID),
   }),
 )
 export type CreateInput = Types.DeepMutable<Schema.Schema.Type<typeof CreateInput>>
@@ -364,6 +450,8 @@ export type ListInput = {
   start?: number
   search?: string
   limit?: number
+  // Hordecode: return only the automatic dream/distill root sessions the default list hides.
+  system?: boolean
 }
 
 export type GlobalListInput = {
@@ -523,6 +611,10 @@ export interface Interface {
     metadata?: typeof Metadata.Type
     permission?: PermissionV1.Ruleset
     workspaceID?: WorkspaceV2.ID
+    // In-process only: set by supervisor spawn for a full-context child, whose inherited
+    // messages make the parent's reads its own (see ReadLedger.fork below).
+    contextFrom?: SessionID
+    contextWatermark?: MessageID
     // In-process only, not part of the HTTP CreateInput. Set by a caller that places a
     // child in its own directory (supervisor spawnPeer / spawnSubagent with cwd). Mirrors
     // packages/core/src/session/session.ts:579-598 (create honors input.directory).
@@ -561,7 +653,7 @@ export interface Interface {
     createdAt: number | null
   }>
   readonly messages: (input: { sessionID: SessionID; limit?: number; agentID?: string }) => Effect.Effect<SessionV1.WithParts[], NotFound>
-  readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
+  readonly children: (parentID: SessionID, options?: { visible?: boolean }) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
   readonly updateMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
@@ -583,6 +675,7 @@ export interface Interface {
   readonly findMessage: (
     sessionID: SessionID,
     predicate: (msg: SessionV1.WithParts) => boolean,
+    options?: { agentID?: string },
   ) => Effect.Effect<Option.Option<SessionV1.WithParts>, NotFound>
   readonly lastMainMessageID: (sessionID: SessionID) => Effect.Effect<MessageID | undefined>
 }
@@ -598,6 +691,13 @@ export type Patch = Omit<Partial<Info>, "time" | "share" | "summary" | "revert" 
   revert?: Info["revert"] | null
   permission?: Info["permission"] | null
 }
+
+// Hordecode: automatic memory curators whose root sessions the session list shows under "System" (opt-in query).
+const LISTABLE_SYSTEM_AGENTS: ReadonlySet<string> = new Set(["dream", "distill"])
+const SYSTEM_LIST_SCAN = 500
+
+// Hordecode: cron notice kinds that are also written into the transcript as an info note.
+export const TRANSCRIPT_NOTICE_KINDS: ReadonlySet<string> = new Set(["catch_up", "retry", "missed", "disabled", "loop_stopped"])
 
 const layer = Layer.effect(
   Service,
@@ -620,6 +720,8 @@ const layer = Layer.effect(
     let cronStartedForSession: SessionID | undefined
 
     const isCronDisabled = () => {
+      // Hordecode-own: the feature switch stops due jobs too, not only the command.
+      if (!Flag.HORDECODE_EXPERIMENTAL_CRON) return true
       const v = process.env.HORDECODE_DISABLE_CRON
       if (!v) return false
       const s = v.trim().toLowerCase()
@@ -649,77 +751,186 @@ const layer = Layer.effect(
       // MiMo v0.1.18 session/cron-bridge.ts:79-143 ends a loop whose turn did not re-arm it.
       const armedLoops = new Set<string>()
 
-      const onFire = (task: { id: string; prompt: string; kind?: string; shell?: string }) => {
+      const onFire = async (task: { id: string; prompt: string; kind?: string; shell?: string }): Promise<Scheduler.FireOutcome> => {
         // Gate the cron wake site the same way as Inbox.send. If the user
         // just cancelled this session, do not fork a wake via
-        // injectScheduledPrompt. The mark is cleared by the next
-        // user-source SessionPrompt.prompt; the cron task remains in storage
-        // and will fire on the tick after the user re-engages.
-        import("@opencode-ai/inbox/interrupt-latch")
-          .then(({ isInterrupted }) => {
-            if (isInterrupted(sessionID)) {
-              cronLog.info("cron.onFire: wake suppressed by interrupt latch", {
-                sessionID,
-                taskId: task.id,
-              })
-              return
-            }
-            return import("@/effect/app-runtime").then(({ AppRuntime }) => {
-              AppRuntime.runPromise(
-                withInstance(Effect.gen(function* () {
-                  const resolveAtFireTime = yield* Effect.promise(() =>
-                    import("@opencode-ai/cron/sentinel").then((m: any) => m.resolveAtFireTime),
-                  ).pipe(Effect.map((fn: any) => fn as (p: string, d: string, s: string) => Promise<string>), Effect.orDie)
-                  const firedAtISO = new Date().toISOString().replace(/\.\d{3}Z$/, "Z")
-                  let value: string
-                  if (task.shell && !isShellApproved(task.shell)) {
-                    cronLog.warn("cron.onFire: shell command not approved, not executed", { sessionID, taskId: task.id })
-                    value = `[cron fire @ ${firedAtISO}] Shell command not executed: \`${task.shell}\` was not approved in this session. A scheduled shell command runs only after it is scheduled through the cron tool and approved.`
-                  } else if (task.shell) {
-                    const result = yield* Effect.tryPromise({
-                      try: () => asyncExec(task.shell!, { encoding: "utf-8", timeout: 30_000 }).then((r) => r.stdout),
-                      catch: (e) => `ERROR: ${e instanceof Error ? e.message : String(e)}`,
-                    }).pipe(Effect.catch((message) => Effect.succeed(message)))
-                    value = `[cron fire @ ${firedAtISO}]\n\`\`\`shell\n${task.shell}\n\`\`\`\n\n${result}`
-                  } else {
-                    const resolved = yield* Effect.tryPromise(() =>
-                      resolveAtFireTime(task.prompt, directory, sessionID),
-                    ).pipe(Effect.orElseSucceed(() => task.prompt))
-                    value = `[cron fire @ ${firedAtISO}] ${resolved}`
-                  }
-                  CronLoop.beginLoopTurn(armedLoops, task.prompt)
-                  yield* injectScheduledPrompt({
-                    sessionID,
-                    value,
-                    origin: {
-                      kind: "cron",
-                      taskId: task.id,
-                      kindOfTask: (task.kind === "loop" ? "loop" : "cron") as "cron" | "loop",
-                      firedAt: firedAtISO,
-                    },
-                    priority: "later",
-                    isMeta: true,
-                  })
-                  if (CronLoop.shouldEndLoop(armedLoops, task)) {
-                    yield* cronSched.endLoop(task.prompt, "model_stopped")
-                  }
-                })) as Effect.Effect<void>,
-              ).catch((err: unknown) =>
-                cronLog.error("scheduled fire failed", { taskId: task.id, error: String(err) }),
-              )
+        // injectScheduledPrompt. Report the suppression as a failed fire so
+        // the scheduler does not consume the task and retries it later.
+        try {
+          const { isInterrupted } = await import("@opencode-ai/inbox/interrupt-latch")
+          if (isInterrupted(sessionID)) {
+            cronLog.info("cron.onFire: wake suppressed by interrupt latch", {
+              sessionID,
+              taskId: task.id,
             })
-          })
-          .catch((err: unknown) =>
-            cronLog.error("failed to import interrupt-latch or app-runtime", { error: String(err) }),
-          )
+            return { ok: false, reason: "session interrupted" }
+          }
+          const { AppRuntime } = await import("@/effect/app-runtime")
+          return await AppRuntime.runPromise(
+                withInstance(
+                  Effect.gen(function* () {
+                    const resolveAtFireTime = yield* Effect.promise(() =>
+                      import("@opencode-ai/cron/sentinel").then((m: any) => m.resolveAtFireTime),
+                    ).pipe(Effect.map((fn: any) => fn as (p: string, d: string, s: string) => Promise<string>), Effect.orDie)
+                    const firedAtISO = new Date().toISOString().replace(/\.\d{3}Z$/, "Z")
+                    let value: string
+                    const shell = task.shell ? shellFire(task.id, task.shell) : "run"
+                    // Used up without a turn: the session was told once, and each repeat cost a model request.
+                    if (shell === "skip") {
+                      cronLog.info("cron.onFire: shell command still not approved, fire used up", { sessionID, taskId: task.id })
+                      return { ok: true as const }
+                    }
+                    if (shell === "tell") {
+                      cronLog.warn("cron.onFire: shell command not approved, not executed", { sessionID, taskId: task.id })
+                      value = `[cron fire @ ${firedAtISO}] Shell command not executed: \`${task.shell}\` was not approved in this session. A scheduled shell command runs only after it is scheduled through the cron tool and approved. This is said once; the job stays silent until then.`
+                    } else if (task.shell) {
+                      const result = yield* Effect.tryPromise({
+                        try: () => runCronShell(task.shell!, directory).then((r) => r.stdout),
+                        catch: (e) => `ERROR: ${e instanceof Error ? e.message : String(e)}`,
+                      }).pipe(Effect.catch((message) => Effect.succeed(message)))
+                      value = `[cron fire @ ${firedAtISO}]\n\`\`\`shell\n${task.shell}\n\`\`\`\n\n${result}`
+                    } else {
+                      const resolved = yield* Effect.tryPromise(() =>
+                        resolveAtFireTime(task.prompt, directory, sessionID),
+                      ).pipe(Effect.orElseSucceed(() => task.prompt))
+                      value = `[cron fire @ ${firedAtISO}] ${resolved}`
+                    }
+                    CronLoop.beginLoopTurn(armedLoops, task.prompt)
+                    const turn = yield* injectScheduledPrompt({
+                      sessionID,
+                      value,
+                      origin: {
+                        kind: "cron",
+                        taskId: task.id,
+                        kindOfTask: (task.kind === "loop" ? "loop" : "cron") as "cron" | "loop",
+                        firedAt: firedAtISO,
+                      },
+                      priority: "later",
+                      isMeta: true,
+                    })
+                    if (turn) return { ok: false as const, reason: turn.failed }
+                    if (CronLoop.shouldEndLoop(armedLoops, task)) {
+                      yield* cronSched.endLoop(task.prompt, "model_stopped")
+                    }
+                    return { ok: true as const }
+                  }).pipe(
+                    Effect.catchCause((cause) => {
+                      const error = Cause.squash(cause)
+                      const full = error instanceof Error ? error.message : String(error)
+                      const reason = full.split("\n")[0]?.trim() || "scheduled fire failed"
+                      cronLog.error("scheduled fire failed", { taskId: task.id, error: full })
+                      return Effect.succeed({
+                        ok: false as const,
+                        reason,
+                        stopLoop: /Model not found|ModelNotFound|needs credentials|is filtered out by/.test(full),
+                      })
+                    }),
+                  ),
+                ),
+              )
+        } catch (err: unknown) {
+          const reason = err instanceof Error ? err.message : String(err)
+          cronLog.error("failed to import interrupt-latch or app-runtime", { error: reason })
+          return { ok: false, reason }
+        }
       }
 
-      const onLoopEnded = (e: { reason: string; prompt: string; via_keepalive?: boolean }) => {
+      const onNotice = (notice: Scheduler.CronNotice) => {
+        // Hordecode: the catch-up notice is raised just before its fire is handed to onFire; a headless
+        // `run` can exit before that fire runs, so the log records a request, not a running catch-up, and at info.
+        if (notice.kind === "catch_up")
+          cronLog.info("cron catch-up requested", {
+            sessionID,
+            taskId: notice.taskId,
+            message: catchUpLogText(notice.message),
+          })
+        else
+          cronLog.warn("cron notice", {
+            sessionID,
+            kind: notice.kind,
+            taskId: notice.taskId,
+            message: notice.message,
+          })
+        import("@/effect/app-runtime")
+          .then(({ AppRuntime }) =>
+            AppRuntime.runPromise(
+              withInstance(
+                // Hordecode: a catch-up is information, not a failure; as a session error it ended
+                // `horde run` with exit 1 after a successful turn. Failure kinds keep Event.Error.
+                notice.kind === "catch_up"
+                  ? events.publish(TuiEvent.ToastShow, { message: notice.message, variant: "info", duration: 8000 }).pipe(Effect.asVoid)
+                  : events.publish(Event.Error, {
+                      sessionID,
+                      error: new NamedError.Unknown({ message: notice.message }).toObject(),
+                    }).pipe(Effect.asVoid),
+              ),
+            ),
+          )
+          .catch((err: unknown) => cronLog.warn("cron notice publish failed", { error: String(err) }))
+        // Hordecode: the catch-up toast lasts seconds, so the notice is also kept in the transcript
+        // as an info note (synthetic, ignored text part, the recap/checkpoint note path); hidden
+        // when config.notices is false. Upstream opencode 1.19.6 and MiMo v0.1.11 have no cron catch-up.
+        // Retry, missed, disabled and loop-stopped notices are kept the same way (a user who was away
+        // sees why a job did not run); internal tick/settle/start errors stay log + toast only.
+        if (TRANSCRIPT_NOTICE_KINDS.has(notice.kind) && sessionID !== "__file_cron__") void transcriptNote(notice)
+        publishCronList()
+      }
+
+      const transcriptNote = (notice: Scheduler.CronNotice) =>
+        Promise.all([import("@/effect/app-runtime"), import("@/config/config")])
+          .then(([{ AppRuntime }, { Config }]) =>
+            AppRuntime.runPromise(
+              withInstance(
+                Effect.gen(function* () {
+                  const config = yield* Effect.serviceOption(Config.Service)
+                  if (Option.isSome(config)) {
+                    const enabled = yield* config.value.get().pipe(
+                      Effect.map((cfg) => cfg.notices !== false),
+                      Effect.catchCause(() => Effect.succeed(true)),
+                    )
+                    if (!enabled) return
+                  }
+                  // An assistant message: the user message view drops synthetic text parts.
+                  const last = (yield* messages({ sessionID, limit: 20, agentID: "*" })).findLast(
+                    (msg) => msg.info.role === "assistant",
+                  )
+                  if (!last) return
+                  const now = Date.now()
+                  yield* updatePart({
+                    id: PartID.ascending(),
+                    messageID: last.info.id,
+                    sessionID,
+                    type: "text",
+                    text: `cron: ${notice.message}`,
+                    synthetic: true,
+                    ignored: true,
+                    time: { start: now, end: now },
+                    metadata: { cronNotice: { kind: notice.kind, taskId: notice.taskId } },
+                  } satisfies SessionV1.TextPart)
+                }),
+              ),
+            ),
+          )
+          .catch((err: unknown) => cronLog.warn("cron notice note failed", { error: String(err) }))
+
+      // Hordecode: refresh the sidebar Loops panel (next run, last result, failed state) after a fire
+      // settles or a notice fires; the cron tool emits the same event after its own operations.
+      const publishCronList = () => {
+        Effect.runFork(
+          cronSched.list({}).pipe(
+            Effect.flatMap((tasks) =>
+              Effect.sync(() => GlobalBus.emit("event", { payload: { type: "cron.updated", properties: { tasks } } })),
+            ),
+            Effect.ignore,
+          ),
+        )
+      }
+
+      const onLoopEnded = (e: { reason: string; prompt: string }) => {
         cronLog.info("loop_ended", {
           sessionID,
           reason: e.reason,
           prompt: e.prompt,
-          via_keepalive: e.via_keepalive ?? false,
         })
       }
 
@@ -733,8 +944,21 @@ const layer = Layer.effect(
         isKilled: () => isCronDisabled(),
         onFire,
         onLoopEnded,
+        onNotice,
+        onSettled: () => publishCronList(),
+        retryAttempts: (() => {
+          const raw = process.env.HORDECODE_CRON_RETRY_ATTEMPTS
+          const parsed = raw ? Number.parseInt(raw, 10) : NaN
+          return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+        })(),
         onArmLoop: (prompt) => CronLoop.markLoopArmed(armedLoops, prompt),
+        dir: directory,
+        // The boot runtime has no session to inject into yet; hold durable
+        // fires until startCronForSession upgrades to a real session.
+        canFire: () => sessionID !== "__file_cron__",
       }))).pipe(
+        // Hordecode: fill the sidebar Loops panel with durable jobs as soon as the scheduler runs.
+        Effect.tap(() => Effect.sync(() => publishCronList())),
         Effect.tapError((e) => Effect.logWarning(`[cron start] ${e}`)),
         Effect.onExit((exit) =>
           Exit.isSuccess(exit)
@@ -774,6 +998,9 @@ const layer = Layer.effect(
       path?: string
       metadata?: typeof Metadata.Type
       permission?: PermissionV1.Ruleset
+      created?: number
+      contextFrom?: SessionID
+      contextWatermark?: MessageID
     }) {
       const ctx = yield* InstanceState.context
       // Child sessions inherit the parent's permission ruleset unless an explicit
@@ -798,6 +1025,8 @@ const layer = Layer.effect(
         path: input.path,
         workspaceID: input.workspaceID,
         parentID: input.parentID,
+        contextFrom: input.contextFrom,
+        contextWatermark: input.contextWatermark,
         title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
         agent: input.agent,
         model: input.model,
@@ -806,7 +1035,7 @@ const layer = Layer.effect(
         cost: 0,
         tokens: EmptyTokens,
         time: {
-          created: Date.now(),
+          created: input.created ?? Date.now(),
           updated: Date.now(),
         },
       }
@@ -856,18 +1085,27 @@ const layer = Layer.effect(
 
     const list = Effect.fn("Session.list")(function* (input?: ListInput) {
       const ctx = yield* InstanceState.context
+      const { system, ...rest } = input ?? {}
       const rows = yield* listByProject(db, {
         projectID: ctx.project.id,
         experimentalWorkspaces: flags.experimentalWorkspaces,
-        ...input,
-        // SX1: exact directory by default, following mimocode-v0.1.11
+        ...rest,
+        // System rows are rare among roots: scan a wider bounded window, then cut to the asked limit below.
+        ...(system ? { roots: true, limit: SYSTEM_LIST_SCAN } : {}),
+        // Exact directory by default, following mimocode-v0.1.11
         // packages/opencode/src/session/session.ts:868-871 (`eq(SessionTable.directory, ...)`).
         // Upstream opencode 9209c04370 (#24849) made the project/path-prefix the boundary;
         // Hordecode rejects that, so an omitted directory means the instance directory.
         directory: input?.directory ?? ctx.directory,
       })
-      // SX1: one list admission for every surface; dream/distill roots and the
+      // One list admission for every surface; dream/distill roots and the
       // checkpoint writer are machinery, not rows. They stay reachable by id.
+      // Hordecode: `system` asks for exactly the hidden dream/distill roots, so their past work can be reopened
+      // from the session list's "System" group; the checkpoint writer stays machinery (it is a child session).
+      if (system)
+        return rows
+          .filter((info) => !info.parentID && LISTABLE_SYSTEM_AGENTS.has(info.agent ?? ""))
+          .slice(0, input?.limit ?? 20)
       return rows.filter((info) => classifySessionListing(info).renderable)
     })
 
@@ -909,13 +1147,13 @@ const layer = Layer.effect(
           })
         }
       }
-      // SX1: the same list admission applies to the global list surface.
+      // The same list admission applies to the global list surface.
       return rows
         .map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
         .filter((info) => classifySessionListing(info).renderable)
     })
 
-    // SX3: CLI prefix resolution looks the id up in SQL, then admits candidates
+    // CLI prefix resolution looks the id up in SQL, then admits candidates
     // through sessionInDirectory (MiMo 0.1.11 session.ts:868-871 exact-directory
     // rule, plus the root-ancestor walk). No page: a directory with more rows
     // than the old bound must not hide an older session.
@@ -940,14 +1178,25 @@ const layer = Layer.effect(
       return rows.map(fromRow).filter((info) => classifySessionListing(info).renderable)
     })
 
-    const children = Effect.fn("Session.children")(function* (parentID: SessionID) {
+    const children = Effect.fn("Session.children")(function* (parentID: SessionID, options?: { visible?: boolean }) {
       const rows = yield* db
         .select()
         .from(SessionTable)
         .where(and(eq(SessionTable.parent_id, parentID)))
         .all()
         .pipe(Effect.orDie)
-      return rows.map(fromRow)
+      const infos = rows.map(fromRow)
+      // MiMo 0.1.11 session/session.ts:519-554 returns only peer child hosts for visible:true.
+      if (!options?.visible) return infos
+      const visible = yield* Effect.forEach(
+        infos,
+        (info) =>
+          supervisorReg
+            .listBySession(info.id)
+            .pipe(Effect.map((supervisors) => (supervisors.some((supervisor) => supervisor.mode === "peer") ? info : undefined))),
+        { concurrency: "unbounded" },
+      )
+      return visible.filter((info): info is Info => info !== undefined)
     })
 
     const remove: Interface["remove"] = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -979,6 +1228,10 @@ const layer = Layer.effect(
       if ((historyRows?.n ?? 0) > 1000)
         yield* db.run(sql`INSERT INTO history_fts_idx(history_fts_idx) VALUES('optimize')`).pipe(Effect.ignore)
 
+      // No upstream counterpart. Drop the deleted session's interrupt
+      // latch so the process-global Set does not retain removed sessions.
+      const { clearInterrupted } = yield* Effect.promise(() => import("@opencode-ai/inbox/interrupt-latch"))
+      clearInterrupted(sessionID)
       HarnessEnv.clear(sessionID)
       yield* events.publish(SessionV1.Event.Deleted, { sessionID, info: session })
       yield* events.remove(sessionID)
@@ -1005,6 +1258,8 @@ const layer = Layer.effect(
       }).pipe(Effect.withSpan("Session.updatePart"))
 
     const getPart: Interface["getPart"] = Effect.fn("Session.getPart")(function* (input) {
+      // Fork addition: upstream opencode v1.19.6 has no cold storage; restore on open.
+      yield* Effect.promise(() => ColdStorage.ensureHotAsync(Database.path(), input.sessionID))
       const row = yield* db
         .select()
         .from(PartTable)
@@ -1035,6 +1290,8 @@ const layer = Layer.effect(
       metadata?: typeof Metadata.Type
       permission?: PermissionV1.Ruleset
       workspaceID?: WorkspaceV2.ID
+      contextFrom?: SessionID
+      contextWatermark?: MessageID
       directory?: string
     }) {
       const ctx = yield* InstanceState.context
@@ -1059,7 +1316,18 @@ const layer = Layer.effect(
         metadata: input?.metadata,
         permission: input?.permission,
         workspaceID: input?.workspaceID ?? workspace,
-      })
+        contextFrom: input?.contextFrom,
+        contextWatermark: input?.contextWatermark,
+      }).pipe(
+        Effect.tap((info) =>
+          Effect.sync(() => {
+            // Hordecode: MiMo 0.1.12 read-state.ts:29-33 scans ctx.messages; a full-context child
+            // there shares the parent's session, so parent reads count. Hordecode children have
+            // their own session, so the parent ledger is copied into the child at the fork point.
+            if (input?.contextFrom) ReadLedger.fork(input.contextFrom, info.id)
+          }),
+        ),
+      )
     })
 
     const fork = Effect.fn("Session.fork")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {
@@ -1073,34 +1341,74 @@ const layer = Layer.effect(
         title,
         metadata: structuredClone(original.metadata),
       })
-      const msgs = yield* messages({ sessionID: input.sessionID })
+      // MiMo 0.1.12 packages/opencode/src/session/session.ts:665 forks every agent slice.
+      const msgs = yield* messages({ sessionID: input.sessionID, agentID: "*" })
       const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
-      const idMap = new Map<string, MessageID>()
+      const count = target < 0 ? msgs.length : target
+      const boundary = msgs[count]?.info.time.created ?? Number.POSITIVE_INFINITY
 
-      for (const msg of msgs.slice(0, target < 0 ? msgs.length : target)) {
-        const newID = MessageID.ascending()
-        idMap.set(msg.info.id, newID)
-
-        const parentID = msg.info.role === "assistant" && msg.info.parentID ? idMap.get(msg.info.parentID) : undefined
-        const cloned = yield* updateMessage({
-          ...msg.info,
-          sessionID: session.id,
-          id: newID,
-          ...(parentID && { parentID }),
+      // MiMo 0.1.12 packages/opencode/src/session/session.ts:655-680 forks one
+      // session's messages; Hordecode subagents run as child sessions, so the
+      // fork also clones each descendant that existed before the fork point.
+      const sessionMap = new Map<string, SessionID>([[original.id, session.id]])
+      const cloneChildren = (source: SessionID, destination: SessionID): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          const kids = yield* children(source)
+          for (const kid of kids) {
+            if (kid.time.created >= boundary) continue
+            const copy = yield* createNext({
+              directory: kid.directory,
+              path: kid.path,
+              workspaceID: kid.workspaceID,
+              parentID: destination,
+              title: kid.title,
+              agent: kid.agent,
+              model: kid.model,
+              metadata: structuredClone(kid.metadata),
+              permission: kid.permission,
+              created: kid.time.created,
+            })
+            sessionMap.set(kid.id, copy.id)
+            yield* cloneChildren(kid.id, copy.id)
+          }
         })
+      yield* cloneChildren(original.id, session.id)
 
-        for (const part of msg.parts) {
-          const p: SessionV1.Part = {
-            ...part,
-            id: PartID.ascending(),
-            messageID: cloned.id,
-            sessionID: session.id,
+      const cloneMessages = Effect.fnUntraced(function* (items: SessionV1.WithParts[], destination: SessionID) {
+        const idMap = new Map<string, MessageID>()
+        for (const msg of items) {
+          const newID = MessageID.ascending()
+          idMap.set(msg.info.id, newID)
+
+          const parentID = msg.info.role === "assistant" && msg.info.parentID ? idMap.get(msg.info.parentID) : undefined
+          const cloned = yield* updateMessage({
+            ...msg.info,
+            sessionID: destination,
+            id: newID,
+            ...(parentID && { parentID }),
+          })
+
+          for (const part of msg.parts) {
+            const p: SessionV1.Part = {
+              ...part,
+              id: PartID.ascending(),
+              messageID: cloned.id,
+              sessionID: destination,
+            }
+            if (p.type === "compaction" && p.tail_start_id) {
+              p.tail_start_id = idMap.get(p.tail_start_id)
+            }
+            remapSessionRefs(p, sessionMap)
+            yield* updatePart(p)
           }
-          if (p.type === "compaction" && p.tail_start_id) {
-            p.tail_start_id = idMap.get(p.tail_start_id)
-          }
-          yield* updatePart(p)
         }
+      })
+
+      yield* cloneMessages(msgs.slice(0, count), session.id)
+      for (const [source, destination] of sessionMap) {
+        if (source === original.id) continue
+        // MiMo 0.1.12 packages/opencode/src/session/session.ts:665 forks every agent slice.
+        yield* cloneMessages(yield* messages({ sessionID: source as SessionID, agentID: "*" }), destination)
       }
       return session
     })
@@ -1287,13 +1595,20 @@ const layer = Layer.effect(
     })
 
     /** Finds the first message matching the predicate, searching newest-first. */
-    const findMessage: Interface["findMessage"] = Effect.fn("Session.findMessage")(function* (sessionID, predicate) {
+    const findMessage: Interface["findMessage"] = Effect.fn("Session.findMessage")(function* (
+      sessionID,
+      predicate,
+      options,
+    ) {
       const size = 50
       let before: string | undefined
       while (true) {
-        const page = yield* MessageV2.page({ sessionID, limit: size, before }).pipe(
-          Effect.provideService(Database.Service, database),
-        )
+        const page = yield* MessageV2.page({
+          sessionID,
+          limit: size,
+          before,
+          agentID: options?.agentID,
+        }).pipe(Effect.provideService(Database.Service, database))
         if (page.items.length === 0) break
         for (let i = page.items.length - 1; i >= 0; i--) {
           const item = page.items[i]
@@ -1352,7 +1667,7 @@ const layer = Layer.effect(
       lastMainMessageID,
     })
   }),
-).pipe(Layer.provide(SupervisorRegistryService.defaultLayer))
+)
 
 const cancelBackgroundJobs = Effect.fn("Session.cancelBackgroundJobs")(function* (
   background: BackgroundJob.Interface,
@@ -1385,7 +1700,7 @@ function listByProject(
   }
   if (input.path !== undefined) {
     if (input.path) {
-      // SX1: exact directory match only. The path-prefix widening (`path LIKE 'P/%'`)
+      // Exact directory match only. The path-prefix widening (`path LIKE 'P/%'`)
       // came from upstream opencode 9209c04370 (#24849); mimocode-v0.1.11
       // packages/opencode/src/session/session.ts:868-871 keeps the match exact.
       conditions.push(
@@ -1425,7 +1740,7 @@ function listByProject(
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, Scheduler.node],
+  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, Scheduler.node, SupervisorRegistryNode],
 })
 
 export * as Session from "./session"

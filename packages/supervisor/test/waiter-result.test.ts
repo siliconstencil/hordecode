@@ -8,13 +8,15 @@
 // supervisor's own id.
 
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Layer } from "effect"
 import { Bus } from "@opencode-ai/bus"
 import { Session } from "@opencode-ai/core/session"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import { Service as RegistryService, type Interface as RegistryInterface } from "../src/registry"
 import * as Waiter from "../src/waiter"
 import { joinGroup, type JoinDeps } from "../src/group"
+import { trackOutcome, untrackOutcome } from "../src/outcome-ref"
+import type { AgentOutcome } from "../src/spawn"
 import type { Supervisor } from "../src/schema"
 
 const SESSION = "ses_waiter_result" as SessionID
@@ -26,7 +28,7 @@ const assistantMessage = {
   parts: [{ type: "text", text: RESULT }],
 }
 
-// Mirrors the live DB: rows are "main"; only "main" and "*" see them.
+// Mirrors a real database: rows are "main"; only "main" and "*" see them.
 function sessionMessages(input: { sessionID: SessionID; agentID?: string }) {
   if (input.sessionID !== SESSION) return Effect.succeed([])
   if (input.agentID === "main" || input.agentID === "*") return Effect.succeed([assistantMessage])
@@ -68,8 +70,75 @@ describe("supervisor wait result", () => {
         return yield* waiter.wait({ sessionID: SESSION, supervisor_id: SUPERVISOR, timeout_ms: 50 })
       }).pipe(Effect.provide(layer)),
     )
-    expect(result.status).toBe("idle")
+    expect(result.status).toBe("success")
+    expect(result.lastOutcome).toBe("success")
     expect(result.result).toBe(RESULT)
+  })
+
+  test("wait still answers with the outcome when the subagent's session was deleted", async () => {
+    // The live session service fails with NotFoundError for a deleted session.
+    const gone = () => Effect.fail(Object.assign(new Error("Session not found"), { _tag: "NotFoundError" as const }))
+    const layer = Waiter.layer.pipe(
+      Layer.provide(Layer.succeed(RegistryService, registry as unknown as RegistryInterface)),
+      Layer.provide(Layer.succeed(Bus.Service, bus as unknown as Bus.Interface)),
+      Layer.provide(Layer.succeed(Session.Service, { messages: gone } as unknown as Session.Interface)),
+    )
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const waiter = yield* Waiter.Service
+        return yield* waiter.wait({ sessionID: SESSION, supervisor_id: SUPERVISOR, timeout_ms: 50 })
+      }).pipe(Effect.provide(layer)),
+    )
+    expect(result.status).toBe("success")
+    expect(result.result).toBeUndefined()
+  })
+
+  test("wait reports a terminal status and keeps result for an in-process resumed child", async () => {
+    const outcome = await Effect.runPromise(Deferred.make<AgentOutcome>())
+    await Effect.runPromise(Deferred.succeed(outcome, { status: "success", finalText: "RESUMED ANSWER" }))
+    trackOutcome(SESSION, SUPERVISOR, outcome)
+    try {
+      const layer = Waiter.layer.pipe(
+        Layer.provide(Layer.succeed(RegistryService, registry as unknown as RegistryInterface)),
+        Layer.provide(Layer.succeed(Bus.Service, bus as unknown as Bus.Interface)),
+        Layer.provide(Layer.succeed(Session.Service, { messages: sessionMessages } as unknown as Session.Interface)),
+      )
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const waiter = yield* Waiter.Service
+          return yield* waiter.wait({ sessionID: SESSION, supervisor_id: SUPERVISOR, timeout_ms: 50 })
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(result.status).toBe("success")
+      expect(result.lastOutcome).toBe("success")
+      expect(result.result).toBe("RESUMED ANSWER")
+    } finally {
+      untrackOutcome(SESSION, SUPERVISOR, outcome)
+    }
+  })
+
+  test("wait reports failure as a terminal status", async () => {
+    const outcome = await Effect.runPromise(Deferred.make<AgentOutcome>())
+    await Effect.runPromise(Deferred.succeed(outcome, { status: "failure", error: "boom" }))
+    trackOutcome(SESSION, SUPERVISOR, outcome)
+    try {
+      const layer = Waiter.layer.pipe(
+        Layer.provide(Layer.succeed(RegistryService, registry as unknown as RegistryInterface)),
+        Layer.provide(Layer.succeed(Bus.Service, bus as unknown as Bus.Interface)),
+        Layer.provide(Layer.succeed(Session.Service, { messages: sessionMessages } as unknown as Session.Interface)),
+      )
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const waiter = yield* Waiter.Service
+          return yield* waiter.wait({ sessionID: SESSION, supervisor_id: SUPERVISOR, timeout_ms: 50 })
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(result.status).toBe("failure")
+      expect(result.lastOutcome).toBe("failure")
+      expect(result.error).toBe("boom")
+    } finally {
+      untrackOutcome(SESSION, SUPERVISOR, outcome)
+    }
   })
 
   test("joinGroup returns the same result text for a settled member", async () => {

@@ -1,21 +1,27 @@
+import { EDIT_TOOLS } from "@opencode-ai/core/permission/edit-tools"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { isNonInteractiveRejection } from "./non-interactive"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { InstanceState } from "@/effect/instance-state"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
-import { Context, Deferred, Duration, Effect, Layer } from "effect"
+import { Context, Deferred, Duration, Effect, Layer, Option } from "effect"
 import os from "os"
+import path from "path"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Question } from "@/question"
 import { forwardRef } from "@opencode-ai/core/permission/permission-forward-ref"
-import { isForcedAsk } from "@opencode-ai/core/permission/forced-ask"
+import { isEachTimeAsk, isExplicitAsk, isForcedAsk } from "@opencode-ai/core/permission/forced-ask"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { Database, eq } from "@opencode-ai/core/storage"
 import { PermissionAudit } from "./audit"
+import { PermissionLedger } from "./ledger"
 import { PermissionHook } from "./hook"
-import { toolPermission } from "./tool-permission"
-import { isPeerOrigin } from "@/peer/origin"
+import { disabled, isFloor } from "@opencode-ai/core/permission/tool-visibility"
+import { isDetachedPeer, isPeerOrigin } from "@/peer/origin"
+import { PeerRelay } from "@/peer/relay"
+import { ClientPresence } from "@/client-presence"
 
 export const Event = PermissionV1.Event
 
@@ -42,15 +48,47 @@ const DEFAULT_PERMISSION_TIMEOUT = 5 * 60 * 1000
 // away. Bounded wait, then auto-reject with model-actionable feedback instead of hanging the
 // unattended run (MiMo Code 0.1.11 permission/index.ts:25-29). Read lazily so tests and unusual
 // deployments can override it through the environment.
-const skipAllForcedAskTimeoutMs = () =>
-  Number(
-    process.env["HORDECODE_SKIP_ALL_FORCED_ASK_TIMEOUT_MS"] ?? process.env["OPENCODE_SKIP_ALL_FORCED_ASK_TIMEOUT_MS"],
-  ) || 60 * 1000
+const DEFAULT_FORCED_ASK_TIMEOUT = 60 * 1000
+const MAX_FORCED_ASK_TIMEOUT = 60 * 60 * 1000
+
+// Validate the configured forced-ask timeout instead of coercing it with `||`
+// (opencode 2.2.5 packages/core/src/permission.ts has no forced-ask timer): Infinity never fired,
+// negative values rejected instantly. Non-finite or non-positive values fall back to the 60 s
+// default with a visible warning; larger values are clamped to 1 h.
+export function forcedAskTimeoutMs(raw: string | undefined): { timeoutMs: number; warning?: string } {
+  if (raw === undefined || raw.trim() === "") return { timeoutMs: DEFAULT_FORCED_ASK_TIMEOUT }
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value <= 0) {
+    return {
+      timeoutMs: DEFAULT_FORCED_ASK_TIMEOUT,
+      warning: `Forced-ask timeout must be a positive number of milliseconds; using ${DEFAULT_FORCED_ASK_TIMEOUT} ms.`,
+    }
+  }
+  if (value > MAX_FORCED_ASK_TIMEOUT) {
+    return {
+      timeoutMs: MAX_FORCED_ASK_TIMEOUT,
+      warning: `Forced-ask timeout of ${value} ms exceeds the maximum; clamping to ${MAX_FORCED_ASK_TIMEOUT} ms.`,
+    }
+  }
+  return { timeoutMs: value }
+}
+
+export type Approval = Pick<PermissionV1.Rule, "permission" | "pattern">
 
 export interface Interface {
-  readonly ask: (input: PermissionV1.AskInput) => Effect.Effect<void, PermissionV1.Error>
+  // Optional turn abort signal closes a pending ask (packages/core/src/permission/index.ts:225).
+  // Hordecode-own: onShown runs only when the ask really becomes a question (not auto-allowed).
+  readonly ask: (
+    input: PermissionV1.AskInput,
+    abortSignal?: AbortSignal,
+    onShown?: () => void,
+  ) => Effect.Effect<void, PermissionV1.Error>
   readonly reply: (input: PermissionV1.ReplyInput) => Effect.Effect<void, PermissionV1.NotFoundError>
   readonly list: () => Effect.Effect<ReadonlyArray<PermissionV1.Request>>
+  /** What "always" replies allowed in this instance; it ends with the instance. */
+  readonly approvals: () => Effect.Effect<ReadonlyArray<Approval>>
+  /** Withdraws the approvals that match every given field (all of them without fields) and returns the rest. */
+  readonly revokeApprovals: (input?: Partial<Approval>) => Effect.Effect<ReadonlyArray<Approval>>
   /** Runtime skip-all: auto-allow asks that would block for approval. Instance-wide, so
    *  subagents inherit it. Deny rules and forced-ask permissions still apply. */
   readonly skipAll: () => Effect.Effect<boolean>
@@ -63,7 +101,14 @@ export interface Interface {
 
 interface PendingEntry {
   info: PermissionV1.Request
-  deferred: Deferred.Deferred<void, PermissionV1.RejectedError | PermissionV1.CorrectedError | PermissionV1.TimeoutError>
+  deferred: Deferred.Deferred<
+    void,
+    PermissionV1.RejectedError | PermissionV1.CorrectedError | PermissionV1.TimeoutError
+  >
+  /** A peer-turn or inbound-peer ask: an "always" reply never becomes a standing approval. */
+  humanOnly?: boolean
+  directory: string
+  askedAt: number
 }
 
 interface State {
@@ -73,18 +118,38 @@ interface State {
   careful: boolean
 }
 
-export function evaluate(permission: string, pattern: string, ...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule {
-  return (
-    rulesets
-      .flat()
-      .findLast((rule) => Wildcard.match(permission, rule.permission) && Wildcard.match(pattern, rule.pattern)) ?? {
-      action: "ask",
-      permission,
-      pattern: "*",
-    }
-  )
+export function evaluate(
+  permission: string,
+  pattern: string | readonly string[],
+  ...rulesets: PermissionV1.Ruleset[]
+): PermissionV1.Rule {
+  // opencode 4abc488 (#75588): a rule matches when any form of the resource matches (resource plus its aliases).
+  const forms = typeof pattern === "string" ? [pattern] : pattern
+  const matches = rulesets
+    .flat()
+    .filter(
+      (rule) => Wildcard.match(permission, rule.permission) && forms.some((form) => Wildcard.match(form, rule.pattern)),
+    )
+  // Hordecode-own: rules of an untrusted project are a floor; they can raise the result and never lower it.
+  const own = matches.findLast((rule) => !isFloor(rule)) ?? { action: "ask" as const, permission, pattern: "*" }
+  const floor = matches.findLast(isFloor)
+  return floor && STRICTNESS[floor.action] > STRICTNESS[own.action] ? floor : own
 }
 
+// opencode 4abc488 (#75588): file tools ask read/edit with a worktree-relative path, so a rule written as an
+// absolute path (or `~/...`, expanded by fromConfig) never matched. Each relative file pattern is also matched
+// in its lexical absolute form; nothing is resolved on disk.
+const PATH_PERMISSIONS = new Set(["read", "edit"])
+export function pathForms(permission: string, pattern: string, worktree: string): readonly string[] {
+  if (!PATH_PERMISSIONS.has(permission) || !pattern || path.isAbsolute(pattern) || pattern.startsWith("*"))
+    return [pattern]
+  const absolute = path.resolve(worktree, pattern)
+  const forms = [pattern, absolute]
+  if (path.sep === "\\") forms.push(absolute.replaceAll("\\", "/"))
+  return forms
+}
+
+const STRICTNESS = { allow: 0, ask: 1, deny: 2 }
 // Permissions whose "allow" outcome must ALWAYS come from an explicit human ask.
 // A wildcard rule like `*: "allow"` (or a stored `{permission:"*", pattern:"*",
 // action:"allow"}` approval) MUST NOT be able to pre-authorize these -- the whole
@@ -110,6 +175,33 @@ function sessionRoot(sessionID: SessionID): SessionID {
   }
   return current
 }
+
+const settled = (
+  entry: PendingEntry,
+  answer: "once" | "always" | "reject",
+  by: PermissionLedger.By,
+  note?: string,
+): Effect.Effect<void> =>
+  Effect.suspend(() =>
+    PermissionLedger.record({
+      kind: "answer",
+      answer,
+      by,
+      // Hordecode-own: a session contact or approval is stored by id; its title is what a person recognizes.
+      note:
+        note ??
+        (entry.info.permission === "session_contact" || entry.info.permission === "session_approval"
+          ? String(entry.info.metadata?.title ?? "")
+          : undefined),
+      directory: entry.directory,
+      permission: entry.info.permission,
+      patterns: entry.info.patterns,
+      sessionID: entry.info.sessionID,
+      rootID: sessionRoot(entry.info.sessionID),
+      messageID: entry.info.tool?.messageID,
+      askedAt: entry.askedAt,
+    }),
+  )
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 
@@ -140,14 +232,22 @@ const layer = Layer.effect(
       }),
     )
 
-    const ask = Effect.fn("Permission.ask")(function* (input: PermissionV1.AskInput) {
+    // Hordecode-own (TOCTOU guard): forwards the onShown callback to the question boundary.
+    const ask = Effect.fn("Permission.ask")(function* (input: PermissionV1.AskInput, abortSignal?: AbortSignal, onShown?: () => void) {
       const s = yield* InstanceState.get(state)
       const { approved, pending } = s
       const { ruleset, ...request } = input
+      const { worktree, directory } = yield* InstanceState.context
+      const forms = (pattern: string) => pathForms(request.permission, pattern, worktree)
       let needsAsk = false
-      const forced = isForcedAsk(request.permission)
+      const explicit = isExplicitAsk(request.permission)
+      // Explicit asks share the forced-ask containment: skip-all and `run --auto` do not answer them.
+      const forced = isForcedAsk(request.permission) || explicit
+      // Only rules naming an explicit permission can allow it; deny rules stay whatever their name.
+      const named = (rules: ReadonlyArray<PermissionV1.Rule>) =>
+        explicit ? rules.filter((rule) => rule.permission === request.permission || rule.action === "deny") : [...rules]
 
-      // XH slice 3 (authority): a peer message never counts as consent. A turn
+      // A peer message never counts as consent. A turn
       // triggered by one starts with no in-session approvals, so an "always
       // allow" the human clicked in an earlier turn cannot be spent by peer
       // text. The human's own ruleset still applies -- it is explicit consent
@@ -155,17 +255,34 @@ const layer = Layer.effect(
       // disabled below so nothing auto-approves on the peer's behalf.
       const peerOrigin = isPeerOrigin(request.sessionID, request.tool?.messageID)
       const approvals = peerOrigin ? [] : approved
+      // Hordecode-own: the approval of an inbound peer message, and every ask a peer turn raises, needs a person:
+      // skip-all, `run --auto`, parent grants and "always" never answer it.
+      const humanOnly = peerOrigin || request.permission === "peer_inbound"
+      // An answering fork and a `session send` turn run in the sender's process, where the receiver's user is
+      // not: their asks cross to that user through the peer relay.
+      const detached =
+        peerOrigin &&
+        request.permission !== "peer_inbound" &&
+        isDetachedPeer(request.sessionID, request.tool?.messageID)
 
       // Publish this session's effective grant snapshot so background children
       // in another Instance can inherit it. Kept as two ordered phases.
       // The careful flag travels with the snapshot: a child in another instance has its own state.
       const parentGrants = input.inherit ? forwardRef.getParentGrants(input.inherit.parentSessionID) : undefined
       const careful = s.careful || parentGrants?.careful === true
-      forwardRef.setParentGrants(request.sessionID, { ruleset: [...ruleset], approved: [...approved], careful })
+      // The approval of an inbound peer message carries no ruleset of the session's own: publishing it would
+      // strip the grants this session's children inherit.
+      if (request.permission !== "peer_inbound")
+        forwardRef.setParentGrants(request.sessionID, { ruleset: [...ruleset], approved: [...approved], careful })
 
       for (const pattern of request.patterns) {
-        const rule = evaluate(request.permission, pattern, ruleset, approvals)
-        yield* Effect.logInfo("evaluated", { permission: request.permission, pattern, action: rule })
+        const rule = evaluate(request.permission, forms(pattern), named(ruleset), named(approvals))
+        // Upstream 1.19.6 permission/index.ts logs the pattern as is; for bash that is the whole command, keys included.
+        yield* Effect.logInfo("evaluated", {
+          permission: request.permission,
+          pattern: PermissionAudit.loggable(pattern),
+          action: rule,
+        })
         if (rule.action === "deny") {
           return yield* new PermissionV1.DeniedError({
             ruleset: ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission)),
@@ -174,7 +291,7 @@ const layer = Layer.effect(
         // Forced-ask permissions skip the allow short-circuit: neither the ruleset
         // nor the persisted approvals can pre-authorize them. They always land in
         // the human ask flow below (unless denied above).
-        if (forced) {
+        if (forced && !explicit) {
           needsAsk = true
           continue
         }
@@ -184,12 +301,13 @@ const layer = Layer.effect(
           careful &&
           CAREFUL.has(request.permission) &&
           rule.action === "allow" &&
-          evaluate(request.permission, pattern, approvals).action !== "allow"
+          evaluate(request.permission, forms(pattern), approvals).action !== "allow"
         ) {
           needsAsk = true
           continue
         }
-        if (rule.action === "allow") continue
+        // A peer turn's shell command can reach any file, so an allow rule does not stand for it.
+        if (rule.action === "allow" && !(peerOrigin && request.permission === "bash")) continue
         needsAsk = true
       }
 
@@ -200,7 +318,7 @@ const layer = Layer.effect(
       // the deny loop (explicit deny still wins) and EXCLUDES forced-ask permissions
       // (bash_delete etc.), the same containment as a wildcard allow rule, which forced-ask is
       // designed to resist. Ported from MiMo Code 0.1.11 permission/index.ts:262-272.
-      if (needsAsk && s.skipAll && !forced && !peerOrigin) {
+      if (needsAsk && s.skipAll && !forced && !humanOnly) {
         yield* Effect.logInfo("skip-all active, auto-allowing", {
           permission: request.permission,
           patterns: request.patterns,
@@ -213,13 +331,16 @@ const layer = Layer.effect(
       // published grant snapshot; auto-allow ONLY when the parent already grants
       // every requested pattern. Ordered AFTER the deny loop (explicit deny still
       // wins). A path the parent doesn't hold fails closed — no human wait.
-      if (needsAsk && input.inherit && !peerOrigin) {
+      // Hordecode-own (MiMo 0.1.12 permission/index.ts has no such limit): a forced ask is answered by a person only, so
+      // neither the parent's rules nor an agent's `grant-approval` stands for it. An explicit ask may still be
+      // inherited from a rule or approval that names it.
+      if (needsAsk && input.inherit && !peerOrigin && !isForcedAsk(request.permission)) {
         // An explicit `session grant-approval <child|all>` pre-authorizes this child. The grant
         // is checked here as well as in the forward path because decideAskRouting routes an
         // ordinary background subagent to `inherit`, never to `forward`; without this the
         // command did nothing for subagents and their asks failed closed below. Ported from
         // MiMo Code 0.1.11 permission/index.ts:281-298.
-        if (forwardRef.grantAllowed(input.inherit.parentSessionID, request.sessionID)) {
+        if (!forced && forwardRef.grantAllowed(input.inherit.parentSessionID, request.sessionID)) {
           yield* Effect.logInfo("parent holds an explicit approval grant, auto-allowing", {
             permission: request.permission,
             patterns: request.patterns,
@@ -230,29 +351,64 @@ const layer = Layer.effect(
         const parentSnapshot = forwardRef.getParentGrants(input.inherit.parentSessionID)
         if (parentSnapshot) {
           const allAllowed = request.patterns.every((pattern) => {
-            if (evaluate(request.permission, pattern, parentSnapshot.ruleset).action === "deny") return false
+            const granted = named(parentSnapshot.ruleset)
+            if (evaluate(request.permission, forms(pattern), granted).action === "deny") return false
             // Under careful, a ruleset allow is not a grant for a careful permission: only an
             // approval the parent session actually gave counts.
             if (careful && CAREFUL.has(request.permission))
-              return evaluate(request.permission, pattern, parentSnapshot.approved).action === "allow"
-            return evaluate(request.permission, pattern, parentSnapshot.ruleset, parentSnapshot.approved).action === "allow"
+              return evaluate(request.permission, forms(pattern), parentSnapshot.approved).action === "allow"
+            return (
+              evaluate(request.permission, forms(pattern), granted, named(parentSnapshot.approved)).action === "allow"
+            )
           })
           if (allAllowed) return
         }
       }
+
+      // Hordecode-own (peer relay): before the non-interactive refusal and the parent forward, so that neither a
+      // background child nor `session approve` decides for the receiver's user.
+      if (needsAsk && detached) {
+        const answer = yield* PeerRelay.ask({
+          sessionID: request.sessionID,
+          permission: request.permission,
+          patterns: request.patterns,
+          metadata: request.metadata,
+          abort: abortSignal,
+        })
+        if (answer === "allowed") return
+        if (answer === "refused")
+          return yield* new PermissionV1.CorrectedError({ feedback: "The receiving user refused this call." })
+        return yield* new NonInteractiveDeniedError({
+          ruleset: ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission)),
+        })
+      }
+
+      // Hordecode-own: a forced or explicit ask from a background agent is shown to an attached
+      // interactive client; the parent agent never answers it.
+      const presence = Option.getOrUndefined(yield* Effect.serviceOption(ClientPresence.Service))
+      const showToUser = forced && input.interactive === false && !!presence && (yield* presence.attached())
 
       // Non-interactive caller (background agent with no attached human): an
       // ask that would block instead fails clean. The error is a DeniedError so every
       // consumer treats it as a deny, but its message says what happened: nobody could be
       // asked. The plain DeniedError text claims a user rule forbids the call, which is false
       // here (only ask/allow rules matched) and led models to give up on allowed work.
-      if (needsAsk && input.interactive === false) {
+      if (needsAsk && input.interactive === false && !showToUser) {
         return yield* new NonInteractiveDeniedError({
           ruleset: ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission)),
         })
       }
 
       if (!needsAsk) return
+
+      // A turn aborted before the prompt exists never opens one.
+      if (abortSignal?.aborted) {
+        yield* Effect.logInfo("permission request skipped, turn already aborted", {
+          sessionID: request.sessionID,
+          permission: request.permission,
+        })
+        return yield* new PermissionV1.RejectedError()
+      }
 
       // Consult Question.neverAsk before blocking -- scope-verified: the toast says
       // "Permission requests still need your approval" so neverAsk (question-only) does NOT auto-approve permissions.
@@ -269,35 +425,61 @@ const layer = Layer.effect(
       }
 
       const id = request.id ?? PermissionV1.ID.ascending()
+      const source = showToUser
+        ? Database.use((db) =>
+            db
+              .select({ title: SessionTable.title, agent: SessionTable.agent })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, request.sessionID))
+              .get(),
+          )
+        : undefined
+      const subagent = source?.title?.trim() || source?.agent?.trim()
       const info: PermissionV1.Request = {
         id,
         sessionID: request.sessionID,
         permission: request.permission,
         patterns: request.patterns,
-        metadata: request.metadata,
+        metadata: subagent ? { ...request.metadata, subagent } : request.metadata,
         always: request.always,
         tool: request.tool,
-        forced,
+        forced: forced || humanOnly,
       }
       yield* Effect.logInfo("asking", { id, permission: info.permission, patterns: info.patterns })
 
-      const deferred = yield* Deferred.make<void, PermissionV1.RejectedError | PermissionV1.CorrectedError | PermissionV1.TimeoutError>()
-      pending.set(id, { info, deferred })
+      const deferred = yield* Deferred.make<
+        void,
+        PermissionV1.RejectedError | PermissionV1.CorrectedError | PermissionV1.TimeoutError
+      >()
+      // Identity check so the abort branch cannot remove a newer prompt with the same id.
+      const entry: PendingEntry = { info, deferred, humanOnly, directory, askedAt: Date.now() }
+      // Hordecode-own (TOCTOU guard): the tool records script files before the question reaches the user.
+      onShown?.()
+      pending.set(id, entry)
       yield* events.publish(Event.Asked, info)
 
-      if (input.forward) {
+      // A forced or human-only ask is never handed to the parent agent: it stays open for the user.
+      if (input.forward && !forced && !humanOnly) {
         const parentSessionID = input.forward.parentSessionID
         if (forwardRef.grantAllowed(parentSessionID, info.sessionID)) {
+          yield* settled(entry, "once", "parent_agent")
           yield* Deferred.succeed(deferred, void 0)
         } else {
+          // Hordecode-own (session_approval): the parent agent sees this child's permission and patterns before answering.
           forwardRef.addPending(String(id), {
             childSessionID: info.sessionID,
             parentSessionID,
+            permission: info.permission,
+            patterns: info.patterns,
             resolve: (decision) =>
               Effect.runFork(
-                decision === "allow"
-                  ? Deferred.succeed(deferred, void 0)
-                  : Deferred.fail(deferred, new PermissionV1.RejectedError()),
+                settled(entry, decision === "allow" ? "once" : "reject", "parent_agent").pipe(
+                  Effect.andThen(
+                    decision === "allow"
+                      ? Deferred.succeed(deferred, void 0)
+                      : Deferred.fail(deferred, new PermissionV1.RejectedError()),
+                  ),
+                ),
               ),
           })
         }
@@ -307,15 +489,64 @@ const layer = Layer.effect(
       // that still blocks here) must not hang the run. Bound it with the short timeout and fail
       // with CorrectedError, not RejectedError, so the processor does not block the session: the
       // model sees an error result with actionable feedback and the loop continues. Ported from
-      // MiMo Code 0.1.11 permission/index.ts:455-480.
+      // MiMo Code 0.1.11 permission/index.ts:455-480. Hordecode D1: the feedback also forbids a retry in the
+      // same turn (a model re-issued memory_forget with a reworded reason) and asks for the user.
       const skipAllForced = s.skipAll && forced
-      const timeoutMs = skipAllForced ? skipAllForcedAskTimeoutMs() : DEFAULT_PERMISSION_TIMEOUT
+      const configured = skipAllForced
+        ? forcedAskTimeoutMs(
+            process.env["HORDECODE_SKIP_ALL_FORCED_ASK_TIMEOUT_MS"] ??
+              process.env["OPENCODE_SKIP_ALL_FORCED_ASK_TIMEOUT_MS"],
+          )
+        : undefined
+      if (configured?.warning) yield* Effect.logWarning(configured.warning)
+      const timeoutMs = configured?.timeoutMs ?? DEFAULT_PERMISSION_TIMEOUT
+
+      // End a pending ask when the turn is aborted, mirroring the legacy core
+      // permission service's abortSignal race (core/src/permission/index.ts:302-327). The prompt
+      // receives permission.replied reject so the TUI closes it, and the ask fails as rejected.
+      const aborted = abortSignal
+        ? Effect.callback<void>((resume) => {
+            if (abortSignal.aborted) {
+              resume(Effect.void)
+              return
+            }
+            const onAbort = () => resume(Effect.void)
+            abortSignal.addEventListener("abort", onAbort, { once: true })
+            return Effect.sync(() => abortSignal.removeEventListener("abort", onAbort))
+          })
+        : Effect.never
+
       return yield* Effect.ensuring(
-        Deferred.await(deferred).pipe(
+        Effect.raceFirst(
+          Deferred.await(deferred),
+          aborted.pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                if (pending.get(id) !== entry) return yield* Deferred.await(deferred)
+                pending.delete(id)
+                yield* settled(entry, "reject", "turn_stopped")
+                yield* events.publish(Event.Replied, {
+                  sessionID: info.sessionID,
+                  requestID: info.id,
+                  reply: "reject",
+                })
+                yield* Effect.logInfo("permission request cancelled because the turn was aborted", {
+                  sessionID: info.sessionID,
+                  id: info.id,
+                  permission: info.permission,
+                })
+                const error = new PermissionV1.RejectedError()
+                yield* Deferred.fail(deferred, error)
+                return yield* error
+              }),
+            ),
+          ),
+        ).pipe(
           Effect.timeoutOrElse({
             duration: Duration.millis(timeoutMs),
             orElse: () =>
               Effect.gen(function* () {
+                yield* settled(entry, "reject", "timeout")
                 if (skipAllForced) {
                   yield* events.publish(Event.Replied, {
                     sessionID: info.sessionID,
@@ -323,7 +554,8 @@ const layer = Layer.effect(
                     reply: "reject",
                   })
                   const error = new PermissionV1.CorrectedError({
-                    feedback: `No user response within ${Math.round(timeoutMs / 1000)}s (auto-approve mode is on, user likely away). This destructive action was auto-rejected as a safety measure, NOT an explicit user denial. Skip this operation and continue with the rest of the task; leave the cleanup or deletion for the user to do manually.`,
+                    // Hordecode-own: session_approval is named like the other explicit asks.
+                    feedback: `No user response within ${Math.round(timeoutMs / 1000)}s (auto-approve mode is on, user likely away). This ${request.permission === "session_contact" ? "contact with another session" : request.permission === "session_approval" ? "answer for a child session" : request.permission === "webfetch_local" ? "local network access" : request.permission === "bash_publish" ? "push or publish" : explicit ? "access" : "destructive action"} was auto-rejected as a safety measure, NOT an explicit user denial. Skip this operation and continue with the rest of the task; leave the cleanup or deletion for the user to do manually. Do not call this tool again in this turn with the same or a reworded input: it will be auto-rejected the same way. If the action is still needed, tell the user in your reply and ask them to approve it when they are back.`,
                   })
                   yield* Deferred.fail(deferred, error)
                   return yield* error
@@ -368,6 +600,13 @@ const layer = Layer.effect(
         requestID: existing.info.id,
         reply: input.reply,
       })
+      yield* settled(
+        existing,
+        // A forced or human-only ask never keeps an "always": it counts once.
+        input.reply === "always" && (isEachTimeAsk(existing.info.permission) || existing.humanOnly) ? "once" : input.reply,
+        isNonInteractiveRejection(input.message) ? "no_user" : input.automatic ? "auto_mode" : "user",
+        input.message,
+      )
 
       if (input.reply === "reject") {
         yield* Deferred.fail(
@@ -385,7 +624,16 @@ const layer = Layer.effect(
             requestID: item.info.id,
             reply: "reject",
           })
-          yield* Deferred.fail(item.deferred, new PermissionV1.RejectedError())
+          yield* settled(item, "reject", "tree_rejected")
+          // Fork delta (opencode 1.19.6 permission/index.ts:137 and MiMo 0.1.12 permission/index.ts:233 fail
+          // every sibling with a bare RejectedError): a `horde run` refusal passes its correction to the other
+          // pending asks of the tree, so parallel calls do not end the step (see ./non-interactive.ts).
+          yield* Deferred.fail(
+            item.deferred,
+            isNonInteractiveRejection(input.message)
+              ? new PermissionV1.CorrectedError({ feedback: input.message! })
+              : new PermissionV1.RejectedError(),
+          )
         }
         return
       }
@@ -396,7 +644,11 @@ const layer = Layer.effect(
       // "human must confirm every time" trumps an `always` reply. Treating
       // "always" as "once" for these keeps the reply path a no-op instead of
       // writing a rule that ask()'s forced branch would just ignore next call.
-      if (isForcedAsk(existing.info.permission)) return
+      // Hordecode-own: a human-only ask (peer turn, inbound message) never becomes a standing approval either.
+      // An explicit ask (webfetch_local) shares info.forced for its skip-all containment, but its "always"
+      // is kept by design (core permission/forced-ask.ts EXPLICIT_ASK); a human-only or each-time one (a push) is dropped.
+      if (isEachTimeAsk(existing.info.permission) || existing.humanOnly) return
+      if (existing.info.forced && !isExplicitAsk(existing.info.permission)) return
 
       for (const pattern of existing.info.always) {
         approved.push({
@@ -408,8 +660,12 @@ const layer = Layer.effect(
 
       for (const [id, item] of pending.entries()) {
         if (sessionRoot(item.info.sessionID) !== existingRoot) continue
+        // An explicit ask keeps its "always", so one answer closes the same question of parallel subagents.
+        if (isEachTimeAsk(item.info.permission) || item.humanOnly) continue
+        const explicit = isExplicitAsk(item.info.permission)
+        const rules = explicit ? approved.filter((rule) => rule.permission === item.info.permission) : approved
         const ok = item.info.patterns.every(
-          (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
+          (pattern) => evaluate(item.info.permission, pattern, rules).action === "allow",
         )
         if (!ok) continue
         pending.delete(id)
@@ -418,6 +674,7 @@ const layer = Layer.effect(
           requestID: item.info.id,
           reply: "always",
         })
+        yield* settled(item, "always", "same_answer")
         yield* Deferred.succeed(item.deferred, undefined)
       }
     })
@@ -425,6 +682,47 @@ const layer = Layer.effect(
     const list = Effect.fn("Permission.list")(function* () {
       const pending = (yield* InstanceState.get(state)).pending
       return Array.from(pending.values(), (item) => item.info)
+    })
+
+    const approvals = Effect.fn("Permission.approvals")(function* () {
+      const seen = new Map<string, Approval>()
+      for (const rule of (yield* InstanceState.get(state)).approved)
+        seen.set(`${rule.permission}\0${rule.pattern}`, { permission: rule.permission, pattern: rule.pattern })
+      for (const pattern of forwardRef.grantTargets())
+        seen.set(`session_approval\0${pattern}`, { permission: "session_approval", pattern })
+      return [...seen.values()]
+    })
+
+    const revokeApprovals = Effect.fn("Permission.revokeApprovals")(function* (input?: Partial<Approval>) {
+      const s = yield* InstanceState.get(state)
+      const match = (rule: Approval) =>
+        (input?.permission === undefined || rule.permission === input.permission) &&
+        (input?.pattern === undefined || rule.pattern === input.pattern)
+      // Child snapshots of other folders stay: only rules this instance held are withdrawn from them.
+      const gone: Approval[] = s.approved.filter(match)
+      for (const pattern of forwardRef.grantTargets()) {
+        const grant = { permission: "session_approval", pattern }
+        if (!match(grant)) continue
+        forwardRef.revokeGrant(pattern)
+        if (!gone.some((item) => item.permission === grant.permission && item.pattern === pattern)) gone.push(grant)
+      }
+      // In place: a reply that is being handled holds this array.
+      s.approved.splice(0, Infinity, ...s.approved.filter((rule) => !match(rule)))
+      forwardRef.revokeApproved((rule) =>
+        gone.some((item) => item.permission === rule.permission && item.pattern === rule.pattern),
+      )
+      const { directory } = yield* InstanceState.context
+      for (const rule of gone)
+        yield* PermissionLedger.record({
+          kind: "withdrawn",
+          answer: "withdrawn",
+          by: "user",
+          directory,
+          permission: rule.permission,
+          patterns: [rule.pattern],
+        })
+      yield* Effect.logInfo("approvals withdrawn", { count: gone.length, left: s.approved.length })
+      return yield* approvals()
     })
 
     const skipAll = Effect.fn("Permission.skipAll")(function* () {
@@ -437,17 +735,26 @@ const layer = Layer.effect(
       // Skip-all and careful are mutually exclusive: enabling one clears the other.
       if (enabled) s.careful = false
       yield* Effect.logInfo("skip-all set", { enabled })
+      yield* PermissionLedger.record({
+        kind: "mode",
+        answer: enabled ? "on" : "off",
+        by: "user",
+        directory: (yield* InstanceState.context).directory,
+        permission: "skip_all",
+        patterns: [],
+      })
       // Flush already-blocked asks so enabling mid-wait unblocks them. Forced-ask pendings
       // stay: they must always be answered by a human (MiMo Code 0.1.11 permission/index.ts:577-595).
       if (!enabled) return
       for (const [id, item] of s.pending.entries()) {
-        if (isForcedAsk(item.info.permission)) continue
+        if (isForcedAsk(item.info.permission) || isExplicitAsk(item.info.permission)) continue
         s.pending.delete(id)
         yield* events.publish(Event.Replied, {
           sessionID: item.info.sessionID,
           requestID: item.info.id,
           reply: "once",
         })
+        yield* settled(item, "once", "auto_mode")
         yield* Deferred.succeed(item.deferred, undefined)
       }
     })
@@ -468,6 +775,8 @@ const layer = Layer.effect(
       ask: PermissionHook.ask(PermissionAudit.ask(ask)),
       reply: PermissionAudit.reply(reply),
       list,
+      approvals,
+      revokeApprovals,
       skipAll,
       setSkipAll,
       careful,
@@ -487,13 +796,17 @@ function expand(pattern: string): string {
 export function fromConfig(permission: ConfigPermissionV1.Info) {
   const ruleset: PermissionV1.Rule[] = []
   for (const [key, value] of Object.entries(permission)) {
-    if (typeof value === "string") {
-      ruleset.push({ permission: key, action: value, pattern: "*" })
-      continue
+    const rules =
+      typeof value === "string"
+        ? [{ permission: key, action: value, pattern: "*" }]
+        : Object.entries(value).map(([pattern, action]) => ({ permission: key, pattern: expand(pattern), action }))
+    for (const rule of rules) {
+      ruleset.push(rule)
+      // Every file changing tool asks as "edit", so a rule named after one of them (`write: deny`) was never read, while
+      // `tools: { write: false }` did deny. Only a restriction carries over: `write: allow` must not open every edit.
+      if (rule.action !== "allow" && key !== "edit" && (key === "patch" || EDIT_TOOLS.includes(key)))
+        ruleset.push({ ...rule, permission: "edit" })
     }
-    ruleset.push(
-      ...Object.entries(value).map(([pattern, action]) => ({ permission: key, pattern: expand(pattern), action })),
-    )
   }
   return ruleset
 }
@@ -502,28 +815,44 @@ export function fromConfig(permission: ConfigPermissionV1.Info) {
  * Merge rulesets by concatenation; last match wins. No default-allow:
  * `evaluate` defaults to `ask` when no rule matches.
  */
+/** The rules of untrusted project config that apply to one agent, marked as a floor. */
+export function floorRules(
+  floors: readonly { agent?: string; rules: Parameters<typeof fromConfig>[0] }[],
+  agent: string,
+): PermissionV1.Rule[] {
+  return floors
+    .filter((floor) => floor.agent === undefined || floor.agent === agent)
+    .flatMap((floor) => fromConfig(floor.rules).map((rule) => ({ ...rule, floor: true })))
+}
+
+/**
+ * The rules another session may copy. A copy loses the floor mark, after which an ask of an untrusted project would
+ * replace a deny, so only the floor's denials travel; the other session gets the floor through its own agent.
+ */
+export function inheritable(ruleset: PermissionV1.Ruleset): PermissionV1.Rule[] {
+  return ruleset.filter((rule) => !isFloor(rule) || rule.action === "deny")
+}
+
 export function merge(...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule[] {
   return rulesets.flat()
 }
 
-export function disabled(tools: string[], ruleset: PermissionV1.Ruleset): Set<string> {
-  // Hordecode: upstream permission/index.ts:205 lists edit, write, apply_patch; the fork edit tools
-  // multiedit and hashline_edit are hidden by the same "edit" deny (core/src/permission/edit-tools.ts).
-  // The mapping itself lives in ./tool-permission.ts so the release gate reads the same one.
-  return new Set(
-    tools.filter((tool) => {
-      const permission = toolPermission(tool)
-      const rule = ruleset.findLast((rule) => Wildcard.match(permission, rule.permission))
-      return rule?.pattern === "*" && rule.action === "deny"
-    }),
-  )
+/**
+ * The last rule of the user's own and of a project floor that name `permission`, for callers that look at the name
+ * alone. They are kept apart so that a floor cannot replace what the user set.
+ */
+export function lastMatches(ruleset: PermissionV1.Ruleset, permission: string) {
+  const matches = ruleset.filter((rule) => Wildcard.match(permission, rule.permission))
+  return [matches.findLast((rule) => !isFloor(rule)), matches.findLast(isFloor)]
 }
+
+export { disabled }
 
 export function visibleTools<T>(tools: Record<string, T>, ruleset: PermissionV1.Ruleset): Record<string, T> {
   const hidden = disabled(Object.keys(tools), ruleset)
   return Object.fromEntries(Object.entries(tools).filter(([name]) => !hidden.has(name)))
 }
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [EventV2Bridge.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [EventV2Bridge.node, ClientPresence.node] })
 
 export * as Permission from "."

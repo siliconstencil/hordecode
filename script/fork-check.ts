@@ -76,6 +76,32 @@ for (const file of tracked) {
   })
 }
 
+// Patterns that hide errors from the compiler or the user. Each may stay where it is; its number may not grow.
+// After removing some, lower the number here.
+const LIMITS: [string, RegExp, number][] = [
+  ["as any", /\bas any\b/g, 91],
+  ["as unknown as", /\bas unknown as\b/g, 98],
+  ["TypeScript check switched off", /@ts-(ignore|expect-error|nocheck)/g, 18],
+  ["empty catch", /catch\s*(\([^)]*\))?\s*\{\s*\}/g, 90],
+]
+const totals = new Map<string, number>()
+for (const file of tracked) {
+  if (!/^packages\/[^/]+\/src\//.test(file) || UI_LAG.some((p) => file.startsWith(p)) || !CODE.test(file)) continue
+  if (/\.test\.tsx?$|\.gen\.ts$|\/generated\//.test(file)) continue
+  const content = await Bun.file(path.join(root, file)).text().catch(() => "")
+  for (const [name, pattern] of LIMITS) totals.set(name, (totals.get(name) ?? 0) + (content.match(pattern)?.length ?? 0))
+}
+for (const [name, , limit] of LIMITS) {
+  const count = totals.get(name) ?? 0
+  if (count > limit) report("5 error-hiding pattern grew", "script/fork-check.ts", 0, `${name}: ${count}, allowed ${limit}`)
+}
+
+// A version bump that leaves its patch behind drops the patch without a word: Bun applies patches by exact version.
+const manifest = await Bun.file(path.join(root, "package.json")).json()
+const lock = await Bun.file(path.join(root, "bun.lock")).text()
+for (const key of Object.keys(manifest.patchedDependencies ?? {}))
+  if (!lock.includes(`["${key}"`)) report("6 patch for a version that is not installed", "package.json", 0, key)
+
 if (ref) {
   for (const [file, cls] of classes) {
     if (cls !== "PARITY") continue

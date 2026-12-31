@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { Service, layer } from "./service"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { Service, node } from "./service"
+
+const layer = AppNodeBuilder.build(node)
 
 describe("embedding service (unavailable path)", () => {
   test("available returns boolean without throwing (false when package absent, true when vendored)", async () => {

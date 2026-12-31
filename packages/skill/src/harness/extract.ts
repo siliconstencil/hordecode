@@ -1,17 +1,14 @@
 import path from "path"
-import { pathToFileURL } from "url"
 import { Effect, Option } from "effect"
-import matter from "gray-matter"
 import { AppFileSystem } from "@opencode-ai/shared/filesystem"
 import { Path as GlobalPath } from "@opencode-ai/global"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Log } from "@opencode-ai/core/util"
+import { markVersionUsed, pruneStaleVersions } from "../prune"
+import { bundleMode } from "../bundle-mode"
 import { loadHarnessBundle } from "./bundle.macro" with { type: "macro" }
 import { loadHarnessBundle as loadHarnessBundleDev } from "./bundle.macro"
-import { loadResearchBundle } from "../research/bundle.macro" with { type: "macro" }
-import { loadResearchBundle as loadResearchBundleDev } from "../research/bundle.macro"
-import { fallbackSanitization } from "@opencode-ai/core/config/markdown"
 
 /// Bun macros only resolve in the static import graph of an entry point.
 /// In dynamic import() chains (e.g. plugin tests), the macro is unavailable --
@@ -29,23 +26,6 @@ function safeLoadHarnessBundle() {
   }
 }
 const HARNESS_BUNDLE = safeLoadHarnessBundle()
-
-function safeLoadResearchBundle() {
-  try {
-    return loadResearchBundle()
-  } catch(e) {
-    if (e instanceof ReferenceError) {
-      return loadResearchBundleDev()
-    }
-    throw e
-  }
-}
-const RESEARCH_BUNDLE = safeLoadResearchBundle()
-
-const BUNDLES: Record<string, Record<string, Record<string, string>>> = {
-  harness: HARNESS_BUNDLE,
-  research: RESEARCH_BUNDLE,
-}
 
 const log = Log.create({ service: "skill.harness" })
 
@@ -91,7 +71,7 @@ const restoreHarnessBundle = Effect.fn("Skill.restoreHarnessBundle")(function* (
             if (mtime && markerTime !== undefined && mtime.getTime() <= markerTime) return
             const current = yield* fsys.readFileString(file).pipe(Effect.orElseSucceed(() => undefined))
             if (current === content) return
-            yield* fsys.writeWithDirs(file, content)
+            yield* fsys.writeWithDirs(file, content, bundleMode(content))
             log.warn("restored installed skill from bundle", { file })
           }),
         { concurrency: 16, discard: true },
@@ -117,6 +97,7 @@ export const extractHarnessBundle = Effect.fn("Skill.extractHarnessBundle")(func
       yield* restoreHarnessBundle(fsys, harnessRoot, info && Option.getOrUndefined(info.mtime)?.getTime())
       if (key) verified.add(key)
     }
+    yield* Effect.promise(() => markVersionUsed(harnessRoot))
     return harnessRoot
   }
 
@@ -125,81 +106,14 @@ export const extractHarnessBundle = Effect.fn("Skill.extractHarnessBundle")(func
     ([skillName, files]) =>
       Effect.forEach(
         Object.entries(files),
-        ([relPath, content]) => fsys.writeWithDirs(path.join(harnessRoot, "skills", skillName, relPath), content),
+        ([relPath, content]) => fsys.writeWithDirs(path.join(harnessRoot, "skills", skillName, relPath), content, bundleMode(content)),
         { concurrency: 16, discard: true },
       ),
     { concurrency: 4, discard: true },
   )
   yield* fsys.writeWithDirs(marker, InstallationVersion)
   log.info("extracted harness skills", { harnessRoot })
+  yield* Effect.promise(() => markVersionUsed(harnessRoot))
+  yield* Effect.promise(() => pruneStaleVersions(path.dirname(harnessRoot), InstallationVersion))
   return harnessRoot
 })
-
-
-function parseSkillMeta(content: string) {
-  try {
-    return matter(content)
-  } catch {
-    try {
-      return matter(fallbackSanitization(content))
-    } catch {
-      return undefined
-    }
-  }
-}
-
-export function harnessSkillsBlock(): string {
-  const harnessRoot = path.join(GlobalPath.data, "harness", InstallationVersion)
-  const entries: string[] = []
-
-  for (const [skillName, files] of Object.entries(HARNESS_BUNDLE)) {
-    const skillMd = files["SKILL.md"]
-    if (!skillMd) continue
-    const parsed = parseSkillMeta(skillMd)
-    if (!parsed?.data?.name || !parsed?.data?.description) continue
-
-    const displayName = (parsed.data.name as string)
-    const location = pathToFileURL(path.join(harnessRoot, "skills", skillName, "SKILL.md")).href
-    entries.push(
-      `  <skill>`,
-      `    <name>${displayName}</name>`,
-      `    <description>${parsed.data.description}</description>`,
-      `    <location>${location}</location>`,
-      `  </skill>`,
-    )
-  }
-
-  if (entries.length === 0) return ""
-  return ["<available_skills>", ...entries, "</available_skills>"].join("\n")
-}
-
-
-function skillsBlockForBundle(
-  bundle: Record<string, Record<string, string>>,
-  root: string,
-): string {
-  const entries: string[] = []
-  for (const [skillName, files] of Object.entries(bundle)) {
-    const skillMd = files["SKILL.md"]
-    if (!skillMd) continue
-    const parsed = parseSkillMeta(skillMd)
-    if (!parsed?.data?.name || !parsed?.data?.description) continue
-    const location = pathToFileURL(path.join(root, "skills", skillName, "SKILL.md")).href
-    entries.push(
-      `  <skill>`,
-      `    <name>${parsed.data.name}</name>`,
-      `    <description>${parsed.data.description}</description>`,
-      `    <location>${location}</location>`,
-      `  </skill>`,
-    )
-  }
-  if (entries.length === 0) return ""
-  return ["<available_skills>", ...entries, "</available_skills>"].join("\n")
-}
-
-export function modeSkillsBlock(mode: string): string {
-  const bundle = BUNDLES[mode]
-  if (!bundle) return ""
-  const root = path.join(GlobalPath.data, mode, InstallationVersion)
-  return skillsBlockForBundle(bundle, root)
-}

@@ -85,7 +85,9 @@ describe("sandbox shell prepare", () => {
     expect(first.warning).toBe(
       "sandbox mode auto found no driver (bwrap: missing; landlock: launcher); running without a sandbox",
     )
-    expect(second).toEqual({})
+    expect(second.warning).toBeUndefined()
+    expect(second.command).toBeUndefined()
+    expect(second.note).toContain("ran without it")
   })
 
   test("required without a driver rejects and is detected again on the next call", async () => {

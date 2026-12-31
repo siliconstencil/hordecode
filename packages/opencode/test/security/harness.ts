@@ -1,3 +1,4 @@
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import path from "path"
 import fs from "fs/promises"
 import { Effect, Layer } from "effect"
@@ -100,6 +101,7 @@ export function lazyLayer(installs: Install[], flags?: Partial<RuntimeFlags.Info
       Truncate.node,
       Agent.node,
       Git.node,
+      EffectFlock.node,
     ]),
     flags
       ? [...replacements, [RuntimeFlags.node, RuntimeFlags.layer(flags)] as LayerNode.Replacement]

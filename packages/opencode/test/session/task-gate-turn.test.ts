@@ -1,3 +1,4 @@
+import { MessageID } from "../../src/session/schema"
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import path from "path"
@@ -5,11 +6,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
 import { Config } from "@/config/config"
+import { TaskRegistryNode } from "@/effect/shared-nodes"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
@@ -92,10 +95,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -135,8 +136,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in task-gate tests"),
       authenticate: () => Effect.die("unexpected MCP auth in task-gate tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in task-gate tests"),
@@ -250,7 +251,7 @@ const useServerConfig = Effect.fn("task-gate.useServerConfig")(function* () {
 
 const allowAll = [{ permission: "*", pattern: "*", action: "allow" as const }]
 
-const withTasks = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(TaskRegistry.defaultLayer))
+const withTasks = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.provide(LayerNode.compile(TaskRegistryNode)))
 
 const nudges = Effect.fn("task-gate.nudges")(function* (sessionID: SessionID) {
   const msgs = yield* MessageV2.filterCompactedEffect(sessionID)
@@ -268,7 +269,7 @@ const addTask = (sessionID: SessionID, summary: string) =>
     }),
   )
 
-it.instance("root session with an open task is nudged up to the cap, then the stop is allowed", () =>
+it.instance("root session with an open task is nudged once, then the stop is allowed", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig()
     const prompt = yield* SessionPrompt.Service
@@ -278,8 +279,6 @@ it.instance("root session with an open task is nudged up to the cap, then the st
 
     yield* llm.text("done 1")
     yield* llm.text("done 2")
-    yield* llm.text("done 3")
-    yield* llm.text("done 4")
 
     const result = yield* prompt.prompt({
       sessionID: chat.id,
@@ -288,10 +287,45 @@ it.instance("root session with an open task is nudged up to the cap, then the st
     })
 
     expect(result.info.role).toBe("assistant")
-    expect(yield* llm.calls).toBe(4)
+    expect(yield* llm.calls).toBe(2)
     const found = yield* nudges(chat.id)
-    expect(found).toHaveLength(3)
+    expect(found).toHaveLength(1)
     expect(found.every((p) => p.type === "text" && p.text.includes(task.id))).toBe(true)
+  }),
+)
+
+// The user asked to leave the tasks open; the agent stopped over them after the nudge.
+it.instance("an acknowledged board is not nudged again on later turns until it changes", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Task gate ack", permission: allowAll })
+    const task = yield* addTask(chat.id, "leave me open")
+
+    yield* llm.text("created, leaving open")
+    yield* llm.text("they stay open")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "create them, do not do them" }] })
+    expect(yield* nudges(chat.id)).toHaveLength(1)
+
+    // Same board on the next user turn: no nudge.
+    yield* llm.text("still open")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "thanks" }] })
+    expect(yield* llm.calls).toBe(3)
+    expect(yield* nudges(chat.id)).toHaveLength(1)
+
+    // The board changes (the task starts): one nudge again.
+    yield* withTasks(
+      Effect.gen(function* () {
+        const registry = yield* TaskRegistry.Service
+        yield* registry.start({ session_id: chat.id, id: task.id })
+      }),
+    )
+    yield* llm.text("started")
+    yield* llm.text("stopping")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "now do them" }] })
+    expect(yield* llm.calls).toBe(5)
+    expect(yield* nudges(chat.id)).toHaveLength(2)
   }),
 )
 
@@ -363,6 +397,30 @@ it.instance("supervisor-bound turn (non-main agentID) is not gated", () =>
       agent: "build",
       agentID: "sup-gate",
       parts: [{ type: "text", text: "hello" }],
+    })
+
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* nudges(chat.id)).toHaveLength(0)
+  }),
+)
+
+// A peer-started turn (msg_peer_*) answered the peer and was then nudged about the session's own tasks,
+// which opened a second turn nobody asked for.
+it.instance("peer-started turn is not gated by the session's open tasks", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Task gate peer", permission: allowAll })
+    yield* addTask(chat.id, "open work")
+
+    yield* llm.text("peer answered")
+
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      messageID: MessageID.make("msg_peer_01TESTPEERGATE"),
+      parts: [{ type: "text", text: "a peer asks the time" }],
     })
 
     expect(yield* llm.calls).toBe(1)

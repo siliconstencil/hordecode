@@ -73,8 +73,8 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
       )
     })
 
-    const getCommand = Effect.fn("InstanceHttpApi.command")(function* () {
-      return yield* command.list()
+    const getCommand = Effect.fn("InstanceHttpApi.command")(function* (ctx: { query: { wait?: "true" | "false" } }) {
+      return yield* command.list({ wait: ctx.query.wait !== "false" })
     })
 
     const getAgent = Effect.fn("InstanceHttpApi.agent")(function* () {
@@ -82,6 +82,8 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
     })
 
     const getSkill = Effect.fn("InstanceHttpApi.skill")(function* () {
+      // A skill added on disk shows without waiting for a turn. MiMo 0.1.18 server/routes/instance/index.ts:254.
+      yield* skill.refresh()
       return yield* skill.all()
     })
 

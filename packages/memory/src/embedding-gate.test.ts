@@ -10,6 +10,10 @@
 //       loading/ready.
 //   (d) status().embedding reflects the live state when memory.embedding
 //       is enabled at the config layer.
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import * as MemoryModule from "./service"
@@ -42,7 +46,7 @@ describe("memory embedding gate", () => {
     // itself: search returns BM25 hits and status reports 'disabled'.
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer({}) // memory.embedding undefined => false
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const result = await run(appLayer, Effect.gen(function* () {
@@ -73,7 +77,7 @@ describe("memory embedding gate", () => {
     // to the old synchronous-init behaviour (which blocked until at least
     // one model timed out at 15s).
     const Service = EmbeddingService
-    const layer = (await import("./embedding/service")).layer
+    const layer = AppNodeBuilder.build((await import("./embedding/service")).node)
     const { availMs, state } = await Effect.gen(function* () {
       const emb = yield* Service
       const t0 = Date.now()
@@ -94,7 +98,7 @@ describe("memory embedding gate", () => {
     // proves the disabled vs unavailable split in the status surface.
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer({ embedding: true })
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const result = await run(appLayer, Effect.gen(function* () {
@@ -130,7 +134,7 @@ describe("memory embedding gate", () => {
     // prove the gate is honoured everywhere it matters.
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer({}) // memory.embedding undefined => false
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const result = await Effect.gen(function* () {
@@ -164,6 +168,7 @@ describe("memory embedding gate", () => {
 
 import * as fs from "fs/promises"
 import * as path from "path"
+const lockLayer = AppNodeBuilder.build(LayerNode.group([FSUtil.node, EffectFlock.node]))
 
 const SERVICE_TS = path.resolve(import.meta.dir, "./service.ts")
 

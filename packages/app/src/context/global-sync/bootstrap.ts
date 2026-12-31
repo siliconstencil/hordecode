@@ -200,22 +200,33 @@ function mergeSession(setStore: SetStoreFunction<State>, session: Session) {
   })
 }
 
-function warmSessions(input: {
+// fork: deviates from opencode-1.19.6 packages/app/src/context/global-sync/bootstrap.ts:203 (warm missing ancestors)
+export function warmSessions(input: {
   ids: string[]
   store: Store<State>
   setStore: SetStoreFunction<State>
   api: SessionApi
 }) {
-  const known = new Set(input.store.session.map((item) => item.id))
-  const ids = [...new Set(input.ids)].filter((id) => !!id && !known.has(id))
-  if (ids.length === 0) return Promise.resolve()
-  return Promise.all(
-    ids.map((sessionID) =>
-      retry(() => input.api.get({ sessionID })).then((session) =>
-        mergeSession(input.setStore, normalizeSessionInfo(session)),
-      ),
-    ),
-  ).then(() => undefined)
+  const known = new Map(input.store.session.map((item) => [item.id, item]))
+  const pending = new Map<string, Promise<void>>()
+  const ensure = (sessionID: string | undefined): Promise<void> => {
+    if (!sessionID) return Promise.resolve()
+    const cached = known.get(sessionID)
+    if (cached) return ensure(cached.parentID)
+    const active = pending.get(sessionID)
+    if (active) return active
+    const request = retry(() => input.api.get({ sessionID })).then(async (session) => {
+      const info = normalizeSessionInfo(session)
+      known.set(info.id, info)
+      mergeSession(input.setStore, info)
+      await ensure(info.parentID)
+    })
+    pending.set(sessionID, request)
+    return request
+  }
+  return Promise.all([...new Set(input.ids)].filter(Boolean).map((sessionID) => ensure(sessionID))).then(
+    () => undefined,
+  )
 }
 
 export const loadProvidersQuery = (
@@ -453,9 +464,13 @@ export async function bootstrapDirectory(input: {
             const grouped = groupBySession(
               permissions.filter((permission) => !!permission.id && !!permission.sessionID),
             )
+            // fork: opencode-1.19.6 packages/app/src/context/global-sync/bootstrap.ts:456 (warm the child store lineage)
+            const stored = warmSessions({ ids, store: input.store, setStore: input.setStore, api: input.api.session })
             const warm = input.session
-              ? Promise.all(ids.map((sessionID) => input.session!.resolve(sessionID))).then(() => undefined)
-              : warmSessions({ ids, store: input.store, setStore: input.setStore, api: input.api.session })
+              ? Promise.all([...ids.map((sessionID) => input.session!.resolve(sessionID)), stored]).then(
+                  () => undefined,
+                )
+              : stored
             return warm.then(() =>
               batch(() => {
                 const current = input.session?.data.permission ?? input.store.permission
@@ -489,9 +504,13 @@ export async function bootstrapDirectory(input: {
             const grouped = groupBySession(
               questions.filter((question) => !!question.id && !!question.sessionID) as QuestionRequest[],
             )
+            // fork: opencode-1.19.6 packages/app/src/context/global-sync/bootstrap.ts:456 (warm the child store lineage)
+            const stored = warmSessions({ ids, store: input.store, setStore: input.setStore, api: input.api.session })
             const warm = input.session
-              ? Promise.all(ids.map((sessionID) => input.session!.resolve(sessionID))).then(() => undefined)
-              : warmSessions({ ids, store: input.store, setStore: input.setStore, api: input.api.session })
+              ? Promise.all([...ids.map((sessionID) => input.session!.resolve(sessionID)), stored]).then(
+                  () => undefined,
+                )
+              : stored
             return warm.then(() =>
               batch(() => {
                 const current = input.session?.data.question ?? input.store.question

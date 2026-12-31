@@ -17,7 +17,7 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
   const status = createMemo(() => {
     const v = latest()
     if (!v) return undefined
-    if (v.error) return { dot: theme().textMuted, label: "error (stopped)" }
+    if (v.error) return { dot: theme().textMuted, label: "could not check, goal kept" }
     if (v.ok) return { dot: theme().success, label: "met" }
     if (v.impossible) return { dot: theme().error, label: "impossible" }
     return { dot: theme().warning, label: `round ${v.attempt} · not met` }
@@ -34,7 +34,7 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
         <Show when={goal()?.condition}>
           {(condition) => (
             <box flexDirection="row" gap={1}>
-              <text flexShrink={0} fg={theme().primary}>
+              <text flexShrink={0} fg={(theme().primaryText ?? theme().primary)}>
                 •
               </text>
               <text fg={theme().textMuted} wrapMode="word">

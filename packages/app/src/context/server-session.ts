@@ -565,7 +565,8 @@ export function createServerSession(
     }
     const response = await (options?.retry ?? retry)(() => {
       onAttempt?.()
-      return client.session.messages({ sessionID, limit, before })
+      // MiMo 0.1.12 has no app counterpart; read every agent slice.
+      return client.session.messages({ sessionID, limit, before, agent_id: "*" })
     })
     const items = (response.data ?? []).filter((item) => !!item?.info?.id)
     return {

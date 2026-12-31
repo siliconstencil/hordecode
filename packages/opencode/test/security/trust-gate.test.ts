@@ -83,7 +83,7 @@ describe("mayRunFrom", () => {
     await fs.symlink(Global.Path.config, link)
     reset()
 
-    // The lexical path is not user-owned; its real target is (N3).
+    // The lexical path is not user-owned; its real target is.
     expect(TrustGate.isUserOwned(link)).toBe(true)
     expect(TrustGate.mayRunFrom(path.join(link, "hordecode.json"))).toBe(true)
   })

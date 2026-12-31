@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, Stream } from "effect"
+import { Duration, Effect, Stream } from "effect"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { LLM } from "../../../src/session/llm"
 import {
@@ -306,7 +306,8 @@ describe("advise", () => {
         ]),
       }),
     )
-    expect(result).toEqual({ notes: [], usage: undefined, failed: "upstream down" })
+    expect(result).toMatchObject({ notes: [], usage: undefined, failed: "upstream down" })
+    expect((result.error as Error).message).toBe("upstream down")
   })
 
   test("a defect thrown by stream yields no notes and does not throw", async () => {
@@ -318,5 +319,12 @@ describe("advise", () => {
     const result = await Effect.runPromise(advise({ ...callInput, llm }))
     expect(result.notes).toEqual([])
     expect(result.failed).toBe("boom")
+  })
+
+  test("a timeout ends with a failure message and does not throw", async () => {
+    const llm = { stream: () => Stream.never } as unknown as LLM.Interface
+    const result = await Effect.runPromise(advise({ ...callInput, llm, timeout: Duration.millis(25) }))
+    expect(result.notes).toEqual([])
+    expect(result.failed).toBe("TimeoutError")
   })
 })

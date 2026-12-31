@@ -37,6 +37,13 @@ export const ListQuery = Schema.Struct({
   start: Schema.optional(Schema.NumberFromString),
   search: Schema.optional(Schema.String),
   limit: Schema.optional(Schema.NumberFromString),
+  // Hordecode: list only the automatic dream/distill sessions (hidden from the default list).
+  system: Schema.optional(QueryBoolean),
+})
+// Visible filter ported from MiMo 0.1.11 session/session.ts:519-554.
+export const ChildrenQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  visible: Schema.optional(QueryBoolean),
 })
 export const DiffQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
@@ -85,6 +92,12 @@ export const AskPayload = Schema.Struct({
   modelID: Schema.optional(ModelV2.ID),
 })
 export const AskResponse = Schema.Struct({ answer: Schema.String }).annotate({ identifier: "SessionAskResponse" })
+export const PredictResponse = Schema.Struct({ prediction: Schema.String }).annotate({
+  identifier: "SessionPredictResponse",
+})
+export const RecapResponse = Schema.Struct({ recap: Schema.String }).annotate({
+  identifier: "SessionRecapResponse",
+})
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID", "source"]))
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
@@ -130,6 +143,10 @@ export const SessionPaths = {
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
   ask: `${root}/:sessionID/ask`,
+  // Prompt suggestion prediction route (MiMo 0.1.18 packages/cli/src/server/routes/instance/session.ts:1408-1446).
+  predict: `${root}/:sessionID/predict`,
+  // Local return recap generation route (no upstream equivalent).
+  recap: `${root}/:sessionID/recap`,
   prompt: `${root}/:sessionID/message`,
   promptAsync: `${root}/:sessionID/prompt_async`,
   command: `${root}/:sessionID/command`,
@@ -181,7 +198,7 @@ export const SessionApi = HttpApi.make("session")
         ),
         HttpApiEndpoint.get("children", SessionPaths.children, {
           params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
+          query: ChildrenQuery,
           success: described(Schema.Array(Session.Info), "List of children"),
           error: [HttpApiError.BadRequest, ApiNotFoundError],
         }).annotateMerge(
@@ -244,7 +261,7 @@ export const SessionApi = HttpApi.make("session")
           params: { sessionID: SessionID },
           query: DiffQuery,
           success: described(Schema.Array(Snapshot.FileDiff), "Successfully retrieved diff"),
-          // SX1: foreign sessions answer 404 on every by-id route.
+          // Foreign sessions answer 404 on every by-id route.
           error: ApiNotFoundError,
         }).annotateMerge(
           OpenApi.annotations({
@@ -281,7 +298,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, Session.CreateInput],
           success: described(Session.Info, "Successfully created session"),
-          // SX1: a parentID from another directory is refused.
+          // A parentID from another directory is refused.
           error: [HttpApiError.BadRequest, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
@@ -332,7 +349,7 @@ export const SessionApi = HttpApi.make("session")
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
           success: described(Schema.Boolean, "Aborted session"),
-          // SX1: a present but foreign session answers 404.
+          // A present but foreign session answers 404.
           error: [HttpApiError.BadRequest, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
@@ -407,6 +424,34 @@ export const SessionApi = HttpApi.make("session")
             summary: "Ask a side question",
             description:
               "Ask the session a one-shot, read-only side question over a frozen snapshot of its history and return the answer text. Does not inject a message into the conversation or disturb the session's turn.",
+          }),
+        ),
+        // Prompt suggestion prediction (MiMo 0.1.18 packages/cli/src/server/routes/instance/session.ts:1408-1446).
+        HttpApiEndpoint.post("predict", SessionPaths.predict, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(PredictResponse, "Predicted next prompt"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.predict",
+            summary: "Predict next prompt",
+            description:
+              "Predict the user's most likely next prompt from the session's last finished assistant reply. Returns an empty string when disabled, unavailable, or for a subagent session.",
+          }),
+        ),
+        // Local return recap generation (no upstream equivalent).
+        HttpApiEndpoint.post("recap", SessionPaths.recap, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(RecapResponse, "Generated session recap"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.recap",
+            summary: "Generate session recap",
+            description:
+              "Generate and store one short recap note for the session's current last activity. Returns an empty string when unavailable or for a subagent session.",
           }),
         ),
         HttpApiEndpoint.post("prompt", SessionPaths.prompt, {

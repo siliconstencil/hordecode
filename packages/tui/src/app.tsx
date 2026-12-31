@@ -1,3 +1,4 @@
+import { readNeverAsk, saveNeverAsk } from "./util/never-ask"
 import { render, TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -10,9 +11,12 @@ import { ClipboardProvider, useClipboard } from "./context/clipboard"
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import * as Selection from "./util/selection"
-import { createCliRenderer, MouseButton, TextAttributes } from "@opentui/core"
+import { createCliRenderer, MouseButton, TextAttributes, type KeyEvent, type Renderable } from "@opentui/core"
+import type { CommandContext } from "@opentui/keymap"
 import { stat } from "node:fs/promises"
 import { RouteProvider, useRoute } from "./context/route"
+import { routeAllowsSessionNotice } from "./context/route-scope"
+import { startRoute } from "./context/route-start"
 import {
   Switch,
   Match,
@@ -47,6 +51,7 @@ import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
 import { DialogDebug } from "./component/dialog-debug"
 import { DialogStatus } from "./component/dialog-status"
+import { DialogGoUsage } from "./component/dialog-go-usage"
 import { showUnknownConfigKeys } from "./component/config-warnings"
 import { loadAdvisorState } from "./component/advisor-state"
 import { DialogThemeList } from "./component/dialog-theme-list"
@@ -90,11 +95,15 @@ import {
 
 import type { EventSource } from "./context/sdk"
 import { DialogVariant } from "./component/dialog-variant"
+import { DialogNotices } from "./component/dialog-notices"
+import { DialogLoops } from "./component/dialog-loops"
+import { DialogApprovals } from "./component/dialog-approvals"
 import { DialogWorkflows } from "./component/dialog-workflows"
 import { DialogWorktree } from "./component/dialog-worktree"
 import { DialogPeer } from "./component/dialog-peer"
 import { DialogImageList } from "./component/dialog-image-list"
 import { DialogContextLimit } from "./component/dialog-context-limit"
+import { DialogModalities } from "./component/dialog-modalities"
 import { DialogSwitches } from "./component/dialog-switches"
 import { DialogAdvisor } from "./component/dialog-advisor"
 import { DialogSelect } from "./ui/dialog-select"
@@ -103,7 +112,12 @@ import { createTuiAttention } from "./attention"
 import * as TuiAudio from "./audio"
 import { win32DisableProcessedInput, win32FlushInputBuffer } from "./terminal-win32"
 import { destroyRenderer } from "./util/renderer"
+import { logConsoleErrors } from "./util/console-log"
 import { cliErrorMessage, errorFormat } from "./util/error"
+// Bounded plugin teardown and exit deadline hook (opencode 1.19.6 packages/tui/src/app.tsx:206-219).
+import { disposePluginHost } from "./shutdown"
+// double-press Ctrl+C and abort-before-exit intent.
+import { ExitIntentProvider, createExitIntent, isCtrlCPress } from "./exit-intent"
 
 registerOpencodeSpinner()
 
@@ -174,6 +188,12 @@ export type TuiInput = {
   headers?: RequestInit["headers"]
   events?: EventSource
   pluginHost: TuiPluginHost
+  // Test and caller overrides for the bounded teardown
+  // (opencode 1.19.6 packages/tui/src/app.tsx:150).
+  pluginDisposeTimeoutMs?: number
+  onExit?: () => void
+  // Test and caller renderer factory override (opencode 1.19.6 packages/tui/src/app.tsx:206-219).
+  createRenderer?: (options: Parameters<typeof createCliRenderer>[0]) => ReturnType<typeof createCliRenderer>
 }
 
 function errorMessage(error: unknown) {
@@ -216,7 +236,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       const renderer = yield* Effect.acquireRelease(
         Effect.tryPromise({
           try: () =>
-            createCliRenderer({
+            (input.createRenderer ?? createCliRenderer)({
               externalOutputMode: "passthrough",
               targetFps: 60,
               gatherStats: false,
@@ -241,9 +261,16 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       win32DisableProcessedInput()
+      // Every component that follows the terminal size adds a listener, and a permission question passed the default of
+      // 10. Bun then prints its leak warning into the terminal, which scrolls the screen under the renderer.
+      renderer.setMaxListeners(100)
+      yield* Effect.acquireRelease(
+        Effect.sync(() => logConsoleErrors((message, extra) => log.error(message, extra))),
+        (restore) => Effect.sync(restore),
+      )
       // FORK_DELTA: one startup line is the console empty-state hint. The overlay
       // caches console output while hidden, so this is the first line a user sees
-      // when the log has no errors yet. Trust warnings (TG1c) land here too.
+      // when the log has no errors yet. Trust warnings land here too.
       console.info(
         "Developer log: console output and trust warnings appear here; this is not the agent transcript.",
       )
@@ -252,14 +279,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         Effect.sync(() => registerOpencodeKeymap(keymap, renderer, input.config)),
         (unregister) => Effect.sync(unregister),
       )
+      // Bound plugin host disposal so a hung plugin cannot block exit
+      // (opencode 1.19.6 packages/tui/src/app.tsx:205-211 awaits it without a bound).
       yield* Effect.addFinalizer(() =>
-        Effect.promise(async () => {
-          try {
-            await input.pluginHost.dispose()
-          } catch (error) {
-            console.error("Failed to dispose TUI plugins", error)
-          }
-        }),
+        Effect.promise(() => disposePluginHost(input.pluginHost, input.pluginDisposeTimeoutMs)),
       )
       yield* Effect.addFinalizer(() => Effect.sync(TuiAudio.dispose))
       const shutdown = yield* Deferred.make<unknown>()
@@ -268,7 +291,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         Effect.sync(() => process.on("SIGHUP", onSighup)),
         () => Effect.sync(() => process.off("SIGHUP", onSighup)),
       )
-      renderer.once("destroy", () => Deferred.doneUnsafe(shutdown, Effect.void))
+      renderer.once("destroy", () => {
+        // Start the overall exit deadline when the renderer closes
+        // (opencode 1.19.6 packages/tui/src/app.tsx:219 only resolves shutdown).
+        input.onExit?.()
+        Deferred.doneUnsafe(shutdown, Effect.void)
+      })
       const pluginRuntime = createPluginRuntime()
 
       yield* Effect.tryPromise(async () => {
@@ -309,9 +337,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                     >
                       <TuiStartupProvider
                         value={{
-                          initialRoute: (process.env.HORDECODE_ROUTE ?? process.env.OPENCODE_ROUTE)
-                            ? JSON.parse((process.env.HORDECODE_ROUTE ?? process.env.OPENCODE_ROUTE)!)
-                            : undefined,
+                          initialRoute: startRoute(),
                           skipInitialLoading: Boolean(process.env.HORDECODE_FAST_BOOT ?? process.env.OPENCODE_FAST_BOOT),
                         }}
                       >
@@ -430,6 +456,24 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   const attention = createTuiAttention({ renderer, config: tuiConfig, kv })
   const clipboard = useClipboard()
   const permission = usePermission()
+  // Shared Ctrl+C and /exit intent for busy and idle turns.
+  const exitIntent = createExitIntent({
+    exit: () => exit(),
+    status: () => {
+      const data = route.data
+      if (data.type !== "session") return undefined
+      return sync.data.session_status?.[data.sessionID]
+    },
+    abort: () => {
+      const data = route.data
+      if (data.type !== "session") return undefined
+      return sdk.client.session.abort({ sessionID: data.sessionID }).then(
+        () => undefined,
+        () => undefined,
+      )
+    },
+  })
+  onCleanup(() => exitIntent.dispose())
 
   // Hydrate never-ask from server on startup (durable via Storage).
   // When workspace is undefined (plain non-project session) we omit the
@@ -440,34 +484,8 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     void (async () => {
       try {
         const workspace = project.workspace.current() ?? undefined
-        // SDK client.question.neverAsk return type is API response, not boolean; narrow to method signature
-        const anyClient = sdk.client as unknown as {
-          question?: { neverAsk?: (args: unknown) => Promise<boolean> }
-        }
-        if (anyClient.question?.neverAsk) {
-          const value = await anyClient.question.neverAsk({
-            query: workspace ? { workspace } : {},
-          })
-          if (typeof value === "boolean") local.neverAsk.set(value)
-          return
-        }
-        const directory = sdk.directory
-        const params = new URLSearchParams()
-        if (workspace) params.set("workspace", workspace)
-        if (directory) params.set("directory", directory)
-        const qs = params.toString() ? `?${params.toString()}` : ""
-        const res = await sdk.fetch(`${sdk.url}/question/never-ask${qs}`, {
-          headers: directory ? { "x-opencode-directory": encodeURIComponent(directory) } : undefined,
-        })
-        if (!res.ok) {
-          console.warn("never-ask hydration failed", res.status)
-          return
-        }
-        // res.json() returns Promise<unknown>, cast to unknown for type narrowing in conditionals
-        const data = (await res.json()) as unknown
-        if (typeof data === "boolean") local.neverAsk.set(data)
-        else if (data && typeof (data as { enabled: unknown }).enabled === "boolean")
-          local.neverAsk.set((data as { enabled: boolean }).enabled)
+        const value = await readNeverAsk(sdk.client, { workspace, directory: sdk.directory })
+        if (value !== undefined) local.neverAsk.set(value)
       } catch {}
     })()
   })
@@ -514,6 +532,29 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     if (permission.mode === "auto") void persistSkipAll(true)
     if (permission.mode === "careful") void persistCareful(true)
   })
+  // The switches live in the server's instance. A rebuilt instance (config change, /reload) starts without them, so
+  // careful was silently off for background agents after the first config write.
+  let reloading = false
+  event.on("server.instance.disposed", (_evt, { directory }) => {
+    if (sdk.directory && directory && directory !== sdk.directory) return
+    if (permission.mode === "auto") void persistSkipAll(true)
+    if (permission.mode === "careful") void persistCareful(true)
+    if (local.neverAsk.current())
+      void sdk.client.question
+        .setNeverAsk({
+          enabled: true,
+          workspace: project.workspace.current() || undefined,
+          directory: sdk.directory,
+        })
+        .catch(() => {})
+    if (!reloading) return
+    reloading = false
+    toast.show({
+      variant: "info",
+      message: "Reloaded: settings, tools and MCP servers are fresh. \"Allow always\" choices are cleared.",
+      duration: 5000,
+    })
+  })
   // The stored per-project profile is read after startup; mirror it to background agents and say so.
   // Hordecode: only careful is restored; auto-approve is session-only (opencode 1.19.5
   // tui context/permission.tsx:12-20 starts auto only from the launch flag).
@@ -534,6 +575,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
           .reply({
             requestID: evt.properties.id,
             reply,
+            automatic: true,
             workspace: project.workspace.current(),
           })
           .catch(() => {}),
@@ -551,6 +593,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
             .reply({
               requestID: req.id,
               reply,
+              automatic: true,
               workspace: project.workspace.current(),
             })
             .catch(() => {}),
@@ -713,6 +756,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   createEffect(() => {
     if (configWarningsShown || sync.status !== "complete") return
     configWarningsShown = true
+    for (const message of tuiConfig.problems ?? []) toast.show({ variant: "warning", message, duration: 8000 })
     void showUnknownConfigKeys(sdk, toast)
     void loadAdvisorState(sdk.client)
   })
@@ -756,9 +800,12 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     [
       {
         name: COMMAND_PALETTE_COMMAND,
-        title: "Show command palette",
+        title: "Settings and commands",
         category: "System",
         hidden: true,
+        // The hint under the prompt calls this window "settings", so that word opens it too.
+        slashName: "settings",
+        slashAliases: ["config"],
         run: () => {
           dialog.replace(() => <CommandPaletteDialog />)
         },
@@ -795,6 +842,56 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         slashName: "workflows",
         run: () => {
           dialog.replace(() => <DialogWorkflows />)
+        },
+      },
+      {
+        name: "permission.approvals",
+        title: "Allowed until restart (withdraw)",
+        category: "System",
+        slashName: "approvals",
+        run: () => {
+          dialog.replace(() => <DialogApprovals />)
+        },
+      },
+      {
+        name: "app.reload",
+        title: "Reload settings, tools and MCP servers",
+        category: "System",
+        slashName: "reload",
+        run: async () => {
+          dialog.clear()
+          reloading = true
+          const result = await sdk.client.global.reload().catch(() => undefined)
+          if (!result?.data) {
+            reloading = false
+            toast.show({ variant: "error", message: "Reload failed. Nothing changed.", duration: 5000 })
+            return
+          }
+          // No count: it includes background writers the user never sees.
+          if (result.data.running > 0)
+            toast.show({ variant: "info", message: "Reload starts when the running work is done.", duration: 5000 })
+        },
+      },
+      {
+        name: "notice.list",
+        title: "Notices",
+        category: "System",
+        slashName: "notices",
+        run: () => {
+          dialog.replace(() => <DialogNotices />)
+        },
+      },
+      {
+        name: "cron.list",
+        title: "Scheduled jobs and loops",
+        category: "Session",
+        // Hordecode: an exact `/loops` lists jobs locally without a model turn (local slash commands win on an exact
+        // match, autocomplete.tsx select); `/loops cancel <id>` and other arguments still reach the server command.
+        slashName: "loops",
+        // The server lists the command only while the cron switch is on.
+        enabled: () => sync.data.command.some((item) => item.name === "loops"),
+        run: () => {
+          dialog.replace(() => <DialogLoops />)
         },
       },
       {
@@ -959,38 +1056,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
           dialog.clear()
           try {
             const workspace = project.workspace.current()
-            // SDK client.question.setNeverAsk return type is API response, not boolean; narrow to method signature
-            const anyClient = sdk.client as unknown as {
-              question?: {
-                neverAsk?: (args: unknown) => Promise<boolean>
-                setNeverAsk?: (args: unknown) => Promise<boolean>
-              }
-            }
-            const workspaceQuery = workspace || undefined
-            if (anyClient.question?.setNeverAsk) {
-              // SDK params are flat: { workspace?, directory?, enabled? } — omit when empty to avoid InvalidWorkspace/MissingWorkspace (empty string => 500)
-              const params: Record<string, unknown> = { enabled: next }
-              if (workspaceQuery) params.workspace = workspaceQuery
-              if (sdk.directory) params.directory = sdk.directory
-              await anyClient.question.setNeverAsk(params)
-            } else {
-              // fallback when SDK not regenerated yet: uses sdk.fetch + absolute url + directory header so WorkspaceRoutingMiddleware resolves correctly
-              const directory = sdk.directory
-              const sp = new URLSearchParams()
-              if (workspaceQuery) sp.set("workspace", workspaceQuery)
-              if (directory) sp.set("directory", directory)
-              const qs2 = sp.toString() ? `?${sp.toString()}` : ""
-              const url2 = `${sdk.url.replace(/\/$/, "")}/question/never-ask${qs2}`
-              const res = await sdk.fetch(url2, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...(directory ? { "x-opencode-directory": encodeURIComponent(directory) } : {}),
-                },
-                body: JSON.stringify({ enabled: next }),
-              })
-              if (!res.ok) throw new Error(`setNeverAsk failed ${res.status}`)
-            }
+            await saveNeverAsk(sdk.client, { enabled: next, workspace: workspace || undefined, directory: sdk.directory })
           } catch {
             local.neverAsk.set(!next)
             toast.show({ variant: "error", message: "Failed to persist never-ask", duration: 4000 })
@@ -1022,6 +1088,15 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
             },
           ]
         : []),
+      {
+        name: "go.usage",
+        title: "Go usage",
+        slashName: "usage",
+        run: () => {
+          dialog.replace(() => <DialogGoUsage />)
+        },
+        category: "Provider",
+      },
       {
         name: "opencode.status",
         title: "View status",
@@ -1087,6 +1162,15 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         category: "System",
       },
       {
+        name: "model.modalities",
+        title: "Configure input modalities",
+        slashName: "modalities",
+        run: () => {
+          DialogModalities.show(dialog)
+        },
+        category: "System",
+      },
+      {
         name: "hordecode.switches",
         title: "Hordecode features",
         run: () => {
@@ -1146,10 +1230,13 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       },
       {
         name: "app.exit",
-        title: "Exit the app",
+        title: "Exit the app (quit)",
         slashName: "exit",
         slashAliases: ["quit", "q"],
-        run: () => exit(),
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          if (isCtrlCPress(ctx.event)) exitIntent.ctrlC()
+          else exitIntent.exitCommand()
+        },
         category: "System",
       },
       {
@@ -1371,13 +1458,17 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     keymap.dispatchCommand(evt.properties.command)
   })
 
+  // Scoped toast routing by sessionID (opencode 1.19.6 packages/tui/src/app.tsx:989-997).
   event.on("tui.toast.show", (evt, { workspace }) => {
     if (workspace !== project.workspace.current()) return
+    const sessionID = (evt.properties as { sessionID?: string }).sessionID
+    if (!routeAllowsSessionNotice(route.data, sessionID)) return
     toast.show({
       title: evt.properties.title,
       message: evt.properties.message,
       variant: evt.properties.variant,
       duration: evt.properties.duration,
+      details: (evt.properties as { details?: string[] }).details,
     })
   })
 
@@ -1469,7 +1560,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
        `Successfully updated to Hordecode v${result.data.version}. Please restart the application.`,
     )
 
-    void exit()
+    exitIntent.exitCommand()
   })
 
   const plugin = createMemo(() => {
@@ -1481,6 +1572,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   })
 
   return (
+    <ExitIntentProvider value={exitIntent}>
     <box
       width={dimensions().width}
       height={dimensions().height}
@@ -1548,5 +1640,6 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         <StartupLoading ready={ready} />
       </Show>
     </box>
+    </ExitIntentProvider>
   )
 }

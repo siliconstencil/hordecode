@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -97,6 +98,14 @@ def env_for(home, extra=None):
     env = os.environ.copy()
     env["HORDECODE_HOME"] = home
     env["HOME"] = os.path.join(home, "home")
+    # The binary also scans .claude/.agents directories upward from the project
+    # to the filesystem root, so a scratch project under the operator's home
+    # inherits real user skills even with HOME pinned. Duplicate names in
+    # ~/.claude/skills and ~/.agents/skills then win in a varying order and the
+    # catalog re-announces itself mid-session. Built-in and configured
+    # skills.paths skills stay enabled.
+    env["OPENCODE_TEST_HOME"] = os.path.join(home, "home")
+    env["HORDECODE_DISABLE_EXTERNAL_SKILLS"] = "1"
     env["XDG_CONFIG_HOME"] = os.path.join(home, "config")
     env["XDG_DATA_HOME"] = os.path.join(home, "data")
     env["XDG_CACHE_HOME"] = os.path.join(home, "cache")
@@ -106,7 +115,47 @@ def env_for(home, extra=None):
     env.pop("HORDECODE_DISABLE_CLAUDE_CODE_SKILLS", None)
     if extra:
         env.update(extra)
+    # A None value in extra removes the variable (for example
+    # {"HORDECODE_DISABLE_EXTERNAL_SKILLS": None} re-enables external roots).
+    for key in [k for k, v in env.items() if v is None]:
+        env.pop(key)
     return env
+
+
+def wait_port(port, free, timeout=15.0):
+    """Wait until 127.0.0.1:port is free (free=True) or accepting connections (free=False)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        try:
+            open_now = s.connect_ex(("127.0.0.1", port)) == 0
+        finally:
+            s.close()
+        if open_now != free:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def free_ports(count):
+    """Pick count loopback ports by binding ephemeral sockets, then release them."""
+    sockets = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            sockets.append(s)
+        return [s.getsockname()[1] for s in sockets]
+    finally:
+        for s in sockets:
+            s.close()
+
+
+class MockStartupError(RuntimeError):
+    def __init__(self, cause, message):
+        super().__init__(message)
+        self.cause = cause
 
 
 class Mock:
@@ -120,8 +169,41 @@ class Mock:
             if os.path.exists(path):
                 os.unlink(path)
         env = env_for(os.path.join(HOMES, label), {"MOCK_LOG": self.log, "MOCK_DUMP": self.dump, "MOCK_SCENARIO": self.scenario})
+        # Probes use adjacent ports (mock P, serve P+1, next mock P+1); a previous
+        # probe's server can still hold the port for a moment after stop(). A port
+        # that is still busy here is foreign: fail before spawning instead of
+        # letting the new mock die EADDRINUSE against the old listener.
+        self.proc = None
+        if not wait_port(port, free=True):
+            self._startup_failure("harness_port_busy", "mock port %d is already in use before spawn (%s)" % (port, label))
         self.proc = subprocess.Popen([PY, MOCK, str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        time.sleep(0.4)
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                self._startup_failure(
+                    "harness_mock_failed",
+                    "mock exited before binding port %d (%s, rc=%s)" % (port, label, self.proc.returncode),
+                )
+            if wait_port(port, free=False, timeout=0.2):
+                break
+            time.sleep(0.2)
+        else:
+            self._startup_failure("harness_mock_failed", "mock did not bind port %d (%s)" % (port, label))
+
+    def _startup_failure(self, cause, message):
+        if self.proc is not None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        raise MockStartupError(cause, message)
 
     def set(self, mode, text="mock ok", **extra):
         with open(self.scenario, "w", encoding="utf-8") as fh:
@@ -266,7 +348,7 @@ def project(label, git=False, files=None):
     path = os.path.join(PROJECTS, label)
     shutil.rmtree(path, ignore_errors=True)
     os.makedirs(path)
-    data = files if files is not None else {"a.txt": "alpha rc12 e2e\n"}
+    data = files if files is not None else {"a.txt": "alpha wire e2e\n"}
     for name, content in data.items():
         full = os.path.join(path, name)
         os.makedirs(os.path.dirname(full), exist_ok=True)

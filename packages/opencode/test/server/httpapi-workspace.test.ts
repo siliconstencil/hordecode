@@ -222,7 +222,8 @@ describe("workspace HttpApi", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: workspace.id, sessionID: session.id }),
       })
-      expect(warped.status).toBe(204)
+      expect(warped.status).toBe(200)
+      expect(yield* warped.json).toEqual({ warped: [session.id], skipped: [] })
 
       const removed = yield* request(WorkspacePaths.remove.replace(":id", workspace.id), dir, { method: "DELETE" })
       expect(removed.status).toBe(200)
@@ -469,7 +470,8 @@ describe("workspace HttpApi", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: workspace.id, sessionID: session.id }),
       })
-      expect(warped.status).toBe(204)
+      expect(warped.status).toBe(200)
+      expect(yield* warped.json).toEqual({ warped: [session.id], skipped: [] })
 
       try {
         const response = yield* requestDefault(`http://localhost/session/${session.id}/message`, dir, {

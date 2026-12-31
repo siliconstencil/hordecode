@@ -76,7 +76,7 @@ describe("probeUncommittedGitStatus", () => {
         cwd: process.cwd(),
         timeoutMs: 10,
         spawn: (cmd) =>
-          cmd[1] === "rev-parse"
+          cmd.includes("rev-parse")
             ? child(Promise.resolve(0), new Response("true\n").body!, () => kills.push(0))
             : child(never, hang, () => kills.push(1)),
       })
@@ -92,7 +92,7 @@ describe("probeUncommittedGitStatus", () => {
     const result = await probeUncommittedGitStatus({
       cwd: process.cwd(),
       spawn: (cmd) =>
-        cmd[1] === "rev-parse"
+        cmd.includes("rev-parse")
           ? child(Promise.resolve(0), new Response("true\n").body!)
           : child(Promise.resolve(0), new Response(" M src/a.ts\n").body!),
     })

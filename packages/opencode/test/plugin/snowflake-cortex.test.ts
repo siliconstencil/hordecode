@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { OAUTH_DUMMY_KEY } from "../../src/auth"
 import { oauthScope, SnowflakeCortexAuthPlugin } from "../../src/plugin/snowflake-cortex"
 
-function makeInput() {
+function makeInput(opts?: { failSet?: boolean }) {
   let auth: any = {
     type: "oauth",
     access: "access-old",
@@ -22,6 +22,7 @@ function makeInput() {
         auth: {
           set: async (request: any) => {
             setCalls.push(request)
+            if (opts?.failSet) throw new Error("auth.set boom")
             auth = request.body
           },
         },
@@ -134,6 +135,150 @@ describe("plugin.snowflake-cortex", () => {
       refresh: "refresh-new",
       accountId: "myorg-myaccount",
     })
+  })
+
+  test("loader surfaces auth.set failure after a startup refresh", async () => {
+    const { input, setCalls } = makeInput({ failSet: true })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (request) => {
+      const url =
+        typeof request === "string" ? request : request instanceof URL ? request.toString() : String(request.url)
+      if (url.includes("/oauth/token-request")) {
+        return Response.json({ access_token: "access-new", refresh_token: "refresh-new", expires_in: 3600 })
+      }
+      return new Response("{}", { status: 200 })
+    }) as typeof fetch
+
+    try {
+      const hooks = await SnowflakeCortexAuthPlugin(input)
+      await expect(
+        hooks.auth!.loader!(
+          async () =>
+            ({
+              type: "oauth",
+              access: "access-expired",
+              refresh: "refresh-old",
+              expires: 1,
+              accountId: "myorg-myaccount",
+            }) as any,
+          {} as any,
+        ),
+      ).rejects.toThrow(/auth\.set boom/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+    expect(setCalls).toHaveLength(1)
+  })
+
+  test("fetch refresh surfaces auth.set failure", async () => {
+    const { input, getAuth, setCalls } = makeInput({ failSet: true })
+    const hooks = await SnowflakeCortexAuthPlugin(input)
+    const options = await hooks.auth!.loader!(
+      async () =>
+        ({
+          type: "oauth",
+          access: "access-stale",
+          refresh: "refresh-old",
+          expires: Date.now() + 60 * 60 * 1000,
+          accountId: "myorg-myaccount",
+        }) as any,
+      {} as any,
+    )
+
+    let apiCalls = 0
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (request) => {
+      const url =
+        typeof request === "string" ? request : request instanceof URL ? request.toString() : String(request.url)
+      if (url.includes("/oauth/token-request")) {
+        return Response.json({ access_token: "access-fresh", refresh_token: "refresh-fresh", expires_in: 3600 })
+      }
+      apiCalls += 1
+      return new Response("unauthorized", { status: 401 })
+    }) as typeof fetch
+
+    try {
+      await expect(options.fetch("https://example.test/v1/chat", { headers: {} })).rejects.toThrow(/auth\.set boom/)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+    expect(apiCalls).toBe(1)
+    expect(getAuth).toBeDefined()
+    expect(setCalls).toHaveLength(1)
+  })
+
+  test("runtime refresh times out within the bound and names Snowflake Cortex", async () => {
+    const { input } = makeInput()
+    const hooks = await SnowflakeCortexAuthPlugin(input, { timeoutMs: 50 })
+    const options = await hooks.auth!.loader!(
+      async () =>
+        ({
+          type: "oauth",
+          access: "access-stale",
+          refresh: "refresh-old",
+          expires: Date.now() + 60 * 60 * 1000,
+          accountId: "myorg-myaccount",
+        }) as any,
+      {} as any,
+    )
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = ((request, init) => {
+      const url =
+        typeof request === "string" ? request : request instanceof URL ? request.toString() : String(request.url)
+      if (url.includes("/oauth/token-request")) {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))
+        })
+      }
+      return Promise.resolve(new Response("unauthorized", { status: 401 }))
+    }) as typeof fetch
+
+    const started = Date.now()
+    try {
+      await expect(options.fetch("https://example.test/v1/chat", { headers: {} })).rejects.toThrow(
+        /Snowflake Cortex sign-in refresh timed out\. Run \/connect snowflake-cortex/,
+      )
+      expect(Date.now() - started).toBeLessThan(2000)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("loader surfaces a bounded startup refresh timeout instead of swallowing it", async () => {
+    const { input } = makeInput()
+    const hooks = await SnowflakeCortexAuthPlugin(input, { timeoutMs: 50 })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = ((request, init) => {
+      const url =
+        typeof request === "string" ? request : request instanceof URL ? request.toString() : String(request.url)
+      if (url.includes("/oauth/token-request")) {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))
+        })
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }))
+    }) as typeof fetch
+
+    const started = Date.now()
+    try {
+      await expect(
+        hooks.auth!.loader!(
+          async () =>
+            ({
+              type: "oauth",
+              access: "access-expired",
+              refresh: "refresh-old",
+              expires: Date.now() - 1000,
+              accountId: "myorg-myaccount",
+            }) as any,
+          {} as any,
+        ),
+      ).rejects.toThrow(/Snowflake Cortex sign-in refresh timed out\. Run \/connect snowflake-cortex/)
+      expect(Date.now() - started).toBeLessThan(2000)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
 
   test("loader retries once after 401 by refreshing token", async () => {

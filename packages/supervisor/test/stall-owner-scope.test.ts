@@ -28,6 +28,7 @@ import { InboxTable } from "@opencode-ai/inbox/inbox.sql"
 import { SupervisorRegistryTable } from "../src/supervisor.sql"
 import { Service as RegistryService, layer as registryLayer } from "../src/registry"
 import * as Supervisor from "../src/spawn"
+import { FailureClassifier } from "../src/failure-classifier"
 import { attachWith } from "@opencode-ai/core/effect/run-service"
 import type { InstanceContext } from "@opencode-ai/project/instance"
 import type { SessionID } from "@opencode-ai/core/session/schema"
@@ -76,6 +77,7 @@ function makeRuntime(scope: Scope.Scope) {
       Layer.provideMerge(registry),
       Layer.provideMerge(inbox),
       Layer.provideMerge(deps),
+      Layer.provide(Layer.succeed(FailureClassifier.Service, FailureClassifier.Service.of({ retryable: () => false }))),
     ),
   )
 }

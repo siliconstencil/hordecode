@@ -76,7 +76,7 @@ interface ArboristTree {
   edgesOut: Map<string, { to?: ArboristNode }>
 }
 
-const layer = Layer.effect(
+export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const afs = yield* FSUtil.Service
@@ -89,14 +89,23 @@ const layer = Layer.effect(
         yield* flock.acquire(`npm-install:${input.dir}`)
         const { Arborist } = yield* Effect.promise(() => import("@npmcli/arborist"))
         const add = input.add ?? []
+        // Arborist returns an empty tree when its root runs through a symlink (a linked ~/.cache), although it installed
+        // everything. MiMo 0.1.18 npm/index.ts:84-88.
+        const failed = (cause: unknown) => new InstallFailedError({ cause, add, dir: input.dir })
+        yield* fs.makeDirectory(input.dir, { recursive: true }).pipe(Effect.mapError(failed))
+        const root = yield* fs.realPath(input.dir).pipe(Effect.mapError(failed))
         const npmOptions = yield* NpmConfig.load(input.dir)
         const arborist = new Arborist({
           ...npmOptions,
-          path: input.dir,
+          path: root,
           binLinks: true,
           progress: false,
           savePrefix: "",
           ignoreScripts: true,
+          // Departs from opencode 1.19.6; matches opencode 2.5.0 packages/util/src/npm.ts:276
+          // (audit: false). Arborist's audit runs metavuln-calculator's semver scan
+          // synchronously and blocked the event loop for 55-80 s.
+          ...{ audit: false },
         })
         return yield* Effect.tryPromise({
           try: () =>
@@ -106,12 +115,7 @@ const layer = Layer.effect(
               save: true,
               saveType: "prod",
             }),
-          catch: (cause) =>
-            new InstallFailedError({
-              cause,
-              add,
-              dir: input.dir,
-            }),
+          catch: failed,
         }) as Effect.Effect<ArboristTree, InstallFailedError>
       }).pipe(
         Effect.withSpan("Npm.reify", {
@@ -273,4 +277,8 @@ export async function add(...args: Parameters<Interface["add"]>) {
 
 export async function which(...args: Parameters<Interface["which"]>) {
   return runPromise((svc) => svc.which(...args))
+}
+
+export async function outdated(...args: Parameters<Interface["outdated"]>) {
+  return runPromise((svc) => svc.outdated(...args))
 }

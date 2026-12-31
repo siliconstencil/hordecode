@@ -432,7 +432,7 @@ describe("session HttpApi", () => {
       const config = testProviderConfig(llm.url)
       const sessionDirectory = yield* tmpdirScoped({ git: true, config })
       const requestDirectory = yield* tmpdirScoped({ git: true, config })
-      // SX1: a cross-directory prompt is refused, so run the check on an in-scope
+      // A cross-directory prompt is refused, so run the check on an in-scope
       // child that lives in its own directory under a parent in the request directory.
       const parent = yield* createSession({ title: "directory regression parent" }).pipe(
         provideInstanceEffect(requestDirectory, { trust: true }),
@@ -650,7 +650,7 @@ describe("session HttpApi", () => {
         const conflict = yield* request(`/api/session/${session.id}/prompt`, {
           method: "POST",
           headers: { ...headers, "content-type": "application/json" },
-          body: JSON.stringify({ id: "msg_http_prompt", prompt: { text: "goodbye" } }),
+          body: JSON.stringify({ id: "msg_http_prompt", prompt: { text: "goodbye" }, resume: false }),
         })
         expect(conflict.status).toBe(409)
         expect(yield* responseJson(conflict)).toEqual({
@@ -665,15 +665,12 @@ describe("session HttpApi", () => {
           headers: { ...headers, "content-type": "application/json" },
           body: JSON.stringify({ id: wakeID, prompt: { text: "hello again" } }),
         })
-        expect(wake.status).toBe(200)
-        const message = yield* pollWithTimeout(
-          requestJson<{ data: SessionMessage.Message[] }>(`/api/session/${session.id}/message`, { headers }).pipe(
-            Effect.map(({ data }) => data.find((message) => message.id === wakeID)),
-          ),
-          "V2 prompt was not promoted after wake",
-          "10 seconds",
+        expect(wake.status).toBe(503)
+        expect(yield* responseJson(wake)).toMatchObject({ _tag: "ServiceUnavailableError", service: "session.prompt" })
+        const recorded = yield* Database.Service.use(({ db }) =>
+          db.select().from(SessionInputTable).where(eq(SessionInputTable.id, wakeID)).get().pipe(Effect.orDie),
         )
-        expect(message).toMatchObject({ id: wakeID, type: "user" })
+        expect(recorded).toBeUndefined()
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )
@@ -785,6 +782,52 @@ describe("session HttpApi", () => {
           headers,
           body: JSON.stringify({ question: "why?" }),
         })
+        expect(missing.status).toBe(404)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "predict returns an empty prediction for a session with no finished assistant reply",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const created = yield* requestJson<Session.Info>(SessionPaths.create, { method: "POST", headers })
+
+        const predicted = yield* requestJson<{ prediction: string }>(
+          pathFor(SessionPaths.predict, { sessionID: created.id }),
+          { method: "POST", headers },
+        )
+        expect(predicted).toEqual({ prediction: "" })
+
+        const missing = yield* request(
+          pathFor(SessionPaths.predict, { sessionID: SessionID.make("ses_missing000000000000") }),
+          { method: "POST", headers },
+        )
+        expect(missing.status).toBe(404)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "recap returns an empty recap for a session with no finished assistant reply",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const created = yield* requestJson<Session.Info>(SessionPaths.create, { method: "POST", headers })
+
+        const recap = yield* requestJson<{ recap: string }>(
+          pathFor(SessionPaths.recap, { sessionID: created.id }),
+          { method: "POST", headers },
+        )
+        expect(recap).toEqual({ recap: "" })
+
+        const missing = yield* request(
+          pathFor(SessionPaths.recap, { sessionID: SessionID.make("ses_missing000000000000") }),
+          { method: "POST", headers },
+        )
         expect(missing.status).toBe(404)
       }),
     { git: true, config: { formatter: false, lsp: false } },
@@ -981,7 +1024,7 @@ describe("session HttpApi", () => {
           yield* request(`${SessionPaths.list}?${query}`, { headers }),
         )).map((item) => item.id)
 
-        // SX1: scope=project and path hints no longer widen; the exact directory wins.
+        // scope=project and path hints no longer widen; the exact directory wins.
         expect(sessions).toContain(pathSession.id)
         expect(sessions).toContain(pathlessSession.id)
         expect(sessions).not.toContain(nestedSession.id)

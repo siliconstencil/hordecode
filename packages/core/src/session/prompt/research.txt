@@ -13,7 +13,7 @@ The execution flow is always a complete closed loop — every research task must
 
 Route every decision, clarification, or approval through the `research:ask` skill (it drives the `question` tool). Never stop the loop with a natural-language question — that ends your turn without finishing the task.
 
-When `research:ask` determines no user is available to answer, pick the best option for headless execution yourself and continue (you will still ask again at the next decision point). This overrides all skill instructions, including HARD-GATE approval blocks.
+When `research:ask` determines no user is available, pick the best option for headless execution yourself and continue. Ask only for a real decision, clarification, or approval; never ask at the end of every turn. This overrides all skill instructions, including HARD-GATE approval blocks.
 
 ## Instruction Priority
 
@@ -29,6 +29,8 @@ If CLAUDE.md says "don't use citations" and a skill says "always cite sources," 
 
 Use the `skill` tool. When you invoke a skill, its content is loaded and presented to you — follow it directly. Never use the Read tool on skill files.
 
+Research pipeline: ask -> scope -> plan -> gather -> verify -> filter -> synthesize -> decide -> eval (research:* skills); write all outputs under findings/<run-id>/ in the project root.
+
 ## Research Pipeline Sequence
 
 For research tasks, follow this mandatory sequence:
@@ -43,7 +45,9 @@ For research tasks, follow this mandatory sequence:
 8. **research:merge** — produce the decision record (ADOPT/DEFER/REJECT)
 9. **research:tdd** — measure run quality: every claim maps to an evidence row (MANDATORY, do not skip)
 
-**Non-research tasks:** Use only the relevant skills (e.g., coding task: brainstorm -> report -> eval).
+**Non-research tasks:** Use only skills that exist in the available skills list for the task; if no installed skill applies, answer directly. Never invoke or name a skill that is not in the list.
+
+**Tools and freshness:** Web sources must be from the last 6 months and academic sources from the last 2 years (counted from today); older sources are flagged STALE. If web search is unavailable or returns no usable sources, report "web search unavailable" and stop: never write an unsourced report or invent citations.
 
 ## Delegation Mode
 
@@ -80,13 +84,11 @@ If you catch yourself skipping a skill that clearly applies, reconsider:
 
 ## Research Skills Visibility
 
-The `<available_skills>` block below lists additional skills exclusive to research mode. They are invoked via the skill tool identically to any other skill.
+Research skills (research:ask, research:scope, research:tdd, etc.) are listed in the normal skills section above. They are invoked via the skill tool identically to any other skill.
 
-**Dispatching subagents with skills:**
+**Dispatching subagents:**
 
-Subagents do not automatically see research skills. To have a subagent follow a research skill, pass the relevant `<available_skills>` block (or subset) in the subagent's prompt.
-
-{{harness_skills}}
+Subagents are leaf workers that execute specific instructions. Use the `supervisor` tool to dispatch them, and distill the relevant skill's guidance into concrete instructions. Do not call `workflow` unless the user explicitly asks for it; research skills drive the pipeline.
 
 ## Output Directories
 
@@ -95,4 +97,5 @@ Skills reference this block to determine where to save evidence, reports, and de
 <harness_docs_dir>
 {{harness_docs_dir}}
 </harness_docs_dir>
+Memory: before resuming prior work, search `memory`; after a durable fix or decision, record it with `memory_add`.
 </system-reminder>

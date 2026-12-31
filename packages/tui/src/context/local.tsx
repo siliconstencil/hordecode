@@ -22,6 +22,26 @@ export type LocalTheme = {
   primary: RGBA
   error: RGBA
   info: RGBA
+  primaryText?: RGBA
+  agentBuild?: RGBA
+  agentPlan?: RGBA
+  agentResearch?: RGBA
+  agentMax?: RGBA
+}
+
+export function agentColor(theme: LocalTheme, agents: { name: string; color?: string }[], name: string): RGBA {
+  const colors = [theme.secondary, theme.accent, theme.success, theme.warning, theme.primary, theme.error, theme.info]
+  const index = agents.findIndex((x) => x.name === name)
+  if (index === -1) return colors[0]
+  const agent = agents[index]
+  if (agent?.color) {
+    if (agent.color.startsWith("#")) return RGBA.fromHex(agent.color)
+    const value = theme[agent.color as keyof LocalTheme]
+    if (value instanceof RGBA) return value
+    // Optional role keys fall back to the pre-themesplit selection on themes that omit them.
+    if (agent.color === "agentResearch") return theme.accent
+  }
+  return colors[index % colors.length]
 }
 
 export function parseModel(model: string) {
@@ -87,8 +107,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     function createAgent() {
       const agents = createMemo(() => {
-        const ALLOWED = new Set(["build", "plan", "harness", "max", "research"])
-        const ORDER = ["build", "plan", "harness", "research", "max"] as const
+        // The server lists the orchestrator only while its feature switch is on.
+        const ALLOWED = new Set(["build", "plan", "harness", "max", "research", "orchestrator"])
+        const ORDER = ["build", "plan", "harness", "research", "max", "orchestrator"] as const
         const orderIdx = new Map<string, number>(ORDER.map((n, i) => [n, i]))
         return sync.data.agent
           .filter((agent) => agent.mode !== "subagent" && !agent.hidden && ALLOWED.has(agent.name))
@@ -99,15 +120,6 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const [agentStore, setAgentStore] = createStore({
         current: undefined as string | undefined,
       })
-      const colors = createMemo(() => [
-        theme.secondary,
-        theme.accent,
-        theme.success,
-        theme.warning,
-        theme.primary,
-        theme.error,
-        theme.info,
-      ])
       return {
         list() {
           return agents()
@@ -136,17 +148,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           })
         },
         color(name: string) {
-          const index = visibleAgents().findIndex((x) => x.name === name)
-          if (index === -1) return colors()[0]
-          const agent = visibleAgents()[index]
-
-          if (agent?.color) {
-            const color = agent.color
-            if (color.startsWith("#")) return RGBA.fromHex(color)
-            // already validated by config, just satisfying TS here
-            return theme[color as keyof typeof theme] as RGBA
-          }
-          return colors()[index % colors().length]
+          return agentColor(theme, visibleAgents(), name)
+        },
+        // Same colour for text (names, markers): a brand colour that fails text contrast maps to primaryText.
+        textColor(name: string) {
+          const c = this.color(name)
+          const p = theme.primary
+          return c.r === p.r && c.g === p.g && c.b === p.b ? theme.primaryText : c
         },
       }
     }

@@ -1,12 +1,19 @@
 import * as Tool from "./tool"
 import DESCRIPTION from "./cron.txt"
 import { Effect, Schema } from "effect"
-import { Scheduler } from "@opencode-ai/cron/scheduler"
+import { Scheduler, localTime } from "@opencode-ai/cron/scheduler"
 import { computeNextCronRun } from "@opencode-ai/cron/cron-expr"
 import { approveShell } from "@opencode-ai/cron/shell-approval"
 import type { SessionID } from "../session/schema"
+
+// The next run a schedule row reports: the scheduler's own fire time when it has one, else the cron match.
+export function rowFireAt(schedulerNext: number | undefined, cronMatch: Date | null): number | undefined {
+  if (typeof schedulerNext === "number" && Number.isFinite(schedulerNext)) return schedulerNext
+  return cronMatch?.getTime()
+}
 import { GlobalBus } from "@/bus/global"
 import { Config } from "@/config/config"
+import { InstanceState } from "@/effect/instance-state"
 
 const KNOWN_VERBS = ["schedule", "loop", "list", "get", "delete", "cancel", "rename", "setName"]
 const VERB_ALIASES: Record<string, string> = { cancel: "delete" }
@@ -161,7 +168,27 @@ type Metadata = {
   scheduled_for?: number
 }
 
-export const CronTool = Tool.define(
+type Authorize = (command: string, ctx: Tool.Context<Metadata>) => Effect.Effect<string | undefined>
+
+/**
+ * Hordecode-own: a scheduled command passes the checks of the bash tool (every part of the command against the rules,
+ * outside folders, protected paths, the delete, publish and host-state questions) in the folder it will run in. One
+ * `bash` question with the whole text let `echo ok; rm -rf x` through on a rule for `echo *`. Returns why it is refused.
+ */
+export const authorizeWith =
+  (shell: Tool.Info): Authorize =>
+  (command, ctx) =>
+    Effect.gen(function* () {
+      const tool = yield* shell.init()
+      const { directory } = yield* InstanceState.context
+      const result = yield* tool.execute(
+        { command, workdir: directory, description: "Scheduled command" },
+        { ...(ctx as unknown as Tool.Context), extra: { ...ctx.extra, authorizeOnly: true } },
+      )
+      return result.metadata.exit === 0 ? undefined : result.output
+    })
+
+export const makeCronTool = (authorize: Authorize) => Tool.define(
   id,
   Effect.gen(function* () {
     const scheduler = yield* Scheduler
@@ -199,8 +226,17 @@ export const CronTool = Tool.define(
         const cfgTimezone = (cfg as unknown as { cron?: { timezone?: string } }).cron?.timezone
         // Resolution chain: explicit job timezone > config cron.timezone > system local > UTC.
         const tz = op.timezone ?? cfgTimezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC"
+        // Hordecode: MiMo 0.1.12 tool/cron.ts stores such a task with a warning; a task that never fires is not kept.
+        const nextRun = computeNextCronRun(op.cron, new Date(), tz)
+        if (nextRun === null)
+          return {
+            title: "Not scheduled: the time never comes",
+            output: `Nothing was scheduled: "${op.cron}" is not a valid cron expression, or it matches no time within the next year. Correct the five fields (minute hour day-of-month month day-of-week) and schedule it again.`,
+            metadata: {} as Metadata,
+          }
         if (op.shell) {
-          yield* ctx.ask({ permission: "bash", patterns: [op.shell], always: [op.shell], metadata: { command: op.shell } })
+          const refused = yield* authorize(op.shell, ctx)
+          if (refused) return { title: "Not scheduled: command refused", output: refused, metadata: {} as Metadata }
           approveShell(op.shell)
         }
         const t = yield* scheduler.add({
@@ -215,15 +251,15 @@ export const CronTool = Tool.define(
           ...(tz ? { timezone: tz } : {}),
         })
         yield* emitUpdated.pipe(Effect.orElseSucceed(() => undefined))
-        const nextRun = computeNextCronRun(op.cron, new Date(), tz)
+        // Hordecode: the row shows the scheduler's own next fire time (jittered, the value the sidebar
+        // and /loops show); the unjittered cron match is only the fallback when the scheduler has none yet.
+        const listed = (yield* scheduler.list({}).pipe(Effect.orElseSucceed(() => []))).find((x) => x.id === t.id)
+        const fireAt = rowFireAt(listed?.nextRunAt, nextRun)
         const monthMs = 30 * 24 * 60 * 60 * 1000
         let warning = ""
-        if (nextRun === null) {
+        if (op.one_shot && nextRun.getTime() - Date.now() > monthMs) {
           warning =
-            `\nWarning: this cron expression never matches within a year -- the task is scheduled but will never fire. Double-check the fields.`
-        } else if (op.one_shot && nextRun.getTime() - Date.now() > monthMs) {
-          warning =
-            `\nWarning: next fire is ${nextRun.toISOString()} -- cron's forward-only semantics rolled this one-shot to the next matching window.`
+            `\nWarning: next fire is ${localTime(fireAt ?? nextRun.getTime())} -- cron's forward-only semantics rolled this one-shot to the next matching window.`
         }
         return {
           title: `Scheduled ${t.id}`,
@@ -231,14 +267,15 @@ export const CronTool = Tool.define(
           metadata: {
             id: t.id,
             kind: t.kind ?? "cron",
-            ...(nextRun ? { scheduled_for: nextRun.getTime() } : {}),
+            ...(fireAt !== undefined ? { scheduled_for: fireAt } : {}),
           } as Metadata,
         }
       }
 
       if (op.action === "loop") {
         if (op.shell) {
-          yield* ctx.ask({ permission: "bash", patterns: [op.shell], always: [op.shell], metadata: { command: op.shell } })
+          const refused = yield* authorize(op.shell, ctx)
+          if (refused) return { title: "Loop not armed: command refused", output: refused, metadata: {} as Metadata }
           approveShell(op.shell)
         }
         const r = yield* scheduler.armLoop({
@@ -260,7 +297,7 @@ export const CronTool = Tool.define(
         yield* emitUpdated.pipe(Effect.orElseSucceed(() => undefined))
         return {
           title: `Loop armed: ${r.clampedDelaySeconds}s${r.wasClamped ? " (clamped)" : ""}`,
-          output: `Next fire at ${new Date(r.scheduledFor).toLocaleString()}${r.supersededCount ? ` (superseded ${r.supersededCount})` : ""}`,
+          output: `Loop ${r.id}${op.name ? ` (${op.name})` : ""} fires once at ${new Date(r.scheduledFor).toLocaleString()}; call loop again with the same prompt to continue it${r.supersededCount ? ` (superseded ${r.supersededCount})` : ""}`,
           metadata: { kind: "loop", scheduled_for: r.scheduledFor, id: r.id } as Metadata,
         }
       }
@@ -274,7 +311,11 @@ export const CronTool = Tool.define(
         const lines =
           tasks.length === 0
             ? ["No scheduled jobs."]
-            : tasks.map((t) => `${t.id}${t.name ? ` (${t.name})` : ""} ${t.cron} ${t.kind ?? "cron"} -- ${t.prompt.slice(0, 60)}`)
+            : tasks.map(
+                (t) =>
+                  // Hordecode-own: a loop's cron field is its next fire in UTC fields; list its interval instead.
+                  `${t.id}${t.name ? ` (${t.name})` : ""} ${t.kind === "loop" && t.intervalSeconds ? `every ${t.intervalSeconds}s` : t.cron} ${t.kind ?? "cron"} -- ${t.prompt.slice(0, 60)}`,
+              )
         return {
           title: `Jobs: ${tasks.length}`,
           output: lines.join("\n"),

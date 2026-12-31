@@ -32,7 +32,7 @@ describe("tui sync", () => {
       kv.set("session_directory_filter_enabled", false)
       await sync.session.refresh()
 
-      // SX1: the old kv toggle no longer widens the list to the project.
+      // The old kv toggle no longer widens the list to the project.
       expect(session.at(-1)?.searchParams.get("scope")).toBeNull()
       expect(session.at(-1)?.searchParams.get("path")).toBe("packages/tui")
       expect(session.at(-1)?.searchParams.get("roots")).toBeNull()

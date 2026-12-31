@@ -10,7 +10,8 @@ export type SupervisorOutcome = z.infer<typeof SupervisorOutcome>
 export const Lifecycle = z.enum(["ephemeral", "persistent"])
 export type Lifecycle = z.infer<typeof Lifecycle>
 
-export const ContextMode = z.enum(["none", "state", "full"])
+// Hordecode fork mode; internal "full" stays for the ask path.
+export const ContextMode = z.enum(["none", "state", "full", "fork"])
 export type ContextMode = z.infer<typeof ContextMode>
 
 export const SpawnMode = z.enum(["peer", "subagent", "main"])

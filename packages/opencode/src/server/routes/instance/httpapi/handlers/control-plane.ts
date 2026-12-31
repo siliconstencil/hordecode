@@ -12,7 +12,7 @@ export const controlPlaneHandlers = HttpApiBuilder.group(RootHttpApi, "controlPl
     const moveSession = Effect.fn("ControlPlaneHttpApi.moveSession")(function* (ctx: {
       payload: typeof MoveSessionPayload.Type
     }) {
-      yield* service.moveSession(ctx.payload).pipe(
+      return yield* service.moveSession(ctx.payload).pipe(
         Effect.mapError(
           (error) =>
             new ApiMoveSessionError({

@@ -8,26 +8,37 @@ import { EffectBridge } from "@opencode-ai/core/effect"
 import { Bus } from "@opencode-ai/bus"
 import { Inbox } from "@opencode-ai/inbox"
 import { Provider } from "@opencode-ai/core/provider/index"
-import { Permission } from "@opencode-ai/core/permission/index"
+import { toLegacyModelID, toLegacyProviderID } from "@opencode-ai/core/provider/bridge"
+import * as Permission from "@opencode-ai/core/permission/index"
 import { InstanceRef } from "@opencode-ai/core/effect/instance-ref"
 import { Instance } from "@opencode-ai/project/instance"
 import { Identifier } from "@opencode-ai/core/id/id"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import type { ProviderID, ModelID } from "@opencode-ai/core/provider/schema"
 import { parseMeta } from "./meta"
+import { clampRetryAttempts, MAX_RETRY_ATTEMPTS, resolveWaitTimeoutMs } from "./limits"
 import { evalScript, type HostFn } from "./sandbox"
 import { makeFileHooks, resolveInWorkspace } from "./workspace"
 import { isInlineScript, resolveWorkflowScript, type ProjectScriptAllow } from "./resolve"
 import { BuiltinWorkflow } from "./builtin"
 import { WorkflowAgentFailed, WorkflowChildFailed, WorkflowFinished, WorkflowLog, WorkflowPhase, WorkflowStarted } from "./events"
-import { WorkflowPersistence, journalKeyBase } from "./persistence"
+import {
+  WorkflowPersistence,
+  acquireRunOwnership,
+  journalKeyBase,
+  storedOutcome,
+  storedStatus,
+  sweepInterruptedRunsInDb,
+} from "./persistence"
 import type { RunSummary } from "./persistence"
 import { Log, Lock } from "@opencode-ai/core/util"
 import { Session } from "@opencode-ai/core/session"
+import { pipelineSkillRules } from "./pipeline-skills"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import {
   acquireSubagentSlot,
   maxSubagentsLimit,
+  runningSubagents,
   rootSessionOf,
   subagentBreadthRefusal,
   subagentDepthLimit,
@@ -69,9 +80,10 @@ const WORKFLOW_STRUCTURAL_ERROR = "WorkflowStructuralError"
 type RunStatus = "running" | "completed" | "failed" | "cancelled"
 
 export type RunOutcome =
-  | { status: "completed"; result: unknown }
+  | { status: "completed"; result: unknown; note?: string }
   | { status: "failed"; error: string }
   | { status: "cancelled" }
+  | { status: "timedout"; error: string; timeoutMs: number }
 
 /** One ordered transcript line. The runtime appends these synchronously from the
  * guest's phase()/log() hooks (in-process QuickJS, same thread), so the array is
@@ -156,15 +168,21 @@ function summarizeAgentResult(result: unknown): string | undefined {
 }
 
 interface RunEntry {
+  timedOut?: number
   runID: string
   sessionID: SessionID
   status: RunStatus
   deferred: Deferred.Deferred<RunOutcome>
   fiber: Fiber.Fiber<void> | undefined
-  childSupervisorIDs: Set<string>
+  ownership?: { release: () => Promise<void> }
+  // Child supervisor id -> its own session. FORK_DELTA: MiMo 0.1.12 workflow/runtime.ts:452,656 cancels under the run's
+  // session because actors live there; a Hordecode subagent is registered under its child session.
+  childSupervisorIDs: Map<string, SessionID>
   worktrees: Set<string> // worktree directories pending disposition, for cancel cleanup
   childRunIDs: Set<string> // child workflow runIDs, for recursive cancel/reclaim
   name: string
+  abort: AbortController
+  deadlineAt: number
   running: number
   succeeded: number
   failed: number
@@ -255,6 +273,8 @@ interface AgentOpts {
   model?: string
   schema?: Record<string, unknown>
   isolation?: "worktree"
+  /** Journal identity override; see journalKeyBase. */
+  replayKey?: string
   label?: string
   phase?: string
   /** Per-call override of the run's agentTimeoutMs (ms). */
@@ -278,20 +298,26 @@ export interface Interface {
     running: number
     succeeded: number
     failed: number
+    // Steps of `failed` that were stopped at their time limit.
+    timedOut?: number
     currentPhase?: string
+    error?: string
+    // Set when another process runs this run.
+    note?: string
   }>
   readonly wait: (input: { runID: string; timeoutMs?: number }) => Effect.Effect<RunOutcome>
   readonly transcript: (input: { runID: string }) => Effect.Effect<readonly WorkflowTranscriptEntry[]>
   readonly structure: (input: { runID: string }) => Effect.Effect<WorkflowStructure>
-  readonly cancel: (input: { runID: string }) => Effect.Effect<void>
+  readonly cancel: (input: { runID: string; reason?: "abort" }) => Effect.Effect<void>
   readonly list: (input?: { sessionID?: SessionID }) => Effect.Effect<RunSummary[]>
   readonly resume: (input: { runID: string; agentTimeoutMs?: number }) => Effect.Effect<{ runID: string; resumed: boolean }>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/WorkflowRuntime") {}
 
-/** A plain promise-based semaphore: at most `max` concurrent `run` callbacks. */
-function makeSemaphore(max: number) {
+/** A promise semaphore with bounded, cancellable queue entries. Queued thunks
+ *  are removed on abort or timeout and never run after their run terminates. */
+export function makeSemaphore(max: number) {
   let active = 0
   const queue: Array<() => void> = []
   const release = () => {
@@ -300,23 +326,57 @@ function makeSemaphore(max: number) {
     if (next) next()
   }
   return {
-    run<T>(fn: () => Promise<T>): Promise<T> {
+    run<T>(fn: () => Promise<T>, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T> {
       return new Promise<T>((resolve, reject) => {
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const cleanup = () => {
+          if (timer !== undefined) clearTimeout(timer)
+          opts?.signal?.removeEventListener("abort", onAbort)
+        }
+        const fail = (message: string, name: string) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(Object.assign(new Error(message), { name }))
+        }
+        const onAbort = () => {
+          const idx = queue.indexOf(attempt)
+          if (idx >= 0) queue.splice(idx, 1)
+          fail("workflow agent wait cancelled", "WorkflowCancelledError")
+        }
+        const deadline = () => {
+          const idx = queue.indexOf(attempt)
+          if (idx >= 0) queue.splice(idx, 1)
+          fail("workflow queue wait timed out", "WorkflowTimeoutError")
+        }
         const attempt = () => {
+          if (settled) return
+          if (opts?.signal?.aborted) return onAbort()
+          cleanup()
           active++
           fn().then(
             (value) => {
               release()
-              resolve(value)
+              if (!settled) {
+                settled = true
+                resolve(value)
+              }
             },
             (err) => {
               release()
-              reject(err)
+              if (!settled) {
+                settled = true
+                reject(err)
+              }
             },
           )
         }
-        if (active < max) attempt()
-        else queue.push(attempt)
+        if (opts?.signal?.aborted) return onAbort()
+        if (active < max) return attempt()
+        queue.push(attempt)
+        opts?.signal?.addEventListener("abort", onAbort, { once: true })
+        if (opts?.timeoutMs !== undefined) timer = setTimeout(deadline, Math.max(0, opts.timeoutMs))
       })
     },
   }
@@ -335,6 +395,8 @@ function cpuCount(): number {
 export interface LayerOptions {
   projectScriptGate: ProjectScriptAllow
 }
+
+let interruptedSweepStarted = false
 
 export const layer = (options: LayerOptions) => Layer.effect(
   Service,
@@ -357,6 +419,37 @@ export const layer = (options: LayerOptions) => Layer.effect(
     const registry = yield* SupervisorRegistryService.Service
     const scope = yield* Scope.Scope
     const runs = new Map<string, RunEntry>()
+    // Hordecode: once per process, settle `running` rows no live process owns (persistence.ts sweepInterruptedRuns).
+    if (!interruptedSweepStarted) {
+      interruptedSweepStarted = true
+      yield* Effect.promise(() => sweepInterruptedRunsInDb()).pipe(
+        Effect.tap((ids) =>
+          Effect.sync(() => {
+            if (ids.length) log.info("workflow runs settled as interrupted", { runIDs: ids.join(",") })
+          }),
+        ),
+        Effect.catchCause((cause) =>
+          Effect.sync(() => log.warn("workflow interrupted-run sweep failed", { cause: String(cause) })),
+        ),
+        Effect.forkIn(scope),
+      )
+    }
+
+    const releaseLease = (ownership: { release: () => Promise<void> }, runID: string) =>
+      Effect.promise(() => ownership.release()).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() =>
+            log.warn("workflow run ownership release failed", { runID, cause: String(cause) }),
+          ),
+        ),
+      )
+    const releaseOwnership = (entry: RunEntry) =>
+      Effect.gen(function* () {
+        const ownership = entry.ownership
+        if (!ownership) return
+        entry.ownership = undefined
+        yield* releaseLease(ownership, entry.runID)
+      })
 
     // Resolve a guest-supplied model ref (a "provider/model" literal OR a
     // tier/group name like "lite") to a concrete {providerID, modelID} via the
@@ -373,7 +466,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
       ref === undefined
         ? Effect.succeed(fallback)
         : provider.resolveModelRef(ref).pipe(
-            Effect.map((m) => ({ providerID: m.providerID, modelID: m.id })),
+            Effect.map((m) => ({ providerID: toLegacyProviderID(m.providerID), modelID: toLegacyModelID(m.id) })),
             Effect.catchCause(() =>
               Effect.sync(() => {
                 // Leave a breadcrumb so a bad ref isn't pure silence: an unknown
@@ -437,6 +530,10 @@ export const layer = (options: LayerOptions) => Layer.effect(
     // to at most one DB write per ~250ms per run. flushNow is the synchronous final
     // flush on terminal. All best-effort.
     const flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+    const persistenceFailure = (operation: string, runID: string) => (cause: unknown) =>
+      Effect.sync(() =>
+        log.warn("workflow persistence write failed", { operation, runID, cause: String(cause) }),
+      )
     const flushNow = (entry: RunEntry) => {
       const t = flushTimers.get(entry.runID)
       if (t) {
@@ -448,7 +545,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
         running: entry.running,
         succeeded: entry.succeeded,
         failed: entry.failed,
-      }).pipe(Effect.ignore)
+      }).pipe(Effect.catchCause(persistenceFailure("flushCounters", entry.runID)))
     }
     const scheduleFlush = (entry: RunEntry) => {
       if (flushTimers.has(entry.runID)) return
@@ -462,7 +559,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
               running: entry.running,
               succeeded: entry.succeeded,
               failed: entry.failed,
-            }).pipe(Effect.ignore),
+            }).pipe(Effect.catchCause(persistenceFailure("flushCounters", entry.runID))),
           )
         }, 250),
       )
@@ -483,11 +580,12 @@ export const layer = (options: LayerOptions) => Layer.effect(
     const reclaim = (entry: RunEntry) =>
       Effect.gen(function* () {
         const supervisor = spawnRef.current
+        const stopped = entry.childSupervisorIDs.size
         if (supervisor) {
           yield* Effect.forEach(
             [...entry.childSupervisorIDs],
-            (childID) =>
-              supervisor.cancel(entry.sessionID, childID, "graceful").pipe(
+            ([childID, childSessionID]) =>
+              supervisor.cancel(childSessionID, childID, "graceful").pipe(
                 Effect.timeout(RECLAIM_SUPERVISOR_TIMEOUT_MS),
                 Effect.catchTag("TimeoutError", () =>
                   Effect.sync(() => log.warn("supervisor cancel timed out during reclaim", { childID })),
@@ -497,18 +595,23 @@ export const layer = (options: LayerOptions) => Layer.effect(
             { concurrency: "unbounded", discard: true },
           )
         }
-        yield* Effect.forEach(
+        const removed = yield* Effect.forEach(
           [...entry.worktrees],
           (directory) =>
-            worktree.remove({ directory }).pipe(
-              Effect.timeout(RECLAIM_WORKTREE_TIMEOUT_MS),
-              Effect.catchTag("TimeoutError", () =>
-                Effect.sync(() => log.warn("worktree remove timed out during reclaim", { directory })),
-              ),
-              Effect.ignore,
-            ),
-          { concurrency: "unbounded", discard: true },
+            Effect.gen(function* () {
+              const exit = yield* worktree.remove({ directory }).pipe(
+                Effect.timeout(RECLAIM_WORKTREE_TIMEOUT_MS),
+                Effect.exit,
+              )
+              if (Exit.isFailure(exit)) {
+                log.warn("worktree remove failed during reclaim", { directory })
+                return 0
+              }
+              return 1
+            }),
+          { concurrency: "unbounded" },
         )
+        const kept = removed.filter((n) => n === 0).length
         entry.worktrees.clear()
         // Recurse into child workflow RUNS (populated by workflow()). Cancelling the
         // orchestrator tears down the whole tree -- a child still "running" here is
@@ -528,14 +631,19 @@ export const layer = (options: LayerOptions) => Layer.effect(
             }).pipe(Effect.ignore),
           { concurrency: "unbounded", discard: true },
         )
+        return { stopped, kept }
       })
 
     // Bounded interrupt: Fiber.interrupt can stall on a hung LLM fetch or an
     // uninterruptible operation. Bounding it so cancel completes in finite time.
     const FIBER_INTERRUPT_TIMEOUT_MS = 5_000
-    const cancelEntry = (entry: RunEntry): Effect.Effect<void> =>
+    const cancelEntry = (entry: RunEntry, reason?: "abort"): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (entry.status !== "running") return
+        // Flip status before waking the sandbox so the work fiber cannot record a
+        // failed terminal after this cancel owns the outcome.
+        entry.status = "cancelled"
+        entry.abort.abort()
         // Interrupt the fiber FIRST so that downstream reclaim (which disposes
         // worktrees and triggers scope-close finalizers) doesn't deadlock waiting
         // for a still-running agent fiber to finish.
@@ -546,28 +654,53 @@ export const layer = (options: LayerOptions) => Layer.effect(
               Effect.sync(() => log.warn("fiber interrupt timed out during cancel", { runID: entry.runID })),
             ),
           )
-        yield* reclaim(entry)
+        const { stopped, kept } = yield* reclaim(entry)
+        if (reason === "abort") {
+          const message = `Workflow ${entry.name || entry.runID} cancelled because the turn was aborted. ${stopped} child agents stopped; ${kept} worktrees kept.`
+          entry.transcript.push({ kind: "log", text: message })
+          yield* bus.publish(WorkflowLog, { sessionID: entry.sessionID, runID: entry.runID, message }).pipe(Effect.ignore)
+        }
         yield* flushNow(entry)
-        yield* WorkflowPersistence.recordTerminal({ runID: entry.runID, status: "cancelled" }).pipe(Effect.ignore)
-        entry.status = "cancelled"
+        yield* WorkflowPersistence.recordTerminal({ runID: entry.runID, status: "cancelled" }).pipe(
+          Effect.catchCause(persistenceFailure("recordTerminal", entry.runID)),
+        )
+        yield* releaseOwnership(entry)
         yield* Deferred.succeed(entry.deferred, { status: "cancelled" })
         yield* bus.publish(WorkflowFinished, { sessionID: entry.sessionID, runID: entry.runID, status: "cancelled" })
       })
 
-    const waitFor = (childRunID: string) =>
+    const waitFor = (childRunID: string, deadlineAt: number) =>
       Effect.gen(function* () {
         const child = runs.get(childRunID)
         if (!child) return { status: "failed" as const, error: "child run missing" }
-        return yield* Deferred.await(child.deferred)
+        const timeoutMs = Math.max(0, deadlineAt - Date.now())
+        const raced = yield* Deferred.await(child.deferred).pipe(
+          Effect.timeout(timeoutMs),
+          Effect.catchTag("TimeoutError", () => Effect.succeed(null)),
+        )
+        if (raced === null) {
+          return {
+            status: "timedout" as const,
+            error: `workflow wait timed out after ${timeoutMs} ms`,
+            timeoutMs,
+          }
+        }
+        return raced
       })
 
-    const launch = Effect.fn("WorkflowRuntime.launch")(function* (input: StartInput, runID: string, name: string) {
+    const launch = Effect.fn("WorkflowRuntime.launch")(function* (
+      input: StartInput,
+      runID: string,
+      name: string,
+      ownership: { release: () => Promise<void> },
+    ) {
       // The guest body is the script with the `meta` literal blanked out (parseMeta
       // preserves line numbers). start already validated meta and resume only loads
       // a previously-validated script, so this parse is purely to extract the body;
       // it never gates here. Fall back to the raw script if parse somehow fails.
       const parsed = parseMeta(input.script)
       const body = parsed.ok ? parsed.body : input.script
+      const workflowName = parsed.ok ? parsed.meta.name : undefined
       // Resolve the workspace root ONCE at launch. Prefer the caller's explicit
       // workspace, then the Effect-side InstanceRef (provided by the HTTP API
       // instance-context middleware for every request, fiber-safe), and only
@@ -589,10 +722,13 @@ export const layer = (options: LayerOptions) => Layer.effect(
         status: "running",
         deferred,
         fiber: undefined,
-        childSupervisorIDs: new Set<string>(),
+        ownership,
+        childSupervisorIDs: new Map<string, SessionID>(),
         worktrees: new Set<string>(),
         childRunIDs: new Set<string>(),
         name,
+        abort: new AbortController(),
+        deadlineAt: Date.now() + (input.scriptDeadlineMs ?? SCRIPT_DEADLINE_MS),
         running: 0,
         succeeded: 0,
         failed: 0,
@@ -619,8 +755,10 @@ export const layer = (options: LayerOptions) => Layer.effect(
         args: input.args,
         scriptSha,
         agentTimeoutMs: input.agentTimeoutMs,
-      }).pipe(Effect.ignore)
-      yield* WorkflowPersistence.writeScript(runID, input.script).pipe(Effect.ignore)
+      }).pipe(Effect.catchCause(persistenceFailure("recordStart", runID)))
+      yield* WorkflowPersistence.writeScript(runID, input.script).pipe(
+        Effect.catchCause(persistenceFailure("writeScript", runID)),
+      )
 
       // Replay journal: prior agent() results (empty on a fresh run). On resume,
       // a cache hit returns instantly with no spawn; misses spawn + append. The
@@ -629,7 +767,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // FIRST so loadJournal returns empty AND the run's appends don't interleave
       // with results journaled against the old script body -- a later resume would
       // otherwise read both and replay the wrong results.
-      if (input.freshJournal) yield* WorkflowPersistence.clearJournal(runID).pipe(Effect.ignore)
+      if (input.freshJournal)
+        yield* WorkflowPersistence.clearJournal(runID).pipe(Effect.catchCause(persistenceFailure("clearJournal", runID)))
       const journal = yield* WorkflowPersistence.loadJournal(runID)
       const occ = new Map<string, number>()
       const pass = journal.pass
@@ -645,7 +784,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // maxConcurrentAgents never seeds or raises it -- it only narrows this run's
       // own semaphore below.
       const globalSemLocal = yield* ensureGlobal()
-      // Nesting safety (T12): carried through every run. lineage = resolved names of
+      // Nesting safety: carried through every run. lineage = resolved names of
       // ancestor workflows (root = empty); depth = this run's level (root = 0). A
       // workflow() whose child name is already in lineage is a cycle, and a child
       // beyond maxDepth is over-deep -- both throw at the call site (workflowHook).
@@ -657,7 +796,11 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // child can shrink its own concurrency but never exceed the process ceiling.
       // The 2xcores clamp is GONE -- the global semaphore is the real throttle.
       const requested = input.maxConcurrentAgents ?? globalMax
-      const max = Math.max(1, Math.min(requested, globalMax))
+      // Not more than the session tree may run at once, so steps queue here and do not hold process-wide places.
+      const treeLimit = maxSubagentsLimit(
+        (cfg as { supervisor?: { max_subagents?: number } } | undefined)?.supervisor?.max_subagents,
+      )
+      const max = Math.max(1, Math.min(requested, globalMax, treeLimit))
       const sem = makeSemaphore(max)
       // Lifecycle cap (total agents over the run's life). Resolved once here so
       // both spawn paths (shared + isolated) share it; over-cap calls return null.
@@ -674,7 +817,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
       }
       // Per-agent wall-clock timeout. Run-level default (OFF unless set); a per-call
       // opts.timeoutMs overrides it. Resolved per agent() call since opts is per-call.
-      const runAgentTimeoutMs = input.agentTimeoutMs
+      const scriptDeadlineMs = input.scriptDeadlineMs ?? SCRIPT_DEADLINE_MS
+      const runAgentTimeoutMs = input.agentTimeoutMs ?? scriptDeadlineMs
       // Race a child's outcome-await against the effective per-agent timeout. On a
       // TRUE timeout: gracefully cancel that one child (the lever reclaim uses) and
       // yield null -- the never-throw sentinel the guest already tolerates, so a hung
@@ -682,6 +826,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // (agent failed fast) is NOT a timeout -> no cancel. No timeout configured
       // (undefined / <=0) => await unbounded (current behavior, only scriptDeadline bounds).
       const awaitWithTimeout = <A>(
+        childSessionID: SessionID,
         supervisorID: string,
         opts: AgentOpts,
         await_: Effect.Effect<A | null>,
@@ -698,21 +843,25 @@ export const layer = (options: LayerOptions) => Layer.effect(
         ).pipe(
           Effect.flatMap((r) =>
             r === (STRAGGLER_TIMEOUT as unknown)
-              ? (spawnRef.current
-                  ? spawnRef.current.cancel(input.sessionID, supervisorID, "graceful").pipe(Effect.ignore)
-                  : Effect.void
-                ).pipe(
-                  Effect.tap(() =>
-                    Effect.sync(() => {
-                      try {
-                        onTimeout?.()
-                      } catch {
-                        /* observability must never escape */
-                      }
-                    }),
-                  ),
-                  Effect.as(null),
-                )
+              ? Effect.gen(function* () {
+                  const waitLabel = opts.label ?? opts.agentType
+                  const message = `Workflow stopped waiting on ${waitLabel}: exceeded ${ms} ms.`
+                  entry.timedOut = (entry.timedOut ?? 0) + 1
+                  entry.transcript.push({ kind: "log", text: message })
+                  scheduleFlush(entry)
+                  yield* bus
+                    .publish(WorkflowLog, { sessionID: input.sessionID, runID, message })
+                    .pipe(Effect.ignore)
+                  yield* spawnRef.current
+                    ? spawnRef.current.cancel(childSessionID, supervisorID, "graceful").pipe(Effect.ignore)
+                    : Effect.void
+                  try {
+                    onTimeout?.()
+                  } catch {
+                    /* observability must never escape */
+                  }
+                  return null
+                })
               : Effect.succeed(r),
           ),
         )
@@ -721,7 +870,14 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // Publish a WorkflowAgentFailed event for an agent() call that resolved to
       // null. Pure observability -- counters and the agent() return value are
       // unaffected. Wrapped in try/catch so a bus problem can never break a run.
-      type FailReason = "over-cap" | "spawn-reject" | "timeout" | "supervisor-error" | "no-deliverable"
+      type FailReason =
+        | "over-cap"
+        | "spawn-reject"
+        | "timeout"
+        | "supervisor-error"
+        | "no-deliverable"
+        | "auth"
+        | "model-resolution"
       const publishAgentFailed = (
         o: AgentOpts,
         reason: FailReason,
@@ -750,6 +906,15 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // lifecycle exhausted; no-deliverable = the agent ran fine but produced
       // nothing, which a re-run won't fix) are NOT retried.
       const RETRYABLE_REASONS: ReadonlySet<FailReason> = new Set(["spawn-reject", "timeout", "supervisor-error"])
+      const classifySupervisorFailure = (outcome: unknown): FailReason => {
+        const failure = (outcome as { failure?: { kind?: string }; error?: string }).failure
+        if (failure?.kind === "auth") return "auth"
+        const message = String((outcome as { error?: string }).error ?? "")
+        if (/auth|credential|unauthori[sz]ed|forbidden|api key|401|403/i.test(message)) return "auth"
+        if (/model.*(not found|unknown|unresolv)|unable to resolve model|no such model/i.test(message))
+          return "model-resolution"
+        return "supervisor-error"
+      }
       const backoffMs = (attempt: number, baseMs: number, maxMs: number) => {
         const capped = Math.min(maxMs, baseMs * Math.pow(2, attempt))
         return Math.floor(Math.random() * capped) // full jitter in [0, capped]
@@ -781,9 +946,16 @@ export const layer = (options: LayerOptions) => Layer.effect(
         if (depth >= depthLimit) return yield* Effect.fail(new Error(subagentDepthRefusal(depthLimit)))
         const rootSessionID = yield* rootSessionOf(sessions, input.sessionID)
         const slotLimit = maxSubagentsLimit(current.supervisor?.max_subagents)
-        const slot = yield* acquireSubagentSlot(registry, rootSessionID, slotLimit)
-        if (!slot) return yield* Effect.fail(new Error(subagentBreadthRefusal(slotLimit)))
-        return slot
+        // Hordecode-own: a step waits for a free place. Refusing it made agent() answer null, so with 16 steps at once
+        // against 8 places the rest of a fan-out was silently missing (fact-check: 8 of 42 jury votes). No wait when
+        // only the callers of this run hold the places: they end after it.
+        while (true) {
+          const slot = yield* acquireSubagentSlot(registry, rootSessionID, slotLimit)
+          if (slot) return slot
+          if (runningSubagents(rootSessionID) <= depth || entry.abort.signal.aborted || Date.now() >= entry.deadlineAt)
+            return yield* Effect.fail(new Error(subagentBreadthRefusal(slotLimit)))
+          yield* Effect.sleep("200 millis")
+        }
       })
 
       // Shared-tree spawn (default): the existing behavior. SUBAGENT mode -- the
@@ -834,6 +1006,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
                 mode: "subagent",
                 sessionID: input.sessionID,
                 agentType: o.agentType ?? "general",
+                // Pipeline steps run as `general`; re-allow the pipeline's own skill namespace.
+                permission: pipelineSkillRules(workflowName),
                 description: spawnDescription(o),
                 task: prompt,
                 context: "none",
@@ -847,8 +1021,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
                 // fiber detaches. A cancel racing this spawn would otherwise miss
                 // it (the child runs detached in the supervisor scope, so interrupting
                 // the workflow fiber can't stop it) and leak an orphan. MR104 #2.
-                onSupervisorID: (id) => {
-                  entry.childSupervisorIDs.add(id)
+                onSupervisorID: (id, childSessionID) => {
+                  entry.childSupervisorIDs.set(id, childSessionID)
                   onSupervisorID?.(id)
                 },
                 ...(o.schema ? { format: { type: "json_schema" as const, schema: o.schema, retryCount: 2 } } : {}),
@@ -861,12 +1035,13 @@ export const layer = (options: LayerOptions) => Layer.effect(
               // the whole await->extract. schema requested => structured ?? null (never
               // prose finalText: prose breaks `r.fields`-style scripts + our pipeline).
               const deliverable = yield* awaitWithTimeout(
+                spawned.sessionID,
                 spawned.supervisorID,
                 o,
                 Deferred.await(spawned.outcome).pipe(
                   Effect.map((outcome) => {
                     if (outcome.status !== "success") {
-                      reason = "supervisor-error"
+                      reason = classifySupervisorFailure(outcome)
                       errorMessage = (outcome as { error?: string }).error
                       return null
                     }
@@ -978,6 +1153,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
                     mode: "subagent",
                     sessionID: input.sessionID,
                     agentType: o.agentType ?? "general",
+                    permission: pipelineSkillRules(workflowName),
                     description: spawnDescription(o),
                     task: prompt,
                     context: "none",
@@ -989,8 +1165,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
                     // Same MR104 #2 fix as spawnShared: register the child in the
                     // reclaim set synchronously inside the spawn Effect, before its
                     // work fiber detaches, so a racing cancel never orphans it.
-                    onSupervisorID: (id) => {
-                      entry.childSupervisorIDs.add(id)
+                    onSupervisorID: (id, childSessionID) => {
+                      entry.childSupervisorIDs.set(id, childSessionID)
                       onSupervisorID?.(id)
                     },
                     ...(o.schema ? { format: { type: "json_schema" as const, schema: o.schema, retryCount: 2 } } : {}),
@@ -1002,13 +1178,13 @@ export const layer = (options: LayerOptions) => Layer.effect(
                   // `spawned` so the disposition below takes the same path as a
                   // spawn-reject/failure (worktree reclaimed, value null, failed++) --
                   // a hung isolated agent can't stall the barrier or leak a worktree.
-                  const outcome = yield* awaitWithTimeout(s.supervisorID, o, Deferred.await(s.outcome), () => {
+                  const outcome = yield* awaitWithTimeout(s.sessionID, s.supervisorID, o, Deferred.await(s.outcome), () => {
                     reason = "timeout"
                   })
                   entry.childSupervisorIDs.delete(s.supervisorID)
                   if (outcome === null) return null
                   if (outcome.status !== "success") {
-                    reason = "supervisor-error"
+                    reason = classifySupervisorFailure(outcome)
                     errorMessage = (outcome as { error?: string }).error
                   }
                   return { supervisorID: s.supervisorID, outcome }
@@ -1111,6 +1287,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
             model: o.model,
             schema: o.schema,
             phase: o.phase,
+            replayKey: o.replayKey,
           })
           const n = occ.get(base) ?? 0
           occ.set(base, n + 1)
@@ -1127,18 +1304,30 @@ export const layer = (options: LayerOptions) => Layer.effect(
           return (async () => {
             // Spawn UNDER the semaphore (governs concurrency). The journal append
             // happens AFTER the slot is released, so file IO never holds a slot.
-            const result = await sem.run(async () =>
+            const result = await sem.run(
+              async () =>
               globalSemLocal.run(async () => {
                 // Bounded retry. Each
                 // attempt is a real spawn; counters (running++/failed++) fire per
                 // attempt inside spawnShared. Terminal reasons (over-cap,
                 // no-deliverable) break immediately; transient reasons (spawn-reject,
                 // timeout, supervisor-error) trigger a backoff + retry.
-                const maxAttempts = Math.max(1, o.retry?.attempts ?? 1)
+                const retry = clampRetryAttempts(o.retry?.attempts)
+                const maxAttempts = retry.attempts
+                if (retry.clamped) {
+                  const message = `Workflow retry clamped to ${MAX_RETRY_ATTEMPTS} attempts (requested ${retry.requested}).`
+                  entry.transcript.push({ kind: "log", text: message })
+                  scheduleFlush(entry)
+                  log.warn("workflow retry clamped", { runID, requested: retry.requested, max: MAX_RETRY_ATTEMPTS })
+                }
                 const baseMs = o.retry?.baseMs ?? 400
                 const maxMs = o.retry?.maxMs ?? 4000
                 let last: { value: unknown; reason: FailReason | null } = { value: null, reason: "supervisor-error" }
                 for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                  if (entry.abort.signal.aborted) {
+                    last = { value: null, reason: null }
+                    break
+                  }
                   if (entry.agentCount >= lifecycleCap) {
                     warnCapOnce()
                     publishAgentFailed(o, "over-cap")
@@ -1155,10 +1344,12 @@ export const layer = (options: LayerOptions) => Layer.effect(
                   if (attempt + 1 < maxAttempts) {
                     log.info("workflow agent retry", { runID, reason: last.reason, next: attempt + 2, of: maxAttempts })
                     await new Promise((r) => setTimeout(r, backoffMs(attempt, baseMs, maxMs)))
+                    if (entry.abort.signal.aborted) break
                   }
                 }
                 return last.value
               }),
+              { signal: entry.abort.signal, timeoutMs: Math.max(0, entry.deadlineAt - Date.now()) },
             )
             markAgentNode(result === null ? "failed" : "succeeded", result)
             // Cache successful results only (null = failure/spawn-reject/killed ->
@@ -1167,25 +1358,39 @@ export const layer = (options: LayerOptions) => Layer.effect(
             // / SIGKILL / deadline leaves a journal with every completed agent, which
             // is the whole point of resume. A sync write (unlike an awaited async
             // Effect.promise(fs)) does NOT starve the quickjs sandbox pump -- verified.
-            // Effect.ignore'd so a write failure can't break the agent.
+            // A write failure is logged as a warning so it cannot break the agent.
             if (result !== null) {
               await Effect.runPromise(
-                WorkflowPersistence.appendJournalSync(runID, [{ t: "agent", key, result, pass }]).pipe(Effect.ignore),
+                WorkflowPersistence.appendJournalSync(runID, [{ t: "agent", key, result, pass }]).pipe(
+                  Effect.catchCause(persistenceFailure("appendJournal", runID)),
+                ),
               )
             }
             return result
           })()
         }
-        return sem.run(async () =>
+        return sem.run(
+          async () =>
           globalSemLocal.run(async () => {
             // Same bounded-retry contract as the shared path; each attempt makes a
             // fresh worktree (spawnIsolated does this internally + tracks it for
             // reclaim). markAgentNode flips once, on the final disposition.
-            const maxAttempts = Math.max(1, o.retry?.attempts ?? 1)
+            const retry = clampRetryAttempts(o.retry?.attempts)
+            const maxAttempts = retry.attempts
+            if (retry.clamped) {
+              const message = `Workflow retry clamped to ${MAX_RETRY_ATTEMPTS} attempts (requested ${retry.requested}).`
+              entry.transcript.push({ kind: "log", text: message })
+              scheduleFlush(entry)
+              log.warn("workflow retry clamped", { runID, requested: retry.requested, max: MAX_RETRY_ATTEMPTS })
+            }
             const baseMs = o.retry?.baseMs ?? 400
             const maxMs = o.retry?.maxMs ?? 4000
             let last: { value: unknown; reason: FailReason | null } = { value: null, reason: "supervisor-error" }
             for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              if (entry.abort.signal.aborted) {
+                last = { value: null, reason: null }
+                break
+              }
               if (entry.agentCount >= lifecycleCap) {
                 warnCapOnce()
                 publishAgentFailed(o, "over-cap")
@@ -1202,11 +1407,13 @@ export const layer = (options: LayerOptions) => Layer.effect(
               if (attempt + 1 < maxAttempts) {
                 log.info("workflow isolated agent retry", { runID, reason: last.reason, next: attempt + 2, of: maxAttempts })
                 await new Promise((r) => setTimeout(r, backoffMs(attempt, baseMs, maxMs)))
+                if (entry.abort.signal.aborted) break
               }
             }
             markAgentNode(last.value === null ? "failed" : "succeeded", last.value)
             return last.value
           }),
+          { signal: entry.abort.signal, timeoutMs: Math.max(0, entry.deadlineAt - Date.now()) },
         )
       }
 
@@ -1243,15 +1450,27 @@ export const layer = (options: LayerOptions) => Layer.effect(
         const phaseId = "p" + entry.structure.length
         entry.structure.push({ type: "phase", id: phaseId, title: String(title) })
         entry.currentPhaseId = phaseId
-        Effect.runFork(WorkflowPersistence.recordPhase({ runID, phase: String(title) }).pipe(Effect.ignore))
-        Effect.runFork(WorkflowPersistence.appendJournal(runID, { t: "phase", title: String(title), pass }).pipe(Effect.ignore))
+        Effect.runFork(
+          WorkflowPersistence.recordPhase({ runID, phase: String(title) }).pipe(
+            Effect.catchCause(persistenceFailure("recordPhase", runID)),
+          ),
+        )
+        Effect.runFork(
+          WorkflowPersistence.appendJournal(runID, { t: "phase", title: String(title), pass }).pipe(
+            Effect.catchCause(persistenceFailure("appendJournal", runID)),
+          ),
+        )
         Effect.runFork(bus.publish(WorkflowPhase, { sessionID: input.sessionID, runID, title: String(title) }))
         return undefined
       }
 
       const logHook: HostFn = (message: unknown) => {
         entry.transcript.push({ kind: "log", text: String(message) })
-        Effect.runFork(WorkflowPersistence.appendJournal(runID, { t: "log", msg: String(message), pass }).pipe(Effect.ignore))
+        Effect.runFork(
+          WorkflowPersistence.appendJournal(runID, { t: "log", msg: String(message), pass }).pipe(
+            Effect.catchCause(persistenceFailure("appendJournal", runID)),
+          ),
+        )
         Effect.runFork(bus.publish(WorkflowLog, { sessionID: input.sessionID, runID, message: String(message) }))
         return undefined
       }
@@ -1303,7 +1522,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
 
             if (childScript === null)
               return yield* Effect.die(new Error(`${WORKFLOW_STRUCTURAL_ERROR}: unknown workflow: ${JSON.stringify(spec)}`))
-            // Nesting guards (T12) -- LAUNCH path only (a journal HIT early-returned
+            // Nesting guards -- LAUNCH path only (a journal HIT early-returned
             // above without deriving childName/childRunID, and a cached child already
             // completed in a prior pass, so re-validating would be wrong). The child's
             // lineage name is its resolved saved name, or a content-hash label for an
@@ -1340,6 +1559,12 @@ export const layer = (options: LayerOptions) => Layer.effect(
             // cap + per-agent timeout (defaults), deliberately NOT inherited from the
             // parent. Tree-wide concurrency is bounded by the global semaphore,
             // not by propagating these per-run knobs.
+            const childLease = yield* Effect.promise(() => acquireRunOwnership(childRunID)).pipe(Effect.exit)
+            if (Exit.isFailure(childLease)) {
+              return yield* Effect.die(
+                new Error(`${WORKFLOW_STRUCTURAL_ERROR}: child run ownership unavailable: ${childRunID}`),
+              )
+            }
             yield* launch(
               {
                 script: childScript,
@@ -1353,7 +1578,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
                 workspace: o.workspace ? resolveInWorkspace(workspaceRoot, String(o.workspace)) : workspaceRoot,
                 maxConcurrentAgents: o.maxConcurrentAgents,
                 scriptDeadlineMs: input.scriptDeadlineMs,
-                // Extend the nesting context for the child (T12): append this child to
+                // Extend the nesting context for the child: append this child to
                 // the ancestor lineage, increment depth, carry the same cap down.
                 lineage: [...lineage, childName],
                 depth: depth + 1,
@@ -1366,10 +1591,24 @@ export const layer = (options: LayerOptions) => Layer.effect(
               },
               childRunID,
               isInlineScript(spec) ? "inline" : spec,
+              childLease.value,
+            ).pipe(
+              Effect.onExit((exit) =>
+                Exit.isFailure(exit) ? releaseLease(childLease.value, childRunID) : Effect.void,
+              ),
             )
-            const childOutcome = yield* waitFor(childRunID)
+            const childOutcome = yield* waitFor(childRunID, entry.deadlineAt)
+            if (childOutcome.status === "timedout") {
+              const message = `Workflow stopped waiting on ${childName}: exceeded ${childOutcome.timeoutMs} ms.`
+              entry.transcript.push({ kind: "log", text: message })
+              scheduleFlush(entry)
+              yield* bus
+                .publish(WorkflowLog, { sessionID: input.sessionID, runID, message })
+                .pipe(Effect.ignore)
+            }
             const wfNode = entry.structure.find((n) => n.id === wfNodeId)
-            if (wfNode && wfNode.type === "workflow") wfNode.status = childOutcome.status
+            if (wfNode && wfNode.type === "workflow")
+              wfNode.status = childOutcome.status === "timedout" ? "failed" : childOutcome.status
             // Structural faults (cycle / depth / unknown-name) are workflow-wiring
             // BUGS, not runtime conditions -- propagate them loud instead of degrading
             // to null like a child's runtime failure, so the fault surfaces at the root
@@ -1384,14 +1623,16 @@ export const layer = (options: LayerOptions) => Layer.effect(
             // returns null (never-throw); this event records WHY for triage. Mirrors
             // WorkflowAgentFailed. Fire-and-forget so a bus problem can't break the run.
             if (childOutcome.status !== "completed") {
+              const failureStatus = childOutcome.status === "cancelled" ? ("cancelled" as const) : ("failed" as const)
+              const failureError = childOutcome.status === "failed" || childOutcome.status === "timedout" ? childOutcome.error : undefined
               yield* bus
                 .publish(WorkflowChildFailed, {
                   sessionID: input.sessionID,
                   runID,
                   childRunID,
                   name: isInlineScript(spec) ? "inline" : spec,
-                  status: childOutcome.status, // "failed" | "cancelled"
-                  ...(childOutcome.status === "failed" ? { error: childOutcome.error } : {}),
+                  status: failureStatus,
+                  ...(failureError !== undefined ? { error: failureError } : {}),
                 })
                 .pipe(Effect.ignore)
             }
@@ -1402,7 +1643,7 @@ export const layer = (options: LayerOptions) => Layer.effect(
             if (value !== null) {
               yield* WorkflowPersistence.appendJournalSync(runID, [
                 { t: "agent", key: "wf:" + key, result: value, pass },
-              ]).pipe(Effect.ignore)
+              ]).pipe(Effect.catchCause(persistenceFailure("appendJournal", runID)))
             }
             return value
           }),
@@ -1482,14 +1723,18 @@ export const layer = (options: LayerOptions) => Layer.effect(
         // is the motivating use case.
         const seed = createHash("sha1").update(runID).digest().readUInt32BE(0)
         const result = yield* Effect.tryPromise({
-          try: () => evalScript(body, hooks, { deadlineMs: input.scriptDeadlineMs ?? SCRIPT_DEADLINE_MS, args: input.args, seed }),
+          try: () => evalScript(body, hooks, { deadlineMs: scriptDeadlineMs, args: input.args, seed, signal: entry.abort.signal }),
           catch: (e) => (e instanceof Error ? e : new Error(String(e))),
         }).pipe(Effect.result)
 
+        if (entry.status === "cancelled") return
         if (result._tag === "Success") {
           entry.status = "completed"
           yield* flushNow(entry)
-          yield* WorkflowPersistence.recordTerminal({ runID, status: "completed" }).pipe(Effect.ignore)
+          yield* WorkflowPersistence.recordTerminal({ runID, status: "completed" }).pipe(
+            Effect.catchCause(persistenceFailure("recordTerminal", runID)),
+          )
+          yield* releaseOwnership(entry)
           yield* Deferred.succeed(deferred, { status: "completed", result: result.success })
           yield* bus.publish(WorkflowFinished, { sessionID: input.sessionID, runID, status: "completed" })
           // Notify the parent so its next turn drains a completion message, the
@@ -1506,7 +1751,13 @@ export const layer = (options: LayerOptions) => Layer.effect(
                 senderSessionID: input.sessionID,
                 senderSupervisorID: "workflow",
                 type: "supervisor_notification",
-                content: `Workflow completed. run_id: ${runID}\n` + JSON.stringify(result.success ?? null).slice(0, 4000),
+                content:
+                  `Workflow completed. run_id: ${runID}` +
+                  // A failed step gives the script null and the run still completes; say it with the result.
+                  (entry.failed > 0
+                    ? `. Failed steps: ${entry.failed}${entry.timedOut ? ` (${entry.timedOut} timed out)` : ""}`
+                    : "") +
+                  "\n" + JSON.stringify(result.success ?? null).slice(0, 4000),
               })
               .pipe(Effect.ignore)
           return
@@ -1519,7 +1770,10 @@ export const layer = (options: LayerOptions) => Layer.effect(
         entry.status = "failed"
         log.warn("workflow run failed", { runID, error })
         yield* flushNow(entry)
-        yield* WorkflowPersistence.recordTerminal({ runID, status: "failed", error }).pipe(Effect.ignore)
+        yield* WorkflowPersistence.recordTerminal({ runID, status: "failed", error }).pipe(
+          Effect.catchCause(persistenceFailure("recordTerminal", runID)),
+        )
+        yield* releaseOwnership(entry)
         yield* Deferred.succeed(deferred, { status: "failed", error })
         yield* bus.publish(WorkflowFinished, { sessionID: input.sessionID, runID, status: "failed", error })
         if (input.notifyOnTerminal !== false)
@@ -1543,18 +1797,29 @@ export const layer = (options: LayerOptions) => Layer.effect(
       const parsed = parseMeta(input.script)
       if (!parsed.ok) return yield* Effect.die(parsed.error)
       const runID = Identifier.descending("workflow")
-      return yield* launch(input, runID, parsed.meta.name)
+      const ownership = yield* Effect.promise(() => acquireRunOwnership(runID))
+      return yield* launch(input, runID, parsed.meta.name, ownership).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) ? releaseLease(ownership, runID) : Effect.void,
+        ),
+      )
     })
 
     const status = Effect.fn("WorkflowRuntime.status")(function* (input: { runID: string }) {
       const entry = runs.get(input.runID)
-      if (!entry) return { status: "unknown" as const, agentCount: 0, running: 0, succeeded: 0, failed: 0 }
+      if (!entry) {
+        const row = yield* WorkflowPersistence.load(input.runID)
+        return row
+          ? storedStatus(row)
+          : { status: "unknown" as const, agentCount: 0, running: 0, succeeded: 0, failed: 0 }
+      }
       return {
         status: entry.status,
         agentCount: entry.agentCount,
         running: entry.running,
         succeeded: entry.succeeded,
         failed: entry.failed,
+        ...(entry.timedOut ? { timedOut: entry.timedOut } : {}),
         ...(entry.currentPhase !== undefined ? { currentPhase: entry.currentPhase } : {}),
       }
     })
@@ -1571,20 +1836,33 @@ export const layer = (options: LayerOptions) => Layer.effect(
 
     const wait = Effect.fn("WorkflowRuntime.wait")(function* (input: { runID: string; timeoutMs?: number }) {
       const entry = runs.get(input.runID)
-      if (!entry) return { status: "failed" as const, error: `unknown runID ${input.runID}` }
-      if (input.timeoutMs === undefined) return yield* Deferred.await(entry.deferred)
+      if (!entry) {
+        const row = yield* WorkflowPersistence.load(input.runID)
+        return row ? storedOutcome(row) : { status: "failed" as const, error: `unknown runID ${input.runID}` }
+      }
+      const timeoutMs = resolveWaitTimeoutMs(input.timeoutMs, entry.deadlineAt)
       const raced = yield* Deferred.await(entry.deferred).pipe(
-        Effect.timeout(input.timeoutMs),
+        Effect.timeout(timeoutMs),
         Effect.catchTag("TimeoutError", () => Effect.succeed(null)),
       )
-      if (raced === null) return { status: "failed" as const, error: "workflow wait timed out" }
+      if (raced === null) {
+        const message = `Workflow stopped waiting on ${entry.name || entry.runID}: exceeded ${timeoutMs} ms.`
+        entry.transcript.push({ kind: "log", text: message })
+        yield* flushNow(entry)
+        yield* bus.publish(WorkflowLog, { sessionID: entry.sessionID, runID: entry.runID, message }).pipe(Effect.ignore)
+        return {
+          status: "timedout" as const,
+          error: `workflow wait timed out after ${timeoutMs} ms`,
+          timeoutMs,
+        }
+      }
       return raced
     })
 
-    const cancel = Effect.fn("WorkflowRuntime.cancel")(function* (input: { runID: string }) {
+    const cancel = Effect.fn("WorkflowRuntime.cancel")(function* (input: { runID: string; reason?: "abort" }) {
       const entry = runs.get(input.runID)
       if (!entry) return
-      yield* cancelEntry(entry)
+      yield* cancelEntry(entry, input.reason)
     })
 
     const list = Effect.fn("WorkflowRuntime.list")(function* (input?: { sessionID?: SessionID }) {
@@ -1608,10 +1886,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
       // so the second waiter sees status "running" at the guard and bails. We do NOT
       // hold it for the whole run (launch forks the work fiber and returns once the
       // entry is "running") -- only the resume decision + entry creation is serialized.
-      // LIMITATION: this is in-process only. Two SEPARATE processes resuming the same
-      // runID against the same DB (e.g. two server instances) are NOT covered -- there
-      // is no shared/file-lock infra in this repo to reuse, and cross-process resume
-      // Not currently handled.
+      // Cross-process resume is serialized by the filesystem Flock lease acquired
+      // below; a second process fails to acquire and returns resumed: false.
       // Acquire as a JS Promise<Disposable> (Lock.write is promise-based; there is no
       // existing Effect-context consumer to mirror, so we bridge via Effect.promise),
       // and release in Effect.ensuring so it ALWAYS releases -- even if load /
@@ -1649,6 +1925,8 @@ export const layer = (options: LayerOptions) => Layer.effect(
         // re-stamping the new sha for the next resume. A match -> normal replay.
         const currentSha = createHash("sha256").update(script).digest("hex")
         const freshJournal = row.scriptSha !== currentSha
+        const ownership = yield* Effect.promise(() => acquireRunOwnership(input.runID)).pipe(Effect.exit)
+        if (Exit.isFailure(ownership)) return { runID: input.runID, resumed: false }
         yield* launch(
           {
             script,
@@ -1666,6 +1944,11 @@ export const layer = (options: LayerOptions) => Layer.effect(
           },
           input.runID,
           row.name,
+          ownership.value,
+        ).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) ? releaseLease(ownership.value, input.runID) : Effect.void,
+          ),
         )
         return { runID: input.runID, resumed: true }
       }).pipe(Effect.ensuring(Effect.sync(() => lock[Symbol.dispose]())))

@@ -21,6 +21,14 @@ const CREDENTIAL_ENV = new Set([
 ])
 
 /**
+ * For a credential that has to sit in process.env because a provider SDK reads it from nowhere else: child
+ * processes do not get it. Only names we set ourselves are registered, so a variable the user exported stays.
+ */
+export function hideFromChildren(name: string) {
+  CREDENTIAL_ENV.add(name)
+}
+
+/**
  * Copy of `env` with the credential vars removed.
  *
  * Always hand the result to `spawn` explicitly: leaving `env` undefined makes the child inherit

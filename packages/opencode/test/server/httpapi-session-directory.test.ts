@@ -274,6 +274,33 @@ describe("session directory isolation", () => {
           Effect.flatMap((response) => responseJson(response)),
         )) as Session.Info[]
         expect(all.map((item) => item.id)).not.toContain(writer.id)
+
+        // Hordecode: `system=true` lists exactly the dream/distill roots (session list "System" group).
+        const system = (yield* request(`${SessionPaths.list}?system=true`, { headers }).pipe(
+          Effect.flatMap((response) => responseJson(response)),
+        )) as Session.Info[]
+        expect(system.map((item) => item.id).toSorted()).toEqual([dream.id, distill.id].toSorted())
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "lists scheduled jobs for the TUI first paint",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-opencode-directory": test.directory }
+        yield* Effect.promise(() => mkdir(path.join(test.directory, ".hordecode"), { recursive: true }))
+        yield* Effect.promise(() =>
+          Bun.write(
+            path.join(test.directory, ".hordecode", "scheduled_tasks.json"),
+            JSON.stringify({ tasks: [{ id: "saved1", cron: "0 3 * * *", prompt: "nightly", createdAt: Date.now(), recurring: true }] }),
+          ),
+        )
+        const response = yield* request(ExperimentalPaths.cron, { headers })
+        expect(response.status).toBe(200)
+        const body = (yield* responseJson(response)) as Array<{ id: string }>
+        expect(body.map((t) => t.id)).toContain("saved1")
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

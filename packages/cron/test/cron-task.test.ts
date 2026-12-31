@@ -65,3 +65,27 @@ describe("findMissedTasks", () => {
     expect(missed[0].id).toBe("t1")
   })
 })
+
+describe("durable task file safety", () => {
+  it("keeps a copy of a damaged file and writes atomically", async () => {
+    const { Effect } = await import("effect")
+    const fs = await import("fs/promises")
+    const path = await import("path")
+    const { readCronTasks, writeCronTasks, getCronFilePath } = await import("../src/cron-task")
+    const dir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? ".", "cron-g2-"))
+    const file = getCronFilePath(dir)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, '{"tasks": [{"id": "a"')
+    // The scheduler reads every second: repeated reads of one damaged state leave one copy.
+    for (let i = 0; i < 5; i++) {
+      expect(await Effect.runPromise(readCronTasks(dir))).toEqual([])
+      await Bun.sleep(2)
+    }
+    const kept = (await fs.readdir(path.dirname(file))).filter((f) => f.includes(".damaged-"))
+    expect(kept.length).toBe(1)
+    await Effect.runPromise(writeCronTasks([], dir))
+    expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({ tasks: [] })
+    expect((await fs.readdir(path.dirname(file))).some((f) => f.includes(".tmp-"))).toBe(false)
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+})

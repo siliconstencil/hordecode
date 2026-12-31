@@ -78,7 +78,8 @@ exports[`horde CLI help-text snapshots every documented command emits stable hel
 run hordecode with a message
 
 Positionals:
-  message  message to send                                                     [array] [default: []]
+  message  message to send; piped input is added to it, or is the message when none is given
+                                                                               [array] [default: []]
 
 Options:
   -h, --help         show help                                                             [boolean]
@@ -409,13 +410,23 @@ exports[`horde CLI help-text snapshots every documented command emits stable hel
 database tools
 
 Commands:
-  horde db [query]     open an interactive sqlite3 shell or run a raw SQL query (sqlite3 dot-commands
-                     like .tables / .schema are NOT supported in the raw-SQL path; run without
-                     [query] for the interactive shell where they work)                    [default]
-  horde db path        print the database path
-  horde db status      read-only database health: sizes, pages, event rows and the last upkeep run
-  horde db vacuum      rewrite the database to reclaim free pages (blocks writers; needs 2x file size
-                     in free disk)
+  horde db [query]            open an interactive sqlite3 shell or run a raw SQL query (sqlite3
+                            dot-commands like .tables / .schema are NOT supported in the raw-SQL
+                            path; run without [query] for the interactive shell where they work)
+                                                                                           [default]
+  horde db path               print the database path
+  horde db status             read-only database health: sizes, pages, event rows and the last upkeep
+                            run
+  horde db vacuum             rewrite the database to reclaim free pages and enable incremental
+                            auto_vacuum (blocks writers; needs 2x file size in free disk; run with
+                            Hordecode closed)
+  horde db cold               move idle sessions' part rows to cold storage now (the idle upkeep does
+                            this on its own)
+  horde db restore <session>  copy a cold session's parts back into the live database (opening the
+                            session does this too)
+  horde db backup             write a verified backup now (VACUUM INTO, writers keep going;
+                            quick_check, row counts, sha256, zstd-3), kept with the automatic
+                            backups
 
 Positionals:
   query  SQL query to execute                                                               [string]
@@ -661,6 +672,8 @@ Options:
       --pure        run without external plugins                                           [boolean]
       --json        machine-readable output                               [boolean] [default: false]
       --dbstat      include per-table bytes (slow on large files)         [boolean] [default: false]
+      --check       run PRAGMA quick_check on the live file (slow on large files)
+                                                                          [boolean] [default: false]
       --estimate    count superseded rows with a fresh full scan (may take a minute)
                                                                           [boolean] [default: false]"
 `;
@@ -668,7 +681,8 @@ Options:
 exports[`horde CLI help-text snapshots every documented command emits stable help text: horde db vacuum --help 1`] = `
 "horde db vacuum
 
-rewrite the database to reclaim free pages (blocks writers; needs 2x file size in free disk)
+rewrite the database to reclaim free pages and enable incremental auto_vacuum (blocks writers; needs
+2x file size in free disk; run with Hordecode closed)
 
 Options:
   -h, --help        show help                                                              [boolean]

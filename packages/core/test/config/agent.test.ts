@@ -1,9 +1,10 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import { Effect, Schema } from "effect"
 import { AgentV2 } from "@opencode-ai/core/agent"
 import { Config } from "@opencode-ai/core/config"
+import { ConfigAgent } from "@opencode-ai/core/config/agent"
 import { ConfigAgentPlugin } from "@opencode-ai/core/config/plugin/agent"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -298,6 +299,25 @@ Use native v2 fields.`,
       ),
     ),
   )
+})
+
+test("derives the agent name from the scanned directory, not a parent /agents/ segment", async () => {
+  const tmp = await tmpdir()
+  try {
+    const dir = path.join(tmp.path, "agents", "team")
+    await fs.mkdir(path.join(dir, "agents"), { recursive: true })
+    await fs.writeFile(
+      path.join(dir, "agents", "build.md"),
+      `---
+description: Build agent
+---
+Build carefully.`,
+    )
+    const agents = await ConfigAgent.load(dir)
+    expect(Object.keys(agents)).toEqual(["build"])
+  } finally {
+    await tmp[Symbol.asyncDispose]()
+  }
 })
 
 function loadHomePermissions(home: string) {

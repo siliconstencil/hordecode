@@ -1,12 +1,27 @@
 import { onCleanup, onMount } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Option, Schema, SchemaGetter } from "effect"
+import { Log } from "@opencode-ai/core/util"
 import { isRecord } from "../util/record"
 import { useTuiPaths } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { editorIntegration } from "../editor"
 
+const log = Log.create({ service: "tui.editor" })
 const MCP_PROTOCOL_VERSION = "2025-11-25"
+const REQUEST_TIMEOUT_MS = 10_000
+const HANDSHAKE_TIMEOUT_MS = 10_000
+const RECONNECT_DELAY_MS = 1_000
+const RECONNECT_MAX_DELAY_MS = 10_000
+const SLOW_RECONNECT_DELAY_MS = 30_000
+const SLOW_RECONNECT_AFTER_ATTEMPTS = 5
+const MAX_RECONNECT_ATTEMPTS = 20
+const ZED_POLL_DELAY_MS = 1_000
+const ZED_POLL_MAX_DELAY_MS = 30_000
+
+function formatTimeout(ms: number) {
+  return ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`
+}
 
 const JsonRpcMessageSchema = Schema.Struct({
   id: Schema.optional(Schema.Union([Schema.Number, Schema.String, Schema.Null])),
@@ -109,11 +124,34 @@ export type EditorIntegration = Readonly<{
   selection?(directory: string): Promise<unknown>
 }>
 
+// Bounded editor request, handshake, reconnect, and Zed polling timing (opencode 1.19.6 packages/tui/src/context/editor.ts:167-171,213-230,264-288).
+export type EditorTiming = {
+  requestTimeoutMs?: number
+  handshakeTimeoutMs?: number
+  reconnectDelayMs?: number
+  reconnectMaxDelayMs?: number
+  slowReconnectDelayMs?: number
+  slowReconnectAfterAttempts?: number
+  maxReconnectAttempts?: number
+  zedPollDelayMs?: number
+  zedPollMaxDelayMs?: number
+}
+
 export const { use: useEditorContext, provider: EditorContextProvider } = createSimpleContext({
   name: "EditorContext",
-  init: (props: { integration?: EditorIntegration; WebSocketImpl?: typeof WebSocket }) => {
+  init: (props: { integration?: EditorIntegration; WebSocketImpl?: typeof WebSocket; timing?: EditorTiming }) => {
     const paths = useTuiPaths()
     const editor = props.integration ?? editorIntegration
+    const timing = props.timing ?? {}
+    const requestTimeoutMs = timing.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+    const handshakeTimeoutMs = timing.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS
+    const reconnectDelayMs = timing.reconnectDelayMs ?? RECONNECT_DELAY_MS
+    const reconnectMaxDelayMs = timing.reconnectMaxDelayMs ?? RECONNECT_MAX_DELAY_MS
+    const slowReconnectDelayMs = timing.slowReconnectDelayMs ?? SLOW_RECONNECT_DELAY_MS
+    const slowReconnectAfterAttempts = timing.slowReconnectAfterAttempts ?? SLOW_RECONNECT_AFTER_ATTEMPTS
+    const maxReconnectAttempts = timing.maxReconnectAttempts ?? MAX_RECONNECT_ATTEMPTS
+    const zedPollDelayMs = timing.zedPollDelayMs ?? ZED_POLL_DELAY_MS
+    const zedPollMaxDelayMs = timing.zedPollMaxDelayMs ?? ZED_POLL_MAX_DELAY_MS
     const value = process.env.CLAUDE_CODE_SSE_PORT || process.env.HORDECODE_EDITOR_SSE_PORT || process.env.OPENCODE_EDITOR_SSE_PORT
     const parsedPort = value ? Number.parseInt(value, 10) : undefined
     const port =
@@ -136,13 +174,37 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
     let socket: WebSocket | undefined
     let closed = false
     let reconnect: ReturnType<typeof setTimeout> | undefined
+    let handshake: ReturnType<typeof setTimeout> | undefined
     let attempt = 0
+    let zedAttempt = 0
     let requestID = 0
     let zedSelection: Promise<void> | undefined
     let lastZedSelectionKey: string | undefined
     let directory = paths.cwd
     let preserveSelectionOnReconnect = false
-    const pending = new Map<number, string>()
+    const pending = new Map<number, { method: string; timer: ReturnType<typeof setTimeout> }>()
+
+    const clearPending = () => {
+      for (const entry of pending.values()) clearTimeout(entry.timer)
+      pending.clear()
+    }
+
+    const clearHandshake = () => {
+      if (handshake) clearTimeout(handshake)
+      handshake = undefined
+    }
+
+    const reconnectAfterFailure = () => {
+      clearHandshake()
+      clearPending()
+      if (reconnect) clearTimeout(reconnect)
+      reconnect = undefined
+      const current = socket
+      socket = undefined
+      current?.close()
+      setStore("status", "connecting")
+      scheduleReconnect()
+    }
 
     const setSelection = (selection: EditorSelection | undefined) => {
       const changed = editorSelectionKey(selection) !== editorSelectionKey(store.selection)
@@ -166,8 +228,15 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
 
     const request = (method: string, params?: unknown) => {
       requestID += 1
-      pending.set(requestID, method)
-      send({ id: requestID, method, params })
+      const id = requestID
+      const timer = setTimeout(() => {
+        if (!pending.delete(id)) return
+        log.warn(`editor request ${method} timed out after ${formatTimeout(requestTimeoutMs)}`)
+        if (method === "initialize") reconnectAfterFailure()
+      }, requestTimeoutMs)
+      timer.unref?.()
+      pending.set(id, { method, timer })
+      send({ id, method, params })
     }
 
     const connect = () => {
@@ -213,6 +282,20 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
       setStore("status", "connecting")
       const current = openEditorSocket(connection, WebSocketImpl)
       socket = current
+      clearHandshake()
+      handshake = setTimeout(() => {
+        handshake = undefined
+        if (socket !== current) return
+        log.warn(`editor handshake timed out after ${formatTimeout(handshakeTimeoutMs)}`)
+        reconnectAfterFailure()
+      }, handshakeTimeoutMs)
+      handshake.unref?.()
+
+      current.addEventListener("error", () => {
+        if (socket !== current) return
+        log.warn("editor connection error")
+        reconnectAfterFailure()
+      })
 
       current.addEventListener("open", () => {
         if (socket !== current) {
@@ -221,6 +304,7 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
         }
 
         attempt = 0
+        zedAttempt = 0
         setStore("status", "connected")
         request("initialize", {
           protocolVersion: MCP_PROTOCOL_VERSION,
@@ -247,13 +331,15 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
 
         if (typeof message.id !== "number") return
 
-        const method = pending.get(message.id)
-        if (!method) return
+        const entry = pending.get(message.id)
+        if (!entry) return
 
+        clearTimeout(entry.timer)
         pending.delete(message.id)
+        if (entry.method === "initialize") clearHandshake()
         if (message.error) return
 
-        const initialize = method === "initialize" ? decodeEditorServerInfo(message.result) : Option.none()
+        const initialize = entry.method === "initialize" ? decodeEditorServerInfo(message.result) : Option.none()
         if (Option.isSome(initialize)) {
           setStore("server", initialize.value)
           send({ method: "notifications/initialized" })
@@ -265,7 +351,8 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
         if (socket !== current) return
 
         socket = undefined
-        pending.clear()
+        clearHandshake()
+        clearPending()
         if (closed) return
 
         setStore("status", "connecting")
@@ -276,15 +363,32 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
     const scheduleReconnect = () => {
       if (closed) return
       if (reconnect) clearTimeout(reconnect)
+      if (attempt >= maxReconnectAttempts) {
+        reconnect = undefined
+        setStore("status", "disabled")
+        log.warn(`editor reconnect gave up after ${maxReconnectAttempts} attempts`)
+        return
+      }
       attempt += 1
-      const delay = Math.min(1000 * 2 ** (attempt - 1), 10_000)
+      const delay =
+        attempt <= slowReconnectAfterAttempts
+          ? Math.min(reconnectDelayMs * 2 ** (attempt - 1), reconnectMaxDelayMs)
+          : slowReconnectDelayMs
       reconnect = setTimeout(connect, delay)
     }
 
     const scheduleZedPoll = () => {
       if (closed) return
       if (reconnect) clearTimeout(reconnect)
-      reconnect = setTimeout(connect, 1000)
+      if (zedAttempt >= maxReconnectAttempts) {
+        reconnect = undefined
+        setStore("status", "disabled")
+        log.warn(`editor Zed polling gave up after ${maxReconnectAttempts} attempts`)
+        return
+      }
+      zedAttempt += 1
+      const delay = Math.min(zedPollDelayMs * 2 ** (zedAttempt - 1), zedPollMaxDelayMs)
+      reconnect = setTimeout(connect, delay)
     }
 
     const reconnectWithDirectory = (nextDirectory?: string) => {
@@ -295,7 +399,9 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
 
       directory = resolved
       attempt = 0
-      pending.clear()
+      zedAttempt = 0
+      clearPending()
+      clearHandshake()
       if (reconnect) clearTimeout(reconnect)
       reconnect = undefined
       if (socket) {
@@ -313,6 +419,8 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
 
       onCleanup(() => {
         closed = true
+        clearHandshake()
+        clearPending()
         if (reconnect) clearTimeout(reconnect)
         socket?.close()
       })

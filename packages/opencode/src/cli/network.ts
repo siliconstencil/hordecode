@@ -74,6 +74,8 @@ export function resolveNetworkOptionsNoConfig(args: NetworkOptions, config?: Con
   const configCors = config?.server?.cors ?? []
   const argsCors = Array.isArray(args.cors) ? args.cors : args.cors ? [args.cors] : []
   const cors = [...configCors, ...argsCors]
+  // Fork delta (upstream 1.19.6 network.ts has cors only): proxy Host names.
+  const hosts = [...(config?.server?.hosts ?? [])]
 
-  return { hostname, port, mdns, mdnsDomain, cors }
+  return { hostname, port, mdns, mdnsDomain, cors, hosts }
 }

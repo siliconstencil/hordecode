@@ -1,6 +1,7 @@
-import { Database, eq, desc } from "@opencode-ai/core/storage"
+import { Database, and, eq, desc } from "@opencode-ai/core/storage"
 import { Global } from "@opencode-ai/global"
 import type { SessionID } from "@opencode-ai/core/session/schema"
+import { Flock } from "@opencode-ai/core/util"
 import { WorkflowRunTable } from "./workflow.sql"
 import { Effect } from "effect"
 import { createHash } from "node:crypto"
@@ -35,6 +36,31 @@ export interface RunSummary {
 }
 
 const getRootDir = () => ROOT_DIR
+
+export const acquireRunOwnership = async (
+  runID: string,
+  input?: { dir?: string; timeoutMs?: number },
+) => {
+  safeRunID(runID)
+  const lease = await Flock.acquire("workflow-run:" + runID, {
+    dir: input?.dir ?? path.join(getRootDir(), "locks"),
+    timeoutMs: input?.timeoutMs ?? 0,
+    baseDelayMs: 1,
+    maxDelayMs: 1,
+    staleMs: 60_000,
+    ownerLiveness: true,
+  })
+  let released = false
+  const release = async () => {
+    if (released) return
+    released = true
+    await lease.release()
+  }
+  return {
+    release,
+    [Symbol.asyncDispose]: release,
+  }
+}
 
 const ensureRootDir = () => {
   mkdirSync(getRootDir(), { recursive: true })
@@ -118,11 +144,14 @@ export function journalKeyBase(
     model?: unknown
     schema?: unknown
     phase?: string
+    /** Stable identity for a call whose prompt embeds state the call itself changes (a listing of files an
+     *  earlier step wrote). When set it replaces the prompt in the key, so resume finds the journaled result. */
+    replayKey?: string
     [k: string]: unknown
   },
 ): string {
   const material = canonical({
-    prompt,
+    prompt: typeof opts.replayKey === "string" && opts.replayKey ? "replay:" + opts.replayKey : prompt,
     agentType: opts.agentType ?? null,
     model: opts.model ?? null,
     schema: opts.schema ?? null,
@@ -347,6 +376,89 @@ const WorkflowPersistence = {
     // journal cleanup on exit
   }),
 }
+
+// Hordecode: boot sweep for runs a killed process left `running`. A live run always holds its ownership lease
+// (start/resume acquire it before the row is written), so a `running` row whose lease can be taken has no
+// owner anywhere and is settled as failed with an "interrupted" note; the journal stays, so it can be resumed.
+// MiMo 0.1.12 workflow/persistence.ts has no such sweep; the pattern follows the supervisor orphan settle
+// (supervisor/src/registry.ts ORPHAN_ERROR_PREFIX).
+export const INTERRUPTED_ERROR =
+  "interrupted: the process exited while this run was active. Resume it with the workflow tool (action resume)."
+
+export async function sweepInterruptedRuns(deps: {
+  listRunning: () => string[]
+  tryAcquire: (runID: string) => Promise<{ release: () => Promise<void> } | undefined>
+  // Returns whether the row was still `running` and got settled (a run that finished meanwhile is left alone).
+  mark: (runID: string) => boolean
+}) {
+  const settled: string[] = []
+  for (const runID of deps.listRunning()) {
+    const lease = await deps.tryAcquire(runID).catch(() => undefined)
+    if (!lease) continue
+    try {
+      if (deps.mark(runID)) settled.push(runID)
+    } finally {
+      await lease.release().catch(() => undefined)
+    }
+  }
+  return settled
+}
+
+// Answers for a run this process does not hold: after a restart, or one another process runs. MiMo 0.1.12
+// workflow/runtime.ts reads the in-memory map only, so a restarted process called every earlier run unknown and the
+// resume hint in INTERRUPTED_ERROR never reached the agent.
+const ELSEWHERE = "This run belongs to another Hordecode process; it can only be waited for or cancelled there."
+
+export function storedStatus(row: WorkflowRecord) {
+  return {
+    status: row.status,
+    agentCount: row.running + row.succeeded + row.failed,
+    running: row.running,
+    succeeded: row.succeeded,
+    failed: row.failed,
+    ...(row.currentPhase ? { currentPhase: row.currentPhase } : {}),
+    ...(row.error ? { error: row.error } : {}),
+    ...(row.status === "running" ? { note: ELSEWHERE } : {}),
+  }
+}
+
+export function storedOutcome(row: WorkflowRecord) {
+  if (row.status === "completed")
+    return {
+      status: "completed" as const,
+      result: null,
+      note: "The run finished in an earlier process; its result text is not stored. Resume replays it from the journal.",
+    }
+  if (row.status === "cancelled") return { status: "cancelled" as const }
+  if (row.status === "running") return { status: "failed" as const, error: `Cannot wait for ${row.id}. ${ELSEWHERE}` }
+  return { status: "failed" as const, error: row.error ?? "the run failed; no error text was stored" }
+}
+
+export const sweepInterruptedRunsInDb = (input?: { lockDir?: string }) =>
+  sweepInterruptedRuns({
+    listRunning: () =>
+      Database.use((db) =>
+        (
+          db
+            .select({ id: WorkflowRunTable.id })
+            .from(WorkflowRunTable)
+            .where(eq(WorkflowRunTable.status, "running"))
+            .all() as { id: string }[]
+        )
+          .map((r) => r.id)
+          .filter((id) => RUN_ID.test(id)),
+      ),
+    tryAcquire: (runID) => acquireRunOwnership(runID, { dir: input?.lockDir, timeoutMs: 0 }).catch(() => undefined),
+    mark: (runID) =>
+      Database.use((db) => {
+        const result = db
+          .update(WorkflowRunTable)
+          .set({ status: "failed", running: 0, error: INTERRUPTED_ERROR })
+          .where(and(eq(WorkflowRunTable.id, runID), eq(WorkflowRunTable.status, "running")))
+          .run() as unknown as { changes?: number } | undefined
+        return (result?.changes ?? 0) > 0
+      }),
+  })
 
 export { WorkflowPersistence }
 

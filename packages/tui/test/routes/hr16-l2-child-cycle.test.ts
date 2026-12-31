@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import path from "node:path"
+import { classifySession } from "@opencode-ai/core/session/visibility"
 import { childCycleTarget, childSessions, firstChildTarget } from "../../src/routes/session/index"
 
 // child-cycle keys (ctrl+x+down / right / left) must walk the session
@@ -78,6 +79,28 @@ describe("childCycleTarget (opencode index.tsx:448-456)", () => {
   })
 })
 
+describe("child cycle writer visibility", () => {
+  const writer = { id: "ses_z_writer", parentID: root.id }
+  const visible = (session: { id: string }) =>
+    classifySession(session, session.id === writer.id ? [{ mode: "subagent", agent: "checkpoint-writer" }] : []).renderable
+
+  it("excludes the checkpoint writer host from sibling navigation", () => {
+    expect(childSessions([...tree, writer], root, visible).map((x) => x.id)).toEqual([
+      root.id,
+      child1.id,
+      child2.id,
+      child3.id,
+    ])
+    expect(firstChildTarget([root, child1, writer], root, visible)).toBe(child1.id)
+    expect(childCycleTarget([root, child1, child2, writer], child1, 1, visible)).toBe(child2.id)
+  })
+
+  it("does not offer the writer as the only child target", () => {
+    expect(firstChildTarget([root, writer], root, visible)).toBeUndefined()
+    expect(childCycleTarget([root, writer], root, 1, visible)).toBeUndefined()
+  })
+})
+
 describe("wiring: both branches present in the session route", () => {
   it("keeps the registry path for agentID views and the tree path otherwise", async () => {
     const source = await Bun.file(path.join(import.meta.dir, "../../src/routes/session/index.tsx")).text()
@@ -87,9 +110,11 @@ describe("wiring: both branches present in the session route", () => {
     expect(cycle).toContain("navigateTarget(list[0], route.sessionID, route)")
     expect(cycle).toContain('if (nav) navigate(nav)')
     // no-agentID views walk the session tree (opencode index.tsx:442-456)
-    expect(cycle).toContain("if (!route.agentID) {")
-    expect(cycle).toContain("firstChildTarget(sync.data.session, session())")
-    expect(cycle).toContain("childCycleTarget(sync.data.session, session(), direction)")
+    // a child opened with its own supervisor row as agentID takes the tree path too (isChildSessionView)
+    expect(cycle).toContain("!route.agentID ||")
+    expect(cycle).toContain("isChildSessionView(session(), route.agentID,")
+    expect(cycle).toContain("firstChildTarget(sync.data.session, session(), visibleSession)")
+    expect(cycle).toContain("childCycleTarget(sync.data.session, session(), direction, visibleSession)")
     expect(cycle).toContain("enterChild(child)")
     expect(cycle).toContain("routes/session/index.tsx:442-446")
     expect(cycle).toContain("routes/session/index.tsx:448-456")

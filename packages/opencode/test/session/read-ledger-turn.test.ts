@@ -1,12 +1,13 @@
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
-import { readFileSync, writeFileSync } from "fs"
+import { readFileSync, symlinkSync, utimesSync, writeFileSync } from "fs"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -22,6 +23,8 @@ import { Image } from "../../src/image/image"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
+import { ReadLedger } from "../../src/tool/read-ledger"
+import { assertFileRead } from "../../src/tool/read-state"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -33,7 +36,8 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { SessionStatus } from "../../src/session/status"
-import { SessionID } from "../../src/session/schema"
+import { PartID, SessionID } from "../../src/session/schema"
+import { PartTable } from "@opencode-ai/core/session/sql"
 import { SystemPrompt } from "../../src/session/system"
 import { Snapshot } from "../../src/snapshot"
 import { ToolRegistry } from "@/tool/registry"
@@ -42,6 +46,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { Database } from "@opencode-ai/core/database/database"
+import { Database as StorageDb } from "@opencode-ai/core/storage"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Skill } from "../../src/skill"
 import { TestInstance } from "../fixture/fixture"
@@ -92,10 +97,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -135,8 +138,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in read-ledger tests"),
       authenticate: () => Effect.die("unexpected MCP auth in read-ledger tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in read-ledger tests"),
@@ -298,5 +301,316 @@ it.instance("an edit of a file changed on disk after the read is refused", () =>
     expect(edit?.type === "tool" ? edit.state.status : undefined).toBe("error")
     expect(edit?.type === "tool" && edit.state.status === "error" ? edit.state.error : "").toContain("changed on disk")
     expect(readFileSync(target, "utf8")).toBe("alpha changed elsewhere\n")
+  }),
+)
+
+it.instance("session create with contextFrom copies the parent's read ledger to a full-context child", () =>
+  Effect.gen(function* () {
+    const { dir } = yield* useServerConfig()
+    const sessions = yield* Session.Service
+    const parent = yield* sessions.create({ title: "Ledger parent", permission: allowAll })
+    const target = path.join(dir, "inherited.txt")
+    writeFileSync(target, "alpha\n")
+    ReadLedger.note({ sessionID: parent.id, tool: "read", args: { filePath: target } })
+
+    const child = yield* sessions.create({ parentID: parent.id, contextFrom: parent.id, title: "Ledger child" })
+    expect(() => assertFileRead({ sessionID: child.id, messages: [] } as never, target, "edit")).not.toThrow()
+
+    const fresh = yield* sessions.create({ parentID: parent.id, title: "Fresh child" })
+    expect(() => assertFileRead({ sessionID: fresh.id, messages: [] } as never, target, "edit")).toThrow(
+      "has not been read in this conversation",
+    )
+  }),
+)
+
+it.instance("a persisted read survives a restart whose visible history lost the read part", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart", permission: allowAll })
+    const target = path.join(dir, "restart.txt")
+    writeFileSync(target, "alpha\n")
+
+    yield* llm.tool("read", { filePath: target })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const visible = msgs.map((msg) => ({
+      ...msg,
+      parts: msg.parts.filter((part) => !(part.type === "tool" && part.tool === "read")),
+    }))
+
+    // A restart clears the in-process ledger; compaction can remove the read part
+    // from the history the next turn sees.
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).not.toThrow()
+  }),
+)
+
+it.instance("a persisted own write survives a restart whose visible history lost the write part", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart own write", permission: allowAll })
+    const target = path.join(dir, "own-write.txt")
+
+    yield* llm.tool("write", { filePath: target, content: "alpha\n" })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const visible = msgs.map((msg) => ({
+      ...msg,
+      parts: msg.parts.filter((part) => !(part.type === "tool" && part.tool === "write")),
+    }))
+
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).not.toThrow()
+
+    // The same file rewritten by someone else after the agent's write is still refused.
+    ReadLedger.clear(chat.id)
+    const later = new Date(Date.now() + 60_000)
+    utimesSync(target, later, later)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).toThrow(
+      "changed on disk",
+    )
+  }),
+)
+
+it.instance("a persisted apply_patch part survives a restart whose visible history lost the part", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart apply patch", permission: allowAll })
+    const target = path.join(dir, "patched.txt")
+    writeFileSync(target, "alpha\n")
+
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const messageID = msgs.find((msg) => msg.info.role === "assistant")!.info.id
+    const now = Date.now()
+    StorageDb.use((db) =>
+      db
+        .insert(PartTable)
+        .values({
+          id: PartID.ascending(),
+          message_id: messageID,
+          session_id: chat.id,
+          time_created: now,
+          time_updated: now,
+          data: {
+            type: "tool",
+            tool: "apply_patch",
+            callID: "call_patch",
+            state: {
+              status: "completed",
+              input: {
+                patchText: `*** Begin Patch\n*** Update File: ${target}\n@@\n-alpha\n+beta\n*** End Patch`,
+              },
+              output: "ok",
+              title: "ok",
+              metadata: {},
+              time: { start: now - 1, end: now },
+            },
+          } as never,
+        })
+        .run(),
+    )
+
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: [] } as never, target, "edit")).not.toThrow()
+  }),
+)
+
+it.instance("an own write still visible in the conversation satisfies the gate after a restart", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart visible write", permission: allowAll })
+    const target = path.join(dir, "own-write-visible.txt")
+
+    yield* llm.tool("write", { filePath: target, content: "alpha\n" })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: msgs } as never, target, "edit")).not.toThrow()
+  }),
+)
+
+it.instance("a formatter rewriting the agent's own write does not make its next edit stale", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const fs = yield* FSUtil.Service
+    yield* fs.writeWithDirs(
+      path.join(dir, "opencode.json"),
+      JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        ...cfg(llm.url),
+        formatter: { append: { command: ["sh", "-c", 'echo formatted >> "$0"', "$FILE"], extensions: [".fmt"] } },
+      }),
+    )
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger formatter", permission: allowAll })
+    const target = path.join(dir, "formatted.fmt")
+
+    yield* llm.tool("write", { filePath: target, content: "alpha\n" })
+    yield* llm.tool("edit", { filePath: target, oldString: "alpha", newString: "beta" })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const edit = yield* toolPart(chat.id, "edit")
+    expect(edit?.type === "tool" ? edit.state.status : undefined).toBe("completed")
+    expect(readFileSync(target, "utf8")).toContain("formatted")
+  }),
+)
+
+it.instance("with memory writes off the paths reminder names no missing project MEMORY.md", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const fs = yield* FSUtil.Service
+    yield* fs.writeWithDirs(
+      path.join(dir, "opencode.json"),
+      JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        ...cfg(llm.url),
+        memory: { disable_write: true },
+      }),
+    )
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Memory paths writes off", permission: allowAll })
+
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const reminder = msgs
+      .flatMap((msg) => msg.parts)
+      .flatMap((part) => (part.type === "text" && part.text.includes("Memory paths for this conversation") ? [part.text] : []))
+      .join("\n")
+    expect(reminder).toContain("none exists for this project and memory writes are off")
+    expect(reminder).not.toContain("MEMORY.md")
+  }),
+)
+
+it.instance("a forked conversation keeps reads recorded before the fork point", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const parent = yield* sessions.create({ title: "Ledger fork parent", permission: allowAll })
+    const before = path.join(dir, "before-fork.txt")
+    const after = path.join(dir, "after-fork.txt")
+    writeFileSync(before, "alpha\n")
+    writeFileSync(after, "beta\n")
+
+    yield* llm.tool("read", { filePath: before })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: parent.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const child = yield* sessions.fork({ sessionID: parent.id })
+    const childMsgs = yield* sessions.messages({ sessionID: child.id })
+    ReadLedger.clear(child.id)
+    expect(() => assertFileRead({ sessionID: child.id, messages: childMsgs } as never, before, "edit")).not.toThrow()
+
+    // Reads the parent performs after the fork point are not part of the child conversation.
+    ReadLedger.note({ sessionID: parent.id, tool: "read", args: { filePath: after } })
+    expect(() => assertFileRead({ sessionID: child.id, messages: childMsgs } as never, after, "edit")).toThrow(
+      "has not been read in this conversation",
+    )
+  }),
+)
+
+it.instance("a persisted read is refused when the file changed after that read", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart changed", permission: allowAll })
+    const target = path.join(dir, "restart-changed.txt")
+    writeFileSync(target, "alpha\n")
+
+    yield* llm.tool("read", { filePath: target })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const visible = msgs.map((msg) => ({
+      ...msg,
+      parts: msg.parts.filter((part) => !(part.type === "tool" && part.tool === "read")),
+    }))
+    writeFileSync(target, "changed elsewhere\n")
+
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).toThrow(
+      "changed on disk",
+    )
+  }),
+)
+
+it.instance("a persisted read is refused when the file is rewritten at the same size", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart same size", permission: allowAll })
+    const target = path.join(dir, "restart-same-size.txt")
+    writeFileSync(target, "alpha\n")
+
+    yield* llm.tool("read", { filePath: target })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const visible = msgs.map((msg) => ({
+      ...msg,
+      parts: msg.parts.filter((part) => !(part.type === "tool" && part.tool === "read")),
+    }))
+    // Same byte count, newer mtime: only the mtime comparison can catch this.
+    writeFileSync(target, "bravo\n")
+    const later = new Date(Date.now() + 2000)
+    utimesSync(target, later, later)
+
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).toThrow(
+      "changed on disk",
+    )
+  }),
+)
+
+it.instance("a persisted read matches a file read through a symlink alias", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Ledger restart symlink", permission: allowAll })
+    const target = path.join(dir, "real.txt")
+    const alias = path.join(dir, "alias.txt")
+    writeFileSync(target, "alpha\n")
+    symlinkSync(target, alias)
+
+    yield* llm.tool("read", { filePath: alias })
+    yield* llm.text("done")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "go" }] })
+
+    const msgs = yield* sessions.messages({ sessionID: chat.id })
+    const visible = msgs.map((msg) => ({
+      ...msg,
+      parts: msg.parts.filter((part) => !(part.type === "tool" && part.tool === "read")),
+    }))
+
+    // The alias basename differs from the edited file's, so the recent-reads
+    // pass has to resolve it through canon().
+    ReadLedger.clear(chat.id)
+    expect(() => assertFileRead({ sessionID: chat.id, messages: visible } as never, target, "edit")).not.toThrow()
   }),
 )

@@ -27,7 +27,8 @@ export const AcpCommand = effectCmd({
 
     const sdk = createOpencodeClient({
       baseUrl: `http://${server.hostname}:${server.port}`,
-      headers: ServerAuth.headers(),
+      // Fork delta: the listener credentials, generated when none is set (never printed: stdout is ACP).
+      headers: ServerAuth.headers(server.auth),
     })
 
     const input = new WritableStream<Uint8Array>({

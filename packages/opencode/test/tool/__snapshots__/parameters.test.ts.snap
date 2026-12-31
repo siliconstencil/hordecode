@@ -289,9 +289,9 @@ exports[`tool parameters JSON Schema (wire shape) read 1`] = `
       "type": "integer",
     },
     "offset": {
-      "description": "The line number to start reading from (1-indexed)",
+      "description": "The line number to start reading from (1-indexed); negative: the last N lines, e.g. -50",
       "maximum": 9007199254740991,
-      "minimum": 0,
+      "minimum": -9007199254740991,
       "type": "integer",
     },
   },

@@ -31,9 +31,15 @@ For each task:
 
 ### Step 3: Complete Development
 
+The harness pipeline sequence is: pre-sequence `harness:worktree` -> 1 `harness:brainstorm` -> 2 `harness:plan` -> 3 `harness:tdd` -> 4 `harness:execute` or `harness:subagent` -> 5 `harness:verify` -> 6 `harness:review` -> 7 `harness:report` -> 8 `harness:eval` -> 9 `harness:merge`.
+
+If this skill was entered directly, confirm the workspace was isolated with `harness:worktree` and failing tests were written with `harness:tdd` before implementing tasks.
+
 After all tasks complete and verified:
+- Use harness:verify to verify the implementation with command evidence
+- Use harness:review to review the changes
 - Use harness:report to write the final report (summarizes what was built in human-readable form)
-- Report skill will transition to harness:merge on completion
+- Run harness:eval, then transition to harness:merge when the merge gate passes
 
 ## When to Stop and Ask for Help
 
@@ -74,5 +80,9 @@ If no user is available after Strike 3: pivot to a fundamentally different strat
 **Required workflow skills:**
 - **harness:worktree** - Ensures isolated workspace (creates one or verifies existing)
 - **harness:plan** - Creates the plan this skill executes
+- **harness:tdd** - Writes failing tests before implementation (pipeline step 3)
+- **harness:verify** - Verify implementation with command evidence
+- **harness:review** - Code review after verification
 - **harness:report** - Write final report after all tasks complete
-- **harness:merge** - Complete development (invoked by report skill)
+- **harness:eval** - Measure pipeline quality before merge
+- **harness:merge** - Complete development (invoked after report and eval gates pass)

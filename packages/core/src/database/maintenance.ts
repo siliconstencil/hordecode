@@ -11,8 +11,10 @@ export type Options = {
   analysisLimit: number
   // WAL frames left after the open-time PASSIVE checkpoint that trigger a TRUNCATE checkpoint.
   walFrames: number
-  // VACUUM only when free pages reach this share of the file and the file is at most maxBytes.
-  vacuum: false | { minFreeRatio: number; maxBytes: number }
+  // opt-in (DB_VACUUM=1) one bounded incremental_vacuum batch at open, only on
+  // auto_vacuum=INCREMENTAL files whose free pages reach minFreeRatio. Never a full VACUUM;
+  // the idle upkeep cycle reclaims by default, so this is the open-time variant of the same step.
+  vacuum: false | { minFreeRatio: number; batchPages: number }
 }
 
 export const DEFAULTS: Options = { analysisLimit: 400, walFrames: 4096, vacuum: false }
@@ -24,7 +26,7 @@ const env = (name: string) => process.env[`HORDECODE_${name}`] ?? process.env[`O
 export function fromEnv(): Options | undefined {
   if (env("DB_MAINTENANCE") === "0") return undefined
   if (env("DB_VACUUM") !== "1") return DEFAULTS
-  return { ...DEFAULTS, vacuum: { minFreeRatio: 0.25, maxBytes: 512 * 1024 * 1024 } }
+  return { ...DEFAULTS, vacuum: { minFreeRatio: 0.25, batchPages: 10_000 } }
 }
 
 // Bounded, best-effort maintenance for one connection. Every step fails fast instead of
@@ -62,18 +64,24 @@ export function run(db: Database, options: Options = DEFAULTS) {
     )
   })
 
+  // Upstream opencode v1.19.6 and MiMo v0.1.11 have no vacuum step; fork addition, was a
+  // full VACUUM capped at 512 MB, now one bounded incremental batch.
   const vacuum = Effect.gen(function* () {
     const limit = options.vacuum
     if (!limit) return yield* record("vacuum", "skipped", "disabled")
+    const mode = (yield* db.get<{ auto_vacuum: number }>(sql`PRAGMA auto_vacuum`))?.auto_vacuum ?? 0
+    if (mode !== 2) return yield* record("vacuum", "skipped", "auto_vacuum is not INCREMENTAL; run `db vacuum` once")
     const pages = (yield* db.get<{ page_count: number }>(sql`PRAGMA page_count`))?.page_count ?? 0
     const free = (yield* db.get<{ freelist_count: number }>(sql`PRAGMA freelist_count`))?.freelist_count ?? 0
-    const size = (yield* db.get<{ page_size: number }>(sql`PRAGMA page_size`))?.page_size ?? 0
     const ratio = pages > 0 ? free / pages : 0
     if (ratio < limit.minFreeRatio)
       return yield* record("vacuum", "skipped", `free ratio ${ratio.toFixed(3)} below ${limit.minFreeRatio}`)
-    if (pages * size > limit.maxBytes)
-      return yield* record("vacuum", "skipped", `${pages * size} bytes above ${limit.maxBytes}`)
-    yield* attempt("vacuum", db.run(sql`VACUUM`).pipe(Effect.as("vacuumed")))
+    yield* attempt(
+      "vacuum",
+      db.run(sql.raw(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(limit.batchPages))})`)).pipe(
+        Effect.as("incremental batch"),
+      ),
+    )
   })
 
   return Effect.gen(function* () {

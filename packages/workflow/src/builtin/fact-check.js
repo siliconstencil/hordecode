@@ -120,7 +120,7 @@ const plan = await agent(
   "- a software question might split into: current best practice · measured benchmarks · known limits · who actually ships it · cost & trade-offs\n\n" +
   "Keep each query tight enough to surface high-signal pages. Don't let two queries overlap.\n" +
   "Return the question (as given or lightly cleaned up), a one-line plan, and the search lines.\n\nReturn structured output only.",
-  { label: "plan", schema: PLAN_SHAPE, steps: 4 }
+  { label: "plan", schema: PLAN_SHAPE, steps: 4, timeoutMs: 30 * 60 * 1000 }
 )
 if (!plan) {
   return { error: "Planning step produced nothing — cannot split the question into searches." }
@@ -195,7 +195,7 @@ const perLine = await pipeline(
   plan.lines,
 
   line => agent(searchPrompt(line), {
-    label: "search:" + line.topic, phase: "Search", schema: HITS_SHAPE, steps: 6
+    label: "search:" + line.topic, phase: "Search", schema: HITS_SHAPE, steps: 6, timeoutMs: 30 * 60 * 1000
   }).then(r => {
     if (!r) return null
     log(line.topic + ": " + r.hits.length + " hits")
@@ -238,6 +238,7 @@ const perLine = await pipeline(
           phase: "Extract",
           schema: READ_SHAPE,
           steps: 5,
+          timeoutMs: 30 * 60 * 1000,
         }).then(out => {
           // A skipped agent returns null -- drop the entry (the flat().filter(Boolean)
           // below clears it) instead of routing it through .catch and falsely tagging it weak.
@@ -267,18 +268,29 @@ const topFacts = [...facts]
 
 log("Read " + sources.length + " sources → " + facts.length + " facts → checking top " + topFacts.length)
 
+if (sources.length === 0) {
+  return {
+    question: TOPIC,
+    status: "unavailable",
+    answer: "Fact-check unavailable: web search was unavailable or returned no usable sources (0 of " + plan.lines.length + " search lines produced hits). No facts were checked or rejected.",
+    findings: [], rejected: [], unproven: [], sources: [],
+    stats: { lines: plan.lines.length, sources: 0, facts: 0, repeats: repeats.length, overflow: overflow.length },
+  }
+}
+
 if (topFacts.length === 0) {
   return {
     question: TOPIC,
-    answer: "No facts could be extracted. " + sources.length + " sources read, all empty or failed. " + repeats.length + " repeat URLs, " + overflow.length + " past the read budget.",
-    findings: [], rejected: [], sources: sources.map(s => ({ url: s.url, tier: s.tier })),
+    status: "inconclusive",
+    answer: "Fact-check inconclusive: no checkable facts could be extracted from " + sources.length + " sources read (all empty or failed). Nothing was rejected.",
+    findings: [], rejected: [], unproven: [], sources: sources.map(s => ({ url: s.url, tier: s.tier })),
     stats: { lines: plan.lines.length, sources: sources.length, facts: 0, repeats: repeats.length },
   }
 }
 
 // --- Group identical facts so each is checked once ---
 phase("Group")
-const grouped = await agent(groupPrompt(topFacts), { label: "group", phase: "Group", schema: GROUP_SHAPE, steps: 4 })
+const grouped = await agent(groupPrompt(topFacts), { label: "group", phase: "Group", schema: GROUP_SHAPE, steps: 4, timeoutMs: 30 * 60 * 1000 })
 const groups = grouped && grouped.groups && grouped.groups.length
   ? grouped.groups.map(g => {
       const idx = (g.members || []).filter(i => i >= 0 && i < topFacts.length)
@@ -302,6 +314,7 @@ const judged = (await parallel(
           schema: RULING_SHAPE,
           model: "lite",
           steps: 6,
+          timeoutMs: 30 * 60 * 1000,
         })
       )
     ).then(rulings => {
@@ -322,16 +335,53 @@ const judged = (await parallel(
 
 const upheld = judged.filter(f => f.kept)
 const dropped = judged.filter(f => !f.kept)
-log("Crosscheck done: " + judged.length + " facts → " + upheld.length + " upheld, " + dropped.length + " dropped")
+// A fact is rejected only when a real quorum voted and a reject quorum said reject;
+// a fact with too few cast votes is unproven (abstention/outage), never rejected.
+const rejected = dropped.filter(f => f.rulings.length >= REJECT_QUORUM && f.rejectCount >= REJECT_QUORUM)
+const unproven = dropped.filter(f => !(f.rulings.length >= REJECT_QUORUM && f.rejectCount >= REJECT_QUORUM))
+const totalVotes = judged.reduce((n, f) => n + f.rulings.length, 0)
+const totalSlots = judged.length * JURY_SIZE
+log("Crosscheck done: " + judged.length + " facts → " + upheld.length + " upheld, " + rejected.length + " rejected, " + unproven.length + " unproven (" + totalVotes + "/" + totalSlots + " jury votes)")
+
+const tallyOf = f => (f.rulings.length - f.rejectCount) + "-" + f.rejectCount
+const asDropped = f => ({ statement: f.statement, tally: tallyOf(f), source: f.sourceUrl })
 
 if (upheld.length === 0) {
+  const sourcesOut = sources.map(s => ({ url: s.url, tier: s.tier, factCount: s.facts.length }))
+  const stats = { lines: plan.lines.length, sources: sources.length, facts: facts.length, checked: judged.length, upheld: 0, dropped: dropped.length, rejected: rejected.length, unproven: unproven.length, juryVotes: totalVotes, jurySlots: totalSlots }
+  if (totalVotes === 0) {
+    return {
+      question: TOPIC,
+      status: "unavailable",
+      answer: "Fact-check unavailable: the jury returned no votes (0 of " + totalSlots + " jury votes cast across " + judged.length + " facts) — provider outage or model error. Facts were not rejected.",
+      findings: [],
+      rejected: [],
+      unproven: unproven.map(asDropped),
+      sources: sourcesOut,
+      stats,
+    }
+  }
+  if (rejected.length === judged.length) {
+    return {
+      question: TOPIC,
+      status: "rejected",
+      answer: "Every one of the " + judged.length + " facts was rejected on crosscheck. Inconclusive — sources were likely weak or the claims overstated.",
+      findings: [],
+      rejected: rejected.map(asDropped),
+      unproven: [],
+      sources: sourcesOut,
+      stats,
+    }
+  }
   return {
     question: TOPIC,
-    answer: "Every one of the " + judged.length + " facts was rejected on crosscheck. Inconclusive — sources were likely weak or the claims overstated.",
+    status: "inconclusive",
+    answer: "Fact-check inconclusive: only " + totalVotes + " of " + totalSlots + " jury votes returned; " + upheld.length + " upheld, " + rejected.length + " rejected, " + unproven.length + " unproven (quorum not met).",
     findings: [],
-    rejected: dropped.map(f => ({ statement: f.statement, tally: (f.rulings.length - f.rejectCount) + "-" + f.rejectCount, source: f.sourceUrl })),
-    sources: sources.map(s => ({ url: s.url, tier: s.tier, factCount: s.facts.length })),
-    stats: { lines: plan.lines.length, sources: sources.length, facts: facts.length, checked: judged.length, upheld: 0, dropped: dropped.length },
+    rejected: rejected.map(asDropped),
+    unproven: unproven.map(asDropped),
+    sources: sourcesOut,
+    stats,
   }
 }
 
@@ -347,8 +397,8 @@ const digest = upheld.map((f, i) => {
 }).join("\n")
 
 const droppedDigest = dropped.length > 0
-  ? "\n## Rejected on crosscheck (shown for transparency)\n" +
-    dropped.map(f => "- \"" + f.statement + "\" (" + f.sourceUrl + ", tally " + (f.rulings.length - f.rejectCount) + "-" + f.rejectCount + ")").join("\n")
+  ? "\n## Rejected or unproven on crosscheck (shown for transparency)\n" +
+    dropped.map(f => "- \"" + f.statement + "\" (" + f.sourceUrl + ", tally " + tallyOf(f) + (rejected.includes(f) ? ", rejected" : ", unproven") + ")").join("\n")
   : ""
 
 const report = await agent(
@@ -363,7 +413,7 @@ const report = await agent(
   "4. Open with a 3-5 sentence answer to the question.\n" +
   "5. Spell out the limits: what's shaky, which sources were thin, what may have gone stale.\n" +
   "6. End with 2-4 questions that surfaced but went unanswered.\n\nReturn structured output only.",
-  { label: "report", schema: REPORT_SHAPE, steps: 6 }
+  { label: "report", schema: REPORT_SHAPE, steps: 6, timeoutMs: 30 * 60 * 1000 }
 )
 
 if (!report) {
@@ -371,19 +421,23 @@ if (!report) {
   // throwing on report.findings and losing the whole run.
   return {
     question: TOPIC,
+    status: "ok",
     answer: "Report step was skipped or failed — returning " + upheld.length + " checked facts unmerged.",
     findings: [],
-    upheld: upheld.map(f => ({ statement: f.statement, source: f.sourceUrl, quote: f.excerpt, tally: (f.rulings.length - f.rejectCount) + "-" + f.rejectCount })),
-    rejected: dropped.map(f => ({ statement: f.statement, tally: (f.rulings.length - f.rejectCount) + "-" + f.rejectCount, source: f.sourceUrl })),
+    upheld: upheld.map(f => ({ statement: f.statement, source: f.sourceUrl, quote: f.excerpt, tally: tallyOf(f) })),
+    rejected: rejected.map(asDropped),
+    unproven: unproven.map(asDropped),
     sources: sources.map(s => ({ url: s.url, tier: s.tier, factCount: s.facts.length })),
-    stats: { lines: plan.lines.length, sources: sources.length, facts: facts.length, checked: judged.length, upheld: upheld.length, dropped: dropped.length, afterReport: 0 },
+    stats: { lines: plan.lines.length, sources: sources.length, facts: facts.length, checked: judged.length, upheld: upheld.length, dropped: dropped.length, rejected: rejected.length, unproven: unproven.length, afterReport: 0 },
   }
 }
 
 return {
   question: TOPIC,
+  status: "ok",
   ...report,
-  rejected: dropped.map(f => ({ statement: f.statement, tally: (f.rulings.length - f.rejectCount) + "-" + f.rejectCount, source: f.sourceUrl })),
+  rejected: rejected.map(asDropped),
+  unproven: unproven.map(asDropped),
   sources: sources.map(s => ({ url: s.url, tier: s.tier, line: s.line, factCount: s.facts.length })),
   stats: {
     lines: plan.lines.length,

@@ -158,6 +158,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                     }),
                   ),
                 ),
+                Effect.catchTag("Session.OperationUnavailableError", (error) =>
+                  Effect.fail(
+                    new ServiceUnavailableError({
+                      message: "This server does not run prompts on this route. Use POST /session/{sessionID}/message.",
+                      service: `session.${error.operation}`,
+                    }),
+                  ),
+                ),
                 Effect.catchTag("Session.PromptConflictError", (error) =>
                   Effect.fail(
                     new ConflictError({

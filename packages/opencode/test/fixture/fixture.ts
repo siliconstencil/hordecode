@@ -17,6 +17,7 @@ import type { InstanceContext } from "../../src/project/instance-context"
 import { InstanceRuntime } from "../../src/project/instance-runtime"
 import { InstanceStore } from "../../src/project/instance-store"
 import { TrustGate } from "../../src/project/trust-gate"
+import { markTrusted, revokeTrust } from "@opencode-ai/project/workspace-trust"
 import { TestLLMServer } from "../lib/llm-server"
 
 const noopBootstrap = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
@@ -29,8 +30,17 @@ export const testInstanceStoreLayer = LayerNode.compile(InstanceStore.node, [
 // trusted worktree, the same decision TrustGate.trust() writes for suites that boot the
 // real bootstrap. The TUI plugin host reads the shared store instead of the memo, so
 // record both; trust() first because it clears its key in the memo.
+// The fixture's trust stands for files the suite writes after booting, so it records no gated list: a record
+// without one does not re-ask when settings change (core/src/config/gated.ts unchangedSinceTrust).
+async function clearGatedFixture(root: string) {
+  await revokeTrust(root)
+  await markTrusted(root)
+  TrustGate._resetMayRunCache()
+}
+
 async function trustFixture(directory: string) {
-  await TrustGate.trust(directory)
+  const outcome = await TrustGate.trust(directory)
+  if (outcome.status !== "refused") await clearGatedFixture(outcome.worktree)
   TrustGate.remember({ directory, worktree: directory }, "trusted")
 }
 
@@ -254,7 +264,7 @@ export const provideInstance =
     )
 
 // K3: provideInstanceEffect is the fixture path for tests that drive the no-op
-// bootstrap; record the fixture decision before the instance boots (K4: deny unless the
+// bootstrap; record the fixture decision before the instance boots (deny unless the
 // caller opts in, see recordFixtureDecision).
 export const provideInstanceEffect =
   (directory: string, options?: { trust?: boolean }) =>

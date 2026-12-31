@@ -26,6 +26,8 @@ function run(target) {
   const forwarders = {}
   for (const signal of forwardedSignals) {
     forwarders[signal] = () => {
+      // Ctrl+C in a terminal already reaches the child; a second one would count as "stop at once".
+      if (signal === "SIGINT" && process.stdin.isTTY) return
       try {
         child.kill(signal)
       } catch {
@@ -207,7 +209,7 @@ function findBinary(startDir) {
 const resolved = envPath || (fs.existsSync(cached) ? cached : findBinary(scriptDir))
 if (!resolved) {
   console.error(
-    "It seems that your package manager failed to install the right version of the opencode CLI for your platform. You can try manually installing " +
+    "It seems that your package manager failed to install the right version of the hordecode CLI for your platform. You can try manually installing " +
       names.map((n) => `\"${n}\"`).join(" or ") +
       " package",
   )

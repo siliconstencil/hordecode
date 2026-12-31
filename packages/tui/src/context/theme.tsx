@@ -1,4 +1,5 @@
 import { CliRenderEvents, SyntaxStyle, type TerminalColors } from "@opentui/core"
+import { Log } from "@opencode-ai/core/util"
 import { useRenderer } from "@opentui/solid"
 import {
   DEFAULT_THEMES,
@@ -80,6 +81,9 @@ export {
 } from "../theme"
 
 const THEME_REFRESH_DELAYS = [250, 1000] as const
+const SYSTEM_THEME_RETRY_MS = 100
+const SYSTEM_THEME_MAX_ATTEMPTS = 20
+const log = Log.create({ service: "tui.theme" })
 
 type State = {
   themes: Record<string, ThemeJson>
@@ -181,6 +185,8 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
     let systemRefreshRunning = false
     let systemRefreshQueued = false
     let systemRefreshMode = store.mode
+    let systemRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    let systemRefreshAttempts = 0
     function refreshSystemTheme(mode: "dark" | "light" = store.mode) {
       systemRefreshMode = mode
       if (systemRefreshRunning) {
@@ -193,7 +199,27 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
       renderer.clearPaletteCache()
       void resolveSystemTheme(mode).finally(() => {
         systemRefreshRunning = false
-        if (!retry && !systemRefreshQueued) return
+        if (!retry && !systemRefreshQueued) {
+          systemRefreshAttempts = 0
+          return
+        }
+        if (retry) {
+          systemRefreshAttempts += 1
+          if (systemRefreshAttempts > SYSTEM_THEME_MAX_ATTEMPTS) {
+            systemRefreshAttempts = 0
+            systemRefreshQueued = false
+            log.warn("system theme refresh gave up while palette detection is still detecting")
+            return
+          }
+          systemRefreshQueued = false
+          if (systemRefreshTimer) clearTimeout(systemRefreshTimer)
+          systemRefreshTimer = setTimeout(() => {
+            systemRefreshTimer = undefined
+            refreshSystemTheme(systemRefreshMode)
+          }, SYSTEM_THEME_RETRY_MS)
+          return
+        }
+        systemRefreshAttempts = 0
         systemRefreshQueued = false
         refreshSystemTheme(systemRefreshMode)
       })
@@ -249,6 +275,7 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
       renderer.off(CliRenderEvents.THEME_MODE, handle)
       renderer.removeInputHandler(handleThemeNotification)
       unsubscribeRefresh?.()
+      if (systemRefreshTimer) clearTimeout(systemRefreshTimer)
       for (const timeout of themeRefreshTimeouts) clearTimeout(timeout)
       themeRefreshTimeouts.length = 0
     })

@@ -6,6 +6,8 @@ import { LLM } from "./llm"
 import { SessionProcessor } from "./processor"
 import * as Session from "./session"
 import { SessionRetry } from "./retry"
+// MiMo 0.1.12 packages/opencode/src/session/prompt.ts:3218-3254 (shared n-gram monitor).
+import { createTextNgramMonitor } from "@opencode-ai/core/session/prompt/text-ngram-detection"
 
 export const DEFAULT_CANDIDATES = 5
 export const MAX_MODE_AGENT = "max"
@@ -45,7 +47,7 @@ export function toSchemaOnlyTools(
 
 // Intentional divergence from v0.1.11 (packages/opencode/src/session/llm.ts:121-125,
 // LLM.persistentRetrySchedule, recurs(10)). Fork caps at 2 to avoid a
-// 50-call burst (5 max-mode candidates x 10 retries) -- see commit 95f3bbfa63.
+// 50-call burst (5 max-mode candidates x 10 retries).
 // Do not raise without an offsetting burst-mitigation change.
 // Retry/backoff was indistinguishable from "running" (stuck at running
 // turnCount 1 during 5min exponential backoff). Tap the schedule so each delay
@@ -63,33 +65,9 @@ const persistentRetrySchedule = Schedule.exponential("500 millis", 2).pipe(
   ),
 )
 
-class SimpleNgramMonitor {
-  private buf = ""
-  private tokens: string[] = []
-  append(text: string): boolean {
-    if (!text) return false
-    this.buf += text
-    const all = this.buf.toLowerCase().replace(/\s+/g, " ").trim().split(" ").filter(Boolean)
-    this.tokens = all.length > 400 ? all.slice(-400) : all
-    if (all.length > 800) this.buf = this.tokens.join(" ")
-    // simple consecutive repeat detection
-    if (this.tokens.length < 12) return false
-    for (let p = 4; p <= 20; p++) {
-      let run = 0
-      for (let i = 0; i <= this.tokens.length - p - 1; i++) {
-        if (this.tokens[i] === this.tokens[i + p]) {
-          run++
-          if (run >= p * 2) return true
-        } else run = 0
-      }
-    }
-    return false
-  }
-}
-
 export const runCandidate = (input: MaxStepInput, index: number): Effect.Effect<Candidate | null | "text-repeat"> =>
   Effect.gen(function* () {
-    const monitor = new SimpleNgramMonitor()
+    const monitor = createTextNgramMonitor()
     const candidate: Candidate = { index, reasoning: "", text: "", toolCalls: [], finishReason: "stop" }
     const schemaOnly = toSchemaOnlyTools(input.tools)
     const textRepeatRef = yield* Ref.make(false)
@@ -101,11 +79,14 @@ export const runCandidate = (input: MaxStepInput, index: number): Effect.Effect<
       agent: input.agent,
       permission: input.permission,
       system: input.system,
+      prebuiltSystem: input.prebuiltSystem,
+      prefixMessageCount: input.prefixMessageCount,
       messages: input.messages,
       tools: schemaOnly,
       toolChoice: input.toolChoice,
     } as any)
-    yield* Stream.runForEach(stream, (event: LLMEvent) => {
+    // Hordecode-own: a repeating candidate is cut here; MiMo 0.1.12 max-mode.ts fails its stream the same way.
+    yield* stream.pipe(Stream.takeUntilEffect(() => Ref.get(textRepeatRef)), Stream.runForEach((event: LLMEvent) => {
       switch (event.type) {
         case "reasoning-delta":
           candidate.reasoning += event.text
@@ -146,9 +127,8 @@ export const runCandidate = (input: MaxStepInput, index: number): Effect.Effect<
           break
       }
       return Effect.void
-    })
-    if (yield* Ref.get(textRepeatRef)) return "text-repeat" as const
-    return candidate
+    }))
+    return (yield* Ref.get(textRepeatRef)) ? ("text-repeat" as const) : candidate
   }).pipe(
     Effect.catchCauseIf(
       (cause) => !Cause.hasInterruptsOnly(cause),
@@ -199,19 +179,39 @@ const JUDGE_SYSTEM = [
   "Respond with ONLY the integer index of the winning candidate (e.g. `2`). No other text.",
 ].join("\n")
 
-export function parseJudgeIndex(out: string, count: number): number {
-  const match = out.match(/\d+/)
-  if (!match) return 0
-  const picked = parseInt(match[0], 10)
-  if (Number.isNaN(picked) || picked < 0 || picked >= count) return 0
-  return picked
+/** The index the judge named, undefined when it named none of the candidates. */
+export function readJudgeIndex(out: string, count: number): number | undefined {
+  const picked = Number.parseInt(out.match(/\d+/)?.[0] ?? "", 10)
+  return picked < count ? picked : undefined
 }
 
-export const judge = (input: MaxStepInput, candidates: Candidate[]): Effect.Effect<{ pick: number; usage?: Usage }> =>
+const REQUEST_LIMIT = 2000
+
+/** The user's request, so that the judge knows what the candidates are for. Injected reminders are left out. */
+export function userRequest(messages: LLM.StreamInput["messages"]): string {
+  for (const message of messages.toReversed()) {
+    if (message.role !== "user") continue
+    const parts = typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content
+    const text = parts
+      .flatMap((part) => (part.type === "text" && !part.text.trimStart().startsWith("<system-reminder>") ? [part.text] : []))
+      .join("\n")
+      .trim()
+    if (text) return text.slice(0, REQUEST_LIMIT)
+  }
+  return ""
+}
+
+export const judge = (
+  input: MaxStepInput,
+  candidates: Candidate[],
+): Effect.Effect<{ pick: number; usage?: Usage; degraded?: boolean }> =>
   Effect.gen(function* () {
     if (candidates.length === 1) return { pick: 0, usage: undefined }
     const rendered = candidates.map((c, i) => renderCandidate(c, i)).join("\n\n")
+    const request = userRequest(input.messages)
     const judgePrompt = [
+      // Hordecode-own: MiMo 0.1.12 max-mode.ts shows the judge only the candidates, not what was asked.
+      ...(request ? ["User request:", request, ""] : []),
       `There are ${candidates.length} candidates, indexed 0..${candidates.length - 1}.`,
       "",
       rendered,
@@ -228,7 +228,9 @@ export const judge = (input: MaxStepInput, candidates: Candidate[]): Effect.Effe
       model: input.model,
       agent: input.agent,
       permission: input.permission,
-      system: [JUDGE_SYSTEM],
+      // prebuiltSystem: without it the coding agent's own prompt comes before the judge's (llm/request.ts).
+      system: [],
+      prebuiltSystem: [JUDGE_SYSTEM],
       messages,
       tools: [],
       // meta/muse-spark only supports "auto" -- judge's "none" would 400.
@@ -242,7 +244,10 @@ export const judge = (input: MaxStepInput, candidates: Candidate[]): Effect.Effe
       else if (event.type === "provider-error") return Effect.fail(new Error((event as { message?: string }).message ?? "Unknown error"))
       return Effect.void
     })
-    return { pick: parseJudgeIndex(out, candidates.length), usage }
+    const pick = readJudgeIndex(out, candidates.length)
+    if (pick !== undefined) return { pick, usage }
+    yield* Effect.logWarning("max mode judge named no candidate, using the first", { reply: out.slice(0, 200) })
+    return { pick: 0, usage, degraded: true }
   }).pipe(
     Effect.catchCauseIf(
       (cause) => !Cause.hasInterruptsOnly(cause),
@@ -261,10 +266,16 @@ export const judge = (input: MaxStepInput, candidates: Candidate[]): Effect.Effe
       }),
     ),
     Effect.retry({ while: SessionRetry.isRetryableTransientError, schedule: persistentRetrySchedule }),
+    // Surface the degraded judge path in status and error logs (MiMo 0.1.11 packages/opencode/src/session/max-mode.ts:312 only logged a warning).
     Effect.catch((e) =>
-      Effect.sync(() => {
-        Effect.runSync(Effect.logWarning("judge failed, defaulting to candidate 0", { error: e instanceof Error ? e.message : String(e) }))
-        return { pick: 0, usage: undefined }
+      Effect.gen(function* () {
+        yield* Effect.logError("judge failed, defaulting to candidate 0", {
+          error: e instanceof Error ? e.message : String(e),
+        })
+        if (input.setStatus) {
+          yield* input.setStatus("max mode judge failed, using first candidate").pipe(Effect.catch(() => Effect.void))
+        }
+        return { pick: 0, usage: undefined, degraded: true }
       }),
     ),
   )
@@ -300,11 +311,13 @@ export const runMaxStep = (input: MaxStepInput): Effect.Effect<SessionProcessor.
       Array.from({ length: n }, (_, i) => runCandidate(input, i)),
       { concurrency: n },
     )
-    if (results.some((r) => r === "text-repeat")) return "text-repeat" as const
     const survivors = results.filter((c): c is Candidate => c !== null && c !== "text-repeat")
+    // Hordecode-own: one looping candidate must not cost the good ones; MiMo 0.1.12 max-mode.ts gives up the whole step.
+    if (survivors.length === 0 && results.some((r) => r === "text-repeat")) return "text-repeat" as const
     if (survivors.length === 0) {
-      yield* Effect.logWarning("all candidates failed, falling back to single process")
-      yield* setStatus(undefined)
+      // Keep the fallback visible while the single-process retry runs (MiMo 0.1.11 packages/opencode/src/session/max-mode.ts:347 only logged a warning).
+      yield* Effect.logError("all candidates failed, falling back to single process")
+      yield* setStatus("max mode candidates failed, retrying as single process")
       return yield* input.handle.process({
         user: input.user,
         agent: input.agent,
@@ -319,7 +332,7 @@ export const runMaxStep = (input: MaxStepInput): Effect.Effect<SessionProcessor.
       } as any)
     }
     yield* setStatus(`judging ${survivors.length} candidates`)
-    const { pick, usage: judgeUsage } = yield* judge(input, survivors)
+    const { pick, usage: judgeUsage, degraded } = yield* judge(input, survivors)
     const winner = survivors[pick]
     yield* Effect.logDebug("max step", { candidates: n, survivors: survivors.length, winner: pick, toolCalls: winner.toolCalls.length })
     const overheadUsages = [...survivors.filter((_, i) => i !== pick).map((c) => c.usage), judgeUsage]
@@ -335,7 +348,7 @@ export const runMaxStep = (input: MaxStepInput): Effect.Effect<SessionProcessor.
       },
       { cost: 0, tokensIn: 0, tokensOut: 0 },
     )
-    yield* setStatus(undefined)
+    if (!degraded) yield* setStatus(undefined)
     return yield* input.handle.replay({
       reasoning: winner.reasoning,
       reasoningMetadata: winner.reasoningMetadata,
@@ -348,7 +361,7 @@ export const runMaxStep = (input: MaxStepInput): Effect.Effect<SessionProcessor.
       // opencode/src/session/max-mode.ts:344 (input.tools/messages structure) vs handle.replay signature
       tools: input.tools as unknown as any,
       messages: input.messages as unknown as any[],
-      selection: { winner: pick, total: survivors.length },
+      selection: { winner: pick, total: survivors.length, unjudged: degraded },
       thinkingMs: Date.now() - ensembleStartedAt,
       overhead,
     })

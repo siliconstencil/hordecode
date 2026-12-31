@@ -1,15 +1,10 @@
-interface Disposer {
-  fn: (directory: string) => Promise<void>
-  phase: "normal" | "late"
-}
+type Disposer = (directory: string) => Promise<void>
+type Phase = "normal" | "late"
 
-const disposers = new Set<Disposer>()
+const disposers = new Set<{ fn: Disposer; phase: Phase }>()
 
-export function registerDisposer(
-  fn: (directory: string) => Promise<void>,
-  opts?: { phase?: "normal" | "late" },
-) {
-  const entry: Disposer = { fn, phase: opts?.phase ?? "normal" }
+export function registerDisposer(disposer: Disposer, opts?: { phase?: Phase }) {
+  const entry = { fn: disposer, phase: opts?.phase ?? "normal" }
   disposers.add(entry)
   return () => {
     disposers.delete(entry)
@@ -17,12 +12,8 @@ export function registerDisposer(
 }
 
 export async function disposeInstance(directory: string) {
-  const normal: Disposer[] = []
-  const late: Disposer[] = []
-  for (const d of disposers) {
-    if (d.phase === "late") late.push(d)
-    else normal.push(d)
-  }
-  await Promise.allSettled(normal.map((d) => d.fn(directory)))
-  await Promise.allSettled(late.map((d) => d.fn(directory)))
+  const normal = [...disposers].filter((d) => d.phase === "normal").map((d) => d.fn(directory))
+  await Promise.allSettled(normal)
+  const late = [...disposers].filter((d) => d.phase === "late").map((d) => d.fn(directory))
+  await Promise.allSettled(late)
 }

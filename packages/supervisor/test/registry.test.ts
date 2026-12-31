@@ -261,6 +261,67 @@ describe("SupervisorRegistryService.servesCheckpoint", () => {
   })
 })
 
+describe("SupervisorRegistryService.renderForAgent", () => {
+  const renderParentSid = "ses_test_render_parent" as SessionID
+  const renderChildSid = "ses_test_render_child" as SessionID
+
+  beforeAll(() => {
+    Database.use((db: any) => {
+      for (const id of [renderParentSid, renderChildSid]) {
+        db.insert(SessionTable)
+          .values({
+            id: id as any,
+            project_id: PROJECT_ID as any,
+            slug: `slug-${id}`,
+            directory: "/tmp",
+            title: id,
+            version: "1",
+            time_created: Date.now(),
+            time_updated: Date.now(),
+          } as any)
+          .onConflictDoNothing()
+          .run()
+      }
+      db.update(SessionTable)
+        .set({ parent_id: renderParentSid as any } as any)
+        .where(eq(SessionTable.id, renderChildSid as any))
+        .run()
+    })
+  })
+
+  test("omits system-spawned background rows but keeps safety lists", async () => {
+    await run(
+      svc.register({
+        ...registerInput,
+        sessionID: renderChildSid,
+        supervisorID: "sv_render_general",
+        agent: "general",
+        background: true,
+      }),
+    )
+    await run(
+      svc.register({
+        ...registerInput,
+        sessionID: renderChildSid,
+        supervisorID: "sv_render_writer",
+        agent: "checkpoint-writer",
+        background: true,
+      }),
+    )
+
+    const rendered = await run(svc.renderForAgent(renderParentSid))
+    expect(rendered).toContain("sv_render_general")
+    expect(rendered).not.toContain("sv_render_writer")
+
+    const active = await run(svc.listActiveChildren(renderParentSid))
+    expect(active.map((row) => row.supervisorID)).toEqual(
+      expect.arrayContaining(["sv_render_general", "sv_render_writer"]),
+    )
+    const children = await run(svc.listChildren(renderParentSid))
+    expect(children.map((row) => row.supervisorID)).toContain("sv_render_writer")
+  })
+})
+
 describe("SupervisorTurn.runTurn", () => {
   test("marks running then idle/success around a successful work effect", async () => {
     const result = await run(

@@ -3,6 +3,7 @@ import { CodeModeTool, describeCatalog } from "@/tool/code-mode"
 import { McpCatalog } from "@/mcp/catalog"
 import { Agent } from "@/agent/agent"
 import { MCP } from "@/mcp"
+import { DEFAULT_TIMEOUTS } from "@/mcp/timeout"
 import { Plugin } from "@/plugin"
 import { Session } from "@/session/session"
 import { Tool } from "@/tool/tool"
@@ -135,7 +136,12 @@ async function buildTool() {
   const listed = (await client.listTools()).tools as MCPToolDef[]
   const mcpTools: Record<string, MCP.McpTool> = {}
   for (const def of listed) {
-    mcpTools[McpCatalog.toolName(SERVER, def.name)] = { def, client: client as unknown as Client }
+    mcpTools[McpCatalog.toolName(SERVER, def.name)] = {
+      def,
+      client: client as unknown as Client,
+      server: SERVER,
+      timeouts: DEFAULT_TIMEOUTS,
+    }
   }
 
   const layer = Layer.mergeAll(

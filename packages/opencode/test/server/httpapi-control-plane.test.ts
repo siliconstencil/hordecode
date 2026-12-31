@@ -41,7 +41,7 @@ const apiLayer = HttpRouter.serve(
   Layer.provide(Layer.mock(Installation.Service)({})),
   Layer.provide(
     Layer.mock(MoveSession.Service)({
-      moveSession: (value) => Ref.set(called, value),
+      moveSession: (value) => Effect.map(Ref.set(called, value), () => ({ skipped: [] })),
     }),
   ),
   Layer.provide(ServerAuth.Config.configLayer({ password: Option.none(), username: "opencode" })),
@@ -77,7 +77,8 @@ describe("control-plane HttpApi", () => {
         HttpClient.execute,
       )
 
-      expect(response.status).toBe(204)
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toEqual({ skipped: [] })
       expect(yield* Ref.get(called)).toEqual(input)
     }),
   )

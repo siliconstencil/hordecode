@@ -95,6 +95,7 @@ export const layer = Layer.effect(
               .run()
             yield* tx.delete(AccountTable).where(eq(AccountTable.id, accountID)).run()
           }),
+          { label: "account.remove" },
         ),
       ).pipe(Effect.asVoid),
     )
@@ -152,6 +153,7 @@ export const layer = Layer.effect(
               .run()
             yield* state(input.id, input.orgID)
           }),
+          { label: "account.persistAccount" },
         ),
       ).pipe(Effect.asVoid),
     )

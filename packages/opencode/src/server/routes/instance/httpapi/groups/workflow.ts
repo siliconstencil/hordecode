@@ -39,7 +39,7 @@ export const WorkflowApi = HttpApi.make("workflow")
         HttpApiEndpoint.get("list", WorkflowPaths.list, {
           query: Schema.Struct({ sessionID: SessionID }),
           success: described(Schema.Array(Schema.Any), "Workflow runs"),
-          // SX1b: a foreign session answers 404 like every other by-id route.
+          // A foreign session answers 404 like every other by-id route.
           error: ApiNotFoundError,
         }).annotateMerge(
           OpenApi.annotations({

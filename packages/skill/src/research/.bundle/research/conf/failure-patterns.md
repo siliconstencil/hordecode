@@ -57,22 +57,22 @@
 
 **Symptom:** DRAFT docs pile up; no FINAL promotions; distillation deferred.
 **Root cause:** No TTL enforcement; distillation step skipped.
-**Fix:** research-distill.sh monthly scan; >30d DRAFT auto-flagged; triage required.
-**Detection:** research-distill.sh stale_count > 5.
+**Fix:** monthly stale-DRAFT review; >30d DRAFT auto-flagged; triage required.
+**Detection:** stale DRAFT count > 5.
 **First seen:** ---
 
 ## F8: Decision Bypass
 
-**Symptom:** Research runs end with a report but no ADOPT/DEFER/REJECT decision; findings don't reach QUEUE/ADR.
+**Symptom:** Research runs end with a report but no ADOPT/DEFER/REJECT decision; findings don't reach the decision log.
 **Root cause:** research:merge skill skipped; user accepts report without formal decision.
 **Fix:** research:gate enforces DECIDE phase completion; report cannot be FINAL without decision state.
-**Detection:** Report marked FINAL but no matching QUEUE/ADR entry.
+**Detection:** Report marked FINAL but no matching decision log entry.
 **First seen:** ---
 
-## F9: Doc-to-Command Disconnect (distill, 2026-08-08)
+## Doc-to-Command Disconnect
 
-**Symptom:** A workflow is documented procedurally in a research doc (e.g. sqlite3 -readonly preamble, git log + diff + show verification flow) but NOT packaged as a command/skill. Agents hand-assemble bash sequences on every run instead of invoking a named primitive.
-**Root cause:** research-pipeline gate scripts check evidence-file existence and keyword presence, but do NOT verify that the documented bash preamble (or `-readonly` flag) was actually invoked; no trajectory-frequency feedback loop exists to surface repeated manual patterns.
-**Fix:** research-distill.sh now queries hordecode.db trajectory frequency per pattern; research-gate.sh enforces `## Tooling Preamble` field in evidence.md for bash-heavy phases; missing commands auto-flagged when trajectory hits >1000 and doc exists without `.mimocode/command/` entry.
-**Detection:** research-distill.sh trajectory query shows >1000 hits for a pattern whose doc procedure has no corresponding `.hordecode/command/` or `~/.local/bin/` entry.
-**First seen:** 2026-08-08 distill pass (distill-report.md §7-9: 55K+ git-verify, 1.3K sqlite3, 7.7K grep-error-TS)
+**Symptom:** A workflow is documented procedurally in a research doc but NOT packaged as a command/skill. Agents hand-assemble long bash sequences on every run instead of invoking a named primitive.
+**Root cause:** research-pipeline gate scripts check evidence-file existence and keyword presence, but do NOT verify that the documented bash preamble was actually invoked; no usage-frequency feedback loop exists to surface repeated manual patterns.
+**Fix:** research-gate.sh enforces `## Tooling Preamble` field in evidence.md for bash-heavy phases; record repeated manual command patterns in run findings and turn them into a named primitive when they recur.
+**Detection:** the same manual command sequence appears across runs without a corresponding skill or command entry.
+**First seen:** ---

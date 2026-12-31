@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import path from "path"
+import { Effect, Layer } from "effect"
+import { layerFromPath } from "@opencode-ai/core/database/database"
 import { ReadLedger } from "../../src/tool/read-ledger"
 import { assertFileRead } from "../../src/tool/read-state"
 
@@ -9,6 +11,11 @@ let dir: string
 let file: string
 const sid = "ses_ledger_test"
 const ctx = (messages: unknown[] = []) => ({ sessionID: sid, messages }) as never
+
+// The fallback asks the database for older read parts, so its tables must exist when this file runs alone.
+beforeAll(() =>
+  Effect.runPromise(Effect.scoped(Layer.build(layerFromPath(process.env.OPENCODE_DB!))).pipe(Effect.asVoid)),
+)
 
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "read-ledger-")))
@@ -82,5 +89,108 @@ describe("read ledger", () => {
     recordRead()
     rmSync(file)
     expect(ReadLedger.check(sid, file)).toBe("current")
+  })
+
+  test("a full-context child inherits the parent's reads at the fork point", () => {
+    recordRead()
+    ReadLedger.fork(sid, "ses_fork_child")
+    expect(() => assertFileRead({ sessionID: "ses_fork_child", messages: [] } as never, file, "edit")).not.toThrow()
+  })
+
+  test("a fresh-context child keeps its own empty ledger", () => {
+    recordRead()
+    expect(() => assertFileRead({ sessionID: "ses_fresh_child", messages: [] } as never, file, "edit")).toThrow(
+      "has not been read in this conversation",
+    )
+  })
+
+  test("a file changed after the parent read is still stale for the inherited child", () => {
+    recordRead()
+    writeFileSync(file, "changed elsewhere\n")
+    ReadLedger.fork(sid, "ses_fork_child")
+    expect(() => assertFileRead({ sessionID: "ses_fork_child", messages: [] } as never, file, "edit")).toThrow(
+      "changed on disk",
+    )
+  })
+
+  test("apply_patch records update, add and move paths from patchText and result metadata", () => {
+    const updated = path.join(dir, "updated.txt")
+    const added = path.join(dir, "added.txt")
+    const movedFrom = path.join(dir, "old.txt")
+    const movedTo = path.join(dir, "new.txt")
+    writeFileSync(updated, "one\n")
+    writeFileSync(added, "two\n")
+    writeFileSync(movedTo, "three\n")
+    ReadLedger.note({
+      sessionID: sid,
+      tool: "apply_patch",
+      args: {
+        patchText: [
+          "*** Begin Patch",
+          `*** Update File: ${updated}`,
+          "@@",
+          "-one",
+          "+ONE",
+          `*** Add File: ${added}`,
+          "+two",
+          `*** Update File: ${movedFrom}`,
+          `*** Move to: ${movedTo}`,
+          "@@",
+          "-old",
+          "+three",
+          "*** End Patch",
+        ].join("\n"),
+      },
+    })
+    for (const target of [updated, added, movedTo]) {
+      expect(() => assertFileRead(ctx([]), target, "edit")).not.toThrow()
+    }
+
+    ReadLedger.clear(sid)
+    const resultFile = path.join(dir, "result-moved.txt")
+    writeFileSync(resultFile, "four\n")
+    ReadLedger.note({
+      sessionID: sid,
+      tool: "apply_patch",
+      args: { patchText: "*** Begin Patch\n*** Update File: nowhere.txt\n*** Move to: elsewhere.txt\n*** End Patch" },
+      result: { files: [{ filePath: path.join(dir, "nowhere.txt"), movePath: resultFile, type: "move" }] },
+    })
+    expect(() => assertFileRead(ctx([]), resultFile, "edit")).not.toThrow()
+  })
+
+  test("a completed apply_patch part in the conversation satisfies the gate; an error part does not", () => {
+    const patchText = `*** Begin Patch\n*** Update File: ${file}\n@@\n-one\n+two\n*** End Patch`
+    const part = (status: string) => ({
+      parts: [
+        {
+          type: "tool",
+          tool: "apply_patch",
+          state: { status, input: { patchText }, time: { start: Date.now() - 5, end: Date.now() } },
+        },
+      ],
+    })
+    expect(() => assertFileRead(ctx([part("error")]), file, "edit")).toThrow("has not been read in this conversation")
+    expect(() => assertFileRead(ctx([part("completed")]), file, "edit")).not.toThrow()
+  })
+
+  test("a file written in the last millisecond of the part is not taken for a later change", () => {
+    const end = 1_790_000_000_000
+    const part = {
+      parts: [
+        {
+          type: "tool",
+          tool: "apply_patch",
+          state: {
+            status: "completed",
+            input: { patchText: `*** Begin Patch\n*** Update File: ${file}\n@@\n-one\n+two\n*** End Patch` },
+            time: { start: end - 5, end },
+          },
+        },
+      ],
+    }
+    utimesSync(file, end / 1000, (end + 0.7) / 1000)
+    expect(() => assertFileRead(ctx([part]), file, "edit")).not.toThrow()
+    utimesSync(file, end / 1000, (end + 2) / 1000)
+    expect(() => assertFileRead(ctx([part]), file, "edit")).toThrow("changed on disk")
   })
 })

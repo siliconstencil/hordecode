@@ -7,7 +7,6 @@ import { ApplyPatchTool } from "./apply-patch"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
-import { MemoryTool } from "./memory"
 import { QuestionTool } from "./question"
 import { ReadTool } from "./read"
 import { SkillTool } from "./skill"
@@ -38,7 +37,6 @@ export const node = makeLocationNode({
     EditTool.node,
     GlobTool.node,
     GrepTool.node,
-    MemoryTool.node,
     QuestionTool.node,
     ReadTool.node,
     SkillTool.node,

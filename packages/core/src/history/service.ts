@@ -1,16 +1,17 @@
 import { Context, Effect, Layer } from "effect"
 import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { Database } from "../storage"
+import { ColdStorage } from "../database/cold"
 import { MessageTable, PartTable } from "../session/session.sql"
 import type { MessageID, PartID } from "../session/schema"
-import { Config } from "../config/index"
-import { Bus } from "@opencode-ai/bus"
 import { InstanceRef } from "../effect/instance-ref"
+import { ProjectID } from "@opencode-ai/project/schema"
 import { buildFtsQuery } from "./fts-query"
+import { HistoryLatency } from "./latency"
 import { basePartId } from "./chunk"
 import type { Kind } from "./extract"
-import { layer as writerLayer, Service as WriterService } from "./writer"
-import { layer as backfillLayer, Service as BackfillService } from "./backfill"
+import { Service as WriterService } from "./writer"
+import { Service as BackfillService } from "./backfill"
 
 export type SearchHit = {
   part_id: string
@@ -59,6 +60,12 @@ export type PartDetail = {
   attachments: PartAttachment[]
 }
 
+// Every folder without git has the one project id "global", so the id alone let a "project" search answer with the
+// talk of any other such folder. Memory splits them by folder the same way
+// (session/checkpoint-paths.ts projectMemoryKey); MiMo v0.1.11 history/service.ts filters by id only.
+const sharedDirectory = (instance: { directory: string; project: { id: string } }) =>
+  instance.project.id === ProjectID.global ? instance.directory : undefined
+
 export interface Interface {
   readonly get: (input: {
     part_id: string
@@ -75,7 +82,22 @@ export interface Interface {
     time_after?: number
     time_before?: number
     limit?: number
+    /** The running turn: its own request and calls are no history of the caller. */
+    current?: { session_id: string; since: number }
   }) => Effect.Effect<SearchHit[]>
+
+  // Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 have no archive tiers.
+  // Catalogue hits (archived sessions whose title, topics or directory match) and,
+  // with deep, full-text hits inside the archived month files.
+  readonly searchArchive: (input: {
+    query: string
+    scope?: "project" | "global"
+    session_id?: string
+    time_after?: number
+    time_before?: number
+    limit?: number
+    deep?: boolean
+  }) => Effect.Effect<{ catalog: ColdStorage.CatalogHit[]; deep: SearchHit[]; unread: string[] }>
 
   readonly around: (input: {
     message_id: string
@@ -166,17 +188,12 @@ function sliceText(text: string, offsetInput?: number, lengthInput?: number) {
   }
 }
 
-export const defaultLayer = Layer.suspend(() =>
-  Layer.mergeAll(layer, writerLayer, backfillLayer).pipe(
-    Layer.provide(Config.defaultLayer),
-    Layer.provide(Bus.defaultLayer),
-  ),
-)
-
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const get = Effect.fn("History.get")(function* (input: Parameters<Interface["get"]>[0]) {
+      // Fork addition: a history hit in a cold session restores it before the part is read.
+      yield* Effect.promise(() => ColdStorage.ensureHotForPartAsync(Database.Path, input.part_id))
       const row = Database.use((db) =>
         db
           .select({ message_id: PartTable.message_id, data: PartTable.data })
@@ -220,6 +237,11 @@ export const layer = Layer.effect(
           throw new Error("History.search: instance required for project scope - use scope=global for cross-project search")
         conditions.push("history_fts.project_id = ?")
         params.push(instance.project.id)
+        const directory = sharedDirectory(instance)
+        if (directory !== undefined) {
+          conditions.push("EXISTS (SELECT 1 FROM session WHERE session.id = history_fts.session_id AND rtrim(session.directory, '/') = rtrim(?, '/'))")
+          params.push(directory)
+        }
       }
 
       if (input.session_id) {
@@ -244,6 +266,18 @@ export const layer = Layer.effect(
         params.push(input.time_before)
       }
 
+      // Hordecode D3: hidden checkpoint-writer child sessions repeat the parent's content, so their
+      // rows are left out (4 of 10 hits measured); MiMo v0.1.16 history/service.ts has no such filter.
+      conditions.push(
+        "NOT EXISTS (SELECT 1 FROM session WHERE session.id = history_fts.session_id AND session.parent_id IS NOT NULL AND session.title LIKE 'checkpoint-writer: %')",
+      )
+      // Hordecode-own: a search found the words of its own request and of earlier searches and
+      // was read as an answer. The running turn is left out, and so are search calls unless a tool is asked for.
+      if (input.current) {
+        conditions.push("NOT (history_fts.session_id = ? AND history_fts.time_created >= ?)")
+        params.push(input.current.session_id, input.current.since)
+      }
+      if (!input.tool_name) conditions.push("(history_fts.tool_name IS NULL OR history_fts.tool_name <> 'history')")
       const whereClause = conditions.length > 0 ? `AND ${conditions.join(" AND ")}` : ""
       // Legacy chunk rows (`part#N`) may remain until the rebuild completes.
       // Over-fetch so one part cannot fill LIMIT before dedupe (MiMo 0.1.16
@@ -253,7 +287,7 @@ export const layer = Layer.effect(
         SELECT history_fts.part_id, history_fts.session_id, history_fts.message_id,
                history_fts.project_id, history_fts.kind, history_fts.tool_name,
                history_fts.time_created,
-               snippet(history_fts_idx, 0, '<<', '>>', '...', 32) AS snippet,
+               snippet(history_fts_idx, 0, '', '', '...', 32) AS snippet,
                bm25(history_fts_idx) AS score
         FROM history_fts_idx
         CROSS JOIN history_fts ON history_fts.rowid = history_fts_idx.rowid
@@ -262,7 +296,10 @@ export const layer = Layer.effect(
         ORDER BY score
         LIMIT ?
       `
+      const searchStart = performance.now()
       const rows = Database.Client().$client.query(sqlText).all(ftsQuery, ...params, fetchLimit) as Row[]
+      // Fork addition: feeds the archive trigger (history search p95).
+      HistoryLatency.record(performance.now() - searchStart)
       const seen = new Set<string>()
       const hits: SearchHit[] = []
       for (const r of rows) {
@@ -285,6 +322,50 @@ export const layer = Layer.effect(
       return hits
     })
 
+    const searchArchive = Effect.fn("History.searchArchive")(function* (input: Parameters<Interface["searchArchive"]>[0]) {
+      const ftsQuery = buildFtsQuery(input.query)
+      if (!ftsQuery) return { catalog: [], deep: [], unread: [] }
+      const limit = Math.min(input.limit ?? 10, HARD_CAP)
+      let projectID: string | undefined
+      let directory: string | undefined
+      if ((input.scope ?? "project") === "project") {
+        const instance = yield* InstanceRef
+        if (!instance)
+          throw new Error("History.searchArchive: instance required for project scope - use scope=global for cross-project search")
+        projectID = instance.project.id
+        directory = sharedDirectory(instance)
+      }
+      const catalog = ColdStorage.searchCatalog(Database.Path, ftsQuery, { projectID, directory, limit: Math.min(limit, 10) })
+      if (!input.deep) return { catalog, deep: [], unread: [] }
+      const unread: string[] = []
+      const deep = yield* Effect.promise(() =>
+        ColdStorage.searchDeep(Database.Path, ftsQuery, {
+          projectID,
+          directory,
+          sessionID: input.session_id,
+          timeAfter: input.time_after,
+          timeBefore: input.time_before,
+          limit,
+          onUnread: (file) => unread.push(file),
+        }),
+      )
+      return {
+        catalog,
+        unread,
+        deep: deep.map((hit) => ({
+          part_id: hit.part_id,
+          session_id: hit.session_id,
+          message_id: hit.message_id,
+          project_id: hit.project_id,
+          kind: hit.kind as Kind,
+          tool_name: hit.tool_name,
+          snippet: hit.snippet,
+          score: hit.score,
+          time_created: hit.time_created,
+        })),
+      }
+    })
+
     const around = Effect.fn("History.around")(function* (input: Parameters<Interface["around"]>[0]) {
       const before = input.before ?? 5
       const after = input.after ?? 5
@@ -300,6 +381,8 @@ export const layer = Layer.effect(
           .get(),
       )
       if (!anchor) return { session_id: "", messages: [] }
+      // Fork addition: the parts of an archived session come back before they are read.
+      yield* Effect.promise(() => ColdStorage.ensureHotAsync(Database.Path, anchor.session_id))
 
       const beforeRows = Database.use((db) =>
         db
@@ -391,6 +474,6 @@ export const layer = Layer.effect(
       return { session_id: anchor.session_id, messages: out }
     })
 
-    return Service.of({ search, around, get })
+    return Service.of({ search, searchArchive, around, get })
   }),
 )

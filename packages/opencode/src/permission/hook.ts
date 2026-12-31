@@ -12,11 +12,13 @@ export function status(exit: Exit.Exit<void, PermissionV1.Error>): "allow" | "de
 }
 
 export const ask =
-  <R>(inner: (input: PermissionV1.AskInput) => Effect.Effect<void, PermissionV1.Error, R>) =>
-  (request: PermissionV1.AskInput) => {
-    if (request.denyOnly) return inner(request)
+  <R>(
+    inner: (input: PermissionV1.AskInput, abortSignal?: AbortSignal, onShown?: () => void) => Effect.Effect<void, PermissionV1.Error, R>,
+  ) =>
+  (request: PermissionV1.AskInput, abortSignal?: AbortSignal, onShown?: () => void) => {
+    if (request.denyOnly) return inner(request, abortSignal, onShown)
     const input = { ...request, id: request.id ?? PermissionV1.ID.ascending() }
-    return inner(input).pipe(
+    return inner(input, abortSignal, onShown).pipe(
       Effect.onExit((exit) =>
         Effect.gen(function* () {
           const decided = status(exit)

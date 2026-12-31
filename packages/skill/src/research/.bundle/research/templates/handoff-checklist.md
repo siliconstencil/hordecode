@@ -1,6 +1,6 @@
-# Handoff Redaction Checklist -- MP handoff (reference, S4)
+# Handoff Redaction Checklist (reference)
 
-> Apply before checkpoint writer / MEMORY.md append. MP handoff's redaction rules as checklist, not a new phase.
+> Apply before checkpoint writer / MEMORY.md append. Redaction rules as checklist, not a new phase.
 
 - [ ] No secrets in handoff (tokens, service suffixes, personal names beyond role)
 - [ ] No system prompt leakage
@@ -9,4 +9,4 @@
 - [ ] Source lines kept or explicitly marked UNCORROBORATED
 - [ ] Token budget noted (handoff <= 3K)
 
-Derived from MP handoff redaction pattern (S4, reference only). Gate: manual review, not mechanical exit-code.
+Reference only. Gate: manual review, not mechanical exit-code.

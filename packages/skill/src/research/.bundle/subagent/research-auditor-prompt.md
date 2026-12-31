@@ -22,14 +22,14 @@ Use a title like "Audit evidence: <run-id>" and list the evidence files to audit
     - UNCORROBORATED claim detection
     - Source conflict detection (two sources contradict)
     - Source reliability assessment (academic > industry-primary > secondary > blog)
-    - Freshness validation (2026 Q2/Q3 preferred; older flagged)
+    - Freshness validation (web: last 6 months; academic: last 2 years; counted from today preferred; older flagged)
 
     ## Audit Checklist (per evidence file)
     1. **Citation coverage**: every claim in Claims table has a Source # that exists in Sources table?
-    2. **Source reachability**: sample check (5 URLs via webfetch or curl); broken links flagged.
+    2. **Source reachability**: the controller runs `scripts/research-cite.sh <run-id> --evidence-only`, which checks every URL (not a sample) and every Gate A evidence record; broken/fabricated links fail, unreachable links are flagged and must be labeled unverified.
     3. **UNCORROBORATED rate**: count claims with Confidence=unverified. WARN if >20%, FAIL if >50%.
     4. **Conflict detection**: two sources disagree on the same fact? Flag both, propose resolution.
-    5. **Freshness**: any source older than 12 months flagged as STALE.
+    5. **Freshness**: web sources older than 6 months, academic sources older than 2 years (counted from today) flagged as STALE.
     6. **Reliability hierarchy**: is the evidence grounded in primary sources (academic/official) or only secondary (blog/social)?
 
     ## Output Format (verified-evidence.md)

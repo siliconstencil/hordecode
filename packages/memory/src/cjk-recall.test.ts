@@ -8,6 +8,7 @@ import os from "os"
 import path from "path"
 import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 
@@ -31,6 +32,7 @@ async function withMemory<A>(fn: (memory: MemoryService.Interface, db: unknown) 
   const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
     Layer.provide(dbLayer),
     Layer.provide(configLayer),
+    Layer.provide(memoryLockDeps),
   )
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {
@@ -70,6 +72,7 @@ describe("memory CJK recall", () => {
         (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
           Layer.provide(dbLayer),
           Layer.provide(makeConfigLayer()),
+          Layer.provide(memoryLockDeps),
         ),
         dbLayer,
       )
@@ -102,7 +105,7 @@ describe("memory CJK recall", () => {
   })
 
   test("backfills rows whose index was rebuilt over an empty body_idx", async () => {
-    // Field state of 2026-12-06: every row had body_idx = '' and memory_fts_idx had been
+    // Every row had body_idx = '' and memory_fts_idx had been
     // rebuilt from that column under the old fallback triggers; the next init died with
     // SQLITE_CORRUPT_VTAB on the first backfill UPDATE.
     const root = os.tmpdir()
@@ -114,6 +117,7 @@ describe("memory CJK recall", () => {
         (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
           Layer.provide(dbLayer),
           Layer.provide(makeConfigLayer()),
+          Layer.provide(memoryLockDeps),
         ),
         dbLayer,
       )
@@ -159,6 +163,7 @@ describe("memory CJK recall", () => {
         (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
           Layer.provide(dbLayer),
           Layer.provide(makeConfigLayer()),
+          Layer.provide(memoryLockDeps),
         ),
         dbLayer,
       )

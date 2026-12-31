@@ -1,16 +1,16 @@
 import { describe, test, expect } from "bun:test"
-import { isIdleCheckpointEligible, countIdleSignals, IDLE_TRIGGER_CONFIG } from "./checkpoint"
+import { isIdleCheckpointEligible, countIdleSignals, idleDeltaStart, IDLE_TRIGGER_CONFIG } from "./checkpoint"
 
 describe("idle checkpoint predicate", () => {
   test("threshold config documented", () => {
-    expect(IDLE_TRIGGER_CONFIG.minUserTurns).toBe(3)
+    expect("minUserTurns" in IDLE_TRIGGER_CONFIG).toBe(false)
     expect(IDLE_TRIGGER_CONFIG.minToolCalls).toBe(2)
     expect(IDLE_TRIGGER_CONFIG.debounceMs).toBe(30_000)
   })
 
-  test("eligible by user turns (≥3)", () => {
-    expect(isIdleCheckpointEligible({ userTurns: 3, toolCalls: 0 })).toBe(true)
-    expect(isIdleCheckpointEligible({ userTurns: 5, toolCalls: 0 })).toBe(true)
+  test("user turns alone are not eligible (Q&A-only delta)", () => {
+    expect(isIdleCheckpointEligible({ userTurns: 3, toolCalls: 0 })).toBe(false)
+    expect(isIdleCheckpointEligible({ userTurns: 5, toolCalls: 1 })).toBe(false)
   })
 
   test("eligible by tool calls (≥2)", () => {
@@ -72,7 +72,7 @@ describe("idle checkpoint predicate", () => {
     const { userTurns, toolCalls } = countIdleSignals(mixed as any)
     expect(userTurns).toBe(3)
     expect(toolCalls).toBe(0)
-    expect(isIdleCheckpointEligible({ userTurns, toolCalls })).toBe(true)
+    expect(isIdleCheckpointEligible({ userTurns, toolCalls })).toBe(false)
   })
 
   test("synthetic-only reminder does not count as a user turn", () => {
@@ -98,5 +98,54 @@ describe("idle checkpoint predicate", () => {
     const { userTurns, toolCalls } = countIdleSignals(mixed as any)
     expect(userTurns).toBe(1)
     expect(toolCalls).toBe(0)
+  })
+
+  test("idleDeltaStart starts after the later of watermark and review mark", () => {
+    const m = (id: string, role: string, parts: any[] = [{ type: "text", text: id }]) => ({ info: { id, role }, parts })
+    const msgs = [
+      m("a", "user"),
+      m("b", "assistant", [{ type: "tool" }, { type: "tool" }]),
+      m("c", "user"),
+      m("d", "assistant", [{ type: "text", text: "answer" }]),
+      m("e", "user"),
+      m("f", "assistant", [{ type: "tool" }]),
+    ]
+    expect(idleDeltaStart(msgs, [undefined, undefined])).toBe(0)
+    expect(idleDeltaStart(msgs, ["b", undefined])).toBe(2)
+    expect(idleDeltaStart(msgs, ["b", "d"])).toBe(4)
+    expect(idleDeltaStart(msgs, ["d", "b"])).toBe(4)
+    // a mark that left the filtered slice is ignored
+    expect(idleDeltaStart(msgs, ["gone", "b"])).toBe(2)
+  })
+
+  test("a mark inside a turn does not count the tool calls it already covers", () => {
+    const m = (id: string, role: string, parts: any[]) => ({ info: { id, role }, parts })
+    const msgs = [
+      m("u", "user", [{ type: "text", text: "work" }]),
+      m("t", "assistant", [{ type: "tool" }, { type: "tool" }]),
+      m("x", "assistant", [{ type: "text", text: "done" }]),
+    ]
+    const signals = countIdleSignals(msgs.slice(idleDeltaStart(msgs, ["t"])) as any)
+    expect(signals.toolCalls).toBe(0)
+    expect(isIdleCheckpointEligible(signals)).toBe(false)
+  })
+
+  test("a delta of Q&A turns after a reviewed mark is not eligible; two new tool calls are", () => {
+    const m = (id: string, role: string, parts: any[]) => ({ info: { id, role }, parts })
+    const msgs = [
+      m("a", "user", [{ type: "text", text: "do it" }]),
+      m("b", "assistant", [{ type: "tool" }, { type: "tool" }, { type: "tool" }]),
+      m("c", "user", [{ type: "text", text: "q1" }]),
+      m("d", "assistant", [{ type: "text", text: "a1" }]),
+      m("e", "user", [{ type: "text", text: "q2" }]),
+      m("f", "assistant", [{ type: "text", text: "a2" }]),
+      m("g", "user", [{ type: "text", text: "q3" }]),
+      m("h", "assistant", [{ type: "text", text: "a3" }]),
+    ]
+    const qa = countIdleSignals(msgs.slice(idleDeltaStart(msgs, ["b"])) as any)
+    expect(qa.userTurns).toBe(3)
+    expect(isIdleCheckpointEligible(qa)).toBe(false)
+    const work = [...msgs, m("i", "user", [{ type: "text", text: "edit" }]), m("j", "assistant", [{ type: "tool" }, { type: "tool" }])]
+    expect(isIdleCheckpointEligible(countIdleSignals(work.slice(idleDeltaStart(work, ["b", "h"])) as any))).toBe(true)
   })
 })

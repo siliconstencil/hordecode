@@ -90,6 +90,15 @@ done
 INSTALL_DIR=$HOME/.hordecode/bin
 mkdir -p "$INSTALL_DIR"
 
+# The OS decides the executable name (.exe on Windows) for --binary installs too.
+raw_os=$(uname -s)
+os=$(echo "$raw_os" | tr '[:upper:]' '[:lower:]')
+case "$raw_os" in
+  Darwin*) os="darwin" ;;
+  Linux*) os="linux" ;;
+  MINGW*|MSYS*|CYGWIN*) os="windows" ;;
+esac
+
 # If --binary is provided, skip all download/detection logic
 if [ -n "$binary_path" ]; then
     if [ ! -f "$binary_path" ]; then
@@ -98,14 +107,6 @@ if [ -n "$binary_path" ]; then
     fi
     specific_version="local"
 else
-    raw_os=$(uname -s)
-    os=$(echo "$raw_os" | tr '[:upper:]' '[:lower:]')
-    case "$raw_os" in
-      Darwin*) os="darwin" ;;
-      Linux*) os="linux" ;;
-      MINGW*|MSYS*|CYGWIN*) os="windows" ;;
-    esac
-
     arch=$(uname -m)
     if [[ "$arch" == "aarch64" ]]; then
       arch="arm64"
@@ -448,9 +449,29 @@ install_tree() {
 
 install_from_binary() {
     print_message info "\n${MUTED}Installing ${NC}horde ${MUTED}from: ${NC}$binary_path"
-    cp "$binary_path" "${INSTALL_DIR}/$APP"
-    chmod 755 "${INSTALL_DIR}/$APP"
-    ln -sf "$APP" "${INSTALL_DIR}/horde"
+    local exe="$APP"
+    [ "$os" = "windows" ] && exe="$APP.exe"
+    # Replace through a temp file in the same directory and a rename: a running binary keeps its old
+    # inode, and macOS does not reuse a code-signature cache for a file rewritten in place.
+    local tmp="${INSTALL_DIR}/.${exe}.tmp.$$"
+    cp "$binary_path" "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "${INSTALL_DIR}/$exe"
+    # The binary resolves runtime/ and vendor/ (onnxruntime, wasm assets) from its own directory; copy the ones
+    # that sit next to the given binary, as install_tree does for an archive.
+    local src_dir
+    src_dir="$(cd "$(dirname "$binary_path")" && pwd)"
+    for extra in runtime vendor; do
+        if [ -d "$src_dir/$extra" ] && [ "$src_dir" != "$INSTALL_DIR" ]; then
+            rm -rf "${INSTALL_DIR:?}/$extra"
+            cp -R "$src_dir/$extra" "$INSTALL_DIR/$extra"
+        fi
+    done
+    if [ "$os" = "windows" ]; then
+        cp -f "$INSTALL_DIR/$exe" "$INSTALL_DIR/horde.exe"
+    else
+        ln -sf "$APP" "${INSTALL_DIR}/horde"
+    fi
 }
 
 if [ -n "$binary_path" ]; then

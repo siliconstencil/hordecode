@@ -166,7 +166,7 @@ A package with zero LAGGING and zero UPSTREAM_ONLY rows is at parity. LAGGING an
 
 ${table(rootKeys)}
 
-Upstream infrastructure that Hordecode cannot run (\`infra/\`, \`sst.config.ts\`, \`github/\`, \`STATS.md\`, the \`stats\`/\`deploy\`/\`docs-update\`/\`opencode\` workflows, the translated READMEs, \`artifacts/\`) is kept at parity on purpose: it is not part of the product, and keeping it identical to upstream makes every port a clean fast-forward for those paths. It is never rebranded or hand-edited. Workflows that upstream deleted are kept in place under the zero-delete rule and show as FORK_ONLY until the maintainer decides otherwise.
+Upstream infrastructure that Hordecode cannot run (\`infra/\`, \`sst.config.ts\`, \`github/\`, \`STATS.md\`, the \`stats\`/\`deploy\`/\`docs-update\`/\`opencode\` workflows, \`artifacts/\`) is kept at parity on purpose: it is not part of the product, and keeping it identical to upstream makes every port a clean fast-forward for those paths. It is never rebranded or hand-edited. Workflows that upstream deleted are kept in place under the zero-delete rule and show as FORK_ONLY until the maintainer decides otherwise.
 
 ## Working rules
 

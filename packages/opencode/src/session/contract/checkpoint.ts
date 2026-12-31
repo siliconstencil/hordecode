@@ -5,7 +5,7 @@ const SAFE = /^[A-Za-z0-9_-]+$/
 
 // core.hooksPath points at the null device so no repository hook (reference-transaction, ...) runs.
 const git = (dir: string, args: string[]) =>
-  spawnSync("git", ["-c", `core.hooksPath=${os.devNull}`, "-C", dir, ...args], { encoding: "utf8" })
+  spawnSync("git", ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", dir, ...args], { encoding: "utf8" })
 
 /**
  * Point refs/hordecode/contract/<session>/<contract id> at the current HEAD. A lightweight ref only: no

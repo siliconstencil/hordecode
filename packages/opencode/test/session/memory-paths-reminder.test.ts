@@ -22,6 +22,27 @@ describe("memory paths reminder", () => {
     expect(text).toContain(`${SESSION_MEMORY_DIR_MARKER} ${dir}/`)
   })
 
+  test("states the real state of the project file", () => {
+    const missingRo = buildMemoryPathsReminderText({
+      projectMemoryFile,
+      sessionDir: dir,
+      projectMemoryExists: false,
+      writable: false,
+    })
+    expect(missingRo).not.toContain(projectMemoryFile)
+    expect(missingRo).toContain("none exists")
+    const missingRw = buildMemoryPathsReminderText({
+      projectMemoryFile,
+      sessionDir: dir,
+      projectMemoryExists: false,
+      writable: true,
+    })
+    expect(missingRw).toContain(`${projectMemoryFile} (not created yet)`)
+    expect(buildMemoryPathsReminderText({ projectMemoryFile, sessionDir: dir, projectMemoryExists: true })).toContain(
+      `- Project memory: ${projectMemoryFile}\n`,
+    )
+  })
+
   test("fires on the newest unsent user message", () => {
     const msgs = [user("u1"), assistant("a1"), user("u2")]
     expect(String(memoryPathsReminderTarget({ messages: msgs, sessionID: "ses_test", dir })?.info.id)).toBe("u2")

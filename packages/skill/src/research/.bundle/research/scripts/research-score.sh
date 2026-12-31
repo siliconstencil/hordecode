@@ -11,7 +11,6 @@
 # gather: evidence-*.md, verify: verified-evidence.md, filter: filtered-evidence.md,
 # synthesize: report.md, decide: decision.md, eval: metrics.md), because the deliverable is
 # where the structure lives.
-# HC-22: ask is scored from ask.evidence; the stage skills name every scored artifact.
 # Vocabulary counts as one bounded check per phase: repeating a word, or appending a block of
 # expected words, cannot lift a score past that check's share of the phase.
 
@@ -40,7 +39,7 @@ case "${PHASE}" in
   eval) DELIVERABLES=("${FINDINGS_DIR}/metrics.md") ;;
   *) DELIVERABLES=() ;;
 esac
-INPUT_FILE=$(mktemp)
+INPUT_FILE="${FINDINGS_DIR}/.score-input.$"
 trap 'rm -f "${INPUT_FILE}"' EXIT
 cat "${EVIDENCE_FILE}" > "${INPUT_FILE}"
 SCORED="${PHASE}.evidence"
@@ -81,7 +80,7 @@ has() { grep -qiE -- "$1" "${INPUT_FILE}" && echo 1 || echo 0; }
 capped() {
   local n=$1 d=$2
   if [[ ${d} -eq 0 ]]; then echo 0; return; fi
-  echo "scale=2; if (${n} / ${d} > 1) 1 else ${n} / ${d}" | bc
+  awk -v n="${n}" -v d="${d}" 'BEGIN { v = n / d; if (v > 1) v = 1; printf "%.2f", v }'
 }
 
 # Share of the given regexes that appear at least once (one bounded vocabulary check).
@@ -117,7 +116,6 @@ claim_source_ratio() {
 echo "research-score ${PHASE} (${SCORED}):" >&2
 case "${PHASE}" in
   ask)
-    # HC-22: ask is scored from ask.evidence; it has no second deliverable.
     check question "$(has 'original question|verbatim')" "(verbatim question recorded)"
     check scope "$(has 'clarified scope')" "(clarified scope recorded)"
     check out_of_scope "$(has 'out of scope')" "(out-of-scope recorded)"
@@ -182,8 +180,8 @@ case "${PHASE}" in
     check confidence "$(capped "${CONF}" "${SRC}")" "(${CONF}/${SRC} source rows carry a confidence or reliability label)"
     check preamble "$(has 'tooling preamble')" "(Tooling Preamble present)"
     if [[ ${URL_COUNT} -ge 2 ]]; then
-      D=$(echo "scale=2; ${DOMAIN_COUNT} / ${URL_COUNT}" | bc)
-      check diversity "$(echo "scale=2; if (${D} >= 0.3) 1 else ${D} / 0.3" | bc)" "(${DOMAIN_COUNT} domains over ${URL_COUNT} URLs)"
+      D=$(awk -v a="${DOMAIN_COUNT}" -v b="${URL_COUNT}" 'BEGIN { printf "%.2f", a / b }')
+      check diversity "$(awk -v d="${D}" 'BEGIN { if (d >= 0.3) printf "1.00"; else printf "%.2f", d / 0.3 }')" "(${DOMAIN_COUNT} domains over ${URL_COUNT} URLs)"
     fi
     ;;
   verify)
@@ -191,8 +189,8 @@ case "${PHASE}" in
     if [[ ${CLAIMS_TOTAL} -eq 0 ]]; then
       check uncorroborated_rate 0 "(no claims table to audit)"
     else
-      R=$(echo "scale=2; ${CLAIMS_UNCORROBORATED} / ${CLAIMS_TOTAL}" | bc)
-      check uncorroborated_rate "$(echo "if (${R} < 0.2) 1 else if (${R} < 0.5) 0.5 else 0" | bc)" "(${CLAIMS_UNCORROBORATED}/${CLAIMS_TOTAL} claims uncorroborated, <0.2 expected)"
+      R=$(awk -v a="${CLAIMS_UNCORROBORATED}" -v b="${CLAIMS_TOTAL}" 'BEGIN { printf "%.2f", a / b }')
+      check uncorroborated_rate "$(awk -v r="${R}" 'BEGIN { if (r < 0.2) printf "1.00"; else if (r < 0.5) printf "0.50"; else print 0 }')" "(${CLAIMS_UNCORROBORATED}/${CLAIMS_TOTAL} claims uncorroborated, <0.2 expected)"
     fi
     check verdict "$(has 'verdict|PASS|WARN|FAIL')" "(audit verdict present)"
     check preamble "$(has 'tooling preamble')" "(Tooling Preamble present)"
@@ -208,7 +206,7 @@ case "${PHASE}" in
   synthesize)
     check citation_table "$(has 'citation table|## sources|references')" "(citation table present)"
     A=$(claim_source_ratio)
-    check citation_accuracy "$(echo "scale=2; if (${A} >= 0.8) 1 else ${A}" | bc)" "(${CLAIMS_SOURCED}/${CLAIMS_TOTAL} claim rows cite a source, 0.8 expected)"
+    check citation_accuracy "$(awk -v a="${A}" 'BEGIN { if (a >= 0.8) printf "1.00"; else printf "%.2f", a }')" "(${CLAIMS_SOURCED}/${CLAIMS_TOTAL} claim rows cite a source, 0.8 expected)"
     SRC=$(count_rows 'sources|citation')
     check sources "$(capped "${SRC}" 3)" "(${SRC} source rows, 3 expected)"
     check structure "$(family 'executive summary|summary' 'finding' 'gap' 'recommend')" "(bounded word check)"
@@ -236,8 +234,8 @@ case "${PHASE}" in
 esac
 
 SUM=0
-for c in "${CHECKS[@]}"; do SUM=$(echo "scale=2; ${SUM} + ${c#*=}" | bc); done
-SCORE=$(echo "scale=2; ${SUM} / ${#CHECKS[@]}" | bc)
+for c in "${CHECKS[@]}"; do SUM=$(awk -v s="${SUM}" -v v="${c#*=}" 'BEGIN { printf "%.4f", s + v }'); done
+SCORE=$(awk -v s="${SUM}" -v n="${#CHECKS[@]}" 'BEGIN { printf "%.2f", s / n }')
 case "${SCORE}" in .*) SCORE="0${SCORE}" ;; esac
 
 echo "${SCORE}" > "${SCORE_FILE}"

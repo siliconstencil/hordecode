@@ -78,13 +78,21 @@ function createEventStream() {
   return { push, close, stream }
 }
 
-function createHarness(messages: Record<string, SessionMessageResponse> = {}) {
+function createHarness(
+  messages: Record<string, SessionMessageResponse> = {},
+  sessions: Record<string, { parentID?: string; directory?: string }> = {},
+  timing?: ACPEvent.SubscriptionTiming,
+) {
   const updates: SessionUpdateParams[] = []
   const calls = {
     eventSubscribe: 0,
     message: 0,
   }
   const events = createEventStream()
+  const info = (sessionID: string) =>
+    sessions[sessionID]
+      ? { id: sessionID, parentID: sessions[sessionID].parentID, directory: sessions[sessionID].directory ?? "/" }
+      : { id: "ses_loaded" }
   const sdk = {
     global: {
       event: (options?: { signal?: AbortSignal }) => {
@@ -97,7 +105,7 @@ function createHarness(messages: Record<string, SessionMessageResponse> = {}) {
         calls.message++
         return Promise.resolve({ data: messages[input.messageID] })
       },
-      get: () => Promise.resolve({ data: { id: "ses_loaded" } }),
+      get: (input?: { sessionID?: string }) => Promise.resolve({ data: info(input?.sessionID ?? "") }),
       messages: () => Promise.resolve({ data: [] }),
     },
   } as unknown as OpencodeClient
@@ -108,7 +116,7 @@ function createHarness(messages: Record<string, SessionMessageResponse> = {}) {
     },
   } satisfies Pick<AgentSideConnection, "sessionUpdate">
   const session = makeSessionService()
-  const subscription = new ACPEvent.Subscription({ sdk, connection, session })
+  const subscription = new ACPEvent.Subscription({ sdk, connection, session }, timing)
 
   return { calls, connection, events, sdk, session, subscription, updates }
 }
@@ -330,6 +338,39 @@ describe("acp event routing", () => {
     expect(harness.updates[0]?.update.sessionUpdate).toBe("agent_message_chunk")
   })
 
+  it("routes a subagent tool part to the ACP root session", async () => {
+    const harness = createHarness({}, { ses_child: { parentID: "ses_root", directory: "/child" } })
+    await Effect.runPromise(harness.session.create({ id: "ses_root", cwd: "/workspace" }))
+
+    await harness.subscription.handle(toolUpdated(runningTool("ses_child", "call_child", "hello")))
+
+    expect(harness.updates.map((update) => update.sessionId)).toEqual(["ses_root", "ses_root"])
+    expect(harness.updates[0]?.update).toMatchObject({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_child",
+      locations: [{ path: "/child" }],
+    })
+  })
+
+  it("routes a subagent part delta to the ACP root session and caches its metadata there", async () => {
+    const harness = createHarness(
+      { msg_child: assistantMessage("ses_child", "msg_child", "part_child", "text") },
+      { ses_child: { parentID: "ses_root", directory: "/child" } },
+    )
+    await Effect.runPromise(harness.session.create({ id: "ses_root", cwd: "/workspace" }))
+
+    await harness.subscription.handle(textDelta("ses_child", "msg_child", "part_child", "hello"))
+    await harness.subscription.handle(textDelta("ses_child", "msg_child", "part_child", " world"))
+
+    expect(harness.calls.message).toBe(1)
+    expect(harness.updates.map((update) => update.sessionId)).toEqual(["ses_root", "ses_root"])
+    expect(harness.updates[0]?.update).toMatchObject({
+      sessionUpdate: "agent_message_chunk",
+      messageId: "msg_child",
+      content: { type: "text", text: "hello" },
+    })
+  })
+
   it("keeps interleaved sessions isolated for text and reasoning deltas", async () => {
     const harness = createHarness()
     await createKnownSession(harness.session, "ses_a", { messageId: "msg_a", partId: "part_a", partType: "text" })
@@ -429,6 +470,35 @@ describe("acp event routing", () => {
     expect(harness.calls.eventSubscribe).toBe(1)
     subscription?.stop()
     harness.events.close()
+  })
+
+  it("bounds event stream reconnect attempts and reports terminal failure", async () => {
+    const harness = createHarness({}, {}, { reconnectDelayMs: 1, maxAttempts: 2, connectTimeoutMs: 100 })
+    harness.events.close()
+    harness.subscription.start()
+
+    await pollUntil(() => harness.calls.eventSubscribe >= 2, "event stream did not exhaust reconnect attempts")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(harness.calls.eventSubscribe).toBe(2)
+    await expect(harness.subscription.runUntilIdle("ses_terminal", async () => "ok")).rejects.toThrow(
+      "ACP event stream unavailable after 2 attempts",
+    )
+    harness.subscription.stop()
+  })
+
+  it("bounds waiting for the event stream connection", async () => {
+    const harness = createHarness({}, {}, { connectTimeoutMs: 10, maxAttempts: 1, reconnectDelayMs: 1 })
+    ;(harness.sdk.global as unknown as { event: () => Promise<never> }).event = () => new Promise(() => {})
+    const subscription = new ACPEvent.Subscription(
+      { sdk: harness.sdk, connection: harness.connection, session: harness.session },
+      { connectTimeoutMs: 10, maxAttempts: 1, reconnectDelayMs: 1 },
+    )
+
+    await expect(subscription.runUntilIdle("ses_timeout", async () => "ok")).rejects.toThrow(
+      "ACP event connection timed out after 10ms",
+    )
+    subscription.stop()
   })
 
   it("does not call sdk.session.message repeatedly when metadata is known", async () => {

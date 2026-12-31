@@ -1,10 +1,13 @@
 import { Effect, Option, Schema, Scope, Stream } from "effect"
+import { permissionPaths } from "@/project/instance-context"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import * as path from "path"
 import * as Tool from "./tool"
+import { isUtf8 } from "node:buffer"
+import { NOT_UTF8_READ_NOTE } from "@/util/bom"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { LSP } from "@/lsp/lsp"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/read.txt:1; the
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/read.txt:1; the
 // media allowlist is narrowed to the formats this read tool actually attaches.
 import DESCRIPTION from "./read.txt"
 import { InstanceState } from "@/effect/instance-state"
@@ -17,6 +20,7 @@ import { Config } from "@/config/config"
 
 const DEFAULT_READ_LIMIT = 2000
 const MAX_LINE_LENGTH = 2000
+const ENCODING_CHECK_MAX_BYTES = 10 * 1024 * 1024
 const MAX_LINE_SUFFIX = `... (line truncated to ${MAX_LINE_LENGTH} chars)`
 const MAX_BYTES = 50 * 1024
 const MAX_BYTES_LABEL = `${MAX_BYTES / 1024} KB`
@@ -32,8 +36,8 @@ class ReadStop extends Schema.TaggedErrorClass<ReadStop>()("ReadStop", {}) {}
 // unchanged; purely CLI-facing uses must now send numbers rather than strings.
 export const Parameters = Schema.Struct({
   filePath: Schema.String.annotate({ description: "The absolute path to the file or directory to read" }),
-  offset: Schema.optional(NonNegativeInt).annotate({
-    description: "The line number to start reading from (1-indexed)",
+  offset: Schema.optional(Schema.Int).annotate({
+    description: "The line number to start reading from (1-indexed); negative: the last N lines, e.g. -50",
   }),
   limit: Schema.optional(NonNegativeInt).annotate({
     description: "The maximum number of lines to read (defaults to 2000)",
@@ -142,6 +146,15 @@ export const ReadTool = Tool.define<
     const scope = yield* Scope.Scope
 
     const miss = Effect.fn("ReadTool.miss")(function* (filepath: string) {
+      // The file can appear between the check and this message: calls of one message start together, so a read next to the
+      // command that writes the file runs first. "Not found, did you mean <the same path>" made agents doubt the tool.
+      const appeared = yield* fs.stat(filepath).pipe(Effect.catch(() => Effect.void))
+      if (appeared)
+        return yield* Effect.fail(
+          new Error(
+            `${filepath} did not exist when this read started, but exists now. Tool calls in one message run at the same time; read it again in the next message.`,
+          ),
+        )
       const dir = path.dirname(filepath)
       const base = path.basename(filepath)
       const items = yield* fs.readDirectory(dir).pipe(
@@ -247,6 +260,20 @@ export const ReadTool = Tool.define<
       return { raw, count: flags.count, cut: flags.cut, more: flags.more, offset: opts.offset }
     })
 
+    // A negative offset counts from the end (opencode 2.2.7 #62147). The line count takes one extra pass over the file.
+    const fromEnd = Effect.fn("ReadTool.fromEnd")(function* (filepath: string, offset: number) {
+      const state = { newlines: 0, last: 10 }
+      yield* fs.stream(filepath).pipe(
+        Stream.runForEach((bytes) =>
+          Effect.sync(() => {
+            for (let i = bytes.indexOf(10); i !== -1; i = bytes.indexOf(10, i + 1)) state.newlines += 1
+            if (bytes.length > 0) state.last = bytes[bytes.length - 1]!
+          }),
+        ),
+      )
+      return Math.max(1, state.newlines + (state.last === 10 ? 0 : 1) + offset + 1)
+    })
+
     const isBinaryFile = (filepath: string, bytes: Uint8Array) => {
       const ext = path.extname(filepath).toLowerCase()
       switch (ext) {
@@ -325,7 +352,7 @@ export const ReadTool = Tool.define<
 
       yield* ctx.ask({
         permission: "read",
-        patterns: [path.relative(instance.worktree, filepath)],
+        patterns: permissionPaths(filepath, instance),
         always: ["*"],
         metadata: {},
       })
@@ -335,7 +362,8 @@ export const ReadTool = Tool.define<
       if (stat.type === "Directory") {
         const items = yield* list(filepath)
         const limit = params.limit ?? DEFAULT_READ_LIMIT
-        const offset = params.offset || 1
+        const asked = params.offset || 1
+        const offset = asked < 0 ? Math.max(1, items.length + asked + 1) : asked
         const start = offset - 1
         const sliced = items.slice(start, start + limit)
         const truncated = start + sliced.length < items.length
@@ -368,7 +396,8 @@ export const ReadTool = Tool.define<
         }
       }
 
-      const offset = params.offset || 1
+      const asked = params.offset || 1
+      const offset = asked < 0 ? yield* fromEnd(filepath, asked) : asked
       const limit = params.limit ?? DEFAULT_READ_LIMIT
 
       const configService = yield* Effect.serviceOption(Config.Service)
@@ -501,6 +530,13 @@ export const ReadTool = Tool.define<
         output += `\n\n(End of file - total ${file.count} lines)`
       }
       output += "\n</content>"
+      // U+FFFD can be real text, so the bytes decide; nothing extra is read for a file without it.
+      if (
+        file.raw.some((line) => line.includes("\uFFFD")) &&
+        Number(stat.size) <= ENCODING_CHECK_MAX_BYTES &&
+        !isUtf8(yield* fs.readFile(filepath))
+      )
+        output += `\n${NOT_UTF8_READ_NOTE}`
 
       yield* warm(filepath)
 

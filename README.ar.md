@@ -1,17 +1,17 @@
 <p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="packages/console/app/src/asset/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="packages/console/app/src/asset/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src="packages/console/app/src/asset/logo-ornate-light.svg" alt="شعار OpenCode">
-    </picture>
-  </a>
+  <a href="https://hordecode.com"><img src="assets/logo.svg" alt="Hordecode" width="96" height="96"></a>
 </p>
-<p align="center">وكيل برمجة بالذكاء الاصطناعي مفتوح المصدر.</p>
+<h1 align="center">Hordecode</h1>
+<p align="center">وكيل برمجة بالذكاء الاصطناعي للعمل الذي لا يكتمل في جولة واحدة.</p>
 <p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/opencode-ai"><img alt="npm" src="https://img.shields.io/npm/v/opencode-ai?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/publish.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/publish.yml?style=flat-square&branch=dev" /></a>
+  <a href="https://hordecode.com">الموقع</a> |
+  <a href="https://hordecode.com/docs/">التوثيق</a> |
+  <a href="CHANGELOG.md">سجل التغييرات</a>
+</p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/hordecode"><img alt="npm" src="https://img.shields.io/npm/v/hordecode?style=flat-square" /></a>
+  <a href="https://github.com/siliconstencil/hordecode/actions/workflows/fork-typecheck.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/siliconstencil/hordecode/fork-typecheck.yml?style=flat-square&branch=main" /></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
 </p>
 
 <p align="center">
@@ -39,91 +39,184 @@
   <a href="README.vi.md">Tiếng Việt</a>
 </p>
 
-[![OpenCode Terminal UI](packages/web/src/assets/lander/screenshot.png)](https://opencode.ai)
+<p align="center">هذه ترجمة؛ النسخة الإنجليزية من <a href="README.md">README</a> هي المرجع.</p>
 
----
+<p align="center"><img src="assets/screenshot.png" alt="Hordecode يطلب التأكيد قبل تنفيذ git push"></p>
 
-### التثبيت
+## ما هو Hordecode؟
 
-```bash
-# YOLO
-curl -fsSL https://opencode.ai/install | bash
+Hordecode منصة مفتوحة المصدر لوكلاء البرمجة بالذكاء الاصطناعي، ويعمل داخل الطرفية. اكتب ما تريد بكلمات بسيطة. سيقرأ مشروعك، ويعدّل الملفات، وينفّذ الأوامر والاختبارات، ويعرض لك كل خطوة.
 
-# مديري الحزم
-npm i -g opencode-ai@latest        # او bun/pnpm/yarn
-scoop install opencode             # Windows
-choco install opencode             # Windows
-brew install anomalyco/tap/opencode # macOS و Linux (موصى به، دائما محدث)
-brew install opencode              # macOS و Linux (صيغة brew الرسمية، تحديث اقل)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-bin               # Arch Linux (Latest from AUR)
-mise use -g opencode               # اي نظام
-nix run nixpkgs#opencode           # او github:anomalyco/opencode لاحدث فرع dev
-```
+تم بناء Hordecode للعمل الذي يحيط بطلب واحد: العمل الذي يستغرق أيامًا، والقرارات التي يجب ألا تُنسى، والأجزاء التي يمكن أن تسير جنبًا إلى جنب، والإجراءات التي تحتاج إلى موافقتك. يبدأ نموذج اللغة كل جلسة من الصفر. Hordecode هو الجزء المحيط بالنموذج الذي يتذكر ويخطط ويفوّض ويتحقق ويسأل.
 
-> [!TIP]
-> احذف الاصدارات الاقدم من 0.1.x قبل التثبيت.
+الاسم يوضح طريقة عمله: حشد (horde) من الوكلاء يعملون معًا، مع مشرف يتابعهم جميعًا.
 
-### تطبيق سطح المكتب (BETA)
+| ما تحتاجه | ما يقدمه Hordecode |
+| --- | --- |
+| عمل يستمر لأيام | نقاط حفظ، وإعادة بناء بعد امتلاء السياق، واستعادة بعد التوقف أو التعطل |
+| وكيل يعرف مشروعك | ذاكرة للمشروع، وبحث في كل الجلسات السابقة، و`/dream` و`/distill` |
+| إنجاز عدة أمور في الوقت نفسه | وكلاء فرعيون، وجلسات فرعية في git worktree خاص بكل منها، وعرض حي للجميع |
+| عمل منجز وفق معيار | مسارات Harness وresearch، وسير عمل، و`/goal`، و`/contract` |
+| مهام تتكرر | مهام مجدولة وحلقات |
+| تحكم | أسئلة أذونات، وثقة بالمشروع، وسجل لإجاباتك |
+| تكاليف معروفة | حدود للإنفاق، وتكلفة مباشرة، وعدادات استخدام المزود |
+| أدواتك الخاصة | أكثر من 200 مزود، ونماذج محلية، وخوادم MCP، وإضافات، ومهارات |
 
-يتوفر OpenCode ايضا كتطبيق سطح مكتب. قم بالتنزيل مباشرة من [صفحة الاصدارات](https://github.com/anomalyco/opencode/releases) او من [opencode.ai/download](https://opencode.ai/download).
+استخدمه للعمل الذي يمتد عبر جلسات متعددة أو وكلاء متعددين، وللتعديل الصغير الذي يقع بينهما.
 
-| المنصة                | التنزيل                            |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-windows-x64.exe` |
-| Linux                 | `.deb` او `.rpm` او AppImage       |
+## التثبيت
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
-# Windows (Scoop)
-scoop bucket add extras; scoop install extras/opencode-desktop
+# macOS, Linux, Windows
+npm install -g hordecode
+
+# macOS, Linux
+curl -fsSL https://hordecode.com/install | bash
 ```
 
-#### مجلد التثبيت
-
-يحترم سكربت التثبيت ترتيب الاولوية التالي لمسار التثبيت:
-
-1. `$OPENCODE_INSTALL_DIR` - مجلد تثبيت مخصص
-2. `$XDG_BIN_DIR` - مسار متوافق مع مواصفات XDG Base Directory
-3. `$HOME/bin` - مجلد الثنائيات القياسي للمستخدم (ان وجد او امكن انشاؤه)
-4. `$HOME/.opencode/bin` - المسار الافتراضي الاحتياطي
+ثم افتح مجلد مشروعك وابدأ التشغيل:
 
 ```bash
-# امثلة
-OPENCODE_INSTALL_DIR=/usr/local/bin curl -fsSL https://opencode.ai/install | bash
-XDG_BIN_DIR=$HOME/.local/bin curl -fsSL https://opencode.ai/install | bash
+cd my-project
+horde
 ```
 
-### Agents
+عند أول تشغيل، اكتب `/connect` واختر مزودًا: مفتاح API، أو ChatGPT Plus/Pro، أو GitHub Copilot، أو خطة OpenCode، أو نموذجًا محليًا. يوجد في الدليل أكثر من 200 مزود. Hordecode مجاني؛ تدفع فقط لمزود النموذج الذي تختاره.
 
-يتضمن OpenCode وكيليْن (Agents) مدمجين يمكنك التبديل بينهما باستخدام زر `Tab`.
+## ما الذي يمكنه فعله
 
-- **build** - الافتراضي، وكيل بصلاحيات كاملة لاعمال التطوير
-- **plan** - وكيل للقراءة فقط للتحليل واستكشاف الكود
-  - يرفض تعديل الملفات افتراضيا
-  - يطلب الاذن قبل تشغيل اوامر bash
-  - مثالي لاستكشاف قواعد كود غير مألوفة او لتخطيط التغييرات
+### العمل الطويل
 
-بالاضافة الى ذلك يوجد وكيل فرعي **general** للبحث المعقد والمهام متعددة الخطوات.
-يستخدم داخليا ويمكن استدعاؤه بكتابة `@general` في الرسائل.
+- **نقاط الحفظ.** أثناء عملك، يحفظ Hordecode حالة الجلسة: الهدف، والقرارات، والقواعد، والملفات، والخطوة التالية.
+- **إعادة البناء.** عندما يمتلئ السياق، تستمر الجلسة من نقطة الحفظ. ينفّذ `/rebuild` ذلك عندما تريد.
+- **الاستعادة.** بعد التعطل، افتح الجلسة مرة أخرى وأكمل؛ و`/recover` يكمل جولة متوقفة. إذا انقطع الاتصال في منتصف إجابة، تستكمل الإجابة من حيث توقفت.
+- **الأهداف والعقود.** يتيح `/goal` للوكيل الاستمرار في العمل حتى يقول نموذج التحكيم إن الهدف تحقق. ولا يقبل `/contract` العمل إلا عندما تنجح أوامر الفحص التي تحددها.
+- **ملخص عند العودة.** عندما تعود بعد استراحة، تخبرك ملاحظة قصيرة بوضع الأمور.
 
-تعرف على المزيد حول [agents](https://opencode.ai/docs/agents).
+المزيد: [long-work continuity](docs/FEATURE-REFERENCE.md#2-long-work-continuity).
 
-### التوثيق
+### الذاكرة
 
-لمزيد من المعلومات حول كيفية ضبط OpenCode، [**راجع التوثيق**](https://opencode.ai/docs).
+- **ذاكرة المشروع.** قل "تذكر أن ..." وستعرفها جلسة لاحقة. يتم تحميل أهم القواعد والقرارات عند بدء الجلسة.
+- **بحث بالكلمات وبالمعنى.** البحث بالكلمات يعمل فورًا. أما البحث بالمعنى وخطوة الترتيب الثانية فيعملان على جهازك؛ وتقوم بتفعيلهما عندما تريد.
+- **سجل كامل.** يمكن للوكيل العثور على الكلمات والأوامر والنتائج الدقيقة من الجلسات السابقة.
+- **ذاكرة تتحسن.** يجمع `/dream` الملاحظات المتفرقة. ويحوّل `/distill` العمل الذي تكرره إلى مهارات أو وكلاء أو أوامر.
 
-### المساهمة
+تُخزَّن الذاكرة كملفات Markdown عادية على جهازك. حذف أي إدخال يحتاج دائمًا إلى موافقتك.
 
-اذا كنت مهتما بالمساهمة في OpenCode، يرجى قراءة [contributing docs](./CONTRIBUTING.md) قبل ارسال pull request.
+المزيد: [memory and recall](docs/FEATURE-REFERENCE.md#1-memory-and-recall).
 
-### البناء فوق OpenCode
+### حشد من الوكلاء
 
-اذا كنت تعمل على مشروع مرتبط بـ OpenCode ويستخدم "opencode" كجزء من اسمه (مثل "opencode-dashboard" او "opencode-mobile")، يرجى اضافة ملاحظة في README توضح انه ليس مبنيا بواسطة فريق OpenCode ولا يرتبط بنا بأي شكل.
+- **وكلاء فرعيون.** يسلّم الوكيل الرئيسي البحث أو المراجعة أو التنفيذ إلى وكلاء فرعيين ويواصل العمل. يعمل ما يصل إلى 8 في الوقت نفسه افتراضيًا، ويمكن أن يكون للوكيل الفرعي مساعدوه.
+- **أي نموذج لأي وكيل.** يمكن لنموذج قوي أن يخطط بينما يتولى نموذج أرخص أو محلي الأجزاء البسيطة.
+- **جلسات فرعية.** تعمل المهام المستقلة كجلسات كاملة، كل منها في git worktree خاص به إذا أردت، وتُدمج عندما توافق.
+- **عرض حي.** يعرض الشريط الجانبي كل وكيل، وما يفعله، ومدة تشغيله. انقر على أي منها لفتح جلسته.
+- **رسائل.** يمكن للوكلاء والجلسات إرسال رسائل إلى بعضهم البعض. ويمكن لنوافذ Hordecode على الكمبيوتر نفسه فعل ذلك أيضًا عندما تقوم بتفعيله.
+- **لوحة مهام مشتركة.** تبقى المهام مرئية لجميع الوكلاء حتى تُغلق.
+- **مستشار.** يمكن لنموذج ثانٍ مراجعة العمل المحفوف بالمخاطر وإضافة ملاحظات قصيرة. يمكنك تفعيله باستخدام `/advisor`.
 
----
+المزيد: [agents and delegation](docs/FEATURE-REFERENCE.md#3-agents-and-delegation).
 
-**انضم الى مجتمعنا** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+### المسارات والأتمتة
+
+- **Harness.** وضع يتضمن 16 مهارة للبناء الدقيق: عصف ذهني، وتخطيط، واختبار أولًا، وتصحيح أخطاء، ومراجعة، وتحقق، وغير ذلك.
+- **Research.** وضع يتضمن تسع خطوات، من السؤال إلى قرار مكتوب. يرسل `/deep-research` عدة وكلاء للبحث ويكتب تقريرًا واحدًا.
+- **سير العمل.** سكربتات تشغّل عدة وكلاء بترتيب ثابت، بالتوازي أو واحدًا تلو الآخر. هناك أربعة مدمجة، ويمكنك كتابة سير عمل خاص بك. ويمكن استئناف سير العمل الذي تمت مقاطعته.
+- **مهام مجدولة.** مثل "افحص البناء كل يوم عمل في الساعة 9". تعمل المهام بينما Hordecode مفتوح، ويتم تعويض تشغيل واحد فائت لاحقًا. أوامر shell داخلها تحتاج إلى موافقتك.
+- **مهارات.** هناك 23 مهارة مضمنة، مثل مهارات ملفات PDF والأوراق العلمية. أضف مهارتك بملف Markdown واحد.
+
+المزيد: [pipelines and automation](docs/FEATURE-REFERENCE.md#4-pipelines-and-automation)، [skills](docs/FEATURE-REFERENCE.md#5-skills).
+
+### التحكم والسلامة
+
+- **أسئلة قبل الإجراءات الخطرة.** يُطلب التأكيد في كل مرة عند الحذف، أو تغيير نظامك، أو النشر باستخدام أوامر مثل `git push` أو `npm publish`، حتى في الوضع التلقائي.
+- **ثلاثة مستويات.** يسأل `careful` قبل كل تغيير، ويتبع `normal` قواعدك، ويعمل `auto` بشكل مستقل لكنه يظل يسأل عن الإجراءات المذكورة أعلاه.
+- **ثقة المشروع.** لا يمكن لمشروع لا تثق به تشغيل الكود الخاص به، أو تخفيف قواعدك، أو إرسال مفاتيحك إلى عنوان آخر.
+- **سجل.** يعرض `/approvals` ما طُلِب منك وما أجبته، ويمكنه سحب إذن.
+- **تعديلات آمنة.** يجب على الوكيل قراءة الملف قبل تغييره، ويلاحظ عندما يغيّره شخص آخر.
+- **حماية إضافية عند الحاجة.** يمكن تفعيل sandbox تجريبي لـ shell على Linux وسجل أذونات قابل لاكتشاف العبث.
+
+المزيد: [advisor and guards](docs/FEATURE-REFERENCE.md#8-guardrails-and-safety)، [permissions, trust and approvals](docs/FEATURE-REFERENCE.md#85-permissions-trust-and-approvals).
+
+### التكلفة
+
+- **تكلفة مباشرة.** يعرض الشريط الجانبي التكلفة والرموز والسياق، مع تضمين جميع الوكلاء الفرعيين.
+- **حدود الإنفاق.** عيّن حدًا لجلسة مع جميع وكلائها الفرعيين، أو لليوم. عند بلوغ الحد تسألك الجلسة المفتوحة ويتوقف العمل في الخلفية.
+- **عدادات الاستخدام.** بالنسبة للاشتراكات التي توفّر ذلك، ترى مقدار ما تبقى من حصتك ومتى يُعاد ضبطها.
+
+المزيد: [budget and usage](docs/FEATURE-REFERENCE.md#6-budget-usage-and-notices).
+
+### بياناتك
+
+- **كل شيء محلي.** تبقى الجلسات والذاكرة في قاعدة بيانات وملفات على جهازك.
+- **محفوظة بترتيب.** تنتقل الجلسات القديمة إلى أرشيفات شهرية مضغوطة مع نسخ احتياطية مُتحقَّق منها، وتُفتح مرة أخرى عندما تحتاجها. حدّد عدد الأيام باستخدام `db.cold_after_days`.
+- **أحضر جلساتك.** استورد جلسات Claude Code وCodex وopencode السابقة باستخدام `horde session import-claude` و`import-codex` و`import-opencode`.
+
+المزيد: [storage and archives](docs/FEATURE-REFERENCE.md#10-storage-and-operations).
+
+## الخطوات الأولى
+
+اكتب هذه الرسائل كرسائل عادية:
+
+| قل هذا | ما الذي سيحدث |
+| --- | --- |
+| "اشرح لي هذا المشروع." | يقرأ الكود ويشرح لك. |
+| "تذكّر أن هذا المشروع يستخدم Bun." | ستعرفه جلسة لاحقة. |
+| "راجع التغييرات المفتوحة في الخلفية." | يعمل وكيل فرعي في جلسته الخاصة ويقدّم تقريرًا. |
+| "افحص البناء كل يوم عمل في الساعة 9." | تُنشأ مهمة مجدولة؛ وتعمل بينما Hordecode مفتوح. |
+
+تبدأ الأوامر بـ `/`. اكتب `/` لرؤية جميعها مع وصف قصير. الأوامر التي من الأفضل معرفتها أولًا:
+
+| الغرض | الأوامر |
+| --- | --- |
+| العمل الطويل | `/goal`, `/contract`, `/rebuild`, `/recover` |
+| الوكلاء والعمل في الخلفية | `/btw`, `/workflows`, `/loops`, `/peers`, `/advisor` |
+| البحث والمراجعة | `/deep-research`, `/review`, `/diff` |
+| الذاكرة | `/dream`, `/distill` |
+| التحكم | `/approvals`, `/usage`, `/undo`, `/connect`, `/models` |
+
+ماذا يفعل كل أمر: [Guide](docs/GUIDE.md#commands).
+
+## الأوضاع
+
+اضغط `Tab` للتبديل.
+
+- **build**: الوضع الافتراضي، للتعديلات المباشرة.
+- **plan**: يستعرض ويخطط دون تغيير الكود.
+- **harness**: بناء العمل بخطوات ثابتة: التخطيط، ثم الاختبار أولًا، ثم التنفيذ، ثم المراجعة، ثم التحقق.
+- **research**: للأسئلة التي تحتاج إلى مصادر وأدلة وقرار.
+
+يوجد وضعان experimental يظلان مغلقين حتى تقوم بتفعيلهما من الإعدادات؛ راجع [feature reference](docs/FEATURE-REFERENCE.md#31-modes-tab-switches):
+
+- **max**: يتم إنشاء عدة إجابات مرشحة لكل خطوة، يختار المحكّم واحدة منها ولا يُنفَّذ إلا تلك الإجابة. يستخدم استدعاءات نموذج أكثر، لذلك تكلفته أعلى.
+- **orchestrator**: يسند كل العمل إلى جلسات فرعية وينسق بينها، حتى عبر عدة مشاريع.
+
+## السلامة والخصوصية
+
+- يطلب Hordecode التأكيد قبل حذف الملفات أو نشر شيء ما أو تغيير نظامك، ولا يمكن لمشروع لم تثق به تخفيف القواعد.
+- تُخزَّن الجلسات والذاكرة على جهازك. وما يحتاجه النموذج للإجابة يُرسل إلى المزود الذي اخترته.
+- لا توجد قياسات عن بُعد للمنتج. [كل اتصال شبكي](docs/NETWORK.md) مدرج، مع طريقة إيقافه.
+- أسئلة الأذونات ليست sandbox. للحصول على عزل كامل استخدم حاوية أو آلة افتراضية؛ راجع [SECURITY.md](SECURITY.md).
+
+> [!WARNING]
+> Hordecode قيد تطوير نشط (0.1.x). انسخ مجلد بياناتك احتياطيًا قبل الترقية؛ يعرض `horde debug paths` مكانه (`data`).
+
+## اعرف المزيد
+
+- [التوثيق](https://hordecode.com/docs/)
+- [الدليل](docs/GUIDE.md): كيف يعمل كل شيء، وحالات الاستخدام، وجميع الأدوات، وقياساتنا
+- [الإعدادات](docs/CONFIGURATION.md) و[مرجع الميزات](docs/FEATURE-REFERENCE.md)
+- [استكشاف الأخطاء وإصلاحها](https://hordecode.com/docs/troubleshooting/)
+- [القيود المعروفة](CHANGELOG.md#known-limitations) و[سياسة الأمان](SECURITY.md)
+- [المساهمة](CONTRIBUTING.md) و[خارطة الطريق](ROADMAP.md)
+
+## الأصل والترخيص
+
+تم بناء Hordecode وصيانته بواسطة [Silicon Stencil](https://siliconstencil.com) بموجب [MIT license](LICENSE).
+بدأ من [opencode](https://github.com/anomalyco/opencode)؛ ويستند المشرف وharness إلى تصميمات من
+[MiMo Code](https://github.com/XiaomiMiMo/MiMo-Code). اليوم يتم تطويره بشكل مستقل، وهو غير تابع لأي من المشروعين ولا معتمد منهما. تستمر ملفات إعداد opencode الحالية والإضافات وخوادم MCP في العمل.
+
+يُنشر MiMo Code بموجب MIT license إلى جانب [Use Restrictions](USE_RESTRICTIONS.md) الخاصة بـ Xiaomi، والتي تنطبق على MiMo Code ومشتقاته؛ وهذا الملف مضمّن دون تغيير.
+
+<!-- translated from README.md 6b581d71e468 -->

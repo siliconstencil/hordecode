@@ -3,10 +3,10 @@ import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { createMemo, createSignal, onCleanup, createEffect, Show } from "solid-js"
 import { streamingTPS, completedTPS, formatTPS } from "../../util/tps"
-import { contextUsage } from "../../util/context-usage"
+import { contextAnswer, contextUsage } from "../../util/context-usage"
 import { cacheLineFor, cacheTickDelay, type CacheTTL } from "../../util/cache-state"
 import { formatCost } from "../../util/cost"
-import { memoryWriterCost } from "../../util/session-spend"
+import { subagentSpend, tokenTotal } from "../../util/session-spend"
 
 const id = "internal:sidebar-telemetry"
 
@@ -87,10 +87,10 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
   const messages = createMemo(() => props.api.state.session.messages(props.session_id) ?? [])
   const session = createMemo(() => props.api.state.session.get(props.session_id))
   const cost = createMemo(() => session()?.cost ?? 0)
-  // Hordecode: the checkpoint writer spends in a child session, so show its
-  // cost as part of what the session cost without changing the session row (r6 A3).
-  const writerCost = createMemo(() => memoryWriterCost(props.api.state.session.children(props.session_id)))
-  const shownCost = createMemo(() => cost() + writerCost())
+  // Hordecode: subagents spend in child sessions, so a conversation's shown cost
+  // and tokens are its own row plus every descendant's row.
+  const subagents = createMemo(() => subagentSpend(props.session_id, (id) => props.api.state.session.children(id)))
+  const shownCost = createMemo(() => cost() + subagents().cost)
   const [now, setNow] = createSignal(Date.now())
 
   const assistants = createMemo(() =>
@@ -182,19 +182,18 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
   })
 
   const contextStats = createMemo(() => {
-    const l = messages().findLast(
-      (item): item is AssistantMessage => item.role === "assistant" && item.tokens.output > 0,
-    )
+    const answer = contextAnswer(messages())
+    const l = answer?.message
     const model =
       (l ? props.api.state.provider.find((item) => item.id === l.providerID)?.models[l.modelID] : undefined) ??
       props.api.state.provider.map((p) => Object.values(p.models ?? {})[0]).find((m) => m !== undefined)
-    if (!model) return { tokens: 0, percent: null, limit: null, modelName: l?.modelID ?? null }
+    if (!model) return { tokens: 0, percent: null, limit: null, cap: null, modelName: l?.modelID ?? null }
     const usage = contextUsage({
-      tokens: l ? l.tokens : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      tokens: answer ? answer.tokens : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       model,
       config: props.api.state.config,
     })
-    return { tokens: usage.tokens, percent: usage.percent, limit: usage.limit, modelName: l?.modelID ?? null }
+    return { tokens: usage.tokens, percent: usage.percent, limit: usage.limit, cap: usage.cap, modelName: l?.modelID ?? null }
   })
 
   const stats = createMemo(() => {
@@ -229,11 +228,7 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
     }
   })
 
-  const totalTokens = createMemo(() => {
-    let total = 0
-    for (const a of assistants()) total += a.tokens.input + a.tokens.output + a.tokens.reasoning + a.tokens.cache.read + a.tokens.cache.write
-    return total
-  })
+  const totalTokens = createMemo(() => tokenTotal(session()?.tokens) + subagents().tokens)
 
   const toolStats = createMemo(() => {
     let total = 0
@@ -282,7 +277,7 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
           <box flexDirection="row" justifyContent="space-between">
             <text fg={theme().text}>{"Context ".padEnd(8)}</text>
             <text fg={theme().textMuted} wrapMode="none">
-              <span style={{ fg: theme().text }}>{formatTokens(contextStats().tokens)}</span>
+              <span style={{ fg: theme().text }}>{contextStats().tokens > 0 ? formatTokens(contextStats().tokens) : "—"}</span>
               <Show when={contextStats().limit}>
                 {(lim) => <span style={{ fg: theme().textMuted }}>/{formatTokens(lim())}</span>}
               </Show>
@@ -294,6 +289,9 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
                   </span>
                 )}
               </Show>
+              <Show when={contextStats().cap}>
+                {(cap) => <span style={{ fg: theme().textMuted }}> limit {formatTokens(cap())}</span>}
+              </Show>
 
             </text>
           </box>
@@ -304,11 +302,11 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
             <text fg={theme().textMuted} wrapMode="none">
               {stats() ? (
                 <>
-                  <span style={{ fg: theme().text }}>{formatTokens(stats()!.totalInput)}</span> in{" "}
-                  <span style={{ fg: theme().text }}>{formatTokens(stats()!.totalOutput)}</span> out
-                  <Show when={stats()!.totalReasoning > 0}>
+                  <span style={{ fg: theme().text }}>{formatTokens(stats()?.totalInput ?? 0)}</span> in{" "}
+                  <span style={{ fg: theme().text }}>{formatTokens(stats()?.totalOutput ?? 0)}</span> out
+                  <Show when={(stats()?.totalReasoning ?? 0) > 0}>
                     {" "}
-                    <span style={{ fg: theme().text }}>{formatTokens(stats()!.totalReasoning)}</span> rsn
+                    <span style={{ fg: theme().text }}>{formatTokens(stats()?.totalReasoning ?? 0)}</span> rsn
                   </Show>
                 </>
               ) : (
@@ -322,8 +320,8 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
             <text fg={theme().textMuted} wrapMode="none">
               {stats()?.hitRate !== null && stats()?.hitRate !== undefined ? (
                 <>
-                  <span style={{ fg: theme().text }}>{(stats()!.hitRate! * 100).toFixed(1)}%</span> (
-                  {formatTokens(stats()!.totalCacheRead)}/{formatTokens(stats()!.totalDenom)})
+                  <span style={{ fg: theme().text }}>{((stats()?.hitRate ?? 0) * 100).toFixed(1)}%</span> (
+                  {formatTokens(stats()?.totalCacheRead ?? 0)}/{formatTokens(stats()?.totalDenom ?? 0)})
                 </>
               ) : (
                 "--"
@@ -374,8 +372,8 @@ export function View(props: { api: TuiPluginApi; session_id: string }) {
             <text fg={theme().text}>{"Usage   ".padEnd(8)}</text>
             <text fg={theme().textMuted} wrapMode="none">
               <span style={{ fg: theme().text }}>{formatCost(shownCost(), costModel(), lastAssistant()?.providerID)}</span> spent
-              <Show when={writerCost() > 0}>
-                {` (+${formatCost(writerCost(), costModel(), lastAssistant()?.providerID)} memory)`}
+              <Show when={subagents().cost > 0}>
+                {` (incl. ${formatCost(subagents().cost, costModel(), lastAssistant()?.providerID)} subagents)`}
               </Show>
               {" · "}{formatTokens(totalTokens())} tkn
             </text>

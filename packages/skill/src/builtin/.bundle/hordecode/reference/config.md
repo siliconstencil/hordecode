@@ -31,6 +31,9 @@ Memory files live under `~/.local/share/hordecode/memory/`:
 - `HORDECODE_HOME` — override all base dirs (absolute path).
 - `HORDECODE_CONFIG_DIR` — extra config directory to search.
 - `HORDECODE_PURE` — run without external plugins (same as `Hordecode --pure`). Does **not** change models or Claude Code inheritance.
+- Claude Code files: Hordecode also reads `~/.claude/CLAUDE.md` (when you have no global `AGENTS.md` of your own), a project `CLAUDE.md` and
+  the skills, commands and MCP servers of Claude Code. `HORDECODE_DISABLE_CLAUDE_CODE=1` turns all of it off;
+  `HORDECODE_DISABLE_CLAUDE_CODE_PROMPT=1` only the `CLAUDE.md` files.
 - `HORDECODE_CORE_ONLY` — pure-Hordecode mode: don't inherit Claude Code settings (CLAUDE.md, `~/.claude/skills`), don't read provider API keys from env.
 - `HORDECODE_DISABLE_LOG_ROTATION` — keep a single growing log file instead of rotating.
 - `HORDECODE_TEXT_TOOL_CALL_RETRY_LIMIT` — retries when a model emits a tool call as prose markup instead of a structured call (default 2).
@@ -86,7 +89,7 @@ Use groups when you want one label (`"standard"`) to map to different concrete m
 ### Agents
 | Key | Purpose |
 |-----|---------|
-| `default_agent` | Primary agent when none specified (falls back to `build`) |
+| `default_agent` | Primary agent when none specified (default `build`; an unknown name is an error) |
 | `agent` | Per-agent config: `plan`, `build`, `general`, `explore`, `title`, `summary`, `compaction`, plus custom |
 | `username` | Display name in conversations |
 
@@ -96,7 +99,7 @@ Prefer a markdown file (`.hordecode/agent/<name>.md`, body = system prompt) for 
 | Key | Purpose |
 |-----|---------|
 | `skills` | `paths[]` extra skill folders + `urls[]` remote skill indexes |
-| `mcp` | MCP servers: `local` (command/env) or `remote` (url/headers/oauth); `{ "enabled": false }` disables one |
+| `mcp` | MCP servers: `local` (command/env) or `remote` (url/headers/oauth); per-server `timeout` in ms (a bare number sets `idle`) or `{startup,catalog,idle,execution}` (defaults 30000/30000/60000/3600000 ms); `{ "enabled": false }` disables one |
 | `tools` | Record of tool-id → boolean enable/disable |
 | `tool.invocation_style` | `json` (default) or `shell`; `tool.invocation_style_by_tool` for per-tool override |
 | `command` | Custom slash commands |
@@ -113,14 +116,18 @@ Prefer a markdown file (`.hordecode/agent/<name>.md`, body = system prompt) for 
 | `compaction.tail_turns` | Recent user turns kept verbatim (default 2) |
 | `compaction.preserve_recent_tokens` | Max recent tokens kept verbatim |
 | `compaction.reserved` | Token buffer to avoid overflow |
-| `checkpoint.thresholds` | Context-fill triggers, e.g. `["40%","60%","80%"]` |
-| `checkpoint.reserved` | Token buffer for checkpoint ops (default 20000) |
+| `compaction.timeoutMs` | Wall-time cap across all compaction attempts (default 600000 ms / 10 min; boundary restored with notice on expiry) |
+| `checkpoint.thresholds` | Context-fill triggers, e.g. `["40%","60%","80%"]`; strings may be percentages, tokens (`"100K"`) or mixed |
+| `checkpoint.reserved` | Token buffer for checkpoint ops (default 13000) |
 | `checkpoint.fork` | Fork parent prefix into writer session for cache reuse (default false) |
 | `checkpoint.push_caps.*` | Per-section token caps for rebuild context (tasks_ledger, focus_task, checkpoint, memory, notes, global, recent_user, …) |
 | `checkpoint.task_archive_days` | Days before done/abandoned tasks filtered out (default 7) |
 | `checkpoint.memory_search_score_floor` | BM25 relative floor for memory search (default 0.15) |
 | `memory.cc_index` | Index Claude Code memory under scope `cc` (default false; see privacy note in schema) |
 | `history` | Conversation-history FTS index config |
+
+Root, non-system sessions also checkpoint on idle once they have at least 3 user turns or 2 tool calls,
+after a 30 s debounce, in addition to the context-fill thresholds.
 
 ### Autonomous / self-improvement
 | Key | Purpose |
@@ -139,7 +146,7 @@ Prefer a markdown file (`.hordecode/agent/<name>.md`, body = system prompt) for 
 | `experimental.predict_next_prompt` | Inline ghost-text next-prompt prediction (default on) |
 | `experimental.continue_loop_on_deny` | Keep looping when a tool call is denied |
 | `experimental.primary_tools` | Tools restricted to primary agents |
-| `experimental.mcp_timeout` | MCP request timeout (ms) |
+| `experimental.mcp_timeout` | Legacy global MCP timeout (ms), mapped to `catalog` and `execution`; prefer per-server `timeout` |
 
 ### Misc
 | Key | Purpose |

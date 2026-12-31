@@ -1,4 +1,5 @@
 import path from "path"
+import { permissionPaths } from "@/project/instance-context"
 import { Effect, Schema } from "effect"
 import { createTwoFilesPatch } from "diff"
 import * as Tool from "./tool"
@@ -6,7 +7,9 @@ import DESCRIPTION from "./notebook-edit.txt"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 import { assertFileRead } from "./read-state"
+import * as Bom from "@/util/bom"
 import { assertWriteAllowed, askEditUnlessMemory } from "./external-directory"
+import { watchFile, withFileLock } from "./file-lock"
 import { FileSystem } from "@opencode-ai/core/filesystem"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -129,117 +132,124 @@ export const NotebookEditTool = Tool.define<typeof Parameters, Metadata, FSUtil.
             return { title: "error", output: 'cell_type is required when edit_mode is "insert"', metadata: {} as Metadata }
           }
 
-          const contentOld = yield* Effect.tryPromise({
-            try: () => Bun.file(notebookPath).text(),
-            catch: () => new Error(`File not found: ${notebookPath}`),
-          })
+          return yield* Effect.gen(function* () {
+            const unchanged = yield* watchFile(afs, notebookPath)
+            // The same refusal as edit and write for bytes that are not UTF-8 (util/bom.ts); a BOM is kept.
+            if (!(yield* afs.existsSafe(notebookPath))) throw new Error(`File not found: ${notebookPath}`)
+            const source = yield* Bom.readText(afs, notebookPath)
+            const contentOld = source.text
 
-          let notebook: Notebook
-          try {
-            notebook = JSON.parse(contentOld) as Notebook
-          } catch (err) {
-            return { title: "error", output: `Failed to parse notebook JSON: ${(err as Error).message}`, metadata: {} as Metadata }
-          }
-
-          if (!Array.isArray(notebook.cells)) {
-            return { title: "error", output: "Notebook is missing a `cells` array", metadata: {} as Metadata }
-          }
-
-          const existingIds = new Set<string>()
-          for (const cell of notebook.cells) if (cell.id) existingIds.add(cell.id)
-          let backfilled = false
-          for (const cell of notebook.cells) {
-            if (cell.id) continue
-            const id = generateCellId(existingIds)
-            cell.id = id
-            existingIds.add(id)
-            backfilled = true
-          }
-          if (backfilled && (notebook.nbformat_minor ?? 0) < 5) {
-            notebook.nbformat_minor = 5
-          }
-
-          const findIndex = (ref: string) => {
-            if (ref.startsWith("#")) {
-              const idx = Number.parseInt(ref.slice(1), 10)
-              if (Number.isInteger(idx) && idx >= 0 && idx < notebook.cells.length) return idx
-              return -1
+            let notebook: Notebook
+            try {
+              notebook = JSON.parse(contentOld) as Notebook
+            } catch (err) {
+              return { title: "error", output: `Failed to parse notebook JSON: ${(err as Error).message}`, metadata: {} as Metadata }
             }
-            return notebook.cells.findIndex((c) => c.id === ref)
-          }
 
-          let title = ""
+            if (!Array.isArray(notebook.cells)) {
+              return { title: "error", output: "Notebook is missing a `cells` array", metadata: {} as Metadata }
+            }
 
-          if (editMode === "replace") {
-            const cellId = input.cell_id!
-            const idx = findIndex(cellId)
-            if (idx === -1) {
-              const ids = notebook.cells.map((c, i) => c.id ?? `#${i}`).join(", ")
-              return { title: "error", output: `Cell not found: ${cellId}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
+            const existingIds = new Set<string>()
+            for (const cell of notebook.cells) if (cell.id) existingIds.add(cell.id)
+            let backfilled = false
+            for (const cell of notebook.cells) {
+              if (cell.id) continue
+              const id = generateCellId(existingIds)
+              cell.id = id
+              existingIds.add(id)
+              backfilled = true
             }
-            const targetCell = notebook.cells[idx]
-            const nextType: "code" | "markdown" =
-              input.cell_type !== undefined ? input.cell_type : (targetCell.cell_type === "raw" ? "code" : (targetCell.cell_type as "code" | "markdown"))
-            const replaced = buildCell(nextType, input.new_source ?? "", targetCell.id ?? cellId)
-            if (targetCell.cell_type === "code" && nextType === "code") {
-              replaced.outputs = targetCell.outputs ?? []
-              replaced.execution_count = targetCell.execution_count ?? null
-              replaced.metadata = targetCell.metadata ?? {}
-            } else {
-              replaced.metadata = targetCell.metadata ?? {}
+            if (backfilled && (notebook.nbformat_minor ?? 0) < 5) {
+              notebook.nbformat_minor = 5
             }
-            notebook.cells[idx] = replaced
-            title = `replace cell ${targetCell.id ?? `#${idx}`}`
-          } else if (editMode === "delete") {
-            const cellId = input.cell_id!
-            const idx = findIndex(cellId)
-            if (idx === -1) {
-              const ids = notebook.cells.map((c, i) => c.id ?? `#${i}`).join(", ")
-              return { title: "error", output: `Cell not found: ${cellId}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
+
+            const findIndex = (ref: string) => {
+              if (ref.startsWith("#")) {
+                const idx = Number.parseInt(ref.slice(1), 10)
+                if (Number.isInteger(idx) && idx >= 0 && idx < notebook.cells.length) return idx
+                return -1
+              }
+              return notebook.cells.findIndex((c) => c.id === ref)
             }
-            notebook.cells.splice(idx, 1)
-            title = `delete cell ${cellId}`
-          } else {
-            const newId = generateCellId(existingIds)
-            const cell = buildCell(input.cell_type!, input.new_source ?? "", newId)
-            if (!input.cell_id) {
-              notebook.cells.unshift(cell)
-              title = "insert cell at start"
-            } else {
-              const idx = findIndex(input.cell_id)
+
+            let title = ""
+
+            if (editMode === "replace") {
+              const cellId = input.cell_id!
+              const idx = findIndex(cellId)
               if (idx === -1) {
                 const ids = notebook.cells.map((c, i) => c.id ?? `#${i}`).join(", ")
-                return { title: "error", output: `Cell not found: ${input.cell_id}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
+                return { title: "error", output: `Cell not found: ${cellId}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
               }
-              notebook.cells.splice(idx + 1, 0, cell)
-              title = `insert cell after ${input.cell_id}`
+              const targetCell = notebook.cells[idx]
+              const nextType: "code" | "markdown" =
+                input.cell_type !== undefined ? input.cell_type : (targetCell.cell_type === "raw" ? "code" : (targetCell.cell_type as "code" | "markdown"))
+              const replaced = buildCell(nextType, input.new_source ?? "", targetCell.id ?? cellId)
+              if (targetCell.cell_type === "code" && nextType === "code") {
+                replaced.outputs = targetCell.outputs ?? []
+                replaced.execution_count = targetCell.execution_count ?? null
+                replaced.metadata = targetCell.metadata ?? {}
+              } else {
+                replaced.metadata = targetCell.metadata ?? {}
+              }
+              notebook.cells[idx] = replaced
+              title = `replace cell ${targetCell.id ?? `#${idx}`}`
+            } else if (editMode === "delete") {
+              const cellId = input.cell_id!
+              const idx = findIndex(cellId)
+              if (idx === -1) {
+                const ids = notebook.cells.map((c, i) => c.id ?? `#${i}`).join(", ")
+                return { title: "error", output: `Cell not found: ${cellId}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
+              }
+              notebook.cells.splice(idx, 1)
+              title = `delete cell ${cellId}`
+            } else {
+              const newId = generateCellId(existingIds)
+              const cell = buildCell(input.cell_type!, input.new_source ?? "", newId)
+              if (!input.cell_id) {
+                notebook.cells.unshift(cell)
+                title = "insert cell at start"
+              } else {
+                const idx = findIndex(input.cell_id)
+                if (idx === -1) {
+                  const ids = notebook.cells.map((c, i) => c.id ?? `#${i}`).join(", ")
+                  return { title: "error", output: `Cell not found: ${input.cell_id}. Available cells: ${ids || "(none)"}`, metadata: {} as Metadata }
+                }
+                notebook.cells.splice(idx + 1, 0, cell)
+                title = `insert cell after ${input.cell_id}`
+              }
             }
-          }
 
-          const contentNew = JSON.stringify(notebook, null, 1) + (contentOld.endsWith("\n") ? "\n" : "")
-          const diff = trimDiff(createTwoFilesPatch(notebookPath, notebookPath, contentOld, contentNew))
-          const relPath = path.relative(instanceCtx.directory, notebookPath)
+            const eol = contentOld.includes("\r\n") ? "\r\n" : "\n"
+            const indent = /(?:\r?\n)([ \t]+)\S/.exec(contentOld)?.[1] ?? 0
+            const json = JSON.stringify(notebook, null, indent).replaceAll("\n", eol)
+            const contentNew = /\r?\n$/.test(contentOld) && !json.endsWith(eol) ? json + eol : json
+            const diff = trimDiff(createTwoFilesPatch(notebookPath, notebookPath, contentOld, contentNew))
+            const relPath = path.relative(instanceCtx.directory, notebookPath)
 
-          yield* askEditUnlessMemory(ctx, notebookPath, {
-            patterns: [path.relative(instanceCtx.worktree, notebookPath)],
-            diff,
-          })
+            yield* askEditUnlessMemory(ctx, notebookPath, {
+              patterns: permissionPaths(notebookPath, instanceCtx),
+              diff,
+            })
 
-          yield* afs.writeWithDirs(notebookPath, contentNew).pipe(
-            Effect.catch(() => Effect.fail(new Error(`Failed to write: ${notebookPath}`))),
-          )
-          yield* format.file(notebookPath)
-          yield* events.publish(FileSystem.Event.Edited, { file: notebookPath })
-          yield* events.publish(Watcher.Event.Updated, {
-            file: notebookPath,
-            event: "change",
-          })
+            yield* unchanged
+            yield* afs.writeWithDirs(notebookPath, Bom.join(contentNew, source.bom)).pipe(
+              Effect.catch(() => Effect.fail(new Error(`Failed to write: ${notebookPath}`))),
+            )
+            yield* format.file(notebookPath)
+            yield* events.publish(FileSystem.Event.Edited, { file: notebookPath })
+            yield* events.publish(Watcher.Event.Updated, {
+              file: notebookPath,
+              event: "change",
+            })
 
-          return {
-            title: `${relPath} — ${title}`,
-            output: `Notebook updated: ${editMode} on ${relPath}.\n\n${diff}`,
-            metadata: {} as Metadata,
-          }
+            return {
+              title: `${relPath} — ${title}`,
+              output: `Notebook updated: ${editMode} on ${relPath}.\n\n${diff}`,
+              metadata: {} as Metadata,
+            }
+          }).pipe(withFileLock([notebookPath]))
         }).pipe(Effect.orDie),
     }
   }),

@@ -104,6 +104,17 @@ describe("McpOAuthCallback.ensureRunning", () => {
     expect(await response.text()).toContain('<pre class="detail" id="oc-detail">The user denied access</pre>')
   })
 
+  test("says so when another program holds the port, and takes it once it is free", async () => {
+    const port = await getFreeLoopbackPort()
+    const uri = `http://127.0.0.1:${port}/custom/callback`
+    const other = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("other") })
+    await expect(McpOAuthCallback.ensureRunning(uri)).rejects.toThrow(`Port ${port}`)
+    expect(McpOAuthCallback.isRunning()).toBe(false)
+    setTimeout(() => void other.stop(true), 500)
+    await McpOAuthCallback.ensureRunning(uri)
+    expect(McpOAuthCallback.isRunning()).toBe(true)
+  })
+
   test("binds the callback server to IPv4 loopback", async () => {
     const port = await getFreeLoopbackPort()
     await McpOAuthCallback.ensureRunning(`http://127.0.0.1:${port}/custom/callback`)

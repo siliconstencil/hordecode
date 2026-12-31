@@ -25,6 +25,7 @@ function mockSessionLayer() {
   return Layer.succeed(
     Session.Service,
     Session.Service.of({
+      get: () => Effect.succeed({ parentID: undefined } as any),
       findMessage: () =>
         Effect.succeed(
           Option.some({
@@ -45,6 +46,7 @@ function noSeedSessionLayer() {
   return Layer.succeed(
     Session.Service,
     Session.Service.of({
+      get: () => Effect.succeed({ parentID: undefined } as any),
       findMessage: () => Effect.succeed({ _tag: "None" } as any),
       updateMessage: () => Effect.void,
       updatePart: () => Effect.void,
@@ -56,6 +58,7 @@ function recordingSessionLayer(parts: Array<{ messageID: string; text: string }>
   return Layer.succeed(
     Session.Service,
     Session.Service.of({
+      get: () => Effect.succeed({ parentID: undefined } as any),
       findMessage: () =>
         Effect.succeed(
           Option.some({
@@ -257,6 +260,34 @@ function cleanInboxFor(sessionID: string) {
 }
 
 describe("inbox real DB", () => {
+  // Old queued stuck alerts expire; queued results and notifications are kept.
+  test("gc expires an old queued stuck alert and keeps an old queued notification", async () => {
+    const sid = `ses_gcstuck_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(sid)
+    const old = Date.now() - 2 * 24 * 60 * 60 * 1000
+    const row = (id: string, type: string) => ({
+      id,
+      receiver_session_id: sid,
+      receiver_supervisor_id: "main",
+      type,
+      content: { text: type },
+      created_at: old,
+    })
+    const stuckID = `inbox_gcs_${Math.random().toString(36).slice(2)}`
+    const noteID = `inbox_gcn_${Math.random().toString(36).slice(2)}`
+    useDb((db: any) => {
+      db.insert(InboxTable).values(row(stuckID, "supervisor.stuck")).run()
+      db.insert(InboxTable).values(row(noteID, "supervisor_notification")).run()
+    })
+    await Effect.runPromise(InboxModule.gcInboxRows(Date.now() - 7 * 24 * 60 * 60 * 1000))
+    const states = useDb((db: any) =>
+      db.select().from(InboxTable).where(eq(InboxTable.receiver_session_id, sid)).all(),
+    ) as Array<{ id: string; state: string }>
+    expect(states.find((r) => r.id === stuckID)?.state).toBe("expired")
+    expect(states.find((r) => r.id === noteID)?.state).toBe("queued")
+    cleanInboxFor(sid)
+  })
+
   test("NOT NULL: inserting null receiver_supervisor_id is rejected by DB", async () => {
     const sid = `ses_notnull_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
     ensureProjectAndSession(sid)
@@ -523,6 +554,61 @@ describe("inbox real DB", () => {
     cleanInboxFor(sid)
   })
 
+  test("a drain interrupted before the state update rewrites the same message and part ids", async () => {
+    const sid = `ses_replay_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(sid)
+    const supID = "supervisor-replay"
+    const writes: Array<{ kind: string; id: string }> = []
+    const layer = Layer.succeed(
+      Session.Service,
+      Session.Service.of({
+        get: () => Effect.succeed({ parentID: undefined } as any),
+        findMessage: () =>
+          Effect.succeed(
+            Option.some({
+              info: { role: "assistant", agent: "test-agent", model: { providerID: "test", modelID: "test-model" } },
+            } as any),
+          ),
+        updateMessage: (m: any) => Effect.sync(() => void writes.push({ kind: "message", id: m.id })),
+        updatePart: (p: any) => Effect.sync(() => (writes.push({ kind: "part", id: p.id }), p)),
+      } as any),
+    )
+    await runEffectWithLayer(
+      Effect.gen(function* () {
+        const reg = yield* SupervisorRegistryService.Service
+        const inbox = yield* Service
+        yield* reg.register({
+          sessionID: sid,
+          supervisorID: supID,
+          mode: "subagent" as any,
+          agent: "test-agent",
+          description: "replay",
+          contextMode: "isolated" as any,
+          background: false,
+          lifecycle: "persistent" as any,
+        })
+        yield* inbox.send({ receiverSessionID: sid, receiverSupervisorID: supID, content: "report one" })
+        yield* inbox.send({ receiverSessionID: sid, receiverSupervisorID: supID, content: "report two" })
+        yield* inbox.drain(sid, supID)
+        // Simulate a crash after the message write and before the state update.
+        useDb((db: any) =>
+          db
+            .update(InboxTable)
+            .set({ state: "queued", delivered_at: null })
+            .where(eq(InboxTable.receiver_session_id, sid))
+            .run(),
+        )
+        yield* inbox.drain(sid, supID)
+      }),
+      layer,
+    )
+    const messageIDs = writes.filter((w) => w.kind === "message").map((w) => w.id)
+    const partIDs = writes.filter((w) => w.kind === "part").map((w) => w.id)
+    expect(new Set(messageIDs).size).toBe(1)
+    expect(new Set(partIDs).size).toBe(2)
+    cleanInboxFor(sid)
+  })
+
   test("two concurrent drains deliver one message exactly once", async () => {
     const sid = `ses_race_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
     ensureProjectAndSession(sid)
@@ -706,5 +792,457 @@ describe("inbox real DB", () => {
 
     // Cleanup
     InterruptLatch.clearInterrupted(sid)
+  })
+
+  // A child aborted directly gets its latch set and, unlike a root, never
+  // receives a user-source prompt. An explicit later message addressed to it
+  // must clear the latch and wake it; a root session keeps the old behavior.
+  test("an addressed send clears a child's latch and wakes it", async () => {
+    const parentID = `ses_u5_parent_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    const childID = `ses_u5_child_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(parentID)
+    ensureProjectAndSession(childID)
+    useDb((db: any) =>
+      db.update(SessionTable).set({ parent_id: parentID }).where(eq(SessionTable.id, childID)).run(),
+    )
+    const supID = "supervisor-u5-child"
+    let loopInvocations = 0
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = {
+      loop: (() => {
+        loopInvocations++
+        return Effect.void
+      }) as any,
+      prompt: (() => Effect.void) as any,
+    }
+    try {
+      InterruptLatch.setInterrupted(childID)
+      expect(InterruptLatch.isInterrupted(childID)).toBe(true)
+
+      await runEffect(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: childID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            agent: "test-agent",
+            description: "u5-child",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* inbox.send({ receiverSessionID: childID, receiverSupervisorID: supID, content: "resume your work" })
+        }),
+      )
+
+      expect(InterruptLatch.isInterrupted(childID)).toBe(false)
+      expect(loopInvocations).toBe(1)
+    } finally {
+      sessionPromptRef.current = originalRef
+      InterruptLatch.clearInterrupted(childID)
+      cleanInboxFor(childID)
+    }
+  })
+
+  test("a grandchild's report does not clear the child's latch", async () => {
+    const parentID = `ses_u5g_parent_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    const childID = `ses_u5g_child_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    const grandchildID = `ses_u5g_grandchild_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    for (const id of [parentID, childID, grandchildID]) ensureProjectAndSession(id)
+    useDb((db: any) => {
+      db.update(SessionTable).set({ parent_id: parentID }).where(eq(SessionTable.id, childID)).run()
+      db.update(SessionTable).set({ parent_id: childID }).where(eq(SessionTable.id, grandchildID)).run()
+    })
+    const supID = "supervisor-u5g-child"
+    let loopInvocations = 0
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = {
+      loop: (() => {
+        loopInvocations++
+        return Effect.void
+      }) as any,
+      prompt: (() => Effect.void) as any,
+    }
+    try {
+      InterruptLatch.setInterrupted(childID)
+      await runEffect(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: childID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            agent: "test-agent",
+            description: "u5g-child",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* inbox.send({
+            receiverSessionID: childID,
+            receiverSupervisorID: supID,
+            senderSessionID: grandchildID,
+            content: "progress report",
+          })
+        }),
+      )
+
+      expect(InterruptLatch.isInterrupted(childID)).toBe(true)
+      expect(loopInvocations).toBe(0)
+    } finally {
+      sessionPromptRef.current = originalRef
+      InterruptLatch.clearInterrupted(childID)
+      cleanInboxFor(childID)
+    }
+  })
+
+  test("a root session's latch still suppresses an addressed send", async () => {
+    const rootID = `ses_u5_root_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(rootID)
+    const supID = "supervisor-u5-root"
+    let loopInvocations = 0
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = {
+      loop: (() => {
+        loopInvocations++
+        return Effect.void
+      }) as any,
+      prompt: (() => Effect.void) as any,
+    }
+    try {
+      InterruptLatch.setInterrupted(rootID)
+      await runEffect(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: rootID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            agent: "test-agent",
+            description: "u5-root",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* inbox.send({ receiverSessionID: rootID, receiverSupervisorID: supID, content: "hello" })
+        }),
+      )
+
+      expect(InterruptLatch.isInterrupted(rootID)).toBe(true)
+      expect(loopInvocations).toBe(0)
+    } finally {
+      sessionPromptRef.current = originalRef
+      InterruptLatch.clearInterrupted(rootID)
+      cleanInboxFor(rootID)
+    }
+  })
+
+  test("a woken subagent turn reports back and clears the cancelled outcome", async () => {
+    const parentID = `ses_report_parent_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    const childID = `ses_report_child_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(parentID)
+    ensureProjectAndSession(childID)
+    useDb((db: any) => db.update(SessionTable).set({ parent_id: parentID }).where(eq(SessionTable.id, childID)).run())
+    const supID = "supervisor-report"
+    const senderID = `ses_report_sender_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    let findCalls = 0
+    const wakeAgents: Array<string | undefined> = []
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = {
+      loop: ((input: any) => {
+        wakeAgents.push(input?.agentID)
+        return Effect.void
+      }) as any,
+      prompt: (() => Effect.void) as any,
+    }
+    const reportSessionLayer = Layer.succeed(
+      Session.Service,
+      Session.Service.of({
+        get: () => Effect.succeed({ parentID } as any),
+        findMessage: (_id: any, _predicate: any, _options?: any) => {
+          findCalls++
+          if (findCalls === 1) return Effect.succeed(Option.none() as any)
+          return Effect.succeed(
+            Option.some({
+              info: { id: "msg_report_new", role: "assistant", agent: "test-agent", agentID: "main", model: { providerID: "test", modelID: "test-model" } },
+              parts: [{ type: "text", text: "work finished" }],
+            } as any),
+          )
+        },
+        updateMessage: () => Effect.void,
+        updatePart: () => Effect.void,
+      } as any),
+    )
+    try {
+      const result = await runEffectWithLayer(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: parentID,
+            supervisorID: "main",
+            mode: "main" as any,
+            agent: "build",
+            description: "parent",
+            contextMode: "none" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* reg.register({
+            sessionID: childID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            parentSupervisorID: "main",
+            agent: "test-agent",
+            description: "report child",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* reg.updateStatus(childID, supID, { status: "idle", lastOutcome: "cancelled" as any })
+          yield* inbox.send({
+            receiverSessionID: childID,
+            receiverSupervisorID: supID,
+            senderSessionID: senderID,
+            senderSupervisorID: "main",
+            content: "resume work",
+          })
+          yield* Effect.sleep("50 millis")
+          const after = yield* reg.get(childID, supID)
+          const rows = useDb((db: any) => db.select().from(InboxTable).all()).filter(
+            (r: any) => r.receiver_session_id === parentID && r.type === "supervisor_notification",
+          )
+          return { outcome: after?.lastOutcome, rows }
+        }),
+        reportSessionLayer,
+      )
+
+      expect(wakeAgents).toContain(supID)
+      expect(result.outcome).toBe("success")
+      expect(result.rows.length).toBe(1)
+      expect(result.rows[0].receiver_supervisor_id).toBe("main")
+      expect(result.rows[0].receiver_session_id).toBe(parentID)
+      expect(result.rows[0].content.text).toContain("work finished")
+    } finally {
+      sessionPromptRef.current = originalRef
+      cleanInboxFor(parentID)
+      cleanInboxFor(childID)
+    }
+  })
+
+  test("a drained wake seeds its synthetic user message in the child slice", async () => {
+    const childID = `ses_seed_child_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(childID)
+    const supID = "supervisor-seed"
+    const written: Array<{ kind: string; value: any }> = []
+    const seedSessionLayer = Layer.succeed(
+      Session.Service,
+      Session.Service.of({
+        get: () => Effect.succeed({ parentID: undefined } as any),
+        findMessage: () =>
+          Effect.succeed(
+            Option.some({
+              info: { role: "user", agent: "test-agent", model: { providerID: "test", modelID: "test-model" } },
+            } as any),
+          ),
+        updateMessage: (message: any) => Effect.sync(() => written.push({ kind: "message", value: message })),
+        updatePart: (part: any) => Effect.sync(() => written.push({ kind: "part", value: part })),
+      } as any),
+    )
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = { loop: () => Effect.void, prompt: () => Effect.void } as any
+    try {
+      await runEffectWithLayer(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: childID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            parentSupervisorID: "main",
+            agent: "test-agent",
+            description: "seed child",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* inbox.send({
+            receiverSessionID: childID,
+            receiverSupervisorID: supID,
+            senderSessionID: `ses_seed_sender_${Date.now()}` as any,
+            senderSupervisorID: "main",
+            content: "WOKEN-TASK-TEXT",
+          })
+          yield* Effect.sleep("20 millis")
+          yield* inbox.drain(childID, supID)
+        }),
+        seedSessionLayer,
+      )
+      const message = written.find((entry) => entry.kind === "message")?.value
+      const parts = written.filter((entry) => entry.kind === "part").map((entry) => entry.value)
+      expect(message?.agentID).toBe(supID)
+      expect(parts.map((part: any) => part.text).join("\n")).toContain("WOKEN-TASK-TEXT")
+    } finally {
+      sessionPromptRef.current = originalRef
+      cleanInboxFor(childID)
+    }
+  })
+
+  test("a woken turn that fails reports the failure to its parent", async () => {
+    const parentID = `ses_fail_parent_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    const childID = `ses_fail_child_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(parentID)
+    ensureProjectAndSession(childID)
+    useDb((db: any) => db.update(SessionTable).set({ parent_id: parentID }).where(eq(SessionTable.id, childID)).run())
+    const supID = "supervisor-fail"
+    const originalRef = sessionPromptRef.current
+    sessionPromptRef.current = {
+      loop: (() => Effect.fail(new Error("wake boom"))) as any,
+      prompt: (() => Effect.void) as any,
+    }
+    const failSessionLayer = Layer.succeed(
+      Session.Service,
+      Session.Service.of({
+        get: () => Effect.succeed({ parentID } as any),
+        findMessage: () => Effect.succeed(Option.none() as any),
+        updateMessage: () => Effect.void,
+        updatePart: () => Effect.void,
+      } as any),
+    )
+    try {
+      const result = await runEffectWithLayer(
+        Effect.gen(function* () {
+          const reg = yield* SupervisorRegistryService.Service
+          const inbox = yield* Service
+          yield* reg.register({
+            sessionID: parentID,
+            supervisorID: "main",
+            mode: "main" as any,
+            agent: "build",
+            description: "parent",
+            contextMode: "none" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* reg.register({
+            sessionID: childID,
+            supervisorID: supID,
+            mode: "subagent" as any,
+            parentSupervisorID: "main",
+            agent: "test-agent",
+            description: "fail child",
+            contextMode: "isolated" as any,
+            background: false,
+            lifecycle: "persistent" as any,
+          })
+          yield* reg.updateStatus(childID, supID, { status: "idle", lastOutcome: "cancelled" as any })
+          yield* inbox.send({
+            receiverSessionID: childID,
+            receiverSupervisorID: supID,
+            senderSessionID: parentID,
+            senderSupervisorID: "main",
+            content: "resume work",
+          })
+          yield* Effect.sleep("50 millis")
+          const after = yield* reg.get(childID, supID)
+          const rows = useDb((db: any) => db.select().from(InboxTable).all()).filter(
+            (r: any) => r.receiver_session_id === parentID && r.type === "supervisor_notification",
+          )
+          return { outcome: after?.lastOutcome, rows }
+        }),
+        failSessionLayer,
+      )
+      expect(result.outcome).toBe("failure")
+      expect(result.rows.length).toBe(1)
+      expect(result.rows[0].content.text).toContain("wake boom")
+    } finally {
+      sessionPromptRef.current = originalRef
+      cleanInboxFor(parentID)
+      cleanInboxFor(childID)
+    }
+  })
+})
+
+// The drain's reservation and delivered-ack writes are synchronous legacy writes. Under an
+// open Effect-client transaction they blocked the JS thread in the busy handler and died with
+// SQLITE_BUSY. A second connection holds the write lock with the writer gate entered and
+// releases from a timer, which can only fire if the JS thread is not blocked.
+describe("inbox drain under an open write transaction", () => {
+  test("drain waits for the transaction and delivers", async () => {
+    const { Database: Native } = await import("bun:sqlite")
+    const { enter, exit } = await import("@opencode-ai/core/database/writer-gate")
+    const sid = `ses_draingate_${Date.now()}_${Math.random().toString(36).slice(2)}` as any
+    ensureProjectAndSession(sid)
+    const supID = "supervisor-draingate"
+    await runEffect(
+      Effect.gen(function* () {
+        const reg = yield* SupervisorRegistryService.Service
+        const inbox = yield* Service
+        yield* reg.register({
+          sessionID: sid,
+          supervisorID: supID,
+          mode: "subagent" as any,
+          agent: "test-agent",
+          description: "drain gate",
+          contextMode: "isolated" as any,
+          background: false,
+          lifecycle: "persistent" as any,
+        })
+        yield* inbox.send({ receiverSessionID: sid, receiverSupervisorID: supID, content: "under lock" })
+      }),
+    )
+    const holder = new Native(testDbPath)
+    holder.run("PRAGMA busy_timeout = 5000")
+    holder.run("BEGIN IMMEDIATE")
+    enter()
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      holder.run("COMMIT")
+      holder.close()
+      exit()
+    }
+    setTimeout(release, 300)
+    const started = performance.now()
+    try {
+      const drained = await runEffect(
+        Effect.gen(function* () {
+          const inbox = yield* Service
+          return yield* inbox.drain(sid, supID)
+        }).pipe(Effect.exit),
+      )
+      expect(drained._tag).toBe("Success")
+      expect(performance.now() - started).toBeLessThan(3_000)
+    } finally {
+      release()
+    }
+    const rows = useDb((db: any) => db.select().from(InboxTable).all()).filter((r: any) => r.receiver_supervisor_id === supID)
+    expect(rows.map((r: any) => r.state)).toEqual(["delivered"])
+    cleanInboxFor(sid)
+  }, 20_000)
+})
+
+describe("deleted session", () => {
+  // The live session service fails with NotFoundError once a session is deleted.
+  const gone = () => Effect.fail(Object.assign(new Error("Session not found"), { _tag: "NotFoundError" as const }))
+  const id = "ses_deleted" as never
+
+  test("a drain finds no seed instead of failing the turn", async () => {
+    const row = { supervisorID: "general-1", mode: "subagent", agent: "general" }
+    const seed = await Effect.runPromise(
+      InboxModule.resolveDrainSeed(
+        { findMessage: gone } as unknown as Session.Interface,
+        { get: () => Effect.succeed(row) } as unknown as SupervisorRegistryService.Interface,
+        id,
+        "general-1",
+      ),
+    )
+    expect(seed).toBeUndefined()
   })
 })

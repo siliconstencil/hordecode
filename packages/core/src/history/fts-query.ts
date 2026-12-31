@@ -39,8 +39,13 @@ export function buildFtsQuery(raw: string): string | null {
     }
   }
 
+  // Hordecode departure from MiMo v0.1.16 history/fts-query.ts:43-50: split on
+  // whitespace first, then on punctuation per token. MiMo split the whole query on
+  // punctuation, so `chmod wc.sh` became the phrase "chmod wc" AND "sh" and missed.
   if (segments.length >= 2) {
-    for (const seg of segments) addSegment(seg, true)
+    for (const token of q.split(/\s+/).filter(Boolean)) {
+      for (const seg of token.split(PUNCT).map((s) => s.trim()).filter(Boolean)) addSegment(seg, true)
+    }
   } else {
     const seg = segments[0] ?? q
     addSegment(seg, !/\s/.test(seg))

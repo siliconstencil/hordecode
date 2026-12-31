@@ -27,6 +27,7 @@ const layer = Layer.effect(
     const { db } = yield* Database.Service
 
     const update = Effect.fn("Todo.update")(function* (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) {
+      // Upstream opencode v1.19.6 packages/opencode/src/session/todo.ts:31 has no transaction label.
       yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
@@ -45,6 +46,7 @@ const layer = Layer.effect(
               )
               .run()
           }),
+          { label: "todo.update" },
         )
         .pipe(Effect.orDie)
       yield* events.publish(Event.Updated, input)

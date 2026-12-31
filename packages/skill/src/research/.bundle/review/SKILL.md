@@ -12,7 +12,7 @@ Audit all evidence from GATHER phase. Check citations, flag UNCORROBORATED claim
 
 - After GATHER phase produces evidence files
 - Before FILTER phase compresses evidence
-- The lab differentiator: first-class evidence audit (not post-hoc)
+- Evidence is audited as its own phase, not after the report is written
 
 ## Dispatch
 
@@ -25,9 +25,10 @@ Run the audit in an `explore` subagent (read-only) via the `supervisor` tool wit
 For each evidence file `findings/<run-id>/evidence-*.md`:
 
 ### 1. Citation Existence
-- Every claim has a source reference (URL, file:line, or paper ID)
-- Source is accessible (not broken link, not retracted paper)
-- Source date is within freshness window (web 2026 Q2/Q3; academic 2025+)
+- Every cited claim is a Gate A evidence record: source URL, verbatim quote/passage, support verdict, method
+- Source URL status comes from the live gate check: broken/fabricated URLs fail; unreachable sources are flagged and must be labeled `[UNVERIFIED]` in the report
+- Source date is within the freshness window (web: last 6 months; academic: last 2 years; both counted from today)
+- The controller runs the live Gate A check (`research-cite.sh --evidence-only`); the gate script runs it again on verify
 
 ### 2. UNCORROBORATED Flagging
 - Any claim without a verifiable source is flagged `[x] UNCORROBORATED`

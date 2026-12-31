@@ -16,7 +16,7 @@ set -euo pipefail
 # Notes: case-insensitive; count presence (1 file suffices); Phase 2 bypass is <topic>/INDUSTRY-WAIVER.md
 #        (non-empty, with a Reason: line) only; Phase 3 is mandatory for FINAL;
 #        Phase 4 dual match counts as present but emit WARN if >1 CONCLUSION candidate.
-# HC-22: the waiver file is the only Phase 2 bypass; Phase 3 is required for FINAL.
+# The waiver file is the only Phase 2 bypass; Phase 3 is required for FINAL.
 
 detect_phases() {
   local dir="$1" base
@@ -25,7 +25,7 @@ detect_phases() {
   for f in "$dir"/*.md; do
     base="$(basename "$f")"
     [[ "$base" == *"DETAILED-REPORT"* ]] && has1=1
-    # HC-22: the waiver file is not a Phase 2 report; never count it as one.
+    # The waiver file is not a Phase 2 report; never count it as one.
     if [[ "$base" != *"INDUSTRY-WAIVER"* && ( "$base" == *"INDUSTRY-EQUIVALENTS"* || "$base" == *"INDUSTRY"* ) ]]; then has2=1; fi
     if [[ "$base" == *"DEEP-DIVE"* || "$base" == *"DEEPDIVE"* || "$base" == *"JURY-MODEL"* || "$base" == *"JURY"* ]]; then has3=1; fi
     if [[ "$base" == *"CONCLUSION"* || "$base" == *"REALITY-VS-DESIGN"* || "$base" == *"COMPREHENSIVE-ANALYSIS"* ]]; then has4=1; fi
@@ -42,7 +42,7 @@ check_methodology() {
   while [[ $# -gt 0 ]]; do case "$1" in
     --final) force_final=1; shift;;
     --allow-missing-industry-equivalents)
-      # HC-22: retired flag. Phase 2 accepts only INDUSTRY-WAIVER.md, never a flag or env value.
+      # Retired flag. Phase 2 accepts only INDUSTRY-WAIVER.md, never a flag or env value.
       echo "WARN: --allow-missing-industry-equivalents is retired; use INDUSTRY-WAIVER.md" >&2
       shift;;
     *) shift;;
@@ -71,7 +71,7 @@ check_methodology() {
   read -r has1 has2 has3 has4 has5 has6 <<<"$(detect_phases "$dir")"
   local missing=()
   [[ $has1 -eq 0 ]] && missing+=("DETAILED-REPORT (Phase 1)")
-  # HC-22: Phase 2 has one bypass only, the waiver file with a reason line.
+  # Phase 2 has one bypass only, the waiver file with a valid reason line.
   local waiver="none"
   if [[ $has2 -eq 0 ]]; then
     if [[ -s "$dir/INDUSTRY-WAIVER.md" ]] && grep -qiE '^[[:space:]]*reason:[[:space:]]*[^[:space:]]' "$dir/INDUSTRY-WAIVER.md"; then
@@ -80,7 +80,7 @@ check_methodology() {
       missing+=("INDUSTRY-EQUIVALENTS (Phase 2) or INDUSTRY-WAIVER.md with a Reason: line")
     fi
   fi
-  # HC-22: Phase 3 is mandatory for FINAL; a DRAFT may still be incomplete.
+  # Phase 3 is mandatory for FINAL; a DRAFT may still be incomplete.
   [[ $has3 -eq 0 ]] && missing+=("DEEP-DIVE (Phase 3)")
   [[ $has4 -eq 0 ]] && missing+=("CONCLUSION (Phase 4)")
   [[ $has5 -eq 0 ]] && missing+=("VALIDATION (Phase 5)")
@@ -113,7 +113,7 @@ check_methodology() {
 
 if [[ "${1:-}" == "--check-methodology" ]]; then
   dir="${2:-}"
-  # HC-22: usage no longer advertises the retired Phase 2 flag.
+  # Usage no longer advertises the retired Phase 2 flag.
   if [[ -z "$dir" ]]; then echo "Usage: $0 --check-methodology <research-dir> [--final]" >&2; exit 2; fi
   check_methodology "$dir" "${@:3}"
   exit $?
@@ -123,8 +123,9 @@ RUN_ID="${1:?Usage: research-gate.sh <run-id> <phase>}"
 PHASE="${2:?Usage: research-gate.sh <run-id> <phase>}"
 FINDINGS_DIR="findings/${RUN_ID}"
 EVIDENCE_FILE="${FINDINGS_DIR}/${PHASE}.evidence"
+GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Validate phase name (S1: ask/debug added as any-phase gates, Section 21)
+# Validate phase name (ask and debug are any-phase gates)
 case "${PHASE}" in
   scope|ask|debug|plan|gather|verify|filter|synthesize|decide|eval|validation) ;;
   *) echo "ERROR: unknown phase '${PHASE}'. Valid: ask scope plan gather verify filter synthesize decide eval debug validation" >&2; exit 2 ;;
@@ -165,52 +166,52 @@ case "${PHASE}" in
       echo "FAIL: scope evidence missing required sections (research questions/scope/evidence policy)" >&2
       exit 1
     fi
-    # S1: scope gate -- Decision Axes + CONFIRMED (grill-me). Advisory until S2 flag day if template not yet migrated: check only when axes marker present.
+    # Scope check: when Decision Axes are present, require a confirmed non-placeholder marker.
     if grep -qi "decision axes" "${EVIDENCE_FILE}"; then
       if ! grep -q "CONFIRMED:" "${EVIDENCE_FILE}"; then
-        echo "FAIL: scope evidence has Decision Axes but missing CONFIRMED: marker (S1 grill-me gate)" >&2
+        echo "FAIL: scope evidence has Decision Axes but missing CONFIRMED: marker" >&2
         exit 1
       fi
       if grep -q "CONFIRMED:.*<.*>" "${EVIDENCE_FILE}" || grep -qi "explicit user confirmation marker" "${EVIDENCE_FILE}"; then
-        echo "FAIL: scope CONFIRMED marker still placeholder (fill with date, S1)" >&2
+        echo "FAIL: scope CONFIRMED marker still placeholder (fill with date)" >&2
         exit 1
       fi
     fi
     ;;
   ask)
-    # S1 any-phase gate: ask must have Decision Axes + CONFIRMED
+    # Ask evidence must include Decision Axes and a confirmed non-placeholder marker.
     if ! grep -qi "decision axes" "${EVIDENCE_FILE}"; then
-      echo "FAIL: ask evidence missing Decision Axes section (S1 grill-me)" >&2
+      echo "FAIL: ask evidence missing Decision Axes section" >&2
       exit 1
     fi
     if ! grep -q "CONFIRMED:" "${EVIDENCE_FILE}"; then
-      echo "FAIL: ask evidence missing CONFIRMED: marker (S1)" >&2
+      echo "FAIL: ask evidence missing CONFIRMED: marker" >&2
       exit 1
     fi
     if grep -q "CONFIRMED:.*<.*>" "${EVIDENCE_FILE}"; then
-      echo "FAIL: ask CONFIRMED still placeholder (S1)" >&2
+      echo "FAIL: ask CONFIRMED still placeholder" >&2
       exit 1
     fi
     ;;
   debug)
-    # S1 any-phase gate: repro script + >=2 If-X-then-Y hypotheses
+    # Debug evidence must include a repro script slot and at least two If-X-then-Y hypotheses.
     if ! grep -qi "repro script" "${EVIDENCE_FILE}"; then
-      echo "FAIL: debug evidence missing Repro script slot (S1 diagnosing-bugs)" >&2
+      echo "FAIL: debug evidence missing Repro script slot" >&2
       exit 1
     fi
     if grep -q "Repro script.*<.*>" "${EVIDENCE_FILE}"; then
-      echo "FAIL: debug Repro script still placeholder (S1)" >&2
+      echo "FAIL: debug Repro script still placeholder" >&2
       exit 1
     fi
     HYP_COUNT=$(grep -ci "If .* then" "${EVIDENCE_FILE}" || true)
     if [[ ${HYP_COUNT} -lt 2 ]]; then
-      echo "FAIL: debug evidence needs >=2 If X then Y hypotheses (found ${HYP_COUNT}, S1)" >&2
+      echo "FAIL: debug evidence needs >=2 If X then Y hypotheses (found ${HYP_COUNT})" >&2
       exit 1
     fi
     ;;
   plan)
     # research:plan writes findings/<run-id>/manifest.yaml; the gate needs it and its run_id, agents, budgets and gates.
-    # RDM: the execution mode is declared before GATHER; the plan gate validates it.
+    # The execution mode is declared before GATHER; the plan gate validates it.
     MANIFEST="${FINDINGS_DIR}/manifest.yaml"
     if [[ ! -s "${MANIFEST}" ]]; then
       echo "FAIL: plan manifest not found or empty: ${MANIFEST}" >&2
@@ -226,7 +227,7 @@ case "${PHASE}" in
     max="$(awk '/^max_subagents:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["\r]/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "${MANIFEST}")"
     reason="$(awk '/^execution_reason:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/["\r]/, ""); sub(/[[:space:]]+$/, ""); print; exit }' "${MANIFEST}")"
     if [[ -z "${reason}" ]]; then
-      echo "FAIL: plan manifest execution_reason is empty (RDM: one-line reason required)" >&2
+      echo "FAIL: plan manifest execution_reason is empty (one-line reason required)" >&2
       exit 1
     fi
     case "${mode}" in
@@ -249,32 +250,26 @@ case "${PHASE}" in
     esac
     ;;
   gather)
-    # Must have sources listed
-    if ! grep -qi "source\|url\|arxiv\|doi\|http" "${EVIDENCE_FILE}"; then
-      echo "FAIL: gather evidence has no sources listed" >&2
-      exit 1
-    fi
-    # Must have at least 1 source per subtopic (rough check: 3+ lines with source indicators)
-    SOURCE_COUNT=$(grep -ci "source\|url\|arxiv\|doi\|http" "${EVIDENCE_FILE}" || true)
-    if [[ ${SOURCE_COUNT} -lt 1 ]]; then
-      echo "FAIL: gather evidence needs at least 1 source (found ${SOURCE_COUNT})" >&2
+    # Gate A is live: URL status plus quote/support/numeric checks on evidence records.
+    if ! bash "${GATE_DIR}/research-cite.sh" "${RUN_ID}" --evidence-only; then
+      echo "FAIL: gather citation gate failed (Gate A: broken/unreachable source or unsupported record)" >&2
       exit 1
     fi
     ;;
   verify)
-    # Must mention citation check or UNCORROBORATED
-    if ! grep -qi "citation\|uncorroborated\|source.*exist\|conflict" "${EVIDENCE_FILE}"; then
-      echo "FAIL: verify evidence missing citation audit content" >&2
+    # Gate A re-check on the audited evidence set (report not written yet).
+    if ! bash "${GATE_DIR}/research-cite.sh" "${RUN_ID}" --evidence-only; then
+      echo "FAIL: verify citation gate failed (Gate A: broken/unreachable source or unsupported record)" >&2
       exit 1
     fi
-    # S3 review conditional: when Standards vs Spec slots present, require both headings non-placeholder
+    # Review conditional: when Standards vs Spec slots present, require both headings non-placeholder
     if grep -q "Standards vs Spec" "${EVIDENCE_FILE}"; then
       if ! grep -q "### Standards" "${EVIDENCE_FILE}" || ! grep -q "### Spec" "${EVIDENCE_FILE}"; then
-        echo "FAIL: verify missing Standards and Spec headings (S3 two-axis)" >&2
+        echo "FAIL: verify missing Standards and Spec headings" >&2
         exit 1
       fi
       if grep -q "<project norm\|<spec paragraph\|<file:line" "${EVIDENCE_FILE}"; then
-        echo "FAIL: verify Standards/Spec slots still placeholder (fill or mark na, S3)" >&2
+        echo "FAIL: verify Standards/Spec slots still placeholder (fill or mark na)" >&2
         exit 1
       fi
     fi
@@ -287,122 +282,122 @@ case "${PHASE}" in
     fi
     ;;
   synthesize)
-    # Report must have citation table
-    if ! grep -qi "citation\|source.*table\|references" "${EVIDENCE_FILE}"; then
-      echo "FAIL: synthesize evidence missing citation table" >&2
+    # Gate B is live: marker resolution, sentence support, numeric span, unverified labels.
+    if ! bash "${GATE_DIR}/research-cite.sh" "${RUN_ID}"; then
+      echo "FAIL: synthesize citation gate failed (Gate B: unresolved, unsupported or unlabeled citation in report.md)" >&2
       exit 1
     fi
-    # S3 review conditional for report: when Standards vs Spec present, require both headings non-placeholder
+    # Review conditional for report: when Standards vs Spec present, require both headings non-placeholder
     if grep -q "Standards vs Spec" "${EVIDENCE_FILE}"; then
       if ! grep -q "### Standards" "${EVIDENCE_FILE}" || ! grep -q "### Spec" "${EVIDENCE_FILE}"; then
-        echo "FAIL: synthesize missing Standards and Spec headings (S3)" >&2
+        echo "FAIL: synthesize missing Standards and Spec headings" >&2
         exit 1
       fi
       if grep -q "<project norm\|<spec paragraph\|<file:line" "${EVIDENCE_FILE}"; then
-        echo "FAIL: synthesize Standards/Spec slots still placeholder (S3)" >&2
+        echo "FAIL: synthesize Standards/Spec slots still placeholder" >&2
         exit 1
       fi
     fi
-    # S2 deliberate conditional gate: when trigger phrase present, require seqthink-evidence.md
+    # Deliberate conditional gate: when trigger phrase present, require seqthink-evidence.md
     if grep -qi "deliberate trigger\|alternatives.*>=3\|confidence.*< *0\.9\|conflict.*> *0\.3" "${EVIDENCE_FILE}"; then
       DEL_FILE="${FINDINGS_DIR}/seqthink-evidence.md"
       if [[ ! -s "${DEL_FILE}" ]]; then
-        echo "FAIL: synthesize deliberate trigger present but missing/empty ${DEL_FILE} (S2)" >&2
+        echo "FAIL: synthesize deliberate trigger present but missing/empty ${DEL_FILE}" >&2
         exit 1
       fi
       if grep -qi "^SKIPPED:" "${DEL_FILE}"; then :; else
         if ! grep -q "Branch:\|Revision:" "${DEL_FILE}"; then
-          echo "FAIL: seqthink-evidence missing Branch: or Revision: marker (S2)" >&2
+          echo "FAIL: seqthink-evidence missing Branch: or Revision: marker" >&2
           exit 1
         fi
         HYP_D=$(grep -ci "hypothesis\|If .* then" "${DEL_FILE}" || true)
         if [[ ${HYP_D} -lt 2 ]]; then
-          echo "FAIL: seqthink-evidence needs >=2 hypotheses (found ${HYP_D}, S2)" >&2
+          echo "FAIL: seqthink-evidence needs >=2 hypotheses (found ${HYP_D})" >&2
           exit 1
         fi
         if ! grep -qi "reversal" "${DEL_FILE}"; then
-          echo "FAIL: seqthink-evidence missing reversal test (S2)" >&2
+          echo "FAIL: seqthink-evidence missing reversal test" >&2
           exit 1
         fi
       fi
     fi
     ;;
   decide)
-    # Must have ADOPT/DEFER/REJECT
-    if ! grep -qi "ADOPT\|DEFER\|REJECT" "${EVIDENCE_FILE}"; then
-      echo "FAIL: decide evidence missing decision state (ADOPT/DEFER/REJECT)" >&2
+    # Require a concrete decision state line, not the bare template.
+    if ! grep -qiE '^[[:space:]]*[-*]?[[:space:]]*(DECISION|STATE|STATUS)?:?[[:space:]]*(ADOPT|DEFER|REJECT)([[:space:]:,.*-]|$)' "${EVIDENCE_FILE}"; then
+      echo "FAIL: decide evidence missing decision state line (ADOPT/DEFER/REJECT)" >&2
       exit 1
     fi
-    # S2 deliberate mirror for decide
+    # Deliberate mirror for decide
     if grep -qi "deliberate trigger\|alternatives.*>=3\|confidence.*< *0\.9\|conflict.*> *0\.3" "${EVIDENCE_FILE}"; then
       DEL_FILE="${FINDINGS_DIR}/seqthink-evidence.md"
       if [[ ! -s "${DEL_FILE}" ]]; then
-        echo "FAIL: decide deliberate trigger present but missing/empty ${DEL_FILE} (S2)" >&2
+        echo "FAIL: decide deliberate trigger present but missing/empty ${DEL_FILE}" >&2
         exit 1
       fi
       if grep -qi "^SKIPPED:" "${DEL_FILE}"; then :; else
         if ! grep -q "Branch:\|Revision:" "${DEL_FILE}"; then
-          echo "FAIL: decide seqthink-evidence missing Branch: or Revision: (S2)" >&2
+          echo "FAIL: decide seqthink-evidence missing Branch: or Revision:" >&2
           exit 1
         fi
         HYP_D2=$(grep -ci "hypothesis\|If .* then" "${DEL_FILE}" || true)
         if [[ ${HYP_D2} -lt 2 ]]; then
-          echo "FAIL: decide seqthink-evidence needs >=2 hypotheses (found ${HYP_D2}, S2)" >&2
+          echo "FAIL: decide seqthink-evidence needs >=2 hypotheses (found ${HYP_D2})" >&2
           exit 1
         fi
         if ! grep -qi "reversal" "${DEL_FILE}"; then
-          echo "FAIL: decide seqthink-evidence missing reversal test (S2)" >&2
+          echo "FAIL: decide seqthink-evidence missing reversal test" >&2
           exit 1
         fi
       fi
     fi
-    # S3 merge conditional: when Context Delta slots present, require non-placeholder
-    if grep -q "Context Delta (S3" "${EVIDENCE_FILE}"; then
+    # Merge conditional: when Context Delta slots present, require non-placeholder
+    if grep -q "Context Delta" "${EVIDENCE_FILE}"; then
       if grep -q "<what changed" "${EVIDENCE_FILE}"; then
-        echo "FAIL: decide Context Delta slot still placeholder (fill or mark na, S3)" >&2
+        echo "FAIL: decide Context Delta slot still placeholder (fill or mark na)" >&2
         exit 1
       fi
     fi
-    if grep -q "ADR 3-Gate Checklist (S3" "${EVIDENCE_FILE}"; then
+    if grep -q "ADR 3-Gate Checklist" "${EVIDENCE_FILE}"; then
       if ! grep -q "Gate 1" "${EVIDENCE_FILE}" || ! grep -q "Gate 2" "${EVIDENCE_FILE}" || ! grep -q "Gate 3" "${EVIDENCE_FILE}"; then
-        echo "FAIL: decide ADR 3-Gate checklist missing Gate 1/2/3 (S3)" >&2
+        echo "FAIL: decide ADR 3-Gate checklist missing Gate 1/2/3" >&2
         exit 1
       fi
     fi
     ;;
   eval)
-    # Must have metrics
-    if ! grep -qi "metric\|score\|source.*count\|claim\|token" "${EVIDENCE_FILE}"; then
-      echo "FAIL: eval evidence missing metrics" >&2
+    # Require a concrete numeric metric, not a placeholder template.
+    if ! grep -qiE '^[[:space:]]*[-*]?[[:space:]]*(metric|metrics|score|recall|precision|source[._ -]*count|claims?|tokens?)[^0-9<]*[0-9]+(\.[0-9]+)?' "${EVIDENCE_FILE}"; then
+      echo "FAIL: eval evidence missing numeric metrics" >&2
       exit 1
     fi
-    # S4 conditional TDD gates: only when the Seam: slot is present (code runs only). A bare "tdd"
+    # Conditional TDD gates: only when the Seam: slot is present (code runs only). A bare "tdd"
     # match fires on the phase's own skill name (research:tdd), and "one-slice" appears in the
     # evidence template's Phase Gate checklist, so either would fail valid eval evidence; the
     # harness gate narrowed its trigger for the same reason.
     if grep -qi "Seam:" "${EVIDENCE_FILE}"; then
       if ! grep -q "Seam:" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval TDD marker present but missing Seam: slot (S4 seam-first)" >&2
+        echo "FAIL: eval TDD marker present but missing Seam: slot" >&2
         exit 1
       fi
       if grep -q "Seam:.*<.*>" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval Seam slot still placeholder (S4)" >&2
+        echo "FAIL: eval Seam slot still placeholder" >&2
         exit 1
       fi
       if ! grep -q "Slice:" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval missing Slice: slot (S4 one-slice)" >&2
+        echo "FAIL: eval missing Slice: slot" >&2
         exit 1
       fi
       if grep -q "Slice:.*<.*>" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval Slice slot still placeholder (S4)" >&2
+        echo "FAIL: eval Slice slot still placeholder" >&2
         exit 1
       fi
       if ! grep -q "Stub check:" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval missing Stub check: slot (S4 stub gate)" >&2
+        echo "FAIL: eval missing Stub check: slot" >&2
         exit 1
       fi
       if grep -q "Stub check:.*<.*>" "${EVIDENCE_FILE}"; then
-        echo "FAIL: eval Stub check slot still placeholder (S4)" >&2
+        echo "FAIL: eval Stub check slot still placeholder" >&2
         exit 1
       fi
     fi
@@ -410,27 +405,27 @@ case "${PHASE}" in
   validation)
     # Phase 5 is mandatory: its evidence must carry measurements (test results, pass/fail,
     # duration or cost metrics) and a decision. Evidence without measurement is a plan.
-    if ! grep -qi "pass@\|pass/fail\|pass fail\|duration\|cost\|metric\|measure\|test result\|baseline\|sure\|maliyet\|metrik\|olcum\|test sonuc" "${EVIDENCE_FILE}"; then
+    if ! grep -qi "pass@\|pass/fail\|pass fail\|duration\|cost\|metric\|measure\|test result\|baseline" "${EVIDENCE_FILE}"; then
       echo "FAIL: validation evidence missing measurement content (pass/fail, duration/cost, or metric -- a plan is not validation)" >&2
       exit 1
     fi
-    if ! grep -qi "ADOPT\|DEFER\|REJECT\|UYGULA\|ERTELE\|REDDET" "${EVIDENCE_FILE}"; then
-      echo "FAIL: validation evidence missing decision (ADOPT/DEFER/REJECT)" >&2
+    if ! grep -qiE '^[[:space:]]*[-*]?[[:space:]]*(DECISION|STATE|STATUS)?:?[[:space:]]*(ADOPT|DEFER|REJECT)([[:space:]:,.*-]|$)' "${EVIDENCE_FILE}"; then
+      echo "FAIL: validation evidence missing decision line (ADOPT/DEFER/REJECT)" >&2
       exit 1
     fi
     ;;
 esac
 
-# Tooling Preamble enforcement for bash-heavy phases (P2, F9)
+# Tooling Preamble enforcement for bash-heavy phases
 if [[ "${PHASE}" == "gather" || "${PHASE}" == "verify" ]]; then
   if ! grep -qi "tooling preamble" "${EVIDENCE_FILE}"; then
-    echo "FAIL: ${PHASE} evidence missing Tooling Preamble section (required per P2/F9 -- declare bash preamble, trajectory hits, read-only assertion)" >&2
+    echo "FAIL: ${PHASE} evidence missing Tooling Preamble section (declare bash preamble, trajectory hits, read-only assertion)" >&2
     exit 1
   fi
-  # S1: when Repro slot present (debug runs), enforce non-placeholder + hypotheses
+  # When the Repro slot is present (debug runs), enforce non-placeholder and hypotheses
   if grep -qi "repro script" "${EVIDENCE_FILE}"; then
     if grep -q "Repro script.*<.*>" "${EVIDENCE_FILE}"; then
-      echo "FAIL: ${PHASE} Repro script slot still placeholder (fill or remove slot, S1)" >&2
+      echo "FAIL: ${PHASE} Repro script slot still placeholder (fill or remove slot)" >&2
       exit 1
     fi
   fi
@@ -439,7 +434,7 @@ if [[ "${PHASE}" == "gather" || "${PHASE}" == "verify" ]]; then
   if grep -i "hypothes.*If .* then" "${EVIDENCE_FILE}" | grep -qvi "If X then Y"; then
     HYP2=$(grep -i "If .* then" "${EVIDENCE_FILE}" | grep -vci "If X then Y" || true)
     if [[ ${HYP2} -lt 2 ]]; then
-      echo "FAIL: ${PHASE} hypotheses need >=2 If X then Y (found ${HYP2}, S1)" >&2
+      echo "FAIL: ${PHASE} hypotheses need >=2 If X then Y (found ${HYP2})" >&2
       exit 1
     fi
   fi

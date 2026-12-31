@@ -8,6 +8,7 @@ import { SessionV2 } from "../session"
 import { SessionStore } from "../session/store"
 import { Wildcard } from "../util/wildcard"
 import { PermissionSaved } from "./saved"
+import { isExplicitAsk } from "./forced-ask"
 
 export { Effect, Rule, Ruleset } from "@opencode-ai/schema/permission"
 const missingAgentPermissions: Permission.Ruleset = [{ action: "*", resource: "*", effect: "deny" }]
@@ -75,6 +76,8 @@ export function evaluate(action: string, resource: string, ...rulesets: Permissi
   return (
     rulesets
       .flat()
+      // Fork delta: an explicit ask (forced-ask.ts) is allowed only by a rule that names it.
+      .filter((rule) => !isExplicitAsk(action) || rule.action === action || rule.effect === "deny")
       .findLast((rule) => Wildcard.match(action, rule.action) && Wildcard.match(resource, rule.resource)) ?? {
       action,
       resource: "*",
@@ -131,7 +134,7 @@ const layer = Layer.effect(
       ),
     )
 
-    // SX2: caller of opencode 1.19.6 packages/core/src/permission/saved.ts:46,66.
+    // Caller of opencode 1.19.6 packages/core/src/permission/saved.ts:46,66.
     // Git projects keep the project-wide key; a non-git project (id `global`,
     // no vcs) passes its exact directory, which is the departure.
     const savedDirectory = location.vcs ? undefined : location.directory

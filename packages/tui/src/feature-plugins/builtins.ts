@@ -5,6 +5,8 @@ import SidebarCwd from "./sidebar/cwd"
 import SidebarFiles from "./sidebar/files"
 import SidebarFooter from "./sidebar/footer"
 import SidebarGoal from "./sidebar/goal"
+import SidebarContract from "./sidebar/contract"
+import SidebarGoUsage from "./sidebar/go-usage"
 import SidebarInstructions from "./sidebar/instructions"
 import SidebarLsp from "./sidebar/lsp"
 import SidebarMcp from "./sidebar/mcp"
@@ -33,6 +35,8 @@ export function createBuiltinPlugins(options: { experimentalEventSystem: boolean
     HomeTips,
     SidebarCwd,
     SidebarGoal,
+    SidebarContract,
+    SidebarGoUsage,
     SidebarInstructions,
     SidebarSupervisor,
     SidebarMcp,

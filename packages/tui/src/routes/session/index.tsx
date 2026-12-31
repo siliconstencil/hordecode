@@ -1,3 +1,5 @@
+import { JumpToEnd, whileTyping } from "./jump-to-end"
+import { peerNoteView, hasOpenExchange, peerToolView, peerReply, peerUserView, peerPreview, peerWaiting, peerAnswered } from "./peer-view"
 import {
   batch,
   createContext,
@@ -20,14 +22,16 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData, useCurrentAgentID } from "../../context/route"
 import { useProject } from "../../context/project"
 import { selectMessages, useSync } from "../../context/sync"
-import { dedupeSupervisors } from "../../context/supervisor-rows"
+import { dedupeSupervisors, supervisorRowsBySession } from "../../context/supervisor-rows"
 import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
+import { storedVerdict } from "../../component/goal-verdict"
 import { openSideQuestion } from "../../component/btw"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
-import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA, MouseEvent } from "@opentui/core"
+import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA, MouseEvent, type KeyEvent, type Renderable } from "@opentui/core"
+import type { CommandContext } from "@opentui/keymap"
 import { Prompt, type PromptRef } from "../../component/prompt"
 import type {
   AssistantMessage,
@@ -44,11 +48,14 @@ import { Locale } from "../../util/locale"
 import { webSearchProviderLabel } from "../../util/tool-display"
 import { Dynamic, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
-import { useExit } from "../../context/exit"
+// Shared Ctrl+C and /exit intent (opencode 1.19.6 packages/tui/src/routes/session/index.tsx:1204-1225).
+import { isCtrlCPress, useExitIntent } from "../../exit-intent"
 import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
 import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
+import { DialogTaskDetail, type TaskDetail } from "../../component/dialog-task-detail"
+import { isOwnTool, ownToolChildSession, ownToolSummary } from "./own-tool-summary"
 import { TodoItem } from "../../component/todo-item"
 import { AdvisorNote } from "../../component/advisor-note"
 import { DialogMessage } from "./dialog-message"
@@ -61,11 +68,15 @@ import { Sidebar } from "./sidebar"
 import { SubagentFooter } from "./subagent-footer.tsx"
 import { DialogSubagent, navigateTarget } from "./dialog-subagent"
 import { filterSupervisorList } from "../../feature-plugins/sidebar/supervisor"
+import { classifySession, classifySessionListing, verifySessionRenderable } from "@opencode-ai/core/session/visibility"
+import { isChildSessionView } from "./child-view"
+import { childSidebarToast, systemSessionNote } from "./system-session"
 import { filetype } from "../../util/filetype"
 import { supervisorSyncActive, workflowPollActive } from "../../util/idle-timers"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { Toast, useToast } from "../../ui/toast"
+import { DialogSelect } from "../../ui/dialog-select"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -73,9 +84,14 @@ import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
 import { QuestionPrompt } from "./question"
+import { UnansweredQuestionReminder } from "./unanswered-question"
+import { RecapNote } from "./recap"
+import { lastActivity, recapEligible, shouldRequestRecap } from "../../util/recap"
+import { createRecapClock } from "../../util/recap-clock"
 import { Footer } from "../session/footer"
 import { isSupervisorToolRunning } from "./supervisor-tool-state"
-import { isRateLimitMessage } from "@opencode-ai/core/session/retry"
+import { isRateLimitMessage } from "@opencode-ai/core/session/rate-limit-message"
+import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import * as Model from "../../util/model"
 import { formatTranscript } from "../../util/transcript"
@@ -84,16 +100,22 @@ import { setPreLayoutSiblingMargin } from "../../util/layout"
 import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import * as Selection from "../../util/selection"
-import { nextThinkingMode, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
+import { nextThinkingMode, reasoningSummary, thinkingLabel, useThinkingMode, type ThinkingMode } from "../../context/thinking"
 import { getScrollAcceleration } from "../../util/scroll"
 import { collapseToolOutput } from "../../util/collapse-tool-output"
-import { stripSystemReminderBlocks } from "../../util/strip-system-reminder"
+import { displayText, stripSystemReminderBlocks } from "../../util/strip-system-reminder"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { WorkflowTree } from "../../component/workflow-tree"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { PathFormatterProvider, usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
+import { findMatches, findParts, findPattern, findRanges, matchRow, sameFindMatch, type FindMatch } from "./find"
+import { FindBar, HighlightText } from "./find-view"
+import { interruptedByExit, recoverText } from "./recover"
+import * as OpenElsewhere from "./open-elsewhere"
+import { findRequest, setFindRequest } from "./find-request"
+import { QUEUE_LEFT_TEXT, queuedMessages, queuedText, requestFailed, takeQueued } from "../../component/prompt/queued"
 
 addDefaultParsers(parsers.parsers)
 
@@ -150,6 +172,10 @@ const context = createContext<{
   providers: () => ReadonlyMap<string, Provider>
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
+  find: {
+    pattern: () => RegExp | undefined
+    current: () => FindMatch | undefined
+  }
 }>()
 
 function use() {
@@ -177,15 +203,25 @@ type ChildSession = { id: string; parentID?: string | null }
  * subagent's own child session -- where the supervisor registry has no
  * row for the current session and index lookups would resolve to -1.
  */
-export function childSessions(sessions: readonly ChildSession[], current: ChildSession | undefined) {
+// Child cycle also skips runtime-spawned hosts (writer), MiMo 0.1.11 index.tsx:207-213.
+export function childSessions(
+  sessions: readonly ChildSession[],
+  current: ChildSession | undefined,
+  isVisible: (session: ChildSession) => boolean = () => true,
+) {
   const parentID = current?.parentID ?? current?.id
   return sessions
     .filter((x) => x.parentID === parentID || x.id === parentID)
+    .filter(isVisible)
     .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
-export function firstChildTarget(sessions: readonly ChildSession[], current: ChildSession | undefined) {
-  const children = childSessions(sessions, current)
+export function firstChildTarget(
+  sessions: readonly ChildSession[],
+  current: ChildSession | undefined,
+  isVisible: (session: ChildSession) => boolean = () => true,
+) {
+  const children = childSessions(sessions, current, isVisible)
   if (children.length === 1) return undefined
   return children.find((x) => !!x.parentID)?.id
 }
@@ -194,8 +230,9 @@ export function childCycleTarget(
   sessions: readonly ChildSession[],
   current: ChildSession | undefined,
   direction: number,
+  isVisible: (session: ChildSession) => boolean = () => true,
 ) {
-  const children = childSessions(sessions, current)
+  const children = childSessions(sessions, current, isVisible)
   if (children.length === 1) return undefined
   const kids = children.filter((x) => !!x.parentID)
   // opencode subtracts the direction (`findIndex(...) - direction`); the arrow
@@ -206,16 +243,114 @@ export function childCycleTarget(
   return kids[index]?.id
 }
 
-// Where the exit key leads inside a child view. A running turn is aborted so the
-// viewer keeps the app; an idle session exits. Ported from the reference
-// child-view handler, expressed as a keymap layer because the keymap consumes
-// the key before keyboard handlers ever see it.
-export function childAppExit(input: { statusType?: string; abort: () => void; exit: () => void }) {
-  if (input.statusType && input.statusType !== "idle") {
-    input.abort()
-    return
+// Bounded session open with cleanup abort (opencode 1.19.6 packages/tui/src/routes/session/index.tsx:288,311).
+export const SESSION_OPEN_TIMEOUT_MS = 10_000
+const SESSION_OPEN_RETRY_MS = [500, 1_500]
+class SessionOpenTimeout extends Error {}
+
+export async function withSessionTimeout<T>(promise: Promise<T>, sessionID: string, signal: AbortSignal): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new SessionOpenTimeout(`Session ${sessionID} failed to load: timed out after ${SESSION_OPEN_TIMEOUT_MS / 1000}s`)),
+          SESSION_OPEN_TIMEOUT_MS,
+        )
+        onAbort = () => reject(new Error("Session open aborted"))
+        if (signal.aborted) onAbort()
+        else signal.addEventListener("abort", onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal.removeEventListener("abort", onAbort)
   }
-  input.exit()
+}
+
+export type SessionOpenDeps = {
+  sessionID: string
+  signal: AbortSignal
+  previousWorkspace: string | undefined
+  getSession: (signal: AbortSignal) => Promise<{
+    data?: { id?: string; parentID?: string | null; workspaceID?: string; directory?: string } | undefined
+  }>
+  getSupervisors: (
+    sessionID: string,
+    signal: AbortSignal,
+  ) => Promise<readonly { mode: string; agent: string }[]>
+  setWorkspace: (workspaceID: string | undefined) => void
+  bootstrap: () => Promise<unknown>
+  reconnectEditor: (directory: string | undefined) => void
+  syncSession: (signal: AbortSignal) => Promise<unknown>
+  onLoaded: () => void
+  onMissing: () => void
+  onUnrenderable: (reason: string) => void
+  onError: (error: unknown) => void
+}
+
+export async function openSession(deps: SessionOpenDeps) {
+  try {
+    const result = await withSessionTimeout(deps.getSession(deps.signal), deps.sessionID, deps.signal)
+    if (deps.signal.aborted) return
+    if (!result.data) {
+      deps.onMissing()
+      return
+    }
+    // MiMo 0.1.11 routes/session/index.tsx:262-291 refuses runtime-spawned hosts before sync.
+    const verdict = await verifySessionRenderable(
+      { id: result.data.id ?? deps.sessionID, parentID: result.data.parentID },
+      (id) => deps.getSupervisors(id, deps.signal),
+    )
+    if (deps.signal.aborted) return
+    if (!verdict.renderable) {
+      deps.onUnrenderable(verdict.reason)
+      return
+    }
+
+    if (result.data.workspaceID !== deps.previousWorkspace) {
+      deps.setWorkspace(result.data.workspaceID)
+
+      // Sync all the data for this workspace. Note that this
+      // workspace may not exist anymore which is why this is not
+      // fatal. If it doesn't we still want to show the session
+      // (which will be non-interactive). Bounded with a timeout so a
+      // stuck bootstrap call (hang, not throw) can't block session
+      // open indefinitely — this was silently freezing the session
+      // view on cold start with zero error surfaced.
+      try {
+        await Promise.race([
+          deps.bootstrap(),
+          new Promise((_resolve, reject) =>
+            setTimeout(() => reject(new Error("workspace re-bootstrap timed out after 5s")), 5000),
+          ),
+        ])
+      } catch (error) {
+        console.error("[session-open] workspace re-bootstrap failed or timed out", error)
+      }
+    }
+    if (deps.signal.aborted) return
+    deps.reconnectEditor(result.data.directory)
+    // A busy moment (one failed answer) must not throw the user out of the session. A timeout is not tried again: it
+    // has already waited its ten seconds.
+    for (const wait of [...SESSION_OPEN_RETRY_MS, undefined]) {
+      try {
+        await withSessionTimeout(deps.syncSession(deps.signal), deps.sessionID, deps.signal)
+        break
+      } catch (error) {
+        if (wait === undefined || deps.signal.aborted || error instanceof SessionOpenTimeout) throw error
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        if (deps.signal.aborted) return
+      }
+    }
+    if (deps.signal.aborted) return
+    deps.onLoaded()
+  } catch (error) {
+    if (deps.signal.aborted) return
+    deps.onError(error)
+  }
 }
 
 export function Session() {
@@ -229,6 +364,7 @@ export function Session() {
   const route = useRouteData("session")
   const { navigate } = useRoute()
   const sync = useSync()
+  const sdk = useSDK()
   const event = useEvent()
   const project = useProject()
   const paths = useTuiPaths()
@@ -247,7 +383,16 @@ export function Session() {
     setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
   })
   onCleanup(() => setEpilogue())
-  const children = createMemo(() => childSessions(sync.data.session, session()))
+  const supervisorRows = createMemo(() => supervisorRowsBySession(sync.data.supervisor))
+  const visibleSession = (session: { id: string; parentID?: string | null }) =>
+    classifySession(
+      session,
+      supervisorRows()(session.id).map((row) => ({
+        mode: row.mode ?? "",
+        agent: row.agent ?? "",
+      })),
+    ).renderable
+  const children = createMemo(() => childSessions(sync.data.session, session(), visibleSession))
   const messages = createMemo(() => selectMessages(sync.data.message[route.sessionID], route.agentID ?? "main", route.sessionID))
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
@@ -275,7 +420,9 @@ export function Session() {
       ),
   )
   const permissions = createMemo(() => {
-    if (session()?.parentID) return []
+    // Hordecode-own (peer visibility): another session's request is answered where its target is on screen.
+    if (session()?.parentID)
+      return (sync.data.permission[route.sessionID] ?? []).filter((item) => item.permission === "peer_inbound")
     return children().flatMap((x) => sync.data.permission[x.id] ?? [])
   })
   const questions = createMemo(() => {
@@ -283,9 +430,27 @@ export function Session() {
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
   const currentAgentID = useCurrentAgentID()
+  // Hordecode: an automatic memory-curator session (dream/distill, or a checkpoint writer) opened from
+  // the System group is shown read-only: no composer, one note instead. The API is unchanged; MiMo v0.1.11
+  // runs these curators as runtime-spawned sessions with no human turn (agent/config.ts SYSTEM_SPAWNED_AGENT_TYPES).
+  const newSessionShortcut = useCommandShortcut("session.new")
+  const sessionListShortcut = useCommandShortcut("session.list")
+  const paletteShortcut = useCommandShortcut("command.palette.show")
+  const parentShortcut = useCommandShortcut("session.parent")
+  const curator = createMemo(() =>
+    systemSessionNote(session()?.agent, {
+      newSession: newSessionShortcut(),
+      sessionList: sessionListShortcut(),
+      palette: paletteShortcut(),
+    }),
+  )
   const visible = createMemo(
     () =>
-      !session()?.parentID && currentAgentID() === "main" && permissions().length === 0 && questions().length === 0,
+      !session()?.parentID &&
+      !curator() &&
+      currentAgentID() === "main" &&
+      permissions().length === 0 &&
+      questions().length === 0,
   )
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -297,14 +462,137 @@ export function Session() {
     return pending === -1 ? undefined : pending
   })
 
+  // Hordecode (component/prompt/queued.ts): Send now / Stop and edit for a queued prompt.
+  const handleQueued = async (action: "send" | "edit") => {
+    const sessionID = route.sessionID
+    const first = queuedMessages(messages())[0] as
+      | { agent?: string; model?: { providerID: string; modelID: string }; variant?: string }
+      | undefined
+    const taken = await takeQueued({
+      client: sdk.client,
+      sessionID,
+      messages: () => messages(),
+      parts: (id) => (sync.data.part[id] ?? []) as Parameters<typeof queuedText>[1] extends (id: string) => infer R ? R : never,
+      idle: () => (sync.data.session_status?.[sessionID]?.type ?? "idle") === "idle",
+    })
+    if (taken && taken.left > 0) toast.show({ message: QUEUE_LEFT_TEXT, variant: "warning" })
+    if (!taken?.text) return
+    const content = { input: taken.text, parts: taken.parts as PromptInfo["parts"] }
+    const giveBack = () => (prompt?.prepend ? prompt.prepend(content) : prompt?.set(content))
+    if (action === "edit") {
+      giveBack()
+      prompt?.focus()
+      return
+    }
+    // The queued message is already deleted, so a refused send must hand it back.
+    const sent = await sdk.client.session
+      .promptAsync({
+        sessionID,
+        agent: first?.agent,
+        model: first?.model,
+        variant: first?.variant,
+        parts: [{ type: "text", text: taken.text }, ...content.parts],
+      })
+      .catch((error: unknown) => ({ error }))
+    if (!requestFailed(sent)) return
+    giveBack()
+    toast.show({ message: "The message was not sent. It is back in the prompt.", variant: "error" })
+  }
+
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
+  })
+  // Hordecode-own /recover (recover.ts): the last turn was cut off by a process exit.
+  const interrupted = createMemo(() => interruptedByExit(messages() as Parameters<typeof interruptedByExit>[0]))
+  // A small line while a peer message from this session waits for an answer.
+  const [waitTick, setWaitTick] = createSignal(Date.now())
+  const waitTimer = setInterval(() => setWaitTick(Date.now()), 15_000)
+  onCleanup(() => clearInterval(waitTimer))
+  const waitingLine = createMemo(() => {
+    const list = peerWaiting(
+      messages().map((message) => ({ time: message.time.created, parts: sync.data.part[message.id] ?? [] })),
+      waitTick(),
+    )
+    if (list.length === 0) return undefined
+    const minutes = (since: number) => Math.max(0, Math.round((waitTick() - since) / 60_000))
+    return list.map((item) => `No reply yet from @${item.name} (sent ${minutes(item.since)}m ago)`).join(" · ")
+  })
+  const [dismissed, setDismissed] = createSignal(new Set<string>())
+  const answeredLine = createMemo(() =>
+    peerAnswered(
+      messages().map((message) => ({ id: message.id, time: message.time.created, parts: sync.data.part[message.id] ?? [] })),
+      waitTick(),
+    ).filter((item) => !dismissed().has(item.messageID)),
+  )
+  const jumpAnswered = (messageID: string) => {
+    setDismissed((set) => new Set([...set, messageID]))
+    const node = scroll?.findDescendantById(messageID)
+    if (node) scroll.scrollBy(node.y - scroll.y - 1)
+  }
+  // Warn while the same session is open in another live window.
+  const [elsewhere, setElsewhere] = createSignal<number[]>([])
+  createEffect(
+    on(
+      () => route.sessionID,
+      (sessionID) => {
+        OpenElsewhere.mark(sessionID)
+        const check = () => {
+          const next = OpenElsewhere.others(sessionID)
+          if (next.join(",") !== elsewhere().join(",")) setElsewhere(next)
+        }
+        check()
+        const timer = setInterval(check, OpenElsewhere.POLL_MS)
+        onCleanup(() => {
+          clearInterval(timer)
+          OpenElsewhere.clear(sessionID)
+        })
+      },
+    ),
+  )
+
+  // Local return recap note triggered once per idle gap; the stored ignored part is the cache
+  // (no upstream equivalent in opencode 1.19.6 or MiMo 0.1.11/0.1.12).
+  const lastActivityAt = createMemo(() => lastActivity(messages(), session()?.time.updated ?? 0))
+  let recapRequest: { sessionID: string; lastActivity: number } | undefined
+  // Hordecode: nothing reactive changes while the user is away, so a timer at lastActivity + gap (and a
+  // terminal focus-in) bumps recapClock to re-run the check on an idle open screen. One timer per
+  // activity value, cleared on change/cleanup; no polling.
+  const recapWake = createRecapClock(lastActivityAt)
+  {
+    const recapRenderer = useRenderer()
+    recapRenderer.on("focus", recapWake.wake)
+    onCleanup(() => recapRenderer.off("focus", recapWake.wake))
+  }
+  createEffect(() => {
+    recapWake.clock()
+    const current = session()
+    if (!current) return
+    const status = sync.session.status(route.sessionID)
+    const eventStatus = sync.data.session_status?.[route.sessionID]?.type
+    const activity = lastActivityAt()
+    const eligible = recapEligible({
+      enabled: tuiConfig.recap.enabled,
+      isRoot: !current.parentID && !route.agentID && classifySessionListing(current).renderable,
+      isMainAgent: currentAgentID() === "main",
+      working: status !== "idle" || eventStatus === "busy" || eventStatus === "retry",
+      pendingAssistant: pending() !== undefined,
+      lastActivity: activity,
+      now: Date.now(),
+    })
+    if (!eligible) return
+    const parts = messages().flatMap((message) => sync.data.part[message.id] ?? [])
+    if (!shouldRequestRecap({ eligible, parts, activity, sessionID: route.sessionID, lastRequest: recapRequest })) return
+    recapRequest = { sessionID: route.sessionID, lastActivity: activity }
+    void sdk.client.session.recap({ sessionID: route.sessionID }).catch(() => undefined)
   })
 
   const dimensions = useTerminalDimensions()
   const [sidebar, setSidebar] = kv.signal<"auto" | "hide">("sidebar", "auto")
   const [sidebarOpen, setSidebarOpen] = createSignal(false)
   const [conceal, setConceal] = createSignal(true)
+  const [findOpen, setFindOpen] = createSignal(false)
+  const [findQuery, setFindQuery] = createSignal("")
+  const [findSelected, setFindSelected] = createSignal<FindMatch>()
   const thinking = useThinkingMode()
   const thinkingMode = thinking.mode
   const showThinking = createMemo(() => true)
@@ -341,8 +629,7 @@ export function Session() {
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
   const toast = useToast()
-  const sdk = useSDK()
-  const exit = useExit()
+  const exitIntent = useExitIntent()
   const editor = useEditorContext()
 
   // Periodic supervisor reconciliation: re-fetch every 15s, but only while a turn runs or a supervisor row is live.
@@ -355,7 +642,17 @@ export function Session() {
       })
     )
       return
+    let polls = 0
     const supervisorInterval = setInterval(() => {
+      polls += 1
+      if (polls > 240) {
+        clearInterval(supervisorInterval)
+        console.warn(`supervisor polling stopped after 240 attempts for ${sessionID}`)
+        try {
+          toast.show({ variant: "error", message: "Supervisor status sync stopped after the polling limit", duration: 6000 })
+        } catch {}
+        return
+      }
       void sync.session.refreshSupervisor(sessionID)
     }, 15_000)
     onCleanup(() => clearInterval(supervisorInterval))
@@ -363,51 +660,51 @@ export function Session() {
 
   createEffect(() => {
     const sessionID = route.sessionID
-    void (async () => {
-      const previousWorkspace = untrack(() => project.workspace.current())
-      const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
-      if (!result.data) {
+    const ctrl = new AbortController()
+    onCleanup(() => ctrl.abort())
+    const previousWorkspace = untrack(() => project.workspace.current())
+    void openSession({
+      sessionID,
+      signal: ctrl.signal,
+      previousWorkspace,
+      getSession: (signal) => sdk.client.session.get({ sessionID }, { throwOnError: true, signal }),
+      getSupervisors: (id, signal) =>
+        sdk.client.session.supervisor({ sessionID: id }, { throwOnError: true, signal }).then((result) =>
+          (result.data ?? []).map((row) => ({ mode: row.mode, agent: row.agent })),
+        ),
+      setWorkspace: (workspaceID) => project.workspace.set(workspaceID),
+      bootstrap: () => sync.bootstrap({ fatal: false }),
+      reconnectEditor: (directory) => editor.reconnect(directory),
+      syncSession: (signal) => sync.session.sync(sessionID, signal),
+      onLoaded: () => {
+        if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
+      },
+      onMissing: () => {
         toast.show({
           message: `Session not found: ${sessionID}`,
           variant: "error",
           duration: 5000,
         })
         navigate({ type: "home" })
-        return
-      }
-
-      if (result.data.workspaceID !== previousWorkspace) {
-        project.workspace.set(result.data.workspaceID)
-
-        // Sync all the data for this workspace. Note that this
-        // workspace may not exist anymore which is why this is not
-        // fatal. If it doesn't we still want to show the session
-        // (which will be non-interactive). Bounded with a timeout so a
-        // stuck bootstrap call (hang, not throw) can't block session
-        // open indefinitely — this was silently freezing the session
-        // view on cold start with zero error surfaced.
-        try {
-          await Promise.race([
-            sync.bootstrap({ fatal: false }),
-            new Promise((_resolve, reject) =>
-              setTimeout(() => reject(new Error("workspace re-bootstrap timed out after 5s")), 5000),
-            ),
-          ])
-        } catch (error) {
-          console.error("[session-open] workspace re-bootstrap failed or timed out", error)
-        }
-      }
-      editor.reconnect(result.data.directory)
-      await sync.session.sync(sessionID)
-      if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
-    })().catch((error) => {
-      if (route.sessionID !== sessionID) return
-      toast.show({
-        message: errorMessage(error),
-        variant: "error",
-        duration: 5000,
-      })
-      navigate({ type: "home" })
+      },
+      onUnrenderable: (reason) => {
+        toast.show({
+          message: `Cannot open session: ${reason}`,
+          variant: "error",
+          duration: 5000,
+        })
+        navigate({ type: "home" })
+      },
+      onError: (error) => {
+        if (ctrl.signal.aborted || route.sessionID !== sessionID) return
+        toast.show({
+          message: errorMessage(error),
+          variant: "error",
+          // Long enough to read a file path and what to do with it.
+          duration: 15_000,
+        })
+        navigate({ type: "home" })
+      },
     })
   })
 
@@ -430,6 +727,7 @@ export function Session() {
 
   let seeded = false
   let scroll: ScrollBoxRenderable
+  const [scrollRef, setScrollRef] = createSignal<ScrollBoxRenderable>()
   let prompt: PromptRef | undefined
   const bind = (r: PromptRef | undefined) => {
     prompt = r
@@ -512,8 +810,11 @@ export function Session() {
     // session tree and navigate agentID-less, as opencode
     // routes/session/index.tsx:442-446 does; the registry path below only applies
     // inside an agentID slice view.
-    if (!route.agentID) {
-      const child = firstChildTarget(sync.data.session, session())
+    if (
+      !route.agentID ||
+      isChildSessionView(session(), route.agentID, dedupeSupervisors(Object.values(sync.data.supervisor).flat()))
+    ) {
+      const child = firstChildTarget(sync.data.session, session(), visibleSession)
       if (child) enterChild(child)
       return
     }
@@ -535,8 +836,11 @@ export function Session() {
   function moveChild(direction: number) {
     // Same split as moveFirstChild: opencode routes/session/index.tsx:448-456
     // cycles sibling child sessions when the view carries no agentID.
-    if (!route.agentID) {
-      const child = childCycleTarget(sync.data.session, session(), direction)
+    if (
+      !route.agentID ||
+      isChildSessionView(session(), route.agentID, dedupeSupervisors(Object.values(sync.data.supervisor).flat()))
+    ) {
+      const child = childCycleTarget(sync.data.session, session(), direction, visibleSession)
       if (child) enterChild(child)
       return
     }
@@ -610,6 +914,55 @@ export function Session() {
       },
     },
     {
+      title: "Continue interrupted turn",
+      value: "session.recover",
+      category: "Session",
+      suggested: interrupted(),
+      slash: {
+        name: "recover",
+      },
+      run: () => {
+        dialog.clear()
+        if (!interrupted()) {
+          toast.show({ message: "No turn was interrupted by a restart.", variant: "info" })
+          return
+        }
+        void sdk.client.session
+          .promptAsync({
+            sessionID: route.sessionID,
+            // Continue in the interrupted turn's own mode and model, not the default agent.
+            ...(() => {
+              const user = messages().findLast((m) => m.role === "user") as
+                | { agent?: string; model?: { providerID: string; modelID: string }; variant?: string }
+                | undefined
+              return { agent: user?.agent, model: user?.model, variant: user?.variant }
+            })(),
+            parts: [{ type: "text", text: recoverText((sync.data.part[lastAssistant()?.id ?? ""] ?? []) as Parameters<typeof recoverText>[0]) }],
+          })
+          .catch((error) => toast.error(error))
+      },
+    },
+    {
+      title: "Find in session",
+      value: "session.find",
+      category: "Session",
+      slash: {
+        name: "find",
+      },
+      run: () => {
+        dialog.clear()
+        const requested = findRequest()
+        setFindRequest(undefined)
+        batch(() => {
+          setFindOpen(true)
+          if (requested) {
+            setFindQuery(requested)
+            setFindSelected(undefined)
+          } else if (!findQuery()) setFindSelected(undefined)
+        })
+      },
+    },
+    {
       title: "Fork session",
       value: "session.fork",
       keybind: "session_fork",
@@ -654,6 +1007,7 @@ export function Session() {
           busyText: "Thinking...",
           placeholder: "Ask a side question...",
           onError: (message) => toast.show({ message, variant: "error" }),
+          onStart: () => toast.show({ message: "/btw: answering in the background; keep working", variant: "info" }),
         })
       },
     },
@@ -754,6 +1108,12 @@ export function Session() {
       keybind: "sidebar_toggle",
       category: "Session",
       run: () => {
+        // Hordecode: a child session never shows the sidebar (upstream behavior); say so instead of a silent no-op.
+        if (session()?.parentID) {
+          toast.show({ message: childSidebarToast(parentShortcut()), variant: "info" })
+          dialog.clear()
+          return
+        }
         batch(() => {
           const isVisible = sidebarVisible()
           setSidebar(() => (isVisible ? "hide" : "auto"))
@@ -1201,6 +1561,7 @@ export function Session() {
   // The exit key is claimed while a child view is on screen: a running turn is
   // aborted instead of leaving the app. The application-wide exit layer stays in
   // charge of the leader view, where this layer is disabled.
+  // Child view uses the shared Ctrl+C double-press and /exit flow.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
     priority: 1,
@@ -1211,17 +1572,59 @@ export function Session() {
         title: "Abort the running turn, or exit the app",
         category: "Session",
         hidden: true,
-        run: () => {
-          const status = sync.data.session_status?.[route.sessionID]
-          childAppExit({
-            statusType: status?.type,
-            abort: () => void sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {}),
-            exit,
-          })
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          if (isCtrlCPress(ctx.event)) exitIntent.ctrlC()
+          else exitIntent.exitCommand()
         },
       },
     ],
     bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]).map((binding) => ({ ...binding, cmd: "session.exit" })),
+  }))
+
+  // Hordecode-own (peer visibility): a child view has no prompt, so the interrupt key is claimed here while a turn
+  // another session started is open in it. Two presses stop it.
+  const peerTurnOpen = createMemo(
+    () =>
+      !!session()?.parentID &&
+      Object.values(sync.data.message[route.sessionID] ?? {})
+        .flat()
+        .slice(-30)
+        .some((message) => hasOpenExchange(sync.data.part[message.id] ?? [])),
+  )
+  let peerStopPressed = 0
+  useBindings(() => ({
+    mode: OPENCODE_BASE_MODE,
+    priority: 1,
+    enabled: () => peerTurnOpen(),
+    commands: [
+      {
+        name: "session.peer.stop",
+        title: "Stop the turn another session started",
+        category: "Session",
+        hidden: true,
+        run: () => {
+          if (Date.now() - peerStopPressed > 5000) {
+            peerStopPressed = Date.now()
+            toast.show({ message: "Press again to stop the turn another session started", variant: "info" })
+            return
+          }
+          peerStopPressed = 0
+          void sdk.client.session.abort({ sessionID: route.sessionID })
+        },
+      },
+    ],
+    bindings: tuiConfig.keybinds
+      .gather("session.peer", ["session.interrupt"])
+      .map((binding) => ({ ...binding, cmd: "session.peer.stop" })),
+  }))
+
+  // Hordecode: a read-only System session has no composer, so a typed "/" would be swallowed.
+  // Open the command palette instead, where /new, /sessions and the rest run as usual.
+  useBindings(() => ({
+    mode: OPENCODE_BASE_MODE,
+    priority: 1,
+    enabled: () => !!curator(),
+    bindings: [{ key: "/", desc: "Open commands in a read-only session", group: "Session", cmd: "command.palette.show" }],
   }))
 
   useBindings(() => ({
@@ -1231,6 +1634,16 @@ export function Session() {
   useBindings(() => ({
     enabled: () => renderer.currentFocusedEditor === null,
     bindings: tuiConfig.keybinds.gather("session.global.unfocused", sessionGlobalUnfocusedBindingCommands),
+  }))
+
+  // Hordecode-own: the prompt has focus nearly always, so the keys with a modifier work there too (./jump-to-end.tsx).
+  const typingBindings = whileTyping(
+    tuiConfig.keybinds.gather("session.global.typing", sessionGlobalUnfocusedBindingCommands),
+  )
+  useBindings(() => ({
+    mode: OPENCODE_BASE_MODE,
+    enabled: () => renderer.currentFocusedEditor !== null,
+    bindings: typingBindings,
   }))
 
   useBindings(() => ({
@@ -1253,6 +1666,15 @@ export function Session() {
     return messages().findIndex((message) => message.id === messageID)
   })
 
+  // Hordecode-own: display order only; the model order stays time_created (core checkpoint.ts
+  // insertRebuildBoundary, MiMo v0.1.11 checkpoint.ts:1599 boundary+1). See checkpointDisplayOrder.
+  const displayMessages = createMemo(() => checkpointDisplayOrder(messages(), (id) => sync.data.part[id] ?? []))
+  const displayRevertIndex = createMemo(() => {
+    const messageID = revertMessageID()
+    if (!messageID) return -1
+    return displayMessages().findIndex((message) => message.id === messageID)
+  })
+
   const revertDiffFiles = createMemo(() => getRevertDiffFiles(revertInfo()?.diff ?? ""))
 
   const revertRevertedMessages = createMemo(() => {
@@ -1263,6 +1685,16 @@ export function Session() {
     return messages()
       .slice(index)
       .filter((message) => message.role === "user")
+  })
+
+  // A turn without a tool that can write has no file to change back, so nothing is said about files.
+  const revertMayHaveFiles = createMemo(() => {
+    const index = revertMessageIndex()
+    if (index === -1) return false
+    const writes = new Set(["edit", "multiedit", "write", "apply_patch", "notebook_edit", "hashline_edit", "bash", "supervisor"])
+    return messages()
+      .slice(index)
+      .some((message) => (sync.data.part[message.id] ?? []).some((part) => part.type === "tool" && writes.has(part.tool)))
   })
 
   const revert = createMemo(() => {
@@ -1276,6 +1708,96 @@ export function Session() {
       diffFiles: revertDiffFiles(),
     }
   })
+
+  // find-request.ts: `/find <query>` typed in the prompt opens the bar here (command.trigger from the prompt did not
+  // reach this route's command).
+  createEffect(
+    on(findRequest, (requested) => {
+      if (requested === undefined) return
+      setFindRequest(undefined)
+      batch(() => {
+        setFindOpen(true)
+        if (requested) {
+          setFindQuery(requested)
+          setFindSelected(undefined)
+        }
+      })
+    }),
+  )
+  const findActivePattern = createMemo(() => (findOpen() ? findPattern(findQuery()) : undefined), undefined, {
+    equals: (a, b) => a?.source === b?.source && a?.flags === b?.flags,
+  })
+  const findList = createMemo(() => {
+    const pattern = findActivePattern()
+    if (!pattern) return []
+    return findMatches(
+      findParts(
+        displayMessages(),
+        (id) => sync.data.part[id] ?? [],
+        (id) => messages().find((m) => m.id === id),
+      ),
+      pattern,
+    )
+  })
+  const findIndex = createMemo(() => {
+    const list = findList()
+    const idx = list.findIndex((m) => sameFindMatch(m, findSelected()))
+    return idx === -1 ? 0 : idx
+  })
+  const findCurrent = () => findList()[findIndex()]
+  const searchFind = (value: string) => {
+    const prev = findActivePattern()
+    batch(() => {
+      setFindQuery(value)
+      if (findPattern(value)?.source === prev?.source) return
+      setFindSelected(undefined)
+    })
+  }
+  const jumpFind = (match: FindMatch | undefined) => {
+    if (!match) return
+    // Assistant messages have no box with the message id (only their text parts, nested), so the
+    // lookup by top-level child never found them and the view stayed put. Find the part's own box anywhere
+    // below the scroll box (opencode 2.5.0 centers on part anchors the same way) and center it.
+    const node =
+      scroll.findDescendantById(`text-${match.messageID}-${match.partID}`) ?? scroll.findDescendantById(match.messageID)
+    if (!node) return
+    const part = findParts(
+      displayMessages(),
+      (id) => sync.data.part[id] ?? [],
+      (id) => messages().find((m) => m.id === id),
+    ).find((item) => item.messageID === match.messageID && item.partID === match.partID)
+    const range = part ? findRanges(part.text, findActivePattern())[match.occurrence] : undefined
+    const row = part && range ? matchRow(part.text, range.start, node.width - 3) : 0
+    scroll.scrollBy(node.y + row - scroll.y - Math.floor(scroll.height / 2))
+  }
+  const moveFind = (delta: 1 | -1) => {
+    const list = findList()
+    if (list.length === 0) return
+    const next = list[(findIndex() + delta + list.length) % list.length]
+    setFindSelected(next)
+    jumpFind(next)
+  }
+  const closeFind = () => {
+    batch(() => {
+      setFindOpen(false)
+      setFindQuery("")
+      setFindSelected(undefined)
+    })
+    setTimeout(() => prompt?.focus(), 1)
+  }
+  createEffect(
+    on(findList, (list) => {
+      if (!findOpen()) return
+      if (list.length === 0) {
+        setFindSelected(undefined)
+        return
+      }
+      if (!findSelected() || !list.some((m) => sameFindMatch(m, findSelected()))) {
+        setFindSelected(list[0])
+        jumpFind(list[0])
+      }
+    }),
+  )
 
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
@@ -1324,6 +1846,10 @@ export function Session() {
           providers,
           sync,
           tui: tuiConfig,
+          find: {
+            pattern: findActivePattern,
+            current: findCurrent,
+          },
         }}
       >
         <Show when={!workflowRunID()} fallback={
@@ -1348,7 +1874,10 @@ export function Session() {
           <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1} onMouse={onWheel}>
             <Show when={session()}>
               <scrollbox
-                ref={(r) => (scroll = r)}
+                ref={(r) => {
+                  scroll = r
+                  setScrollRef(r)
+                }}
                 viewportOptions={{
                   paddingRight: 1,
                 }}
@@ -1366,7 +1895,7 @@ export function Session() {
                 scrollAcceleration={scrollAcceleration()}
               >
                 <box height={1} />
-                <For each={messages()}>
+                <For each={displayMessages()}>
                   {(message, index) => (
                     <Switch>
                       <Match when={message.id === revert()?.messageID}>
@@ -1403,11 +1932,19 @@ export function Session() {
                                 paddingLeft={2}
                                 backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
                               >
-                                <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
+                                <text fg={theme.textMuted}>
+                                  {revert()!.reverted.length} {revert()!.reverted.length === 1 ? "message" : "messages"} reverted
+                                </text>
+                                {/* Hordecode-own (opencode 1.19.6 says nothing): without a snapshot only the messages go back. */}
+                                <Show when={!revertInfo()?.snapshot && revertMayHaveFiles()}>
+                                  <text fg={theme.warning}>
+                                    Files were not changed back: that needs a git project with snapshots on
+                                  </text>
+                                </Show>
                                 <text fg={theme.textMuted}>
                                   <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
                                 </text>
-                                <Show when={revert()!.diffFiles?.length}>
+                                <Show when={revert()?.diffFiles?.length}>
                                   <box marginTop={1}>
                                     <For each={revert()!.diffFiles}>
                                       {(file) => (
@@ -1430,7 +1967,7 @@ export function Session() {
                         })()}
                       </Match>
                       <Match
-                        when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
+                        when={revert()?.messageID && displayRevertIndex() !== -1 && index() >= displayRevertIndex()}
                       >
                         <></>
                       </Match>
@@ -1439,6 +1976,23 @@ export function Session() {
                           index={index()}
                           onMouseUp={() => {
                             if (renderer.getSelection()?.getSelectedText()) return
+                            // Hordecode (component/prompt/queued.ts): a queued prompt offers Send now / Stop and edit.
+                            if (queuedMessages(messages()).some((m) => m.id === message.id) && pending() !== undefined) {
+                              dialog.replace(() => (
+                                <DialogSelect
+                                  title="Queued message"
+                                  options={[
+                                    { title: "Send now", value: "send", description: "stop the current turn and send this now" },
+                                    { title: "Stop turn and edit", value: "edit", description: "stop the turn, put it back in the prompt" },
+                                  ]}
+                                  onSelect={(option) => {
+                                    dialog.clear()
+                                    void handleQueued(option.value as "send" | "edit")
+                                  }}
+                                />
+                              ))
+                              return
+                            }
                             dialog.replace(() => (
                               <DialogMessage
                                 messageID={message.id}
@@ -1462,8 +2016,15 @@ export function Session() {
                     </Switch>
                   )}
                 </For>
+                <UnansweredQuestionReminder />
               </scrollbox>
               <box flexShrink={0}>
+                <JumpToEnd
+                  scroll={scrollRef}
+                  messages={() => displayMessages().length}
+                  shortcut={() => String(typingBindings.find((item) => item.cmd === "session.last")?.key ?? "").split(",")[0]}
+                  onJump={toBottom}
+                />
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
                     request={permissions()[0]}
@@ -1479,7 +2040,37 @@ export function Session() {
                 <Show when={session()?.parentID || !!route.agentID}>
                   <SubagentFooter />
                 </Show>
-                <Show when={visible()}>
+                <Show when={curator()}>
+                  {(note) => (
+                    <box paddingLeft={3} paddingTop={1} paddingBottom={1} flexShrink={0}>
+                      <text fg={theme.textMuted}>{note()}</text>
+                    </box>
+                  )}
+                </Show>
+                <Show when={findOpen()}>
+                  <FindBar
+                    query={findQuery()}
+                    index={findIndex()}
+                    count={findList().length}
+                    onInput={searchFind}
+                    onMove={moveFind}
+                    onClose={closeFind}
+                  />
+                </Show>
+                <For each={answeredLine()}>
+                  {(item) => (
+                    <text fg={theme.success} onMouseUp={() => jumpAnswered(item.messageID)}>
+                      {`✓ @${item.name} answered · click to view`}
+                    </text>
+                  )}
+                </For>
+                <Show when={waitingLine()}>
+                  {(line) => <text fg={theme.textMuted}>{"⧗ " + line()}</text>}
+                </Show>
+                <Show when={OpenElsewhere.warning(elsewhere())}>
+                  {(text) => <text fg={theme.warning}>{text()}</text>}
+                </Show>
+                <Show when={visible() && !findOpen()}>
                   <pluginRuntime.Slot
                     name="session_prompt"
                     mode="replace"
@@ -1490,12 +2081,11 @@ export function Session() {
                     ref={bind}
                   >
                     <Prompt
+                      availableWidth={contentWidth() + 4}
                       visible={visible()}
                       ref={bind}
                       disabled={disabled()}
-                      onSubmit={() => {
-                        toBottom()
-                      }}
+                      onSubmit={toBottom}
                       sessionID={route.sessionID}
                       right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
                     />
@@ -1506,7 +2096,7 @@ export function Session() {
             </Show>
             <Toast />
           </box>
-          <Show when={wide() || sidebarVisible()}>
+          <Show when={!session()?.parentID && (wide() || sidebarVisible())}>
             <SidebarToggleButton />
           </Show>
           <Show when={sidebarVisible()}>
@@ -1567,6 +2157,9 @@ function UserMessage(props: {
       .filter(Boolean)
     return stripSystemReminderBlocks(texts.join("\n\n"))
   })
+  const find = ctx.find
+  const isCurrent = createMemo(() => find.current()?.messageID === props.message.id && find.current()?.partID === "message")
+  const ranges = createMemo(() => (find.pattern() ? findRanges(text(), find.pattern()) : []))
   const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
   const { theme } = useTheme()
   const [hover, setHover] = createSignal(false)
@@ -1576,6 +2169,8 @@ function UserMessage(props: {
   const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const checkpoint = createMemo(() => userCheckpointPart(props.parts))
+  const peers = createMemo(() => peerUserView(props.parts))
 
   // Cron-fired synthetic prompts: surface as a one-line clock row instead of
   // hiding them. Backend (cron-bridge.ts:onFire) stores the ISO timestamp at
@@ -1592,6 +2187,41 @@ function UserMessage(props: {
 
   return (
     <>
+      <For each={peers()}>
+        {(peer) => {
+          // Hordecode-own: folded to one line like Claude Code's incoming message; click opens it.
+          const [open, setOpen] = createSignal(false)
+          const preview = createMemo(() => peerPreview(peer.body))
+          const sent = createMemo(() => Locale.todayTimeOrDateTime(props.message.time.created))
+          return (
+            <box
+              id={props.message.id}
+              border={["left"]}
+              borderColor={theme.warning}
+              customBorderChars={SplitBorder.customBorderChars}
+              paddingLeft={2}
+              marginTop={props.index === 0 ? 0 : 1}
+              onMouseUp={preview().more ? () => setOpen((x) => !x) : undefined}
+            >
+              <Show
+                when={open() || !preview().more}
+                fallback={
+                  <text fg={theme.textMuted}>
+                    <span style={{ fg: theme.warning }}>{"› Message from @" + peer.from + ": "}</span>
+                    {preview().line + " (click to expand)"}
+                  </text>
+                }
+              >
+                <text fg={theme.warning}>{"@ " + peer.from + "›"}</text>
+                <text fg={theme.text}>{peer.body}</text>
+                <text fg={theme.textMuted}>
+                  {peer.title + " · sent " + sent() + " · untrusted, not from you" + (preview().more ? " · click to collapse" : "")}
+                </text>
+              </Show>
+            </box>
+          )
+        }}
+      </For>
       <Show when={cronFire()}>
         {(fire) => {
           // Strip the "[cron fire @ ISO] " prefix from part.text to get the
@@ -1613,7 +2243,7 @@ function UserMessage(props: {
           return (
             <box id={props.message.id} marginTop={props.index === 0 ? 0 : 1} paddingLeft={2} flexDirection="row" gap={1}>
               <text fg={theme.textMuted}>
-                <span style={{ bg: theme.backgroundElement, fg: theme.primary, bold: true }}> 🕒 cron fire </span>
+                <span style={{ bg: theme.backgroundElement, fg: theme.primaryText, bold: true }}> 🕒 cron fire </span>
                 <span style={{ fg: theme.textMuted }}> {stamp()} </span>
                 <span style={{ fg: theme.text }}>— {prompt()}</span>
               </text>
@@ -1643,7 +2273,9 @@ function UserMessage(props: {
             backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
             flexShrink={0}
           >
-            <text fg={theme.text}>{text()}</text>
+            <Show when={ranges().length > 0} fallback={<text fg={theme.text}>{text()}</text>}>
+              <HighlightText text={text()} ranges={ranges()} current={isCurrent() ? find.current()?.occurrence : undefined} fg={theme.text} />
+            </Show>
             <Show when={files().length}>
               <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
                 <For each={files()}>
@@ -1681,6 +2313,9 @@ function UserMessage(props: {
             </Show>
           </box>
         </box>
+      </Show>
+      <Show when={checkpoint()}>
+        {(part) => <CheckpointPart last={false} part={part()} message={props.message} />}
       </Show>
       <Show when={compaction()}>
         <box
@@ -1740,12 +2375,17 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   // Goal judge verdict for this specific turn, if the stop-condition judge
   // evaluated it. Rendered as a foldable per-turn marker so the user can trace
   // back which turn failed the check — without polluting the message stream.
-  const verdict = createMemo(() => sync.data.session_goal?.[props.message.sessionID]?.verdicts?.[props.message.id])
+  // The live event comes first; after a reopen the verdict stored on the message (session/prompt.ts goalJudge) is shown.
+  const verdict = createMemo(
+    () =>
+      sync.data.session_goal?.[props.message.sessionID]?.verdicts?.[props.message.id] ??
+      storedVerdict(props.parts),
+  )
   const [verdictOpen, setVerdictOpen] = createSignal(false)
   const verdictMark = createMemo(() => {
     const v = verdict()
     if (!v) return undefined
-    if (v.error) return { icon: "!", fg: theme.error, label: "Judge: error (stopped)" }
+    if (v.error) return { icon: "!", fg: theme.error, label: "Judge: could not check (goal kept)" }
     if (v.ok) return { icon: "✓", fg: theme.success, label: "Judge: met" }
     if (v.impossible) return { icon: "⊘", fg: theme.error, label: "Judge: impossible" }
     return { icon: "⟳", fg: theme.warning, label: `Judge [round ${v.attempt}]: not met` }
@@ -1876,7 +2516,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                   fg:
                     props.message.error?.name === "MessageAbortedError"
                       ? theme.textMuted
-                      : local.agent.color(props.message.agent),
+                      : local.agent.textColor(props.message.agent),
                 }}
               >
                 ▣{" "}
@@ -1887,7 +2527,12 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
               </Show>
               <Show when={props.message.error?.name === "MessageAbortedError"}>
-                <span style={{ fg: theme.textMuted }}> · interrupted</span>
+                <span style={{ fg: theme.textMuted }}>
+                  {/* Hordecode /recover (recover.ts): name the restart case and the way back. */}
+                  {props.last && interruptedByExit([props.message as Parameters<typeof interruptedByExit>[0][number]])
+                    ? " · interrupted when Hordecode stopped · /recover continues it"
+                    : " · interrupted"}
+                </span>
               </Show>
             </text>
             <Show when={props.message.time.completed}>
@@ -1946,11 +2591,17 @@ type AssistantMessageError = NonNullable<AssistantMessage["error"]>
 
 function isRateLimitedError(error: AssistantMessageError): boolean {
   if (error.name !== "APIError") return false
-  const data = error.data as { statusCode?: number; message?: string; responseBody?: string }
+  const data = error.data as {
+    statusCode?: number
+    message?: string
+    responseBody?: string
+    metadata?: Record<string, string>
+  }
+  if (data.metadata?.retryClass) return false
   return data.statusCode === 429 || isRateLimitMessage(data.message ?? "") || isRateLimitMessage(data.responseBody ?? "")
 }
 
-function assistantErrorBody(error: AssistantMessageError): string {
+export function assistantErrorBody(error: AssistantMessageError): string {
   if (error.name === "MessageOutputLengthError") return "Output length limit reached"
   if (isRateLimitedError(error)) return "The provider is rate limiting. Please wait a moment and try again."
   return (error.data as { message?: string }).message ?? "Unknown error"
@@ -1962,7 +2613,10 @@ function assistantErrorMeta(error: AssistantMessageError): string | undefined {
     const parts: string[] = []
     if ((error.data as { statusCode?: number }).statusCode !== undefined)
       parts.push(`status ${(error.data as { statusCode: number }).statusCode}`)
-    parts.push((error.data as { isRetryable?: boolean }).isRetryable ? "retryable" : "non-retryable")
+    // Hordecode-own: retryStop says that tries were made and gave up (session/retry.ts); upstream shows only the flag.
+    const stop = (error.data as { metadata?: Record<string, string> }).metadata?.retryStop
+    if (stop === "cap" || stop === "wall") parts.push("stopped after several tries")
+    else parts.push((error.data as { isRetryable?: boolean }).isRetryable ? "retryable" : "non-retryable")
     return parts.join(" · ")
   }
   if (error.name === "ProviderAuthError") return `provider: ${(error.data as { providerID: string }).providerID}`
@@ -1986,7 +2640,10 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   const opaque = createMemo(() => !content() && Boolean(props.part.metadata))
   // Reasoning is finalized when the server sets `time.end` (see processor.ts).
   // Flips independently of the parent message completing.
-  const isDone = createMemo(() => props.part.time.end !== undefined)
+  // A message that ended without closing its reasoning (killed process) is done too, so its time does not count on.
+  const isDone = createMemo(
+    () => props.part.time.end !== undefined || props.message.time.completed !== undefined || props.message.error !== undefined,
+  )
   const inMinimal = createMemo(() => ctx.thinkingMode() === "hide")
   const duration = createMemo(() => {
     const end = props.part.time.end
@@ -2015,7 +2672,8 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
             open={!inMinimal() || expanded()}
             done={isDone()}
             title={summary().title}
-            duration={isDone() ? Locale.duration(duration()) : undefined}
+            duration={props.part.time.end !== undefined ? Locale.duration(duration()) : undefined}
+            start={props.part.time.start}
             encrypted={opaque()}
           />
         </box>
@@ -2037,12 +2695,22 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   )
 }
 
+// Hordecode-own: long reasoning looked stuck, so the running line counts the time (upstream 1.19.6 shows it only at the
+// end). One update per second, only while this line is on screen; a finished message never mounts it.
+function LiveThinking(props: { color: RGBA; title: string | null; start?: number }) {
+  const [now, setNow] = createSignal(Date.now())
+  const timer = setInterval(() => setNow(Date.now()), 1000)
+  onCleanup(() => clearInterval(timer))
+  return <Spinner color={props.color}>{thinkingLabel(props.title, props.start, now())}</Spinner>
+}
+
 function ReasoningHeader(props: {
   toggleable: boolean
   open: boolean
   done: boolean
   title: string | null
   duration?: string
+  start?: number
   encrypted?: boolean
 }) {
   const { theme } = useTheme()
@@ -2060,7 +2728,7 @@ function ReasoningHeader(props: {
     <Switch>
       <Match when={!props.done}>
         <box flexDirection="row">
-          <Spinner color={fg()}>{props.title ? "Thinking: " + props.title : "Thinking"}</Spinner>
+          <LiveThinking color={fg()} title={props.title} start={props.start} />
         </box>
       </Match>
       <Match when={true}>
@@ -2075,30 +2743,46 @@ function ReasoningHeader(props: {
 function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const content = createMemo(() => stripSystemReminderBlocks(props.part.text))
+  // Hordecode-own: keep a quoted reminder in an answer; strip only synthetic reminder parts.
+  const content = createMemo(() => displayText(props.part))
+  // Stored local return recap note (no upstream equivalent in opencode 1.19.6 or MiMo 0.1.11/0.1.12).
+  if (props.part.metadata?.recap) return <RecapNote text={content().trim()} />
+  // Hordecode-own: a cron catch-up info note (session/session.ts transcriptNote), shown muted.
+  if (props.part.metadata?.cronNotice) return <RecapNote text={content().trim()} />
+  // Hordecode: a permission prompt that timed out (opencode session/ask-timeout-note.ts) or was rejected, shown muted.
+  if (props.part.metadata?.permissionTimeout || props.part.metadata?.permissionRejected)
+    return <RecapNote text={content().trim()} />
+  // Hordecode-own: the goal check is shown as the "Judge" line of the message, not as text.
+  if (props.part.metadata?.goalCheck) return null
   // Hordecode: the advisor's review of a step is an ignored part with metadata.advisor (upstream
   // TextPart, index.tsx:1621, renders every text part as markdown).
   if (props.part.metadata?.advisor) return <AdvisorNote metadata={props.part.metadata} />
-  // XH slice 3: a peer-db/1 row arrives as a synthetic text part carrying
-  // metadata.peer. The envelope in the body already names it untrusted; this
-  // one-line label keeps the provenance visible while scrolling.
-  const peer = createMemo(() => props.part.metadata?.peer === "peer-db/1")
+  // Hordecode-own (peer visibility): a note that another session asked about this one.
+  const note = createMemo(() => peerNoteView(props.part.metadata))
+  if (note()) return <PeerNote id={`text-${props.part.messageID}-${props.part.id}`} view={note()!} />
+  const find = ctx.find
+  const isCurrent = createMemo(() => find.current()?.messageID === props.part.messageID && find.current()?.partID === props.part.id)
+  const ranges = createMemo(() => (find.pattern() ? findRanges(content().trim(), find.pattern()) : []))
   return (
     <Show when={content().trim()}>
       <box id={`text-${props.part.messageID}-${props.part.id}`} paddingLeft={3} marginTop={1} flexShrink={0}>
-        <Show when={peer()}>
-          <text fg={theme.textMuted}>peer message (untrusted)</text>
+        <Show
+          when={ranges().length > 0}
+          fallback={
+            <markdown
+              syntaxStyle={syntax()}
+              streaming={true}
+              internalBlockMode="top-level"
+              content={content().trim()}
+              tableOptions={{ style: "grid" }}
+              conceal={ctx.conceal()}
+              fg={theme.markdownText}
+              bg={theme.background}
+            />
+          }
+        >
+          <HighlightText text={content().trim()} ranges={ranges()} current={isCurrent() ? find.current()?.occurrence : undefined} fg={theme.text} />
         </Show>
-        <markdown
-          syntaxStyle={syntax()}
-          streaming={true}
-          internalBlockMode="top-level"
-          content={content().trim()}
-          tableOptions={{ style: "grid" }}
-          conceal={ctx.conceal()}
-          fg={theme.markdownText}
-          bg={theme.background}
-        />
       </box>
     </Show>
   )
@@ -2112,22 +2796,87 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
 //  SDK regen landed CheckpointPart in @opencode-ai/sdk/v2 (Part union
 // member), so the prop now uses the real type instead of `any`. Render: single
 // muted line summarizing the rebuild.
-function CheckpointPart(props: { last: boolean; part: CheckpointPart; message: AssistantMessage }) {
-  const { theme } = useTheme()
-  const label = createMemo(() => {
-    const number = props.part?.checkpointNumber
-    const coveredUpTo = props.part?.coveredUpTo
-    if (typeof number === "number" && coveredUpTo) {
-      return `checkpoint #${number} - context rebuilt through ${coveredUpTo}`
+// Hordecode-own: the rebuild marker is numbered by its place among the session's rebuild markers (rows
+// written before the writer stored a number carry 0), shows no internal message id, and a click
+// expands the checkpoint text the rebuild injected (the synthetic text parts of the same message).
+export function checkpointOrdinal(
+  messages: readonly { id: string }[],
+  partsOf: (messageID: string) => readonly { id: string; type: string }[],
+  partID: string,
+) {
+  let n = 0
+  for (const m of [...messages].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    for (const p of partsOf(m.id)) {
+      if (p.type !== "checkpoint") continue
+      n += 1
+      if (p.id === partID) return n
     }
-    if (typeof number === "number") return `checkpoint #${number} - context rebuilt`
-    return "context rebuilt from checkpoint"
+  }
+  return undefined
+}
+
+// Hordecode: the rebuild boundary is a user message
+// (core/src/session/checkpoint.ts writes role "user"), so UserMessage must render its
+// checkpoint part too; only the message id and session id are read here.
+// Hordecode-own: a rebuild boundary message is stored at boundary time + 1 ms so the model
+// context keeps the uncovered tail after it (core checkpoint.ts insertRebuildBoundary; same as
+// MiMo v0.1.11 checkpoint.ts:1599). The transcript sorts by time_created, so the marker showed
+// near the covered message, far above the rebuild. For display only, place each message that
+// carries a checkpoint part at the time its ascending id was minted (the rebuild moment).
+export function checkpointDisplayOrder<M extends { id: string; time: { created: number } }>(
+  messages: M[],
+  partsOf: (messageID: string) => Part[],
+): M[] {
+  if (!messages.some((m) => partsOf(m.id).some((p) => p.type === "checkpoint"))) return messages
+  const key = (m: M) =>
+    partsOf(m.id).some((p) => p.type === "checkpoint") ? Math.max(m.time.created, Identifier.timestamp(m.id)) : m.time.created
+  return messages
+    .map((m, i) => ({ m, i, k: key(m) }))
+    .toSorted((a, b) => a.k - b.k || a.i - b.i)
+    .map((x) => x.m)
+}
+
+export function userCheckpointPart(parts: Part[]): CheckpointPart | undefined {
+  return parts.find((x): x is CheckpointPart => x.type === "checkpoint")
+}
+
+function CheckpointPart(props: { last: boolean; part: CheckpointPart; message: { id: string; sessionID: string } }) {
+  const { theme } = useTheme()
+  const sync = useSync()
+  const renderer = useRenderer()
+  const [open, setOpen] = createSignal(false)
+  const number = createMemo(() => {
+    const stored = props.part?.checkpointNumber
+    if (typeof stored === "number" && stored > 0) return stored
+    return checkpointOrdinal(Object.values(sync.data.message[props.message.sessionID] ?? {}).flat(), (id) => sync.data.part[id] ?? [], props.part.id)
+  })
+  const content = createMemo(() =>
+    (sync.data.part[props.message.id] ?? [])
+      .flatMap((p) => (p.type === "text" && p.synthetic ? [p.text] : []))
+      .join("\n\n")
+      .trim(),
+  )
+  const label = createMemo(() => {
+    const n = number()
+    const head = n === undefined ? "context rebuilt from checkpoint" : `checkpoint #${n} - context rebuilt`
+    if (!content()) return head
+    return `${head} ${open() ? "(click to hide)" : "(click to view)"}`
   })
   return (
-    <box paddingLeft={3} marginTop={1} flexShrink={0}>
+    <box paddingLeft={3} marginTop={1} flexShrink={0} onMouseUp={() => {
+        if (renderer.getSelection()?.getSelectedText()) return
+        if (content()) setOpen((x) => !x)
+      }}>
       <text fg={theme.textMuted}>
         <span style={{ fg: theme.textMuted }}>{label()}</span>
       </text>
+      <Show when={open() && content()}>
+        <box paddingLeft={2} marginTop={1}>
+          <text fg={theme.textMuted} wrapMode="word">
+            {content()}
+          </text>
+        </box>
+      </Show>
     </box>
   )
 }
@@ -2162,6 +2911,14 @@ function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMess
     return true
   })
 
+  const peerView = createMemo(() =>
+    peerToolView({
+      tool: props.part.tool,
+      metadata: props.part.state.status === "pending" ? {} : props.part.state.metadata,
+      output: props.part.state.status === "completed" ? props.part.state.output : undefined,
+    }),
+  )
+
   const toolprops = {
     get metadata() {
       return props.part.state.status === "pending" ? {} : (props.part.state.metadata ?? {})
@@ -2181,8 +2938,9 @@ function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMess
   }
 
   return (
-    <Show when={!shouldHide()}>
+    <Show when={!shouldHide() || peerView()}>
       <Switch>
+        <Match when={peerView()}>{(view) => <PeerTool view={view()} part={props.part} />}</Match>
         <Match when={display() === "bash"}>
           <Shell {...toolprops} />
         </Match>
@@ -2234,6 +2992,9 @@ function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMess
         <Match when={display() === "workflow"}>
           <Workflow {...toolprops} />
         </Match>
+        <Match when={isOwnTool(props.part.tool)}>
+          <OwnTool {...toolprops} />
+        </Match>
         <Match when={true}>
           <GenericTool {...toolprops} />
         </Match>
@@ -2249,6 +3010,91 @@ type ToolProps = {
   output?: string
   part: ToolPart
 }
+// Hordecode-own (peer visibility): a message to another session is always shown. Starts
+// folded to one line (like Claude Code's message cards), click expands.
+function PeerTool(props: { view: NonNullable<ReturnType<typeof peerToolView>>; part: ToolPart }) {
+  const { theme } = useTheme()
+  const [collapsed, setCollapsed] = createSignal(true)
+  const sync = useSync()
+  const replied = createMemo(() =>
+    peerReply(
+      Object.values(sync.data.message[props.part.sessionID] ?? {})
+        .flat()
+        .flatMap((message) => sync.data.part[message.id] ?? []),
+      props.view.to,
+      props.view.messageID,
+    ),
+  )
+  return (
+    <BlockTool
+      title={props.view.title + (props.view.cost === undefined ? "" : ` · $${props.view.cost.toFixed(4)}`)}
+      part={props.part}
+      spinner={props.part.state.status === "running"}
+      onClick={() => setCollapsed((value) => !value)}
+    >
+      <Show
+        when={!collapsed()}
+        fallback={
+          <text fg={theme.textMuted}>
+            {oneLine(props.view.reply ? `${props.view.replyLabel}: ${props.view.reply}` : replied() ? "reply received: " + replied() : "sent: " + props.view.sent) +
+              " (click to expand)"}
+          </text>
+        }
+      >
+        <box gap={1}>
+          <text fg={theme.text}>{"sent: " + props.view.sent}</text>
+          <Show when={props.view.reply}>
+            <text fg={theme.text}>{`${props.view.replyLabel}: ${props.view.reply}`}</text>
+          </Show>
+          <Show when={replied()}>
+            <text fg={theme.text}>{"reply received: " + replied()}</text>
+          </Show>
+          <Show when={props.view.state}>
+            <text fg={theme.textMuted}>{"state: " + props.view.state}</text>
+          </Show>
+        </box>
+      </Show>
+    </BlockTool>
+  )
+}
+
+// The asked side showed the whole question as a wall of text; fold to one line, click expands.
+function oneLine(text: string, max = 110) {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? flat.slice(0, max - 3) + "..." : flat
+}
+function PeerNote(props: { id: string; view: NonNullable<ReturnType<typeof peerNoteView>> }) {
+  const { theme } = useTheme()
+  const [open, setOpen] = createSignal(false)
+  return (
+    <box id={props.id} border={["left"]} borderColor={theme.warning} customBorderChars={SplitBorder.customBorderChars} paddingLeft={2} marginTop={1} flexShrink={0} onMouseUp={() => setOpen((v) => !v)}>
+      <Show
+        when={open()}
+        fallback={
+          <text fg={theme.warning}>
+            {"› " + props.view.short + ": " + oneLine(props.view.question) + " · " + props.view.state + (props.view.state === "answering" ? " · esc twice to stop" : "") + " (click to expand)"}
+          </text>
+        }
+      >
+      <text fg={theme.warning}>{props.view.title + " · untrusted, not from you · click to collapse"}</text>
+      <text fg={theme.text}>{"asked: " + props.view.question}</text>
+      <Show when={props.view.tools.length > 0}>
+        <text fg={theme.textMuted}>{"tools run: " + props.view.tools.join(", ")}</text>
+      </Show>
+      <Show when={props.view.reply}>
+        <text fg={theme.text}>{"reply sent: " + props.view.reply}</text>
+      </Show>
+      <text fg={theme.textMuted}>
+        {props.view.state +
+          (props.view.state === "answering" ? " · esc twice to stop" : "") +
+          (props.view.durationMs === undefined ? "" : " · " + Locale.duration(props.view.durationMs)) +
+          (props.view.cost === undefined ? "" : ` · $${props.view.cost.toFixed(4)}`)}
+      </text>
+      </Show>
+    </box>
+  )
+}
+
 function GenericTool(props: ToolProps) {
   const { theme } = useTheme()
   const ctx = use()
@@ -2281,6 +3127,53 @@ function GenericTool(props: ToolProps) {
           <Show when={collapsed().overflow}>
             <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
           </Show>
+        </box>
+      </BlockTool>
+    </Show>
+  )
+}
+
+// Hordecode-own (UXEYE G1/G4): fork tools fall to GenericTool upstream (opencode-1.19.6 packages/tui
+// src/routes/session/index.tsx GenericTool, input only). Here the collapsed row shows a result summary
+// from the part state; a click expands the full output inline, or opens the child session of a
+// `session` tool row, like a Task row. No request is made.
+function OwnTool(props: ToolProps) {
+  const { theme } = useTheme()
+  const ctx = use()
+  const { navigate } = useRoute()
+  const [expanded, setExpanded] = createSignal(false)
+  const output = createMemo(() => props.output?.trim() ?? "")
+  const title = createMemo(() =>
+    props.part.state.status === "completed" || props.part.state.status === "running" ? props.part.state.title : undefined,
+  )
+  const summary = createMemo(() =>
+    ownToolSummary({ tool: props.tool, input: props.input, metadata: props.metadata, output: props.output, title: title() }),
+  )
+  const child = createMemo(() =>
+    ownToolChildSession({ tool: props.tool, metadata: props.metadata, sessionID: props.part.sessionID }),
+  )
+  const expandable = createMemo(() => output().length > 0)
+  const onClick = createMemo(() => {
+    const target = child()
+    if (target) return () => navigate({ type: "session", sessionID: target })
+    if (expandable()) return () => setExpanded((prev) => !prev)
+    return undefined
+  })
+  const open = createMemo(() => !child() && expandable() && (expanded() || ctx.showGenericToolOutput()))
+
+  return (
+    <Show
+      when={open()}
+      fallback={
+        <InlineTool icon="⚙" pending="Running…" complete={summary() ?? true} part={props.part} onClick={onClick()}>
+          {props.tool} {summary() ?? input(props.input)}
+        </InlineTool>
+      }
+    >
+      <BlockTool title={`# ${props.tool} ${summary() ?? input(props.input)}`} part={props.part} onClick={() => setExpanded(false)}>
+        <box gap={1}>
+          <text fg={theme.text}>{output()}</text>
+          <text fg={theme.textMuted}>Click to collapse</text>
         </box>
       </BlockTool>
     </Show>
@@ -2770,6 +3663,7 @@ function WorkflowPage(props: {
   onOpenChild: (childRunID: string) => void
 }) {
   const sync = useSync()
+  const toast = useToast()
   const dialog = useDialog()
   const { theme } = useTheme()
   const renderer = useRenderer()
@@ -2825,13 +3719,30 @@ function WorkflowPage(props: {
   // Poll a run's structure and transcript once a second until it reaches a terminal status.
   createEffect(() => {
     const runID = props.runID
-    if (!workflowPollActive(run()?.status)) {
+    const status = run()?.status
+    if (!workflowPollActive(status)) {
       // Final fetch so the view matches the terminal state it just reached.
       sync.loadWorkflowStructure(runID)
       sync.loadWorkflowTranscript(runID)
       return
     }
+    const unknown = !status
+    const limit = unknown ? 60 : 1800
+    let polls = 0
     const interval = setInterval(() => {
+      polls += 1
+      if (polls > limit) {
+        clearInterval(interval)
+        console.warn(`workflow polling stopped after ${limit} attempts for ${runID}`)
+        try {
+          toast.show({
+            variant: "error",
+            message: `Workflow status polling stopped after ${limit} attempts`,
+            duration: 6000,
+          })
+        } catch {}
+        return
+      }
       sync.loadWorkflowStructure(runID)
       sync.loadWorkflowTranscript(runID)
     }, 1000)
@@ -2883,7 +3794,7 @@ function WorkflowPage(props: {
       </box>
       <Show when={run()}>
         <box flexDirection="row" gap={1} flexShrink={0}>
-          <Show when={run()!.currentPhase}>
+          <Show when={run()?.currentPhase}>
             <text fg={theme.textMuted}>{run()!.currentPhase}</text>
           </Show>
           <text fg={theme.success}>{run()!.succeeded}✓</text>
@@ -3170,13 +4081,14 @@ function ViewImage(props: ToolProps) {
 
 function Task(props: ToolProps) {
   const { theme } = useTheme()
-  const { navigate } = useRoute()
+  const route = useRoute()
+  const { navigate } = route
   const sync = useSync()
   const dialog = useDialog()
 
   onMount(() => {
     const sessionID = stringValue(props.metadata.sessionId)
-    if (sessionID && !Object.values(sync.data.message[sessionID] ?? {}).flat().length) void sync.session.sync(sessionID)
+    if (sessionID && !Object.values(sync.data.message[sessionID] ?? {}).flat().length) void sync.session.sync(sessionID).catch(() => {})
   })
 
   const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
@@ -3282,7 +4194,9 @@ function Task(props: ToolProps) {
 
     const retrying = retry()
     if (isRunning() && retrying) {
-      content.push(`↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80))}`)
+      content.push(
+        `↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80), retrying.max)}`,
+      )
     } else if (isRunning() && tools().length > 0) {
       if (current()) {
         const state = current()!.state
@@ -3311,6 +4225,49 @@ function Task(props: ToolProps) {
     return content.join("\n")
   })
 
+  const onClick = createMemo(() => {
+    const action = inputAction()
+    const taskID = stringValue(props.metadata.id) ?? stringValue(input().id)
+    const target = taskRowTarget({
+      action,
+      childSessionID: sessionID(),
+      retrying: Boolean(retry()),
+      metadataID: stringValue(props.metadata.id),
+      inputID: stringValue(input().id),
+    })
+    if (!target) return undefined
+    return () => {
+      if (target === "task" && taskID) return openTaskDetail(taskID)
+      if (sessionID()) navigate({ type: "session", sessionID: sessionID()! })
+      const status = retry()
+      if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
+    }
+  })
+
+  const openTaskDetail = (taskID: string) => {
+    // The board lives on the session that called the tool; walk up to the root when the row is in a child.
+    let sid: string | undefined = props.part.sessionID
+    let found: TaskDetail | undefined
+    for (let hops = 0; sid && hops < 10 && !found; hops++) {
+      found = (sync.data.task[sid] ?? []).find((t) => t.id === taskID) as TaskDetail | undefined
+      sid = sync.session.get(sid)?.parentID ?? undefined
+    }
+    const task: TaskDetail = found ?? {
+      id: taskID,
+      status: stringValue(props.metadata.status),
+      summary: stringValue(input().summary),
+    }
+    const record = task.owner
+      ? Object.values(sync.data.supervisor).flat().find((r) => r.supervisor_id === task.owner && r.mode !== "main")
+      : undefined
+    const target = record ? navigateTarget(record, route.data.type === "session" ? route.data.sessionID : "", route.data) : undefined
+    DialogTaskDetail.show(
+      dialog,
+      task,
+      target ? { label: `${record!.agent} session`, open: () => navigate(target as Parameters<typeof navigate>[0]) } : undefined,
+    )
+  }
+
   return (
     <InlineTool
       icon={props.part.state.status === "completed" ? "✓" : "│"}
@@ -3320,17 +4277,31 @@ function Task(props: ToolProps) {
       complete={resolvedDescription()}
       pending="Delegating…"
       part={props.part}
-      onClick={() => {
-        if (sessionID()) {
-          navigate({ type: "session", sessionID: sessionID()! })
-        }
-        const status = retry()
-        if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
-      }}
+      onClick={onClick()}
     >
       {content()}
     </InlineTool>
   )
+}
+
+const TASK_BOARD_ACTIONS = new Set(["create", "list", "get", "start", "block", "unblock", "done", "abandon", "rename"])
+
+// Hordecode: a task-board row (no child session) opens a detail dialog for its task; a row with nothing to
+// open gets no onClick, so InlineTool does not highlight it. Departs from opencode-1.19.6 packages/tui
+// src/routes/session/index.tsx:2233 (Task row always navigates to its child session).
+export function taskRowTarget(input: {
+  action: string | undefined
+  childSessionID: string | undefined
+  retrying: boolean
+  metadataID: string | undefined
+  inputID: string | undefined
+}): "child" | "retry" | "task" | undefined {
+  if (input.action && TASK_BOARD_ACTIONS.has(input.action)) {
+    return input.metadataID || input.inputID ? "task" : undefined
+  }
+  if (input.childSessionID) return "child"
+  if (input.retrying) return "retry"
+  return undefined
 }
 
 export function formatSubagentToolcalls(count: number) {
@@ -3341,13 +4312,19 @@ export function formatSubagentTitle(agent: string, description: string, backgrou
   return `${agent} Task${background ? " (background)" : ""} — ${description}`
 }
 
-export function formatSubagentRetry(attempt: number, message: string) {
-  return `Retrying (attempt ${attempt}) · ${message}`
+export function formatSubagentRetry(attempt: number, message: string, max?: number) {
+  const label = max === undefined ? `attempt ${attempt}` : `attempt ${attempt}/${max}`
+  return `Retrying (${label}) · ${message}`
 }
 
 export function formatCompletedSubagentDetail(toolcalls: number, duration: string) {
   if (toolcalls === 0) return duration
   return `${formatSubagentToolcalls(toolcalls)} · ${duration}`
+}
+
+// Hordecode-own: a running wait shows how long it has waited in the tool duration format.
+export function supervisorWaitHeader(label: string, description: string, elapsedMs?: number) {
+  return `${label} — ${description}${elapsedMs === undefined ? "" : ` · ${Locale.duration(Math.max(0, elapsedMs))}`}`
 }
 
 type SupervisorRecord = {
@@ -3440,11 +4417,11 @@ function SupervisorTask(props: ToolProps) {
 
   onMount(() => {
     const sid = targetSession()
-    if (sid && !Object.values(sync.data.message[sid] ?? {}).flat().length) void sync.session.sync(sid)
+    if (sid && !Object.values(sync.data.message[sid] ?? {}).flat().length) void sync.session.sync(sid).catch(() => {})
   })
   createEffect(() => {
     const sid = targetSession()
-    if (sid && !Object.values(sync.data.message[sid] ?? {}).flat().length) void sync.session.sync(sid)
+    if (sid && !Object.values(sync.data.message[sid] ?? {}).flat().length) void sync.session.sync(sid).catch(() => {})
   })
 
   const messages = createMemo(() => selectMessages(sync.data.message[targetSession() ?? ""], "main", targetSession() ?? ""))
@@ -3464,6 +4441,20 @@ function SupervisorTask(props: ToolProps) {
       supervisorStatus: supervisorStatus(),
     }),
   )
+  // Hordecode-own: one update per second while a wait is running, matching the other live timers.
+  const [waitNow, setWaitNow] = createSignal(Date.now())
+  createEffect(() => {
+    if (!isRunning() || inputAction() !== "wait") return
+    const timer = setInterval(() => setWaitNow(Date.now()), 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const waitElapsed = createMemo(() => {
+    if (!isRunning() || inputAction() !== "wait") return undefined
+    const state = props.part.state
+    const start = "time" in state ? state.time?.start : undefined
+    if (typeof start !== "number") return undefined
+    return Math.max(0, waitNow() - start)
+  })
   const duration = createMemo(() => {
     const first = messages().find((x) => x.role === "user")?.time.created
     const assistant = messages().findLast((x) => x.role === "assistant")?.time.completed
@@ -3497,9 +4488,14 @@ function SupervisorTask(props: ToolProps) {
     } else if (action === "wait") {
       const isWaitDone = props.part.state.status === "completed" || st === "completed" || st === "failed" || st === "cancelled"
       const label = isWaitDone ? "Waited for" : "Waiting for"
-      header = `${label} — ${desc}`
+      // Hordecode-own: a running wait carries its ticking elapsed time.
+      header = supervisorWaitHeader(label, desc, isWaitDone ? undefined : waitElapsed())
     } else if (action === "spawn") {
       header = `Background ${agent} Task — ${desc}`
+    } else if (action === "status") {
+      // Hordecode: a status poll is not a new task; with the task label it read as a duplicate of the spawn row
+      //.
+      header = `Checked — ${desc}`
     } else {
       header = `${agent} Task — ${desc}`
     }
@@ -3507,15 +4503,19 @@ function SupervisorTask(props: ToolProps) {
     let lines = [header]
     const retrying = retry()
     if (isRunning() && retrying) {
-      lines.push(`↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80))}`)
-    } else if (isRunning() && tools().length > 0) {
+      lines.push(
+        `↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80), retrying.max)}`,
+      )
+    } else if (isRunning() && tools().length > 0 && action !== "wait" && action !== "status") {
+      // The wait and status cards repeated the child's live activity line under the spawn
+      // card, so 3 agents read as 6 (mimocode-0.1.12 index.tsx:3334 repeats it too). Only the spawn card shows it.
       if (current()) {
         const state = current()!.state
         const title = state.status === "running" || state.status === "completed" ? (state.title as string | undefined) : undefined
         lines.push(`↳ ${Locale.titlecase(current()!.tool)} ${title ?? ""}`.trim())
       } else lines.push(`↳ ${formatSubagentToolcalls(tools().length)}`)
     }
-    if (props.part.state.status === "completed" && !isRunning()) {
+    if (props.part.state.status === "completed" && !isRunning() && action !== "status") {
       lines.push(`↳ ${formatCompletedSubagentDetail(tools().length, Locale.duration(duration()))}`)
     }
     return lines.join("\n")

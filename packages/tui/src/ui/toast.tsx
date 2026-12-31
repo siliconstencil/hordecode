@@ -7,6 +7,7 @@ import { TextAttributes } from "@opentui/core"
 import z from "zod"
 import { type TuiEvent } from "../event"
 import { useLanguage } from "../context/language"
+import { pushNotice, unseenAlerts, type NoticeEntry } from "../util/notice-history"
 
 export type ToastOptions = z.infer<typeof TuiEvent.ToastShow.properties>
 
@@ -49,22 +50,68 @@ export function Toast() {
   )
 }
 
+// A warning or error keeps the screen this long before the next one takes its place.
+export const ALERT_MIN_MS = 4000
+// More than this many waiting are left to the notice history alone.
+export const ALERT_QUEUE_LIMIT = 3
+
+const isAlert = (toast: { variant: string }) => toast.variant === "warning" || toast.variant === "error"
+
 function init() {
+  return createToasts(useLanguage().t)
+}
+
+export function createToasts(t: ReturnType<typeof useLanguage>["t"]) {
   const [store, setStore] = createStore({
     currentToast: null as ToastOptions | null,
+    // Hordecode: bounded history of shown toasts (palette "Notices"), seenAt = last time the list was opened.
+    history: [] as NoticeEntry[],
+    seenAt: 0,
   })
-  const t = useLanguage().t
 
   let timeoutHandle: NodeJS.Timeout | null = null
+  let shownAt = 0
+  let waiting: { toast: Omit<ToastOptions, "duration" | "details">; duration: number }[] = []
+
+  const next = () => {
+    const first = waiting.shift()
+    if (first) display(first.toast, first.duration)
+    else setStore("currentToast", null)
+  }
+
+  const display = (current: Omit<ToastOptions, "duration" | "details">, duration: number) => {
+    setStore("currentToast", current as ToastOptions)
+    shownAt = Date.now()
+    if (timeoutHandle) clearTimeout(timeoutHandle)
+    timeoutHandle = setTimeout(next, waiting.length > 0 ? Math.min(duration, ALERT_MIN_MS) : duration).unref()
+  }
 
   const toast = {
     show(options: ToastOptions) {
-      const { duration = 5000, ...currentToast } = options
-      setStore("currentToast", currentToast)
+      const { duration = 5000, details, ...currentToast } = options
+      setStore("history", (list) =>
+        pushNotice(list, {
+          at: Date.now(),
+          level: currentToast.variant,
+          title: currentToast.title,
+          // A coalesced burst keeps every line in the history; the toast itself shows the short form.
+          message: details?.length ? details.join("\n") : currentToast.message,
+        }),
+      )
+      // Alerts take turns: at startup the unknown-setting warning was covered after 0.4 s by the next one. Anything
+      // else answers what the user just did and shows at once. opencode 2.5.0 ui/toast.tsx queues only while paused.
+      const current = store.currentToast
+      const left = shownAt + ALERT_MIN_MS - Date.now()
+      if (!current || !isAlert(current) || !isAlert(currentToast) || (left <= 0 && waiting.length === 0)) {
+        display(currentToast, duration)
+        return
+      }
+      if (current.message === currentToast.message || waiting.some((item) => item.toast.message === currentToast.message))
+        return
+      if (waiting.length >= ALERT_QUEUE_LIMIT) return
+      waiting.push({ toast: currentToast, duration })
       if (timeoutHandle) clearTimeout(timeoutHandle)
-      timeoutHandle = setTimeout(() => {
-        setStore("currentToast", null)
-      }, duration).unref()
+      timeoutHandle = setTimeout(next, Math.max(0, left)).unref()
     },
     error: (err: any) => {
       if (err instanceof Error)
@@ -79,6 +126,15 @@ function init() {
     },
     get currentToast(): ToastOptions | null {
       return store.currentToast
+    },
+    get history(): readonly NoticeEntry[] {
+      return store.history
+    },
+    get unseen(): number {
+      return unseenAlerts(store.history, store.seenAt)
+    },
+    markSeen() {
+      setStore("seenAt", Date.now())
     },
   }
   return toast

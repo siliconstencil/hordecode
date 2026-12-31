@@ -86,6 +86,9 @@ export const MessageTable = sqliteTable(
   (table) => [
     index("message_session_time_created_id_idx").on(table.session_id, table.time_created, table.id),
     index("message_session_agent_idx").on(table.session_id, table.agent_id, table.id),
+    // Hordecode: the daily spend cap sums cost by message creation time
+    // across every session, so it needs a bare time index to stay per-call cheap.
+    index("message_time_created_idx").on(table.time_created),
   ],
 )
 

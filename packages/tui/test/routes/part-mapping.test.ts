@@ -199,3 +199,40 @@ describe("invariant: every schema part type dispatched in AssistantMessage is on
     expect(unhandled, "no dispatched schema Part type should fall through").toEqual([])
   })
 })
+describe("checkpoint marker ordinal", () => {
+  it("numbers rebuild markers 1, 2 in message order", async () => {
+    const { checkpointOrdinal } = await import(SESSION_INDEX_PATH)
+    const parts: Record<string, { id: string; type: string }[]> = {
+      msg_b: [{ id: "prt_2", type: "checkpoint" }],
+      msg_a: [
+        { id: "prt_0", type: "text" },
+        { id: "prt_1", type: "checkpoint" },
+      ],
+      msg_c: [{ id: "prt_3", type: "text" }],
+    }
+    const messages = [{ id: "msg_c" }, { id: "msg_b" }, { id: "msg_a" }]
+    expect(checkpointOrdinal(messages, (id: string) => parts[id] ?? [], "prt_1")).toBe(1)
+    expect(checkpointOrdinal(messages, (id: string) => parts[id] ?? [], "prt_2")).toBe(2)
+    expect(checkpointOrdinal(messages, (id: string) => parts[id] ?? [], "prt_x")).toBeUndefined()
+  })
+})
+
+// The rebuild boundary is a role "user" message, and UserMessage only
+// rendered text/compaction/peer/cron parts, so the marker never showed.
+describe("rebuild marker on the user-role boundary message", () => {
+  it("userCheckpointPart finds the checkpoint part of a user message", async () => {
+    const mod = await import(SESSION_INDEX_PATH)
+    const find = (mod as any).userCheckpointPart
+    expect(typeof find).toBe("function")
+    const part = { id: "prt_1", type: "checkpoint", messageID: "msg_1", sessionID: "ses_1", checkpointNumber: 2 }
+    expect(find([{ id: "prt_0", type: "text", text: "index", synthetic: true }, part])).toBe(part)
+    expect(find([{ id: "prt_0", type: "text", text: "hi" }])).toBeUndefined()
+  })
+
+  it("UserMessage renders CheckpointPart for that part", async () => {
+    const src = await Bun.file(SESSION_INDEX_PATH).text()
+    const body = src.slice(src.indexOf("function UserMessage("), src.indexOf("function AssistantMessage("))
+    expect(body).toContain("userCheckpointPart(props.parts)")
+    expect(body).toContain("<CheckpointPart")
+  })
+})

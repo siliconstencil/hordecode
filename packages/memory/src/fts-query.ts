@@ -29,6 +29,7 @@
 // isolated, so the query token must be segmented the same way or mixed CJK
 // phrases never match.
 import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
+import { isStopword } from "./rrf"
 
 export function buildFtsQuery(raw: string): string | null {
   const tokens =
@@ -37,6 +38,9 @@ export function buildFtsQuery(raw: string): string | null {
       ?.map((t) => t.trim())
       .filter(Boolean) ?? []
   if (tokens.length === 0) return null
-  const quoted = tokens.map((t) => `"${buildSearchIndexText(t).replaceAll('"', '""')}"`)
+  // Hordecode-own: stopwords out of the OR query; a query made only of stopwords keeps its words.
+  const content = tokens.filter((t) => !isStopword(t))
+  const used = content.length > 0 ? content : tokens
+  const quoted = used.map((t) => `"${buildSearchIndexText(t).replaceAll('"', '""')}"`)
   return quoted.join(" OR ")
 }

@@ -2,12 +2,17 @@
 // memory.disable_write set, it refuses and writes no episodic row, as add() and
 // update() do.
 
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import * as MemoryModule from "./service"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
+const lockLayer = AppNodeBuilder.build(LayerNode.group([FSUtil.node, EffectFlock.node]))
 
 const Memory = { Service: MemoryModule.Service, layer: MemoryModule.layer }
 
@@ -28,7 +33,7 @@ describe("memory_session honors memory.disable_write", () => {
   test("saveSession refuses and writes no episodic row when writing is disabled", async () => {
     const dbLayer = Database.layerFromPath(":memory:")
     const configLayer = makeConfigLayer({ memory: { disable_write: true } })
-    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.merge(dbLayer, configLayer)))
+    const memoryLayer = Memory.layer.pipe(Layer.provide(Layer.mergeAll(dbLayer, configLayer, lockLayer)))
     const appLayer = Layer.mergeAll(memoryLayer, dbLayer, configLayer) as unknown as Layer.Layer<never, never, never>
 
     const program = Effect.gen(function* () {

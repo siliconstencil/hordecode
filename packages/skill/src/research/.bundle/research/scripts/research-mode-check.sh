@@ -2,7 +2,7 @@
 # research-mode-check.sh -- reconcile a run's declared execution mode with the
 # session graph after the run.
 # Usage: research-mode-check.sh <run-id> <root-session-id>
-# Reads findings/<run-id>/manifest.yaml and the live DB with sqlite3 -readonly.
+# Reads findings/<run-id>/manifest.yaml and the session database with sqlite3 -readonly.
 # The run id is relative to the directory the script runs in; the DB defaults
 # to $HOME/.local/share/hordecode/hordecode.db and can be overridden with
 # HORDECODE_DB.
@@ -13,7 +13,10 @@ EXEMPT_FILE="$SCRIPT_DIR/../conf/mode-exempt-agents.conf"
 
 RUN_ID="${1:-}"
 ROOT="${2:-}"
-DB="${HORDECODE_DB:-$HOME/.local/share/hordecode/hordecode.db}"
+# Same data root as the product (core global.ts): HORDECODE_HOME/data, else
+# XDG_DATA_HOME/hordecode, else ~/.local/share/hordecode.
+DB="${HORDECODE_DB:-${HORDECODE_HOME:+$HORDECODE_HOME/data/hordecode.db}}"
+DB="${DB:-${XDG_DATA_HOME:-$HOME/.local/share}/hordecode/hordecode.db}"
 
 if [ -z "$RUN_ID" ] || [ -z "$ROOT" ]; then
   echo "usage: research-mode-check.sh <run-id> <root-session-id>" >&2

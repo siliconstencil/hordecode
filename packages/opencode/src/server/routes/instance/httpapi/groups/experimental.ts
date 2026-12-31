@@ -110,6 +110,7 @@ export const ExperimentalPaths = {
   session: "/experimental/session",
   sessionBackground: "/experimental/session/:sessionID/background",
   resource: "/experimental/resource",
+  cron: "/experimental/cron",
 } as const
 
 export const ExperimentalApi = HttpApi.make("experimental")
@@ -182,6 +183,18 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "List tool IDs",
             description:
               "Get a list of all available tool IDs, including both built-in tools and dynamically registered tools.",
+          }),
+        ),
+        // Hordecode: scheduled jobs and loops for the TUI's first paint (sidebar Loops, local /loops);
+        // later changes arrive as cron.updated events. Bounded to CRON_LIST_LIMIT rows.
+        HttpApiEndpoint.get("cron", ExperimentalPaths.cron, {
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(Schema.Any), "Scheduled jobs and loops"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.cron.list",
+            summary: "List scheduled jobs",
+            description: "List the scheduled jobs and loops the cron scheduler knows, with the next run time when known.",
           }),
         ),
         HttpApiEndpoint.get("peerInstances", ExperimentalPaths.peerInstances, {

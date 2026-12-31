@@ -84,7 +84,8 @@ function withSlash(input: string) {
 }
 
 function githubRemote(pathname: string) {
-  const base = process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL
+  // HORDECODE_ first per docs/NETWORK.md:6
+  const base = process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL ?? process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL
   if (!base) return `https://github.com/${pathname}.git`
   return new URL(`${pathname}.git`, withSlash(base)).href
 }

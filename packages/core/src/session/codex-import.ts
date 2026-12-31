@@ -321,7 +321,7 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
         stats.skipped++
         continue
       }
-      // SX3b: refuse to move an existing id; the row is untouched.
+      // Refuse to move an existing id; the row is untouched.
       if (existing && importDirectoryConflict(existingDirectory, parsed.cwd)) {
         stats.skipped++
         stats.errors.push(`Session ${existing.session_id} already exists in another directory; refusing to import`)
@@ -334,7 +334,7 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
       const now = Date.now()
       const messageIds = parsed.messages.map((m) => m.info.id)
 
-      Database.transaction((tx) => {
+      await Database.transactionAsync((tx) => {
         tx.insert(ProjectTable)
           .values({
             id: project.id,
@@ -410,7 +410,7 @@ export async function run(opts?: { force?: boolean }): Promise<ImportStats> {
             set: { session_id: sessionId, source_path: file, source_mtime: mtime, time_imported: now, message_ids: messageIds },
           })
           .run()
-      })
+      }, { label: "session.codexImport" })
 
       if (existing) stats.resynced++
       else stats.imported++

@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { modeSkillsBlock } from "@opencode-ai/skill/harness/extract"
 import { classifyRequest, requestText, triageSection, DEFAULT_TRIAGE_LIMITS } from "../../src/session/harness-triage"
 import { applyHarnessInjection } from "../../src/session/harness-injection"
 
@@ -167,6 +166,7 @@ describe("triage section", () => {
 })
 
 describe("harness injection with triage", () => {
+  const store = { updatePart: <T extends object>(part: T) => Effect.succeed(part) } as never
   const run = async (request: string, cfg: object, agent: object = { name: "harness", skillPipeline: "harness" }) => {
     const msgs: any[] = [
       {
@@ -175,8 +175,8 @@ describe("harness injection with triage", () => {
       },
     ]
     const ctx: any = { directory: "/w", worktree: "/w", project: {} }
-    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, cfg as any, ctx))
-    return msgs[0].parts[0].text as string
+    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, cfg as any, ctx, store))
+    return msgs[0].parts.at(-1)!.text as string
   }
   const ROUTINE = "Fix the typo in src/util/range.ts"
   const COMPLEX = "make the app faster"
@@ -192,7 +192,9 @@ describe("harness injection with triage", () => {
 
   test("off is byte-identical to the triage-free injection, triage on or off for complex requests", async () => {
     const base = await run(ROUTINE, {})
-    expect(base).toContain(modeSkillsBlock("harness"))
+    expect(base).toContain("Harness skills (harness:ask, harness:worktree, harness:tdd, etc.) are listed in the normal skills section above.")
+    expect(base).not.toContain("<available_skills>")
+    expect(base).not.toContain("{{harness_skills}}")
     expect(base).not.toContain("{{harness_docs_dir}}")
     expect(base).not.toContain("Triage")
     expect(await run(ROUTINE, { harness: { triage: false } })).toBe(base)
@@ -232,7 +234,7 @@ describe("harness injection with triage", () => {
       },
     ]
     const ctx: any = { directory: "/w", worktree: "/w", project: {} }
-    await Effect.runPromise(applyHarnessInjection(msgs, { name: "harness", skillPipeline: "harness" } as any, { harness: { triage: true } } as any, ctx))
-    expect(msgs[1].parts[0].text).toContain("Triage: routine request")
+    await Effect.runPromise(applyHarnessInjection(msgs, { name: "harness", skillPipeline: "harness" } as any, { harness: { triage: true } } as any, ctx, store))
+    expect(msgs[1].parts.at(-1)!.text).toContain("Triage: routine request")
   })
 })

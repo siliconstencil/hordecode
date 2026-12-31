@@ -1,10 +1,11 @@
 // @ts-nocheck
-// AG1 scope fix: an unscoped memory search is current-project plus global, never
-// another project. This file is the two-session recall harness from the AG1
+// An unscoped memory search is current-project plus global, never
+// another project. This file is the two-session recall harness from the
 // experiment, reduced to the service calls the tools make (no model turn).
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 
@@ -28,6 +29,7 @@ async function withMemoryService<A>(fn: (memory: MemoryService.Interface) => Eff
   const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
     Layer.provide(dbLayer),
     Layer.provide(configLayer),
+    Layer.provide(memoryLockDeps),
   )
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {
@@ -103,7 +105,7 @@ describe("memory search default scope", () => {
   })
 })
 
-describe("two-session recall harness (AG1)", () => {
+describe("two-session recall harness", () => {
   test("session A writes, session B gets the answer and the scope", async () => {
     const output = await withMemoryService((memory) =>
       Effect.gen(function* () {

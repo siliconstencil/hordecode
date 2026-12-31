@@ -9,6 +9,7 @@ import { EditTool } from "../../src/tool/edit"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { Format } from "../../src/format"
 import { Agent } from "../../src/agent/agent"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -63,8 +64,9 @@ afterEach(async () => {
   await disposeAllInstances()
 })
 
+// Memory lock deps
 const layer = AppNodeBuilder.build(
-  LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node]),
+  LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node, EffectFlock.node]),
 )
 
 const it = testEffect(layer)
@@ -253,6 +255,59 @@ describe("tool.edit", () => {
         expect(yield* fail({ filePath: filepath, oldString: "not in file", newString: "replacement" })).toBeInstanceOf(
           Error,
         )
+      }),
+    )
+
+    it.instance("names the closest lines when oldString is not found", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "hint.ts")
+        yield* put(
+          filepath,
+          ["import { a } from './a'", "", "export function run() {", "  const value = a()", "  return value + 1", "}"].join(
+            "\n",
+          ),
+        )
+
+        const error = yield* fail({
+          filePath: filepath,
+          oldString: ["\tconst value = a()", "\treturn value + 2"].join("\n"),
+          newString: "const value = b()",
+        })
+
+        expect(error.message).toContain("Could not find oldString")
+        expect(error.message).toContain("The closest lines in the file:")
+        expect(error.message).toContain("4:   const value = a()")
+      }),
+    )
+
+    it.instance("says the new text is already present when it is", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "applied.ts")
+        yield* put(filepath, ["function alreadyHere() {", "  return 42", "}"].join("\n"))
+
+        const error = yield* fail({
+          filePath: filepath,
+          oldString: "function missing() {\n  return 42\n}",
+          newString: ["function alreadyHere() {", "  return 42", "}"].join("\n"),
+        })
+
+        expect(error.message).toContain("already in the file")
+      }),
+    )
+
+    it.instance("refuses to rewrite a file that is not valid UTF-8", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "binary.bin")
+        const original = Buffer.from([0x66, 0x6f, 0x80, 0x6f])
+        yield* Effect.promise(() => fs.writeFile(filepath, original))
+
+        const error = yield* fail({ filePath: filepath, oldString: "foo", newString: "bar" })
+
+        expect(error.message).toContain("not valid UTF-8")
+        expect(Buffer.from(yield* Effect.promise(() => fs.readFile(filepath)))).toEqual(original)
       }),
     )
 

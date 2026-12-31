@@ -39,6 +39,8 @@ Skip any step = lying, not verifying
 
 ## Step 6 (mechanical): Write the Gate File
 
+Interactive chain only: when your step instructions say the `harness` workflow passes no run id, skip this step.
+
 The steps above are self-discipline; self-discipline alone has not held (recurring
 skip/skip-claim pattern this pipeline has hit repeatedly). Every harness pipeline run has a
 run id (minted at step 1 of the pipeline; if none was recorded yet, mint it now and create

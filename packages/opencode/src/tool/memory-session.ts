@@ -1,7 +1,8 @@
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Memory } from "@opencode-ai/memory"
-import { dreamMemoryScope } from "./memory-scope"
+import { Session } from "@/session/session"
+import { dreamMemoryScope, sessionChain } from "./memory-scope"
 import { dreamMemoryScopeRefusal } from "@opencode-ai/core/tool/memory-path-guard"
 
 export const Parameters = Schema.Struct({
@@ -17,8 +18,9 @@ export const MemorySessionTool = Tool.define(
   "memory_session",
   Effect.gen(function* () {
     const memory = yield* Memory.Service
+    const sessions = yield* Session.Service
     return {
-      description: "Record a session episode: summary + decisions + problems + next_steps. Stored in memory_episodes; only summary, decisions, and next_steps are searchable via `memory` with scope=episodic.",
+      description: "Record a session episode: summary + decisions + problems + next_steps. Stored in memory_episodes; only summary, decisions, and next_steps are searchable via `memory` with scope=episodic. An omitted thread_id uses the root session of the caller's parent chain.",
       parameters: Parameters,
       execute: (input: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -33,8 +35,9 @@ export const MemorySessionTool = Tool.define(
                 attempted: "memory_session",
               }),
             )
+          const ids = yield* sessionChain(ctx.sessionID, sessions)
           const result = yield* (memory as unknown as { saveSession: (input: unknown) => Effect.Effect<{ id: number }> }).saveSession({
-            thread_id: input.thread_id,
+            thread_id: input.thread_id ?? ids.at(-1),
             summary: input.summary,
             decisions: input.decisions as string[] | undefined,
             problems: input.problems as object[] | undefined,

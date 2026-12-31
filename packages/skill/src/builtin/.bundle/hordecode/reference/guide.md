@@ -14,7 +14,7 @@ Memory persists across sessions and is auto-injected on resume, so the agent doe
 
 - **Project rules / architecture** — edit `MEMORY.md` (project memory). Durable rules go under `## Rules`, design decisions under `## Architecture decisions`. The agent may also write here at checkpoint time.
 - **`/dream`** — scans recent session traces, promotes durable knowledge into `MEMORY.md`, and prunes stale entries. Runs automatically per `dream.interval_days` (default 7).
-- **Checkpoints** (`checkpoint.md`) are maintained *only* by the checkpoint-writer subagent — don't hand-edit them.
+- **Checkpoints** (`checkpoint.md`) are maintained *only* by the checkpoint-writer subagent — don't hand-edit them. They run when context crosses `checkpoint.thresholds`, and root sessions also checkpoint on idle after 3 user turns or 2 tool calls (30 s debounce).
 - **Scratch notes** (`notes.md`) are the agent's free-form scratchpad.
 - To make a rule stick immediately without waiting for a checkpoint, just tell the agent — it can edit `MEMORY.md` directly.
 
@@ -102,7 +102,7 @@ Add servers under the `mcp` key. Two kinds:
 }
 ```
 
-Inspect/manage with `hordecode mcp`. Request timeout defaults to 5000ms (`timeout` per server, or `experimental.mcp_timeout` globally).
+Inspect/manage with `hordecode mcp`. Every request is bounded: per-server `timeout` is milliseconds (a bare number sets `idle`) or an object with `startup`, `catalog`, `idle`, and `execution` limits, defaulting to `30000`, `30000`, `60000`, and `3600000` ms. The legacy global `experimental.mcp_timeout` maps to `catalog` and `execution`.
 
 ## Harness mode
 

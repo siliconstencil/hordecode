@@ -164,7 +164,17 @@ export const dict = {
   "tui.advisor.notes.important": "Notlar: sadece onemliler",
   "tui.advisor.notes.all": "Notlar: hepsi",
   "tui.advisor.notes.blockers": "Notlar: sadece engelleyiciler",
+  "tui.advisor.chain": "Zincir: {{value}}",
+  "tui.advisor.session_model": "oturum modeli",
+  "tui.advisor.skipped": "Bu oturumda atlandi: {{model}} ({{reason}})",
+  "tui.advisor.fallback": "Yedek model: {{value}}",
+  "tui.advisor.fallback_not_set": "Yedek model: secilmedi (oturum modeli bakar)",
+  "tui.advisor.fallback_title": "Advisor yedek modeli",
   "tui.advisor.updated": "Advisor guncellendi.",
+  "tui.advisor.switched.on": "Advisor, Hordecode kapanana kadar acik. Hep acik kalsin istersen hordecode.json icinde experimental.advisor.enabled degerini true yap.",
+  "tui.advisor.switched.off": "Advisor, Hordecode kapanana kadar kapali. Hep kapali kalsin istersen hordecode.json icinde experimental.advisor.enabled degerini false yap.",
+  "tui.mcp.switched.on": "{{name}}, Hordecode kapanana kadar acik. Hep acik kalsin istersen hordecode.json icinde mcp.{{name}}.enabled degerini true yap.",
+  "tui.mcp.switched.off": "{{name}}, Hordecode kapanana kadar kapali. Hep kapali kalsin istersen hordecode.json icinde mcp.{{name}}.enabled degerini false yap.",
   "tui.advisor.no_provider": "Bagli saglayici yok. Once /connect ile bir saglayici baglayin.",
 
   // Step limit dialog

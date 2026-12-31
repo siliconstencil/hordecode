@@ -13,15 +13,26 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Layer, Context } from "effect"
+import { Effect, Layer, Context, Cause, Exit, Option, Schema } from "effect"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { InstanceState } from "@/effect/instance-state"
-import { isOverflow as overflow, usable } from "./overflow"
+import { contextWindow, isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { buildPrompt, retainVerbatim } from "@opencode-ai/core/session/compaction"
+import {
+  buildPrompt,
+  retainVerbatim,
+  mergePriorSummary,
+  filesTouched,
+  stripFilesTouched,
+} from "@opencode-ai/core/session/compaction"
+import { checkpointPath } from "@opencode-ai/core/session/checkpoint-paths"
+import { Database as Storage, eq } from "@opencode-ai/core/storage"
+import { asc } from "drizzle-orm"
+import { SessionTable, TodoTable } from "@opencode-ai/core/session/session.sql"
+import { EscapeTags } from "@opencode-ai/core/session/escape-tags"
 import { recordPrunedBytes } from "@opencode-ai/core/session/prune-record"
 import { Database } from "@opencode-ai/core/database/database"
 import { writeAnchorTraceDb } from "@opencode-ai/core/session/anchor-trace"
@@ -30,12 +41,21 @@ import { resetOnCompaction } from "@opencode-ai/cron/sentinel"
 
 export const Event = SessionCompactionEvent
 
+export class CompactionModelUnavailableError extends Schema.TaggedErrorClass<CompactionModelUnavailableError>()(
+  "CompactionModelUnavailableError",
+  { message: Schema.String },
+) {}
+
 export const PRUNE_MINIMUM = 20_000
 export const PRUNE_PROTECT = 40_000
 const TOOL_OUTPUT_MAX_CHARS = 2_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
 const MAX_PRESERVE_RECENT_TOKENS = 15_000
+// Total wall cap across compaction attempts (including provider retries). A
+// compaction that cannot finish inside it abandons the boundary instead of
+// freezing the turn for hours.
+export const COMPACTION_TIMEOUT_MS = 600_000
 type Turn = {
   start: number
   end: number
@@ -82,7 +102,7 @@ const serialize = (message: SessionV1.WithParts) => {
           (item) => `[Attached ${item.mime}: ${item.filename ?? "file"}]`,
         )
         const output = part.state.time.compacted
-          ? "[Old tool result content cleared]"
+          ? MessageV2.clearedToolOutput(part.state.output)
           : truncate([part.state.output, ...attachments].join("\n"))
         return [call, `[Tool result]: ${output}`]
       }
@@ -170,8 +190,36 @@ function splitTurn(input: {
   })
 }
 
+// Hordecode G1: whether the newest assistant reply before `parentID` hit the provider's context
+// limit. processor.ts sets `compact` from two places: a provider ContextOverflowError (the reply
+// keeps no finish reason, or carries the error when auto compaction is off) and the local
+// isOverflow threshold at finish-step (the reply has a finish reason and no error). Unknown shapes
+// keep the provider wording.
+export function providerOverflowed(messages: SessionV1.WithParts[], parentID: string): boolean {
+  const end = messages.findLastIndex((m) => m.info.id === parentID)
+  for (let i = (end < 0 ? messages.length : end) - 1; i >= 0; i--) {
+    const info = messages[i]!.info
+    if (info.role !== "assistant") continue
+    const reply = info as SessionV1.Assistant
+    return reply.error?.name === "ContextOverflowError" || !reply.finish
+  }
+  return true
+}
+
 export function conversationHadMedia(messages: SessionV1.WithParts[]): boolean {
   return messages.some((m) => m.parts.some((p) => p.type === "file" && MessageV2.isMedia(p.mime)))
+}
+
+// True when the work before the compaction message was still open: a prompt nobody answered yet, or a
+// step that ended with tool calls. opencode 1.19.6 and MiMo 0.1.12 end the loop after a manual
+// compaction in that state, so a queued prompt stayed unanswered and a running task stopped silently.
+export function workLeftOpen(messages: SessionV1.WithParts[], parentID: MessageID): boolean {
+  const end = messages.findLastIndex((m) => m.info.id === parentID)
+  if (end <= 0) return false
+  const last = messages[end - 1]
+  if (last.info.role === "user")
+    return !last.parts.some((p) => p.type === "compaction") && MessageV2.hasSubstantiveContent(last.parts)
+  return last.info.finish === "tool-calls" && !last.info.error
 }
 
 // Builds the synthetic auto-compaction follow-up message shown to the user after
@@ -180,9 +228,27 @@ export function conversationHadMedia(messages: SessionV1.WithParts[]): boolean {
 // otherwise it fabricates a cause that never occurred (fabrication). Pre-existing
 // upstream bug: compaction.ts:465 unconditionally
 // claims "large media attachments" on every overflow, ported verbatim to fork.
-export function buildCompactContinueText(input: { overflow: boolean; hadMedia: boolean }): string {
-  const mediaNotice = input.overflow
-    ? input.hadMedia
+// Hordecode G1: `overflow` is also set when the local threshold (compaction.max_context or the
+// usable window, processor isOverflow) fired before any provider error. Only a provider
+// ContextOverflowError may be called a provider size limit; departs from opencode 1.19.6
+// compaction.ts buildCompactContinueText, which has the single provider wording.
+// `configuredLimit` covers the threshold sites that compact before the step overflows
+// (prompt.ts token-threshold check, no overflow flag): when compaction.max_context is in effect
+// for the session model, the follow-up names that threshold instead of the bare continue text.
+export function buildCompactContinueText(input: {
+  overflow: boolean
+  hadMedia: boolean
+  providerLimit?: boolean
+  configuredLimit?: boolean
+}): string {
+  const mediaNotice = !input.overflow && input.configuredLimit
+    ? "The conversation reached the configured context threshold and was compacted to keep working within it.\n\n"
+    : input.overflow
+    ? input.providerLimit === false
+      ? input.configuredLimit
+        ? "The conversation reached the configured context threshold and was compacted to keep working within it.\n\n"
+        : ""
+      : input.hadMedia
       ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
       : "The previous request exceeded the provider's size limit. The conversation was compacted to fit within the context window.\n\n"
     : ""
@@ -202,7 +268,7 @@ export interface Interface {
     auto: boolean
     overflow?: boolean
     agentID?: string
-  }) => Effect.Effect<"continue" | "stop">
+  }) => Effect.Effect<SessionProcessor.Result>
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -213,9 +279,40 @@ export interface Interface {
   }) => Effect.Effect<void>
 }
 
+/**
+ * The summary covers only the older part of the conversation, so work that was finished in the kept part could be written
+ * down as open. Only finished items are given: an item that is still open in the list is often just not ticked off.
+ */
+export function finishedTodos(todos: readonly { content: string; status: string }[]) {
+  const done = todos.filter((item) => item.status === "completed" || item.status === "cancelled").slice(-FINISHED_TODOS_MAX)
+  if (done.length === 0) return ""
+  return [
+    "Recorded in the todo list as finished by now. Do not list these as open, active or next work:",
+    ...done.map((item) => `- [${item.status}] ${EscapeTags.closing(item.content.replace(/\s+/g, " ").slice(0, 200))}`),
+  ].join("\n")
+}
+
+const FINISHED_TODOS_MAX = 40
+
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionCompaction") {}
 
 export const use = serviceUse(Service)
+
+const readCheckpointForCompaction = (sessionID: SessionID) =>
+  Effect.tryPromise(async () => {
+    const row = Storage.use((db) =>
+      db
+        .select({ last: SessionTable.last_checkpoint_message_id })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, sessionID))
+        .get(),
+    )
+    if (!row?.last) return undefined
+    const file = Bun.file(checkpointPath(sessionID))
+    if (!(await file.exists())) return undefined
+    const text = (await file.text()).trim()
+    return text.length > 0 ? text : undefined
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)))
 
 const layer = Layer.effect(
   Service,
@@ -309,11 +406,12 @@ const layer = Layer.effect(
       if (!cfg.compaction?.prune) return
       yield* Effect.logInfo("pruning", { agentID: input.agentID ?? "main" })
 
-      const all = yield* session
-        .messages({ sessionID: input.sessionID })
-        .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)))
-      if (!all) return
-      const msgs = all as SessionV1.WithParts[]
+      // MiMo 0.1.12 packages/opencode/src/session/compaction.ts:190 filters to the prune target's agent slice.
+      const msgs = yield* MessageV2.filterCompactedEffect(input.sessionID, { agentID: input.agentID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)),
+      )
+      if (!msgs) return
 
       let total = 0
       let pruned = 0
@@ -366,14 +464,42 @@ const layer = Layer.effect(
       }
     })
 
-    const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: {
-      parentID: MessageID
-      messages: SessionV1.WithParts[]
-      sessionID: SessionID
-      auto: boolean
-      overflow?: boolean
-      agentID?: string
-    }) {
+    // A failed compaction leaves no boundary. `rollback` covers the outcomes the step decides
+    // itself; this covers every other exit (typed failure, defect, interruption) that happens
+    // before the projection is written. Hordecode own design
+    // (MiMo v0.1.11/v0.1.12 have no abandon; upstream opencode has no counterpart).
+    const abandon = Effect.fnUntraced(function* (
+      input: { parentID: MessageID; sessionID: SessionID },
+      progress: { boundary: boolean; summary?: SessionV1.Assistant },
+      cause: Cause.Cause<unknown>,
+    ) {
+      if (!progress.boundary) return
+      const summary = progress.summary
+      if (summary && !summary.error) {
+        const squashed = Cause.squash(cause)
+        summary.error = Cause.hasInterruptsOnly(cause)
+          ? new SessionV1.AbortedError({ message: "Compaction was interrupted" }).toObject()
+          : new NamedError.Unknown({
+              message: `Compaction failed: ${squashed instanceof Error ? squashed.message : String(squashed)}`,
+            }).toObject()
+        summary.finish = "error"
+        summary.time.completed ??= Date.now()
+        yield* session.updateMessage(summary)
+      }
+      yield* session.removeMessage({ sessionID: input.sessionID, messageID: input.parentID })
+    })
+
+    const processCompactionInner = Effect.fn("SessionCompaction.processInner")(function* (
+      input: {
+        parentID: MessageID
+        messages: SessionV1.WithParts[]
+        sessionID: SessionID
+        auto: boolean
+        overflow?: boolean
+        agentID?: string
+      },
+      onProgress: (progress: { boundary: boolean; summary?: SessionV1.Assistant }) => void,
+    ) {
       const parentIdx = input.messages.findLastIndex((m) => m.info.id === input.parentID)
       const parent = parentIdx >= 0 ? input.messages[parentIdx] : undefined
       if (!parent || parent.info.role !== "user") {
@@ -381,6 +507,10 @@ const layer = Layer.effect(
       }
       const userMessage = parent.info
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
+      // Progress marker for the abandon path below. `summary` is filled once the assistant
+      // summary message exists; `boundary` is true when this call compacts an existing boundary.
+      const progress: { boundary: boolean; summary?: SessionV1.Assistant } = { boundary: compactionPart !== undefined }
+      onProgress(progress)
 
       const boundaryIdx = input.messages.findLastIndex(
         (m, i) => i < parentIdx && m.info.role === "user" && m.parts.some((p) => p.type === "compaction"),
@@ -414,9 +544,20 @@ const layer = Layer.effect(
 
       const agent = yield* agents.get("compaction")
       const agentMdl = yield* ModelValue.agentModel(provider, agent)
-      const model = agentMdl
-        ? yield* provider.getModel(agentMdl.providerID, agentMdl.modelID).pipe(Effect.orDie)
-        : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+      const model = yield* (
+        agentMdl
+          ? provider.getModel(agentMdl.providerID, agentMdl.modelID)
+          : provider.getModel(userMessage.model.providerID, userMessage.model.modelID)
+      ).pipe(
+        Effect.catchCause((cause) => {
+          const error = Cause.squash(cause)
+          return Effect.fail(
+            new CompactionModelUnavailableError({
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          )
+        }),
+      )
       const cfg = yield* config.get()
       // FIX-8: pass the FULL pre-boundary list to select, not the boundary-scoped
       // `messages`. The L2 prior/hidden summary filter still drops the prior summary
@@ -426,7 +567,22 @@ const layer = Layer.effect(
       const history = compactionPart && input.messages.at(-1)?.info.id === input.parentID ? input.messages.slice(0, -1) : input.messages
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
-      const previousSummary = prior.at(-1)?.summary
+      // A main-session compaction also gets checkpoint.md as prior
+      // state when a writer has rewritten it (the watermark is set); the
+      // bootstrap template alone is not state.
+      const checkpointText =
+        input.agentID === undefined || input.agentID === "main"
+          ? yield* readCheckpointForCompaction(input.sessionID)
+          : undefined
+      const previousSummary = mergePriorSummary({
+        previousSummary: stripFilesTouched(prior.at(-1)?.summary),
+        checkpoint: checkpointText,
+      })
+      if (checkpointText)
+        yield* Effect.logInfo("compaction uses checkpoint.md as prior state", {
+          "session.id": input.sessionID,
+          chars: checkpointText.length,
+        })
       const selected = yield* select({
         messages: history.filter((_, index) => !hidden.has(index)),
         cfg,
@@ -441,6 +597,15 @@ const layer = Layer.effect(
       const msgs = structuredClone(selected.head)
       yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
       const conversation = msgs.map(serialize).filter(Boolean).join("\n\n")
+      const finished = finishedTodos(
+        yield* database.db
+          .select({ content: TodoTable.content, status: TodoTable.status })
+          .from(TodoTable)
+          .where(eq(TodoTable.session_id, input.sessionID))
+          .orderBy(asc(TodoTable.position))
+          .all()
+          .pipe(Effect.orElseSucceed(() => [])),
+      )
       // anchor = session state pointer; verbatim = high-signal lines scored by core retainVerbatim.
       const nextPrompt =
         compacting.prompt ??
@@ -451,6 +616,7 @@ const layer = Layer.effect(
             anchor: `session:${input.sessionID}`,
             verbatim: retainVerbatim(msgs.map(serialize).filter((x): x is string => Boolean(x))),
           }),
+          finished,
           ...compacting.context,
         ]
           .filter(Boolean)
@@ -487,38 +653,43 @@ const layer = Layer.effect(
         },
       }
       yield* session.updateMessage(msg)
+      progress.summary = msg
       const processor = yield* processors.create({
         assistantMessage: msg,
         sessionID: input.sessionID,
         model,
       })
-      const result = yield* processor.process({
-        user: userMessage,
-        agent,
-        sessionID: input.sessionID,
-        tools: {},
-        system: [],
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: [
-                  nextPrompt,
-                  ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
-                ]
-                  .filter(Boolean)
-                  .join("\n\n"),
-              },
-            ],
-          },
-        ],
-        model,
-      })
+      // A user abort, thrown defect or process exit here otherwise leaves the boundary user
+      // message and a half-written summary behind. Cleanup runs uninterruptible so the abort
+      // that triggered it cannot cancel the cleanup itself.
+      const result = yield* processor
+        .process({
+          user: userMessage,
+          agent,
+          sessionID: input.sessionID,
+          tools: {},
+          system: [],
+          messages: [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: [
+                    nextPrompt,
+                    ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                },
+              ],
+            },
+          ],
+          model,
+        })
 
-      // FORK_DELTA: MiMo Code e743bbe4, packages/cli/src/session/compaction.ts:453-483 at v0.1.16 (MiMo v0.1.11 has no
-      // rollback; upstream opencode v1.19.5 has no counterpart). A boundary whose summary did not land must go:
+      // Hordecode own design (MiMo v0.1.11/v0.1.12 have no rollback;
+      // upstream opencode has no counterpart). A boundary whose summary did not land must go:
       // filterCompacted cuts the history at a boundary whose summary finished without error, even an empty one.
       const rollback = Effect.fn("SessionCompaction.rollback")(function* (message: string) {
         if (!processor.message.error) {
@@ -545,6 +716,18 @@ const layer = Layer.effect(
       if (!(yield* MessageV2.parts(msg.id).pipe(Effect.provideService(Database.Service, database))).some((part) => part.type === "text" && part.text.trim().length > 0))
         return yield* rollback("Compaction produced no usable summary")
 
+      // Last files read or edited before the summary (MiMo 0.1.18
+      // buildFileManifest, 5 paths), appended to the summary message.
+      const manifest = filesTouched(history, ctx.worktree)
+      if (manifest)
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: msg.id,
+          sessionID: input.sessionID,
+          type: "text",
+          text: manifest,
+        })
+
       if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
         yield* session.updatePart({
           ...compactionPart,
@@ -552,7 +735,34 @@ const layer = Layer.effect(
         })
       }
 
-      if (result === "continue" && input.auto) {
+      // opencode 1.19.6 compaction.ts:468,501,519 and MiMo 0.1.12/v0.1.11
+      // compaction.ts:406,440,456 inject the continuation unconditionally. A real prompt
+      // saved while the summary was running is newer than the compaction parent and would
+      // be starved by the synthetic turn, so leave that prompt to the loop.
+      const newerPrompt = (yield* session.messages({ sessionID: input.sessionID })).some(
+        (m) =>
+          m.info.role === "user" &&
+          m.info.id !== input.parentID &&
+          (m.info.time.created > userMessage.time.created ||
+            (m.info.time.created === userMessage.time.created && m.info.id > input.parentID)) &&
+          !m.parts.some((p) => p.type === "text" && p.synthetic) &&
+          MessageV2.hasSubstantiveContent(m.parts),
+      )
+      if (result === "continue" && input.auto && !newerPrompt) {
+        // One follow-up text for both branches below. The replay branch can copy an
+        // earlier synthetic follow-up (the newest user turn), whose old text must not stand in
+        // for this compaction's cause.
+        const sessionModel = yield* provider
+          .getModel(userMessage.model.providerID, userMessage.model.modelID)
+          .pipe(Effect.option)
+        const continueText = buildCompactContinueText({
+          overflow: input.overflow === true,
+          hadMedia: conversationHadMedia(messages),
+          providerLimit: providerOverflowed(input.messages, input.parentID),
+          configuredLimit:
+            Option.isSome(sessionModel) &&
+            contextWindow({ cfg: cfg as never, model: sessionModel.value as never }).source === "config",
+        })
         if (replay) {
           const original = replay.info
           const replayMsg = yield* session.updateMessage({
@@ -578,8 +788,10 @@ const layer = Layer.effect(
             // references still substitute (opencode 1.19.3
             // packages/opencode/src/session/compaction.ts:486, MiMo 0.1.11/0.1.12
             // packages/opencode/src/session/compaction.ts:425).
+            const followUp =
+              part.type === "text" && part.synthetic === true && part.metadata?.compaction_continue === true
             yield* session.updatePart({
-              ...part,
+              ...(followUp ? { ...part, text: continueText, time: { start: Date.now(), end: Date.now() } } : part),
               id: PartID.ascending(),
               messageID: replayMsg.id,
               sessionID: input.sessionID,
@@ -617,8 +829,7 @@ const layer = Layer.effect(
               agent: userMessage.agent,
               model: userMessage.model,
             })
-            const hadMedia = conversationHadMedia(messages)
-            const text = buildCompactContinueText({ overflow: input.overflow === true, hadMedia })
+            const text = continueText
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: continueMsg.id,
@@ -645,6 +856,70 @@ const layer = Layer.effect(
         yield* Effect.sync(() => resetOnCompaction(input.sessionID))
       }
       return result
+    })
+
+    const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: {
+      parentID: MessageID
+      messages: SessionV1.WithParts[]
+      sessionID: SessionID
+      auto: boolean
+      overflow?: boolean
+      agentID?: string
+    }) {
+      let progress: { boundary: boolean; summary?: SessionV1.Assistant } | undefined
+      const timeoutMs = (yield* config.get()).compaction?.timeoutMs ?? COMPACTION_TIMEOUT_MS
+      const exit = yield* Effect.exit(
+        processCompactionInner(input, (value) => {
+          progress = value
+        }).pipe(
+          Effect.timeout(timeoutMs),
+          // Every failure path, including model resolution before a summary exists,
+          // must abandon the boundary so it never stays half-written.
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit) || !progress || !progress.boundary
+              ? Effect.void
+              : abandon(input, progress, exit.cause).pipe(
+                  Effect.uninterruptible,
+                  Effect.catchCause((cleanup) =>
+                    Effect.logError("compaction cleanup failed", {
+                      sessionID: input.sessionID,
+                      boundary: input.parentID,
+                      cause: Cause.pretty(cleanup),
+                    }),
+                  ),
+                ),
+          ),
+        ),
+      )
+      if (Exit.isSuccess(exit)) return exit.value
+      const squashed = Cause.squash(exit.cause)
+      const tag =
+        typeof squashed === "object" && squashed !== null && "_tag" in squashed
+          ? String((squashed as { _tag: unknown })._tag)
+          : ""
+      const beforeSummary = progress !== undefined && progress.summary === undefined
+      if (
+        tag === "TimeoutError" ||
+        tag === "ProviderModelNotFoundError" ||
+        tag === "CompactionModelUnavailableError" ||
+        beforeSummary
+      ) {
+        const reason =
+          tag === "TimeoutError"
+            ? `timed out after ${Math.round(timeoutMs / 1000)}s`
+            : `${tag === "ProviderModelNotFoundError" || tag === "CompactionModelUnavailableError" ? "compaction model unavailable" : "setup failed"} (${squashed instanceof Error ? squashed.message : String(squashed)})`
+        yield* Effect.logWarning("compaction failed", { sessionID: input.sessionID, reason })
+        yield* events
+          .publish(Session.Event.Error, {
+            sessionID: input.sessionID,
+            error: new NamedError.Unknown({
+              message: `Compaction failed: ${reason}. Session boundary restored; retry or switch model.`,
+            }).toObject(),
+          })
+          .pipe(Effect.ignore)
+        return "stop" as const
+      }
+      return yield* Effect.failCause(exit.cause).pipe(Effect.orDie)
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {

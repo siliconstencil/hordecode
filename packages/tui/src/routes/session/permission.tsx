@@ -1,8 +1,8 @@
 import { createStore } from "solid-js/store"
 import { dirname } from "node:path"
-import { createMemo, For, Match, Show, Switch } from "solid-js"
+import { createMemo, For, Match, onCleanup, Show, Switch } from "solid-js"
 import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
-import type { TextareaRenderable } from "@opentui/core"
+import type { BoxRenderable, ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
 import { useTheme, selectedForeground } from "../../context/theme"
 import type { PermissionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
@@ -16,7 +16,9 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { useTuiConfig } from "../../config"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
-import { isForcedRequest } from "../../util/permission-auto"
+import { offersAlways } from "../../util/permission-auto"
+import { decideDialogCtrlC, isCtrlCPress, useExitIntentOptional } from "../../exit-intent"
+import { claimDraftKey, claimDraftReturn, useDialogDraft } from "../../component/prompt/dialog-draft"
 
 type PermissionStage = "permission" | "always" | "reject"
 
@@ -44,11 +46,17 @@ function EditBody(props: { request: PermissionRequest }) {
 
   const ft = createMemo(() => filetype(filepath()))
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
+  let box: ScrollBoxRenderable | undefined
+  useScrollKeys(
+    () => box,
+    () => diff() !== "",
+  )
 
   return (
     <box flexDirection="column" gap={1}>
       <Show when={diff()}>
         <scrollbox
+          ref={(value: ScrollBoxRenderable) => (box = value)}
           height="100%"
           scrollAcceleration={scrollAcceleration()}
           verticalScrollbarOptions={{
@@ -142,7 +150,21 @@ function wrapPath(value: string, width = 48) {
   return lines
 }
 
-export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
+const NO_INPUT: Record<string, unknown> = {}
+
+export function PermissionPrompt(input: { request: PermissionRequest; directory?: string }) {
+  // Hordecode-own: the caller passes the first entry of a list that every session update builds again. Read raw, each
+  // update rebuilt the question: the selection fell back to "Allow once" under the user's finger and the old scroll box
+  // stayed on the renderer. The memo passes on only a different request; a new request id starts a new question.
+  const request = createMemo(() => input.request)
+  return (
+    <Show when={request().id} keyed>
+      {(_id: string) => <PermissionQuestion request={request()} directory={input.directory} />}
+    </Show>
+  )
+}
+
+function PermissionQuestion(props: { request: PermissionRequest; directory?: string }) {
   const sdk = useSDK()
   const project = useProject()
   const sync = useSync()
@@ -150,19 +172,44 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
     stage: "permission" as PermissionStage,
   })
   const pathFormatter = usePathFormatter()
+  const exitIntent = useExitIntentOptional()
+
+  // Hordecode-own (dialog draft): typed text goes to the hidden composer's draft, not to nobody.
+  useDialogDraft({ active: () => store.stage !== "reject", reserved: () => PERMISSION_KEYS })
 
   const session = createMemo(() => sync.data.session.find((s) => s.id === props.request.sessionID))
 
+  // FORK_DELTA: opencode 1.19.6 packages/tui/src/routes/session/permission.tsx:453,549,624 bind
+  // Ctrl+C (app.exit) on the permission prompt to "reject" only. The prompt replaces the composer,
+  // so during a busy turn the first Ctrl+C was spent on the reject while the running tools kept
+  // going (a doom_loop ask raised by three identical parallel bash calls).
+  // A Ctrl+C press while the session is busy now rejects the ask directly (no reject-message
+  // stage) and interrupts the turn through the shared exit intent. Escape and idle Ctrl+C keep
+  // the upstream behaviour.
+  const stopOnCtrlC = (ctx: { event?: { name?: string; ctrl?: boolean } } | undefined) => {
+    // The asking session is the one whose turn waits on this prompt.
+    const busy = (sync.data.session_status?.[props.request.sessionID]?.type ?? "idle") !== "idle"
+    if (!exitIntent || decideDialogCtrlC({ ctrlC: isCtrlCPress(ctx?.event), busy }) !== "stop") return false
+    const sid = props.request.sessionID
+    const rid = props.request.id
+    sdk.client.permission
+      .reply({ reply: "reject", requestID: rid, directory: props.directory, workspace: project.workspace.current() })
+      .then(() => sync.removePermissionOptimistic(sid, rid))
+      .catch(() => sync.removePermissionOptimistic(sid, rid))
+    exitIntent.ctrlC()
+    return true
+  }
+
   const input = createMemo(() => {
     const tool = props.request.tool
-    if (!tool) return {}
+    if (!tool) return NO_INPUT
     const parts = sync.data.part[tool.messageID] ?? []
     for (const part of parts) {
       if (part.type === "tool" && part.callID === tool.callID && part.state.status !== "pending") {
-        return part.state.input ?? {}
+        return part.state.input ?? NO_INPUT
       }
     }
-    return {}
+    return NO_INPUT
   })
 
   const { theme } = useTheme()
@@ -175,11 +222,26 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
           body={
             <Switch>
               <Match when={props.request.always.length === 1 && props.request.always[0] === "*"}>
-                <TextBody title={"This will allow " + props.request.permission + " until Hordecode is restarted."} />
+                <TextBody title={"This will allow " + props.request.permission + " until Hordecode is restarted. Undo: /approvals"} />
+              </Match>
+              <Match when={props.request.permission === "session_contact"}>
+                <TextBody
+                  title={`This will allow this session and its subagents to reach ${textValue(props.request.metadata?.title) || textValue(props.request.metadata?.to)} until Hordecode is restarted. Undo: /approvals`}
+                />
+              </Match>
+              {/* Hordecode-own (session_approval consent): standing answer for this child's permission questions. */}
+              <Match when={props.request.permission === "session_approval"}>
+                <TextBody
+                  title={
+                    props.request.metadata?.action === "grant-approval"
+                      ? `This will allow permission asks of ${textValue(props.request.metadata?.target) === "all" ? "any child" : textValue(props.request.metadata?.title) || textValue(props.request.metadata?.child)} to be auto-approved until Hordecode is restarted. Undo: /approvals`
+                      : `This will allow this session to answer permission questions of ${textValue(props.request.metadata?.title) || textValue(props.request.metadata?.child)} without asking until Hordecode is restarted. Undo: /approvals`
+                  }
+                />
               </Match>
               <Match when={true}>
                 <box paddingLeft={1} gap={1}>
-                  <text fg={theme.textMuted}>This will allow the following patterns until Hordecode is restarted</text>
+                  <text fg={theme.textMuted}>This will allow the following patterns until Hordecode is restarted. Undo: /approvals</text>
                   <box>
                     <For each={props.request.always}>
                       {(pattern) => (
@@ -196,6 +258,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
           }
           options={{ confirm: "Confirm", cancel: "Cancel" }}
           escapeKey="cancel"
+          onCtrlC={stopOnCtrlC}
           onSelect={(option) => {
             setStore("stage", "permission")
             if (option === "cancel") return
@@ -217,6 +280,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
       </Match>
       <Match when={store.stage === "reject"}>
         <RejectPrompt
+          onCtrlC={stopOnCtrlC}
           onConfirm={(message) => {
             const sid = props.request.sessionID
             const rid = props.request.id
@@ -249,12 +313,15 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 icon: "→",
                 title: `Edit ${pathFormatter.format(filepath)}`,
                 body: <EditBody request={props.request} />,
+                ownScroll: true,
               }
             }
 
             if (permission === "read") {
+              // A shell command or a grep that reads an env file asks here too; it has no filePath, only the patterns.
               const raw = data.filePath
-              const filePath = typeof raw === "string" ? raw : ""
+              const filePath =
+                typeof raw === "string" ? raw : (props.request.patterns ?? []).filter((item) => item !== "*").join(", ")
               return {
                 icon: "→",
                 title: `Read ${pathFormatter.format(filePath)}`,
@@ -262,6 +329,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                   <Show when={filePath}>
                     <box paddingLeft={1}>
                       <text fg={theme.textMuted}>{"Path: " + pathFormatter.format(filePath)}</text>
+                      <Show when={props.request.metadata?.command}>
+                        <text fg={theme.textMuted}>{"Command: " + String(props.request.metadata?.command)}</text>
+                      </Show>
                     </box>
                   </Show>
                 ),
@@ -384,14 +454,65 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 icon: "#",
                 title: "Deleting shell command",
                 body: (
-                  <box paddingLeft={1} flexDirection="column">
-                    <For each={wrapText("$ " + command)}>{(line) => <text fg={theme.text}>{line}</text>}</For>
-                    <Show when={deletes.length > 0}>
-                      <text fg={theme.textMuted}>Removes</text>
-                      <For each={deletes.flatMap((p) => wrapText("- " + p))}>
-                        {(line) => <text fg={theme.text}>{line}</text>}
-                      </For>
-                    </Show>
+                  <>
+                    <box paddingLeft={1} flexDirection="column" flexShrink={0}>
+                      <text fg={theme.text} wrapMode="char" flexShrink={0}>
+                        {"$ " + command}
+                      </text>
+                      <Show when={deletes.length > 0}>
+                        <text fg={theme.textMuted} flexShrink={0}>
+                          Removes
+                        </text>
+                        <For each={deletes}>
+                          {(p) => (
+                            <text fg={theme.text} wrapMode="char" flexShrink={0}>
+                              {"- " + p}
+                            </text>
+                          )}
+                        </For>
+                      </Show>
+                    </box>
+                  </>
+                ),
+              }
+            }
+
+            // Hordecode-own forced ask (opencode/src/tool/shell.ts isHostState): host state outside the project.
+            if (permission === "bash_host_state") {
+              const meta = props.request.metadata ?? {}
+              const command = textValue(meta.command) || textValue(data.command)
+              return {
+                icon: "#",
+                title: "Shell command changes host state outside the project",
+                body: (
+                  <>
+                    <box paddingLeft={1} flexDirection="column" flexShrink={0}>
+                      <text fg={theme.text} wrapMode="char" flexShrink={0}>
+                        {"$ " + command}
+                      </text>
+                      <text fg={theme.textMuted} flexShrink={0}>
+                        Installs units, timers, linger or scheduled jobs that outlive this session.
+                      </text>
+                    </box>
+                  </>
+                ),
+              }
+            }
+
+            // Hordecode-own (opencode/src/tool/shell-publish.ts): the effect leaves this machine.
+            if (permission === "bash_publish") {
+              const command = textValue(props.request.metadata?.command) || textValue(data.command)
+              return {
+                icon: "#",
+                title: "Shell command publishes or reaches another conversation",
+                body: (
+                  <box paddingLeft={1} flexDirection="column" flexShrink={0}>
+                    <text fg={theme.text} wrapMode="char" flexShrink={0}>
+                      {"$ " + command}
+                    </text>
+                    <text fg={theme.textMuted} flexShrink={0}>
+                      Others can see the result, and it may not be possible to take it back.
+                    </text>
                   </box>
                 ),
               }
@@ -409,6 +530,21 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                       <text fg={theme.text}>{"◉ " + desc}</text>
                     </box>
                   </Show>
+                ),
+              }
+            }
+
+            // Fork delta (no upstream 1.19.6 counterpart): name the local address.
+            if (permission === "webfetch_local") {
+              const meta = props.request.metadata ?? {}
+              const url = textValue(meta.url)
+              return {
+                icon: "%",
+                title: `Fetch a local network address: ${textValue(meta.address)}`,
+                body: (
+                  <box paddingLeft={1} flexDirection="column">
+                    <For each={wrapText("URL: " + url)}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
+                  </box>
                 ),
               }
             }
@@ -457,16 +593,129 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
               return {
                 icon: "←",
-                title: `Access external directory ${dir}`,
+                title:
+                  patterns.length > 1
+                    ? `Access ${patterns.length} external directories`
+                    : `Access external directory ${dir}`,
                 body: (
                   <Show when={patterns.length > 0}>
-                    <box paddingLeft={1} gap={1}>
-                      <text fg={theme.textMuted}>Patterns</text>
-                      <box>
-                        <For each={patterns}>{(p) => <text fg={theme.text}>{"- " + p}</text>}</For>
+                    <>
+                      <box paddingLeft={1} flexDirection="column" flexShrink={0}>
+                        <Show when={typeof meta["command"] === "string"}>
+                          <text fg={theme.textMuted} flexShrink={0}>
+                            {"Command: " + String(meta["command"])}
+                          </text>
+                        </Show>
+                        <text fg={theme.textMuted} flexShrink={0}>
+                          {patterns.length > 1 ? `Patterns (${patterns.length})` : "Patterns"}
+                        </text>
+                        <For each={patterns}>
+                          {(p) => (
+                            <text fg={theme.text} wrapMode="char" flexShrink={0}>
+                              {"- " + p}
+                            </text>
+                          )}
+                        </For>
                       </box>
-                    </box>
+                    </>
                   </Show>
+                ),
+              }
+            }
+
+            // Hordecode-own (session_approval consent): the child and the permission the agent wants to answer.
+            if (permission === "session_approval") {
+              const meta = props.request.metadata ?? {}
+              const name = textValue(meta.title) || textValue(meta.child)
+              if (meta.action === "approve") {
+                const childPatterns = Array.isArray(meta.patterns) ? meta.patterns.map(String) : []
+                const asked = textValue(meta.permission) || "permission"
+                return {
+                  icon: "\u2713",
+                  title: `Answer a permission question of child session: ${name}`,
+                  body: (
+                    <box paddingLeft={1} flexDirection="column">
+                      <text fg={theme.text}>{`${asked}${childPatterns.length > 0 ? ": " + childPatterns.join(", ") : ""}`}</text>
+                      <text fg={theme.textMuted}>The child asked you; only the user can answer for it.</text>
+                    </box>
+                  ),
+                }
+              }
+              const any = textValue(meta.target) === "all"
+              return {
+                icon: "\u2713",
+                title: any
+                  ? "Auto-approve future permission asks of any child"
+                  : `Auto-approve future permission asks of child session: ${name}`,
+                body: (
+                  <box paddingLeft={1}>
+                    <text fg={theme.textMuted}>
+                      Future permission asks of {any ? "any child" : "that child"} will be auto-approved until Hordecode is restarted. Undo: /approvals
+                    </text>
+                  </box>
+                ),
+              }
+            }
+
+            // Hordecode-own (consent boundary): who is contacted, what is said and what can come back.
+            if (permission === "session_contact") {
+              const meta = props.request.metadata ?? {}
+              const send = meta.action === "send"
+              const name = textValue(meta.title) || textValue(meta.to)
+              return {
+                icon: "\u21c4",
+                title: send ? `Send a message to another session: ${name}` : `Ask another session: ${name}`,
+                body: (
+                  <box paddingLeft={1} flexDirection="column">
+                    <For each={wrapText(textValue(meta.text))}>{(line) => <text fg={theme.text}>{line}</text>}</For>
+                    <text fg={theme.textMuted}>
+                      {send
+                        ? "It can start work in that session."
+                        : "The answer brings content of that conversation into this one and to its model."}
+                    </text>
+                  </box>
+                ),
+              }
+            }
+
+            if (permission === "peer_inbound") {
+              const meta = props.request.metadata ?? {}
+              const from = String(meta.from ?? "")
+              const name = String(meta.fromName ?? "")
+              const tool = String(meta.tool ?? "")
+              const detail = (meta.detail ?? {}) as Record<string, unknown>
+              const patterns = Array.isArray(meta.patterns) ? meta.patterns.map(String) : []
+              const session = name ? `${name} (${from})` : from
+              return {
+                icon: "⇄",
+                title: tool
+                  ? `Turn started by session ${session} wants to use ${tool}: allow it?`
+                  : `Message from session ${session}: allow it?`,
+                body: (
+                  <box paddingLeft={1}>
+                    <text fg={theme.text}>
+                      {tool ? String(detail.command ?? detail.filepath ?? patterns.join("\n")) : String(meta.preview ?? "")}
+                    </text>
+                  </box>
+                ),
+              }
+            }
+
+            if (permission === "protected_path_unresolved") {
+              const files = (props.request.patterns ?? []).filter((p): p is string => typeof p === "string")
+              const command = props.request.metadata?.command
+              return {
+                icon: "#",
+                title: "A variable hides which file this command opens",
+                body: (
+                  <box paddingLeft={1} gap={1}>
+                    <text fg={theme.textMuted}>
+                      {`It could be a sign-in file: ${files.join(", ")}. Allow it only if you know the file it opens.`}
+                    </text>
+                    <Show when={typeof command === "string" && command}>
+                      <text fg={theme.text}>{"$ " + command}</text>
+                    </Show>
+                  </box>
                 ),
               }
             }
@@ -510,7 +759,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             }
           }
 
-          const current = info()
+          // Read only inside the props below, so new details update the texts and never build the question again.
+          const current = createMemo(info)
 
           const header = () => (
             <box flexDirection="column" gap={0}>
@@ -520,10 +770,16 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               </box>
               <box flexDirection="row" gap={1} paddingLeft={2} flexShrink={0}>
                 <text fg={theme.textMuted} flexShrink={0}>
-                  {current.icon}
+                  {current().icon}
                 </text>
-                <text fg={theme.text}>{current.title}</text>
+                <text fg={theme.text}>{current().title}</text>
               </box>
+              {/* Hordecode-own: a background ask names the subagent that raised it. */}
+              <Show when={textValue(props.request.metadata?.subagent)}>
+                <box paddingLeft={2}>
+                  <text fg={theme.textMuted}>{"Subagent: " + textValue(props.request.metadata?.subagent)}</text>
+                </box>
+              </Show>
             </box>
           )
 
@@ -531,13 +787,15 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             <Prompt
               title="Permission required"
               header={header()}
-              body={current.body}
+              body={current().body}
+              ownScroll={"ownScroll" in current()}
               options={
-                isForcedRequest(props.request)
-                  ? { once: "Allow once", reject: "Reject" }
-                  : { once: "Allow once", always: "Allow always", reject: "Reject" }
+                offersAlways(props.request)
+                  ? { once: "Allow once", always: "Allow always", reject: "Reject" }
+                  : { once: "Allow once", reject: "Reject" }
               }
               escapeKey="reject"
+              onCtrlC={stopOnCtrlC}
               fullscreen
               onSelect={(option) => {
                 if (option === "always") {
@@ -588,7 +846,88 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   )
 }
 
-function RejectPrompt(props: { onConfirm: (message: string) => void; onCancel: () => void }) {
+// A question longer than its box must be readable without a mouse before it is answered.
+function useScrollKeys(box: () => ScrollBoxRenderable | undefined, enabled: () => boolean) {
+  const move = (key: string, desc: string, by: (page: number) => number) => ({
+    key,
+    desc,
+    group: "Permission",
+    cmd: () => {
+      const target = box()
+      target?.scrollBy(by(Math.max(1, target.height - 1)))
+    },
+  })
+  useBindings(() => ({
+    mode: OPENCODE_BASE_MODE,
+    enabled: enabled(),
+    bindings: [
+      move("up", "Scroll the question up", () => -1),
+      move("down", "Scroll the question down", () => 1),
+      move("pageup", "Scroll the question up by one page", (page) => -page),
+      move("pagedown", "Scroll the question down by one page", (page) => page),
+    ],
+  }))
+}
+
+// Hordecode: the dialog is capped at 20 rows (opencode 1.19.6 permission.tsx:642). A taller body used to shrink its rows
+// below one line, so they painted over each other and the end of a command or a list was gone without a word.
+// The body scrolls, its rows never shrink, and a line says when there is more to read before answering.
+function ScrollingBody(props: { children: JSX.Element; expandHint?: string }) {
+  const { theme } = useTheme()
+  const [size, setSize] = createStore({ content: 0, shown: 0 })
+  const hidden = createMemo(() => (size.shown > 0 ? Math.max(0, size.content - size.shown) : 0))
+  let box: ScrollBoxRenderable | undefined
+  useScrollKeys(
+    () => box,
+    () => hidden() > 0,
+  )
+  return (
+    <>
+      <scrollbox
+        ref={(value: ScrollBoxRenderable) => (box = value)}
+        flexGrow={1}
+        flexShrink={1}
+        minHeight={Math.min(3, size.content || 1)}
+        maxHeight={size.content || undefined}
+        onSizeChange={function () {
+          setSize("shown", this.height)
+        }}
+      >
+        <box
+          flexDirection="column"
+          flexShrink={0}
+          onSizeChange={function () {
+            setSize("content", this.height)
+          }}
+        >
+          {props.children}
+        </box>
+      </scrollbox>
+      <Show when={hidden() > 0}>
+        <text fg={theme.warning} flexShrink={0} paddingLeft={1}>
+          {`${hidden()} more lines: ↑↓ pgup pgdn${props.expandHint ? ` or ${props.expandHint}` : ""}`}
+        </text>
+      </Show>
+    </>
+  )
+}
+
+// The Portal of @opentui/solid 0.4.5 only takes its box off the screen; without this every fullscreen question stays alive
+// with its listeners until the program ends.
+function OwnedPortal(props: { children: JSX.Element }) {
+  let box: BoxRenderable | undefined
+  onCleanup(() => {
+    const left = box
+    process.nextTick(() => {
+      if (left && !left.isDestroyed && !left.parent) left.destroyRecursively()
+    })
+  })
+  return <Portal ref={(value) => void (box = value as BoxRenderable)}>{props.children}</Portal>
+}
+
+type CtrlCHook = (ctx: { event?: { name?: string; ctrl?: boolean } } | undefined) => boolean
+
+function RejectPrompt(props: { onConfirm: (message: string) => void; onCancel: () => void; onCtrlC?: CtrlCHook }) {
   let input: TextareaRenderable
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
@@ -601,7 +940,8 @@ function RejectPrompt(props: { onConfirm: (message: string) => void; onCancel: (
         name: "app.exit",
         title: "Cancel permission rejection",
         category: "Permission",
-        run() {
+        run(ctx: Parameters<CtrlCHook>[0]) {
+          if (props.onCtrlC?.(ctx)) return
           props.onCancel()
         },
       },
@@ -670,12 +1010,17 @@ function RejectPrompt(props: { onConfirm: (message: string) => void; onCancel: (
   )
 }
 
+const PERMISSION_KEYS: ReadonlySet<string> = new Set(["h", "l"])
+
 function Prompt<const T extends Record<string, string>>(props: {
   title: string
   header?: JSX.Element
   body: JSX.Element
+  /** The body brings its own scroll area (the diff of an edit). */
+  ownScroll?: boolean
   options: T
   escapeKey?: keyof T
+  onCtrlC?: CtrlCHook
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -697,7 +1042,8 @@ function Prompt<const T extends Record<string, string>>(props: {
         name: "app.exit",
         title: "Reject permission",
         category: "Permission",
-        run() {
+        run(ctx: Parameters<CtrlCHook>[0]) {
+          if (props.onCtrlC?.(ctx)) return
           if (!props.escapeKey) return
           props.onSelect(props.escapeKey)
         },
@@ -728,6 +1074,7 @@ function Prompt<const T extends Record<string, string>>(props: {
         desc: "Previous permission option",
         group: "Permission",
         cmd: () => {
+          if (claimDraftKey("h")) return
           const idx = keys.indexOf(store.selected)
           const next = keys[(idx - 1 + keys.length) % keys.length]
           setStore("selected", next)
@@ -748,6 +1095,7 @@ function Prompt<const T extends Record<string, string>>(props: {
         desc: "Next permission option",
         group: "Permission",
         cmd: () => {
+          if (claimDraftKey("l")) return
           const idx = keys.indexOf(store.selected)
           const next = keys[(idx + 1) % keys.length]
           setStore("selected", next)
@@ -757,7 +1105,10 @@ function Prompt<const T extends Record<string, string>>(props: {
         key: "return",
         desc: "Select permission option",
         group: "Permission",
-        cmd: () => props.onSelect(store.selected),
+        cmd: () => {
+          if (claimDraftReturn()) return
+          props.onSelect(store.selected)
+        },
       },
       ...(props.escapeKey
         ? [
@@ -810,7 +1161,11 @@ function Prompt<const T extends Record<string, string>>(props: {
             {props.header}
           </box>
         </Show>
-        {props.body}
+        <Show when={!props.ownScroll} fallback={props.body}>
+          <ScrollingBody expandHint={props.fullscreen && !store.expanded ? fullscreenHint() : undefined}>
+            {props.body}
+          </ScrollingBody>
+        </Show>
       </box>
       <box
         flexDirection={narrow() ? "column" : "row"}
@@ -850,9 +1205,12 @@ function Prompt<const T extends Record<string, string>>(props: {
               {fullscreenHint()} <span style={{ fg: theme.textMuted }}>{hint()}</span>
             </text>
           </Show>
-          <text fg={theme.text}>
-            {"⇆"} <span style={{ fg: theme.textMuted }}>select</span>
-          </text>
+          {/* From 80 to 89 columns the row has no room for all three; "enter confirm" was cut in the middle. */}
+          <Show when={narrow() || dimensions().width >= 90}>
+            <text fg={theme.text}>
+              {"⇆"} <span style={{ fg: theme.textMuted }}>select</span>
+            </text>
+          </Show>
           <text fg={theme.text}>
             enter <span style={{ fg: theme.textMuted }}>confirm</span>
           </text>
@@ -862,7 +1220,7 @@ function Prompt<const T extends Record<string, string>>(props: {
   )
 
   return (
-    <Show when={!store.expanded} fallback={<Portal>{content()}</Portal>}>
+    <Show when={!store.expanded} fallback={<OwnedPortal>{content()}</OwnedPortal>}>
       {content()}
     </Show>
   )

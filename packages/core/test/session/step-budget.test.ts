@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { resolveStepLimit } from "../../src/session/step-budget"
 
 // The global `steps` config key is bounded to 0..1000 by the config schema
-// (packages/core/src/config/config.ts:201); 0 is the no-limit sentinel the TUI
+// (packages/core/src/v1/config/config.ts); 0 is the no-limit sentinel the TUI
 // writes and never persists. The other two budget sources -- agent.<name>.steps
 // and a workflow/spawn `steps` argument -- are not parsed by that schema, so the
 // shared resolver is the only place that can bound them.

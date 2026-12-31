@@ -86,6 +86,18 @@ describe("Patch namespace", () => {
       }
     })
 
+    test("refuses a directive in the wrong place in place of skipping it", () => {
+      const wrap = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`
+      expect(() => Patch.parsePatch(wrap("*** Update File: a.txt\n@@\n-old\n+new\n*** Move to: b.txt"))).toThrow(
+        "directly below its *** Update File line",
+      )
+      expect(() => Patch.parsePatch(wrap("*** Rename File: a.txt"))).toThrow("unexpected line")
+      expect(() => Patch.parsePatch(wrap("*** Update File: a.txt\n@@\n-a\n+b\n*** End of File\n@@\n-c\n+d"))).toThrow(
+        "unexpected line",
+      )
+      expect(Patch.parsePatch(wrap("\n*** Update File: a.txt\n@@\n-old\n+new\n*** End of File\n")).hunks).toHaveLength(1)
+    })
+
     test("should throw error for invalid patch format", () => {
       const invalidPatch = `This is not a valid patch`
 

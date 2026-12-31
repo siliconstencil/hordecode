@@ -209,4 +209,27 @@ describe("loop re-arm", () => {
     })
     await Effect.runPromise(Effect.provide(program, schedLayer))
   })
+
+  it("a model re-arm keeps the loop id and records the interval", async () => {
+    const program = Effect.gen(function* () {
+      const sched = yield* Scheduler
+      yield* sched.start({
+        workspaceRoot: "/tmp",
+        sessionID: "test-sess-stable",
+        isLoading: () => false,
+        isKilled: () => false,
+        onFire: () => {},
+        onLoopEnded: () => {},
+      })
+      const first = yield* sched.armLoop({ prompt: "stable id loop", delay_seconds: 60, reason_length: 0, session_id: "test-sess-stable", name: "probe" })
+      const second = yield* sched.armLoop({ prompt: "stable id loop", delay_seconds: 120, reason_length: 0, session_id: "test-sess-stable" })
+      expect(second!.id).toBe(first!.id)
+      const tasks = getSessionCronTasks().filter((t) => t.prompt === "stable id loop")
+      expect(tasks.length).toBe(1)
+      expect(tasks[0]!.intervalSeconds).toBe(120)
+      expect(tasks[0]!.name).toBe("probe")
+      yield* sched.stop()
+    })
+    await Effect.runPromise(Effect.provide(program, schedLayer))
+  })
 })

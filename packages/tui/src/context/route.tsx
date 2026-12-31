@@ -1,6 +1,7 @@
 import { createStore, reconcile } from "solid-js/store"
 import { createMemo, type Accessor } from "solid-js"
 import { createSimpleContext } from "./helper"
+import { startRoute } from "./route-start"
 import type { PromptInfo } from "../component/prompt/history"
 
 export type HomeRoute = {
@@ -33,15 +34,7 @@ export type Route = HomeRoute | SessionRoute | PluginRoute
 export const { use: useRoute, provider: RouteProvider } = createSimpleContext({
   name: "Route",
   init: (props: { initialRoute?: Route }) => {
-    const routeEnv = process.env["HORDECODE_ROUTE"] ?? process.env["OPENCODE_ROUTE"]
-    const [store, setStore] = createStore<Route>(
-      props.initialRoute ??
-        (routeEnv
-          ? JSON.parse(routeEnv)
-          : {
-              type: "home",
-            }),
-    )
+    const [store, setStore] = createStore<Route>(props.initialRoute ?? startRoute() ?? { type: "home" })
 
     return {
       get data() {

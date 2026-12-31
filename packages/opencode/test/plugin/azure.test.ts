@@ -234,6 +234,36 @@ describe("plugin.azure", () => {
     await expect(authorization.callback()).rejects.toThrow("Azure CLI returned an invalid token expiration")
   })
 
+  test("bounds an Azure CLI token command that never exits", async () => {
+    const hooks = createAzureAuthHooks(async () => new Promise(() => {}), fetch, true, 50)
+    const authorization = await oauthMethod(hooks).authorize({ resourceName: "test-resource" })
+    if (authorization.method !== "auto") throw new Error("Unexpected Azure authorization method")
+
+    const started = Date.now()
+    await expect(authorization.callback()).rejects.toThrow(
+      /Azure CLI token request timed out\. Run \/connect azure/,
+    )
+    expect(Date.now() - started).toBeLessThan(2000)
+  })
+
+  test("aborts the CLI command signal at the single timeout bound", async () => {
+    let seen: AbortSignal | undefined
+    const hooks = createAzureAuthHooks(
+      async (_args, signal) => {
+        seen = signal
+        return new Promise(() => {})
+      },
+      fetch,
+      true,
+      50,
+    )
+    const authorization = await oauthMethod(hooks).authorize({ resourceName: "test-resource" })
+    if (authorization.method !== "auto") throw new Error("Unexpected Azure authorization method")
+
+    await expect(authorization.callback()).rejects.toThrow(/Azure CLI token request timed out/)
+    expect(seen?.aborted).toBe(true)
+  })
+
   test("does not change API-key loading", async () => {
     const scopes: string[] = []
     const hooks = createAzureAuthHooks(azureShell(scopes), fetch, true)

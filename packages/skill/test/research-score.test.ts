@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import path from "path"
 
-// HC-22: research-score covers ask and every scored artifact is named by its stage skill.
 const bundle = path.join(import.meta.dir, "../src/research/.bundle")
 const scripts = path.join(bundle, "research/scripts")
 const skills = bundle

@@ -5,7 +5,7 @@ import { Cause, Effect, Exit, ManagedRuntime } from "effect"
 
 const { AppLayer } = await import("@/effect/app-runtime")
 const { memoMap } = await import("@opencode-ai/core/effect/memo-map")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { TaskRegistry } = await import("@opencode-ai/task/registry")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { ProjectID } = await import("@opencode-ai/project/schema")
@@ -130,5 +130,32 @@ describe("TaskRegistry lifecycle", () => {
       }),
     )
     expect(out).toEqual({ secondId: "T1", one: 1, two: 1 })
+  })
+
+  it("keeps tasks across an app restart and only hides archived rows", async () => {
+    const created = await runApp(
+      Effect.gen(function* () {
+        yield* seedProject
+        const sessions = yield* Session.Service
+        const reg = yield* TaskRegistry.Service
+        const session = yield* sessions.create({ title: "restart" })
+        const open = yield* reg.create({ session_id: session.id, summary: "open" })
+        const archived = yield* reg.create({ session_id: session.id, summary: "archived" })
+        yield* reg.abandon({ session_id: session.id, id: archived.id, event_summary: "done" })
+        return { sessionID: session.id, ids: [open.id, archived.id] }
+      }),
+    )
+    const reopened = await runApp(
+      Effect.gen(function* () {
+        const reg = yield* TaskRegistry.Service
+        return {
+          open: (yield* reg.list({ session_id: created.sessionID })).map((t) => t.id),
+          all: (yield* reg.list({ session_id: created.sessionID, include_terminal: true })).map((t) => t.id),
+        }
+      }),
+    )
+    expect(created.ids).toEqual(["T1", "T2"])
+    expect(reopened.open).toEqual(["T1"])
+    expect(reopened.all).toEqual(["T1", "T2"])
   })
 })

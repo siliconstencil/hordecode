@@ -5,6 +5,8 @@ import {
   getSessionCronTasks,
   clearSessionCronTasks,
   writeSessionCronTasks,
+  writeCronTasks,
+  readCronTasks,
 } from "../src/cron-task"
 import * as LoopState from "../src/loop-state"
 import { mkdir, rm } from "fs/promises"
@@ -146,6 +148,42 @@ describe("session-scoped cron isolation", () => {
     )) as { id: string }
     await tickAt()
     expect(fires).toContain(t.id)
+  })
+
+  it("holds durable missed tasks while canFire is false and fires them once released", async () => {
+    const dir = await mkDir()
+    const fires: string[] = []
+    const task = {
+      id: "p7-boot-hold",
+      cron: "* * * * *",
+      prompt: "durable boot hold",
+      createdAt: Date.now() - 120_000,
+      recurring: false,
+      durable: true,
+      createdBySessionId: "p7-A",
+    }
+    await Effect.runPromise(writeCronTasks([task], dir))
+    await withSched((s) =>
+      s.start({
+        workspaceRoot: dir,
+        sessionID: "__file_cron__",
+        isLoading: () => false,
+        isKilled: () => false,
+        onFire: (t: { id: string }) => fires.push(t.id),
+        onLoopEnded: () => {},
+        dir,
+        canFire: () => false,
+      }),
+    )
+    await tickAt()
+    expect(fires).toEqual([])
+    const held = await Effect.runPromise(readCronTasks(dir))
+    expect(held.find((x) => x.id === task.id)?.failedAt).toBeUndefined()
+    expect(held.find((x) => x.id === task.id)?.attempts).toBeUndefined()
+
+    await startSession(dir, "p7-A", fires)
+    await tickAt()
+    expect(fires.filter((x) => x === task.id)).toHaveLength(1)
   })
 
   it("does not let session B cancel session A's loop with the same prompt", async () => {

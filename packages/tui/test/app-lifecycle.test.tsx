@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
@@ -176,7 +176,7 @@ test("fatal startup errors set a nonzero exit after scoped cleanup", async () =>
     )
 
     await task
-    expect(stderr).toContain("Run `opencode auth login https://example.com` to re-authenticate.")
+    expect(stderr).toContain("Run `hordecode auth login https://example.com` to re-authenticate.")
     expect(stderr).not.toContain("Unexpected server error")
     expect(process.exitCode).toBe(1)
     expect(setup.renderer.isDestroyed).toBe(true)
@@ -184,6 +184,68 @@ test("fatal startup errors set a nonzero exit after scoped cleanup", async () =>
   } finally {
     process.stderr.write = originalWrite
     process.exitCode = originalExitCode
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("exit is bounded when plugin teardown never settles", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24, useThread: false })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const errors = spyOn(console, "error").mockImplementation(() => {})
+  let disposes = 0
+  let exits = 0
+  let api: TuiPluginApi | undefined
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginDisposeTimeoutMs: 40,
+        onExit: () => exits++,
+        pluginHost: {
+          async start(input) {
+            api = input.api
+            started()
+          },
+          dispose() {
+            disposes++
+            return new Promise(() => {})
+          },
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+    await ready
+    await setup.renderOnce()
+    await setup.renderOnce()
+    const exitStarted = Date.now()
+    api?.keymap.dispatchCommand("app.exit")
+    await task
+    const elapsed = Date.now() - exitStarted
+
+    expect(disposes).toBe(1)
+    expect(exits).toBe(1)
+    expect(elapsed).toBeLessThan(1000)
+    expect(
+      errors.mock.calls.some(
+        (call) => typeof call[0] === "string" && call[0].includes("TUI plugin shutdown exceeded 40 ms"),
+      ),
+    ).toBe(true)
+  } finally {
+    errors.mockRestore()
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }

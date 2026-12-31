@@ -8,6 +8,10 @@ import { Client } from "@opencode-ai/core/storage/db"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { Memory } from "@opencode-ai/memory"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 
 const file = process.argv[2]!
 const gate = process.argv[3]!
@@ -19,13 +23,6 @@ const config = Layer.succeed(
   Config.Service,
   Config.Service.of({
     get: () => Effect.die("unused"),
-    getGlobal: () => Effect.die("unused"),
-    getConsoleState: () => Effect.die("unused"),
-    update: () => Effect.die("unused"),
-    updateGlobal: () => Effect.die("unused"),
-    invalidate: () => Effect.die("unused"),
-    directories: () => Effect.die("unused"),
-    waitForDependencies: () => Effect.die("unused"),
   }),
 )
 
@@ -43,7 +40,8 @@ try {
       const db = yield* Database.Service
       yield* Effect.promise(() => Bun.write(dbReady, String(process.pid)))
       yield* Effect.promise(() => waitFile(gate2))
-      const memory = Memory.layer.pipe(Layer.provide(config), Layer.provide(Layer.succeed(Database.Service, db)))
+      const lockDeps = AppNodeBuilder.build(LayerNode.group([FSUtil.node, EffectFlock.node]))
+      const memory = Memory.layer.pipe(Layer.provide(config), Layer.provide(Layer.succeed(Database.Service, db)), Layer.provide(lockDeps))
       yield* Effect.gen(function* () {
         yield* Memory.Service
       }).pipe(Effect.provide(memory))

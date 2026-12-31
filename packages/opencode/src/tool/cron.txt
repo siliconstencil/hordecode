@@ -1,6 +1,6 @@
 Schedule prompts to fire at future times. Recurring or one-shot, session-only
-or durable. Jobs fire only while the REPL is idle; fires enter the message
-queue at 'later' priority so user input is never preempted.
+or durable. Jobs fire only while a Hordecode process for this project is running and the session is idle (nothing fires while the app is closed). After a restart, a durable recurring job that missed runs fires at most one catch-up for the most recent missed time within 7 days, with a visible notice, never one per missed time; durable jobs are project-wide and a missed one-shot fires once on reopen, while session jobs fire only while their creating session is active; fires enter the message queue at 'later' priority so user input is never preempted.
+If the user asks for a job to run while Hordecode is closed, the OS scheduler is required (crontab, systemd timer, launchd, or Task Scheduler); tell the user this and do not schedule it with cron.
 
 JSON calls always wrap the action in an `operation` object — see examples below.
 

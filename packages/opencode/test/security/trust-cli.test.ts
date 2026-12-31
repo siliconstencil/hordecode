@@ -77,10 +77,19 @@ describe("non-interactive project trust", () => {
     }),
   )
 
+  it.live("a directory with no project config gets no trust warning", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      const before = warnings().length
+      yield* inside(dir, () => Effect.void)
+      expect(warnings().length).toBe(before)
+    }),
+  )
+
   it.live("run --trust records the project in the shared store", () =>
     Effect.gen(function* () {
       const dir = yield* project()
-      const log = spyOn(console, "log").mockImplementation(() => {})
+      const log = spyOn(console, "error").mockImplementation(() => {})
 
       // The exact call effectCmd makes for --trust before store.load.
       const worktree = yield* Effect.promise(() => TrustGate.trustDirectory(dir))
@@ -119,7 +128,7 @@ describe("non-interactive project trust", () => {
   it.live("--trust prints trusted only when the record was written", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped({ git: true })
-      const log = spyOn(console, "log").mockImplementation(() => {})
+      const log = spyOn(console, "error").mockImplementation(() => {})
       try {
         const first = yield* Effect.promise(() => TrustGate.trustDirectory(dir))
         const second = yield* Effect.promise(() => TrustGate.trustDirectory(dir))

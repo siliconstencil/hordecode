@@ -60,8 +60,17 @@ function forkStderrDrain(stream: ReadableStream<Uint8Array>, into: string[]) {
   )
 }
 
+// Serve always requires a password (generated when unset), so every CLI subprocess
+// shares one dummy loopback password; `run --attach` reads it from the same env.
+export const TEST_SERVER_PASSWORD = "cli-test-dummy-password"
+export const TEST_SERVER_AUTHORIZATION = `Basic ${btoa(`hordecode:${TEST_SERVER_PASSWORD}`)}`
+
 function isolatedEnv(home: string, configJson: string): Record<string, string> {
   return {
+    HORDECODE_SERVER_USERNAME: "hordecode",
+    HORDECODE_SERVER_PASSWORD: TEST_SERVER_PASSWORD,
+    OPENCODE_SERVER_USERNAME: "hordecode",
+    OPENCODE_SERVER_PASSWORD: TEST_SERVER_PASSWORD,
     OPENCODE_TEST_HOME: home,
     HOME: home,
     XDG_CONFIG_HOME: path.join(home, ".config"),
@@ -97,7 +106,7 @@ export type RunResult = {
 }
 
 export type RunHandle = {
-  readonly interrupt: () => void
+  readonly interrupt: (signal?: "SIGINT" | "SIGTERM", target?: "pid" | "group") => void
   readonly result: Effect.Effect<RunResult>
 }
 
@@ -113,6 +122,7 @@ export type RunOpts = SpawnOpts & {
   readonly printLogs?: boolean
   readonly permission?: Record<string, "ask" | "allow" | "deny">
   readonly extraArgs?: string[]
+  readonly group?: boolean
 }
 
 // `opencode serve` is a long-lived process — it never exits on its own.
@@ -138,6 +148,8 @@ export type ServeHandle = {
   // Sends SIGTERM. The scope finalizer also calls this, so tests rarely need
   // to invoke it directly — useful for tests that assert exit behavior.
   readonly kill: () => void
+  // Deliver a specific signal to the subprocess for shutdown tests.
+  readonly signal: (signal: "SIGINT" | "SIGTERM") => void
   // Resolves with the exit code once the process exits. Bun returns a number.
   readonly exited: Promise<number>
 }
@@ -301,6 +313,7 @@ export function withCliFixture<A, E>(
             stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",
+            detached: opts?.group === true,
           }),
         ),
         (child) =>
@@ -313,7 +326,10 @@ export function withCliFixture<A, E>(
       const stderr = new Response(proc.stderr).text()
 
       return {
-        interrupt: () => proc.kill("SIGINT"),
+        interrupt: (signal = "SIGINT", target: "pid" | "group" = "pid") => {
+          if (target === "group" && proc.pid !== undefined) process.kill(-proc.pid, signal)
+          else proc.kill(signal)
+        },
         result: Effect.promise(async () => ({
           exitCode: await proc.exited,
           stdout: normalizeLines(await stdout),
@@ -392,6 +408,9 @@ export function withCliFixture<A, E>(
         port: match.port,
         kill: () => {
           proc.kill()
+        },
+        signal: (signal) => {
+          proc.kill(signal)
         },
         exited: proc.exited as Promise<number>,
       } satisfies ServeHandle

@@ -26,6 +26,7 @@ import { QuestionApi } from "./groups/question"
 import { SessionApi } from "./groups/session"
 import { SyncApi } from "./groups/sync"
 import { TuiApi } from "./groups/tui"
+import { UsageApi } from "./groups/usage"
 import { WorkflowApi } from "./groups/workflow"
 import { WorkspaceApi } from "./groups/workspace"
 import { makeApi } from "@opencode-ai/protocol/api"
@@ -61,7 +62,7 @@ export const RootHttpApi = HttpApi.make("opencode-root")
   .middleware(SchemaErrorMiddleware)
   .middleware(Authorization)
 
-// Hordecode: DiagnosticsApi is FORK_ONLY (groups/diagnostics.ts). The list below mirrors upstream
+// Hordecode: DiagnosticsApi and UsageApi are (groups/diagnostics.ts, groups/usage.ts). The list below mirrors upstream
 // api.ts:61-77 (InstanceHttpApi), which stays at parity.
 export const InstanceHttpApi = HttpApi.make("opencode-instance")
   .addHttpApi(ConfigApi)
@@ -80,6 +81,7 @@ export const InstanceHttpApi = HttpApi.make("opencode-instance")
   .addHttpApi(SessionApi)
   .addHttpApi(SyncApi)
   .addHttpApi(TuiApi)
+  .addHttpApi(UsageApi)
   .addHttpApi(WorkflowApi)
   .addHttpApi(WorkspaceApi)
   .middleware(SchemaErrorMiddleware)

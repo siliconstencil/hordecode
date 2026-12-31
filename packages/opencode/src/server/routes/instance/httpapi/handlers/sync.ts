@@ -2,9 +2,10 @@ import { Workspace } from "@/control-plane/workspace"
 import * as InstanceState from "@/effect/instance-state"
 import { Session } from "@/session/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { archivePath, readArchiveRows } from "@opencode-ai/core/database/archive"
 import { EventV2 } from "@opencode-ai/core/event"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { EventTable } from "@opencode-ai/core/event/sql"
+import { EventSequenceTable, EventTable } from "@opencode-ai/core/event/sql"
 import { sameDirectory } from "@/session/session-scope"
 import { and } from "drizzle-orm"
 import { eq } from "drizzle-orm"
@@ -41,8 +42,20 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
         data: { ...event.data },
       }))
       const first = payload[0]
-      if (!first || payload.some((event, index) => event.aggregateID !== first.aggregateID || event.seq !== index))
+      // Upstream opencode v1.19.6 requires seq === index; Hordecode
+      // accepts later contiguous batches so archived prefixes can replay in warp chunks.
+      if (
+        !first ||
+        payload.some((event, index) => event.aggregateID !== first.aggregateID || event.seq !== first.seq + index)
+      )
         return yield* new HttpApiError.BadRequest({})
+      const latest = yield* db
+        .select({ seq: EventSequenceTable.seq })
+        .from(EventSequenceTable)
+        .where(eq(EventSequenceTable.aggregate_id, first.aggregateID))
+        .get()
+        .pipe(Effect.orDie)
+      if (first.seq !== 0 && first.seq !== (latest?.seq ?? -1) + 1) return yield* new HttpApiError.BadRequest({})
       const source = first.aggregateID
       yield* Effect.logInfo("sync replay requested", {
         sessionID: source,
@@ -74,7 +87,7 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
     })
 
     const history = Effect.fn("SyncHttpApi.history")(function* (ctx: { payload: typeof HistoryPayload.Type }) {
-      // Seed the descent with the SX3 comparison on the distinct stored
+      // Seed the descent with the comparison on the distinct stored
       // spellings; the matched set is one JSON parameter (json_each), not an
       // unbounded IN list. Reference: packages/opencode/src/session/session-scope.ts:12-41.
       const directory = yield* InstanceState.directory
@@ -108,11 +121,46 @@ export const syncHandlers = HttpApiBuilder.group(InstanceHttpApi, "sync", (handl
           data: string | Record<string, unknown>
         }>(sql`SELECT * FROM ${EventTable} WHERE ${and(...filters)} ORDER BY ${EventTable.seq}`)
         .pipe(Effect.orDie)
-      return rows.map((row) => ({
-        ...row,
-        id: row.id as EventV2.ID,
-        data: typeof row.data === "string" ? JSON.parse(row.data) : row.data,
-      }))
+      // Upstream opencode v1.19.6 reads only live event rows;
+      // Hordecode merges the sibling archive DB so retention-pruned history stays replayable.
+      const scopedIDs = yield* db
+        .all<{ id: string }>(sql`WITH RECURSIVE admitted(id, depth) AS (
+          SELECT id, 0 FROM session
+          WHERE directory IN (SELECT value FROM json_each(${JSON.stringify(matched)}))
+          UNION
+          SELECT child.id, parent.depth + 1
+          FROM session child JOIN admitted parent ON child.parent_id = parent.id
+          WHERE parent.depth < 64
+        )
+        SELECT id FROM admitted`)
+        .pipe(Effect.orDie)
+      const archived = yield* Effect.sync(() =>
+        readArchiveRows(
+          archivePath(Database.path()),
+          scopedIDs.map((row) => row.id),
+        ),
+      ).pipe(Effect.orDie)
+      const known = new Map(exclude)
+      const merged = new Map<string, (typeof rows)[number]>()
+      for (const row of rows) merged.set(`${row.aggregate_id}:${row.seq}`, row)
+      for (const row of archived) {
+        const knownSeq = known.get(row.aggregate_id)
+        if (knownSeq !== undefined && row.seq <= knownSeq) continue
+        merged.set(`${row.aggregate_id}:${row.seq}`, {
+          id: row.id,
+          aggregate_id: row.aggregate_id,
+          seq: row.seq,
+          type: row.type,
+          data: row.data,
+        })
+      }
+      return [...merged.values()]
+        .sort((a, b) => a.aggregate_id.localeCompare(b.aggregate_id) || a.seq - b.seq)
+        .map((row) => ({
+          ...row,
+          id: row.id as EventV2.ID,
+          data: typeof row.data === "string" ? JSON.parse(row.data) : row.data,
+        }))
     })
 
     return handlers.handle("start", start).handle("replay", replay).handle("steal", steal).handle("history", history)

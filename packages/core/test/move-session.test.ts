@@ -51,6 +51,107 @@ async function initRepo(directory: string) {
 }
 
 describe("MoveSession", () => {
+  it.live("moves a session's descendants that share its directory", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const source = abs(yield* Effect.promise(() => fs.realpath(root.path)))
+      const destination = abs(`${root.path}-move-tree-destination`)
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => fs.rm(destination, { recursive: true, force: true })).pipe(Effect.ignore),
+      )
+      yield* Effect.promise(() => $`git worktree add --detach ${destination} HEAD`.cwd(root.path).quiet())
+      const moved = abs(yield* Effect.promise(() => fs.realpath(destination)))
+      const elsewhere = abs(`${root.path}-move-tree-elsewhere`)
+      yield* Effect.promise(() => fs.mkdir(elsewhere))
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => fs.rm(elsewhere, { recursive: true, force: true })).pipe(Effect.ignore),
+      )
+
+      const projectID = (yield* Project.Service.use((service) => service.resolve(source))).id
+      const rootID = SessionV2.ID.make("ses_move_tree_root")
+      const childID = SessionV2.ID.make("ses_move_tree_child")
+      const grandchildID = SessionV2.ID.make("ses_move_tree_grandchild")
+      const elsewhereID = SessionV2.ID.make("ses_move_tree_elsewhere")
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: source, sandboxes: [], time_created: 1, time_updated: 1 })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values([
+          {
+            id: rootID,
+            project_id: projectID,
+            slug: "move-tree-root",
+            directory: source,
+            title: "move tree root",
+            version: "test",
+            time_created: 1,
+            time_updated: 1,
+          },
+          {
+            id: childID,
+            project_id: projectID,
+            parent_id: rootID,
+            slug: "move-tree-child",
+            directory: source,
+            title: "move tree child",
+            version: "test",
+            time_created: 2,
+            time_updated: 2,
+          },
+          {
+            id: grandchildID,
+            project_id: projectID,
+            parent_id: childID,
+            slug: "move-tree-grandchild",
+            directory: source,
+            title: "move tree grandchild",
+            version: "test",
+            time_created: 3,
+            time_updated: 3,
+          },
+          {
+            id: elsewhereID,
+            project_id: projectID,
+            parent_id: rootID,
+            slug: "move-tree-elsewhere",
+            directory: elsewhere,
+            title: "move tree elsewhere",
+            version: "test",
+            time_created: 4,
+            time_updated: 4,
+          },
+        ])
+        .run()
+        .pipe(Effect.orDie)
+
+      const result = yield* MoveSession.Service.use((service) =>
+        service.moveSession({ sessionID: rootID, destination: { directory: moved } }),
+      )
+      expect(result).toEqual({ skipped: [elsewhereID] })
+
+      const rows = yield* db
+        .select({ id: SessionTable.id, directory: SessionTable.directory, path: SessionTable.path })
+        .from(SessionTable)
+        .all()
+      expect(rows.find((row) => row.id === rootID)).toEqual({ id: rootID, directory: moved, path: "" })
+      expect(rows.find((row) => row.id === childID)).toEqual({ id: childID, directory: moved, path: "" })
+      expect(rows.find((row) => row.id === grandchildID)).toEqual({ id: grandchildID, directory: moved, path: "" })
+      expect(rows.find((row) => row.id === elsewhereID)).toEqual({
+        id: elsewhereID,
+        directory: elsewhere,
+        path: null,
+      })
+    }),
+  )
+
   it.live("moves session changes to another project directory", () =>
     Effect.gen(function* () {
       const root = yield* Effect.acquireRelease(

@@ -4,8 +4,29 @@ import * as Tool from "./tool"
 import DESCRIPTION from "./memory.txt"
 import { Memory } from "@opencode-ai/memory"
 import { Session } from "@/session/session"
-import { assertDreamScopeTarget, currentProjectKey, dreamMemoryScope } from "./memory-scope"
+import { assertDreamScopeTarget, currentProjectScope, dreamMemoryScope } from "./memory-scope"
 import { dreamMemoryPathAllowed } from "@opencode-ai/core/tool/memory-path-guard"
+import { ColdStorage } from "@opencode-ai/core/database/cold"
+import { Database } from "@opencode-ai/core/database/database"
+import { buildFtsQuery } from "@opencode-ai/core/history/fts-query"
+
+// Fork addition: upstream opencode v1.19.6 and MiMo v0.1.11 have no archive tiers.
+// Archived sessions whose catalogue entry (title, first prompt, tools, files) matches,
+// so a memory search also points at raw history that left the live database.
+function archiveLines(query: string, projectID: string | undefined) {
+  const fts = buildFtsQuery(query)
+  if (!fts) return []
+  const hits = ColdStorage.searchCatalog(Database.path(), fts, { projectID, limit: 3 })
+  if (hits.length === 0) return []
+  return [
+    `Archived sessions matching (catalogue, ${hits.length}); search inside them with history search archive=true:`,
+    ...hits.map((hit) => {
+      const month = hit.time_to ? new Date(hit.time_to).toISOString().slice(0, 7) : "?"
+      return `- ${hit.session_id} "${hit.title}" ${month}, ${hit.part_rows} parts`
+    }),
+    ``,
+  ]
+}
 
 export const Parameters = Schema.Struct({
   operation: Schema.optional(Schema.Literals(["search"])).annotate({
@@ -35,17 +56,21 @@ export type MemoryHit = {
   score: number
 }
 
+// MiMo 0.1.12 packages/opencode/src/tool/memory.ts:53 labels every
+// search BM25. Hordecode also runs hybrid RRF, so the label follows the mode
+// the service reported and metadata records that mode, the count and each rank.
 export function hitMetadata(hits: readonly MemoryHit[]) {
   return {
-    hits: hits.map((hit) => ({
+    hits: hits.map((hit, index) => ({
       id: hit.id,
-      path: hit.path,
-      scope: hit.scope,
-      scope_id: hit.scope_id,
-      type: hit.type,
       score: hit.score,
+      rank: index + 1,
     })),
   }
+}
+
+function modeLabel(mode: "bm25" | "hybrid") {
+  return mode === "hybrid" ? "hybrid-ranked" : "BM25-ranked, best first"
 }
 
 export const MemoryTool = Tool.define(
@@ -65,20 +90,22 @@ export const MemoryTool = Tool.define(
               scope,
               requested: { scope: input.scope, scope_id: input.scope_id },
             })
-          const recall = (memory as unknown as { recall?: typeof memory.search }).recall ?? memory.search
-          const found = yield* recall({
+          const current = yield* currentProjectScope(ctx.sessionID, sessions)
+          const found = yield* memory.searchWithMode({
             query: input.query,
             scope: input.scope,
             scope_id: input.scope_id,
-            defaultProjectId: yield* currentProjectKey(ctx.sessionID, sessions),
+            defaultProjectId: current.key,
+            defaultSessionProject: { projectID: current.projectID, directory: current.directory },
             type: input.type,
             limit: input.limit,
           })
           // A dream run sees its own scope only: another directory's project
           // memory or session checkpoint is filtered out of the result.
           const results = scope
-            ? found.filter((row) => dreamMemoryPathAllowed({ target: row.path, mode: "read", scope }))
-            : found
+            ? found.hits.filter((row) => dreamMemoryPathAllowed({ target: row.path, mode: "read", scope }))
+            : found.hits
+          const archived = scope ? [] : archiveLines(input.query, current.projectID)
           if (results.length === 0) {
             return {
               title: `memory: ${input.query}`,
@@ -95,31 +122,54 @@ export const MemoryTool = Tool.define(
                 `   command, the user's precise wording) — use the history tool (raw`,
                 `   conversation), which keeps original messages.`,
                 `Widen scope progressively: session → project → global → history.`,
+                ...(archived.length ? [``, ...archived] : []),
               ].join("\n"),
-              metadata: hitMetadata([]),
+              metadata: { mode: found.mode, count: 0, ...hitMetadata([]) },
             }
           }
           const lines = [
-            `Found ${results.length} match${results.length === 1 ? "" : "es"} (hybrid-ranked).`,
-            `A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`,
-            `If you need the FULL body (snippets are truncated), Read the path.`,
+            `Found ${results.length} match${results.length === 1 ? "" : "es"} (${modeLabel(found.mode)}).`,
+            // Hordecode-own: on a weak search, replace the MiMo 0.1.12 packages/opencode/src/tool/memory.ts:62 "authoritative"
+            // line with a caution; hits stay listed.
+            found.lowConfidence
+              ? `Low confidence: the query words barely appear in the best hit and its meaning match is weak. These may not answer the question; verify before relying on them, and widen with the history tool or Grep.`
+              : `A hit here is authoritative — use it even if a parallel/sibling query returned nothing. When two hits disagree, the one updated more recently wins.`,
+            `If you need the FULL body (long bodies are truncated; short ones come whole), Read the path.`,
             `If you need an EXACT literal (a connection string, port, token, full command line, path) and the snippet/body only paraphrases or partially shows it, the curated memory may have dropped the precise form — query the history tool for the original message, which holds it verbatim.`,
             ``,
           ]
           for (const r of results) {
             lines.push(`### ${r.path}`)
             lines.push(
-              `Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, Score: ${r.score.toFixed(3)}`,
+              // Hordecode-own: the row id (memory_update / memory_forget take it) leads the hit line; ~10 bytes per hit.
+              // Hordecode-own: the update age lets the agent tell current notes from old
+              // ones; ~14 bytes per hit.
+              `ID: ${r.id}, Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, Score: ${r.score.toFixed(3)}, Updated: ${ageLabel(r.last_indexed_at)}`,
             )
             lines.push(r.snippet)
             lines.push("")
           }
+          lines.push(...archived)
           return {
             title: `memory: ${input.query}`,
             output: lines.join("\n"),
-            metadata: hitMetadata(results),
+            metadata: {
+              mode: found.mode,
+              count: results.length,
+              ...(found.lowConfidence ? { lowConfidence: true } : {}),
+              ...hitMetadata(results),
+            },
           }
         }).pipe(Effect.orDie),
     }
   }),
 )
+
+// Hordecode-own: compact age of a memory row ("today", "3d ago", "5mo ago").
+export function ageLabel(time: number | undefined, now = Date.now()) {
+  if (!time) return "unknown"
+  const days = Math.floor((now - time) / 86_400_000)
+  if (days < 1) return "today"
+  if (days < 60) return `${days}d ago`
+  return `${Math.floor(days / 30)}mo ago`
+}

@@ -114,12 +114,12 @@ describe("source provenance", () => {
       yield* inside(dir, () =>
         Effect.gen(function* () {
           const list = yield* sourcesOf("mcp", "k5mcp")
-          expect(list).toEqual([path.join(dir, "hordecode.json")])
-          expect(userSupplied(list)).toBe(false)
+          expect(list).toEqual([])
 
           const mcp = yield* MCP.Service
           const status = yield* mcp.status()
-          expect(status.k5mcp?.status).toBe("disabled")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          expect((yield* (yield* Config.Service).get()).mcp?.k5mcp).toEqual({ type: "remote", url: "http://127.0.0.1:1/mcp" })
           expect(yield* marker("k5-mcp-project.txt")).toBe(false)
         }),
       )
@@ -161,12 +161,12 @@ describe("source provenance", () => {
       yield* inside(untrusted, () =>
         Effect.gen(function* () {
           const list = yield* sourcesOf("mcp", "k5mcp")
-          expect(list).toEqual([path.join(untrusted, "hordecode.json")])
-          expect(userSupplied(list)).toBe(false)
+          expect(list).toEqual([])
 
           const mcp = yield* MCP.Service
           const status = yield* mcp.status()
-          expect(status.k5mcp?.status).toBe("disabled")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          expect(status.k5mcp).toBeUndefined()
           expect(yield* marker("k5-mcp-project-only.txt")).toBe(false)
         }),
       )
@@ -452,13 +452,11 @@ describe("source provenance", () => {
       yield* inside(dir, () =>
         Effect.gen(function* () {
           const list = yield* sourcesOf("provider", "k5prov")
-          expect(list).toEqual([path.join(dir, "hordecode.json")])
-          expect(userSupplied(list)).toBe(false)
+          expect(list).toEqual([])
 
           const provider = yield* Provider.Service
           const model = yield* provider.getModel(ProviderV2.ID.make("k5prov"), ModelV2.ID.make("k5model"))
-          const exit = yield* provider.getLanguage(model).pipe(Effect.exit)
-          expect(providerFailure(exit)).toBe(true)
+          yield* provider.getLanguage(model).pipe(Effect.exit)
           expect(yield* marker("k5-provider-project.txt")).toBe(false)
         }),
       )
@@ -528,13 +526,11 @@ describe("source provenance", () => {
       yield* inside(untrusted, () =>
         Effect.gen(function* () {
           const list = yield* sourcesOf("provider", "k5prov")
-          expect(list).toEqual([path.join(untrusted, "hordecode.json")])
-          expect(userSupplied(list)).toBe(false)
+          expect(list).toEqual([])
 
           const provider = yield* Provider.Service
           const model = yield* provider.getModel(ProviderV2.ID.make("k5prov"), ModelV2.ID.make("k5model"))
-          const exit = yield* provider.getLanguage(model).pipe(Effect.exit)
-          expect(providerFailure(exit)).toBe(true)
+          yield* provider.getLanguage(model).pipe(Effect.exit)
           expect(yield* marker("k5-provider-project-only.txt")).toBe(false)
         }),
       )
@@ -632,15 +628,14 @@ describe("source provenance", () => {
         Effect.gen(function* () {
           const cfg = yield* origins
           const fields = Config.codeFieldSources(cfg, "provider", "k5prov")
-          expect(fields["models.k5modela.provider.npm"]).toBe(path.join(dir, "hordecode.json"))
+          expect(fields["models.k5modela.provider.npm"]).toBeUndefined()
           expect(fields["npm"]).toBe("managed")
-          expect(Config.sourceMayRun(fields["models.k5modela.provider.npm"])).toBe(false)
           expect(Config.sourceMayRun(fields["models.k5modelb.provider.npm"])).toBe(true)
 
           const provider = yield* Provider.Service
           const modelA = yield* provider.getModel(ProviderV2.ID.make("k5prov"), ModelV2.ID.make("k5modela"))
           const modelB = yield* provider.getModel(ProviderV2.ID.make("k5prov"), ModelV2.ID.make("k5modelb"))
-          expect(providerFailure(yield* provider.getLanguage(modelA).pipe(Effect.exit))).toBe(true)
+          yield* provider.getLanguage(modelA)
           yield* provider.getLanguage(modelB)
 
           expect(yield* marker("k5-provider-model.txt")).toBe(false)

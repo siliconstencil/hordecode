@@ -14,14 +14,19 @@ delete process.env["OPENCODE_DB"]
 
 import { describe, expect, it } from "bun:test"
 import { writeFileSync } from "node:fs"
+import { markTrusted } from "@opencode-ai/project/workspace-trust"
 import path from "path"
 import { Cause, Effect, Exit, Layer, ManagedRuntime } from "effect"
 import type { SessionID } from "@opencode-ai/core/session/schema"
 import { MessageID } from "../../src/session/schema"
 import type { Context } from "../../src/tool/tool"
+import { has } from "../supervisor/r6-helpers"
 
 const { AppLayer } = await import("@/effect/app-runtime")
-const { Session } = await import("@opencode-ai/core/session")
+const { SupervisorWaiterNode, TaskRegistryNode, InboxNode } = await import("@/effect/shared-nodes")
+const { AppNodeBuilderV1 } = await import("@/effect/app-node-builder-v1")
+const { LayerNode } = await import("@opencode-ai/core/effect/layer-node")
+const { Session } = await import("@/session/session")
 const { Supervisor } = await import("@opencode-ai/supervisor/spawn")
 const { spawnRef } = await import("@opencode-ai/supervisor/spawn-ref")
 const { SupervisorRegistryService } = await import("@opencode-ai/supervisor/registry")
@@ -43,7 +48,7 @@ const dir = mkdtempTmp("supervisor-resume-")
 
 // The supervisor tool yields services that AppLayer does not expose at top level
 // (production wires them in tool/registry.ts). Provide them on top of AppLayer.
-const ToolServices = Layer.mergeAll(SupervisorWaiter.defaultLayer, TaskRegistry.defaultLayer, Inbox.defaultLayer)
+const ToolServices = AppNodeBuilderV1.build(LayerNode.group([SupervisorWaiterNode, TaskRegistryNode, InboxNode]))
 // TestLLMServer is a self-contained fake model endpoint (own HTTP server); the turns that
 // test 1 runs in the child session are answered by it, not by a real provider.
 // Layer.fresh gives this runtime its own HttpRouter and HTTP server. Without it the shared memoMap
@@ -116,6 +121,19 @@ const callTool = (parentID: SessionID, operation: Record<string, unknown>) =>
     return yield* def.execute({ operation } as never, toolCtx(parentID)).pipe(Effect.exit)
   })
 
+const callToolWithModel = (
+  parentID: SessionID,
+  operation: Record<string, unknown>,
+  model: { providerID: string; id: string },
+) =>
+  Effect.gen(function* () {
+    const info = yield* SupervisorTool
+    const def = yield* info.init()
+    return yield* def
+      .execute({ operation } as never, { ...toolCtx(parentID), extra: { model } })
+      .pipe(Effect.exit)
+  })
+
 const failureText = (exit: Exit.Exit<unknown, unknown>) =>
   Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "<exit was success>"
 
@@ -140,6 +158,7 @@ describe("supervisor_id resume (real AppLayer)", () => {
         yield* ensureProject
         const llm = yield* TestLLMServer
         // Model config for the child turns: the fake endpoint answers both prompts.
+        yield* Effect.promise(() => markTrusted(dir))
         yield* Effect.sync(() =>
           writeFileSync(path.join(dir, "opencode.json"), JSON.stringify({ ...testProviderConfig(llm.url), model: "test/test-model" })),
         )
@@ -177,7 +196,7 @@ describe("supervisor_id resume (real AppLayer)", () => {
 
         const childrenAfterResume = (yield* sessions.children(parent.id)).map((c) => c.id)
         const rowsAfterResume = (yield* registry.listBySession(first.sessionID as SessionID)).map((x) => x.supervisorID)
-        const messages = yield* sessions.messages({ sessionID: first.sessionID as SessionID })
+        const messages = yield* sessions.messages({ sessionID: first.sessionID as SessionID, agentID: "*" })
         const userTexts = messages
           .filter((m) => m.info.role === "user")
           .map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(""))
@@ -219,6 +238,7 @@ describe("supervisor_id resume (real AppLayer)", () => {
       Effect.gen(function* () {
         yield* ensureProject
         const llm = yield* TestLLMServer
+        yield* Effect.promise(() => markTrusted(fresh))
         yield* Effect.sync(() =>
           writeFileSync(path.join(fresh, "opencode.json"), JSON.stringify({ ...testProviderConfig(llm.url), model: "test/test-model" })),
         )
@@ -377,4 +397,81 @@ describe("supervisor_id resume (real AppLayer)", () => {
     expect(failureText(r.exit)).toContain("Use the send action")
     expect(r.after).toBe(r.before)
   }, 60_000)
+
+  it("resume without an explicit model keeps the child's model override", async () => {
+    const fresh = mkdtempTmp("supervisor-resume-model-")
+    const r = await run(
+      Effect.gen(function* () {
+        yield* ensureProject
+        const llm = yield* TestLLMServer
+        const base = testProviderConfig(llm.url)
+        yield* Effect.promise(() => markTrusted(fresh))
+        yield* Effect.sync(() =>
+          writeFileSync(
+            path.join(fresh, "opencode.json"),
+            JSON.stringify({
+              ...base,
+              model: "test/test-model",
+              provider: {
+                ...base.provider,
+                test: {
+                  ...base.provider.test,
+                  models: {
+                    ...base.provider.test.models,
+                    "other-model": {
+                      ...base.provider.test.models["test-model"],
+                      id: "other-model",
+                      name: "Other Model",
+                    },
+                  },
+                },
+              },
+            }),
+          ),
+        )
+        yield* llm.text("RESUME-MODEL-FIRST-REPLY")
+        yield* llm.text("RESUME-MODEL-SECOND-REPLY")
+        const sessions = yield* Session.Service
+        const registry = yield* SupervisorRegistryService.Service
+        const parent = yield* sessions.create({ title: "resume-model-parent" })
+        const first = yield* callToolWithModel(
+          parent.id,
+          {
+            action: "run",
+            subagent_type: "explore",
+            description: "spawn with model override",
+            prompt: "RESUME-MODEL-FIRST-PROMPT",
+            model: "test/other-model",
+            timeout_ms: 120_000,
+          },
+          { providerID: "test", id: "test-model" },
+        )
+        expect(Exit.isSuccess(first)).toBe(true)
+        const children = yield* sessions.children(parent.id)
+        expect(children.length).toBe(1)
+        const rows = yield* registry.listBySession(children[0]!.id)
+        // The child session also has a "main" row; which of the two comes first is not defined.
+        const child = rows.find((row) => row.supervisorID !== "main")!
+        yield* waitIdle(children[0]!.id, child.supervisorID)
+        const second = yield* callToolWithModel(
+          parent.id,
+          {
+            action: "run",
+            subagent_type: "explore",
+            description: "resume without model",
+            prompt: "RESUME-MODEL-SECOND-PROMPT",
+            supervisor_id: child.supervisorID,
+            timeout_ms: 120_000,
+          },
+          { providerID: "test", id: "test-model" },
+        )
+        const inputs = yield* llm.inputs
+        return { second, inputs }
+      }),
+      fresh,
+    )
+    expect(Exit.isSuccess(r.second)).toBe(true)
+    const resumed = r.inputs.find((body) => has({ body }, "RESUME-MODEL-SECOND-PROMPT"))
+    expect(resumed?.["model"]).toBe("other-model")
+  }, 180_000)
 })

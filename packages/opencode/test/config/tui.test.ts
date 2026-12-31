@@ -893,3 +893,34 @@ it.instance("missing tui.json - silently treated as empty (ENOENT path)", () =>
     }),
   ),
 )
+
+it.instance("names what is wrong in a tui.json and keeps the rest", () =>
+  withCleanState(
+    Effect.gen(function* () {
+      const fs = yield* FSUtil.Service
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "tui.json")
+      yield* fs.writeJson(path.join(Global.Path.config, "tui.json"), { theme: "global", keybinds: { session_list: "ctrl+o" } })
+      expect((yield* getTuiConfig(test.directory)).problems).toBeUndefined()
+
+      yield* fs.writeJson(file, { diff_style: "stacked", recap: { enable: false }, keybinds: { sesion_list: "ctrl+o" } })
+      const typo = yield* getTuiConfig(test.directory)
+      expect(typo.diff_style).toBe("stacked")
+      expect(typo.problems).toEqual([
+        'tui.json: unknown key "keybinds.sesion_list" (did you mean "session_list"?)',
+        'tui.json: unknown key "recap.enable" (did you mean "enabled"?)',
+      ])
+
+      yield* fs.writeJson(file, { theme: "project", mouse: "no" })
+      const invalid = yield* getTuiConfig(test.directory)
+      expect(invalid.theme).toBe("global")
+      expect(invalid.problems).toHaveLength(1)
+      expect(invalid.problems![0]).toStartWith(`None of the settings in ${file} are used: `)
+      expect(invalid.problems![0]).toContain("mouse")
+
+      yield* fs.writeWithDirs(file, '{ "theme": "project",, "leader_timeout": 5 }')
+      const broken = yield* getTuiConfig(test.directory)
+      expect(broken.problems).toEqual([`None of the settings in ${file} are used: PropertyNameExpected at line 1, column 22; Line 1: { "theme": "project",, "leader_timeout": 5 }`])
+    }),
+  ),
+)

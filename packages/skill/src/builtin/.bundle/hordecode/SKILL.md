@@ -1,6 +1,6 @@
 ---
 name: hordecode
-description: Use when the user asks what Hordecode can do, how a feature works (memory, checkpoints, agents, subagents, tasks, harness, dream/distill, goal), how to configure it, where config/data lives, which config key controls a behavior, what CLI or slash commands exist, or how to enable/disable/tune something — the self-documenting reference for Hordecode itself.
+description: Use when the user asks what Hordecode can do, how a feature works (memory, checkpoints, agents, subagents, supervisor, peer messaging between sessions, session ask, tasks, workflows, cron/loops, advisor, harness, dream/distill, goal, guardrails), how to configure it, where config/data lives, which config key controls a behavior, what CLI or slash commands exist, or how to enable/disable/tune something — the self-documenting reference for Hordecode itself.
 ---
 
 # Hordecode
@@ -45,7 +45,9 @@ Add `"$schema": "https://hordecode.dev/hordecode/config.json"` for editor valida
 }
 ```
 
-For the full key reference (model, provider, mcp, permission, agent, checkpoint, compaction, memory, dream, distill, workflow, experimental, command, keybinds, and more) see @reference/config.md. For the permission model (per-tool allow/ask/deny rules) see @reference/permissions.md.
+For the complete feature catalog (every own feature with its purpose, use, and the config key or command that enables, disables or tunes it: memory, continuity, agents and delegation, supervisor, peer messaging, pipelines, cron, skills, budget, guardrails, storage) see @reference/features.md. Check it before saying a feature does not exist or cannot be enabled.
+
+For the full key reference (model, provider, mcp, permission, agent, checkpoint, compaction, memory, dream, distill, workflow, experimental, command, keybinds, and more) see @reference/config.md. For the permission model (per-tool allow/ask/deny rules) see @reference/permissions.md. For adding a provider or a custom OpenAI-/Anthropic-compatible model see @reference/providers.md.
 
 ## How-To Guide
 

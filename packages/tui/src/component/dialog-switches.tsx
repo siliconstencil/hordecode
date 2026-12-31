@@ -24,7 +24,7 @@ const SWITCH_ENV = {
 } as const
 
 type SwitchKey = keyof typeof SWITCH_ENV
-type RowKey = SwitchKey | "embedding"
+type RowKey = SwitchKey | "embedding" | "rerank"
 
 const ROWS: { key: RowKey; label: string; description: string }[] = [
   {
@@ -33,8 +33,8 @@ const ROWS: { key: RowKey; label: string; description: string }[] = [
     description: "Workspaces and Warp (move a session into a git worktree)",
   },
   { key: "orchestrator", label: "orchestrator", description: "Orchestrator agent" },
-  { key: "workflow_tool", label: "workflow_tool", description: "Workflow commands" },
-  { key: "cron", label: "cron", description: "Cron commands" },
+  { key: "workflow_tool", label: "workflow_tool", description: "Workflows (workflow tool, /deep-research)" },
+  { key: "cron", label: "cron", description: "Scheduled jobs and loops (cron tool, /loops, due jobs)" },
   {
     key: "permission_audit",
     label: "permission_audit",
@@ -43,7 +43,7 @@ const ROWS: { key: RowKey; label: string; description: string }[] = [
   {
     key: "sandbox",
     label: "sandbox",
-    description: "Shell command sandbox on Linux (bubblewrap, project read-write, no network)",
+    description: "Shell command sandbox on Linux (bubblewrap, no network, writes outside the project are lost)",
   },
   {
     key: "hashline",
@@ -54,6 +54,11 @@ const ROWS: { key: RowKey; label: string; description: string }[] = [
     key: "embedding",
     label: "memory embedding",
     description: "Semantic memory search (downloads a 133 MB model on first use)",
+  },
+  {
+    key: "rerank",
+    label: "memory rerank",
+    description: "Rerank memory hits (296 MB download, about 0.6 GB RAM, slower search)",
   },
 ]
 
@@ -73,14 +78,14 @@ export function switchesPatch(state: SwitchState) {
         hashline: state.hashline,
       },
     },
-    memory: { embedding: state.embedding },
+    memory: { embedding: state.embedding, rerank: state.rerank },
   }
 }
 
 // The generated SDK config type does not carry `experimental.switches` yet, so it is declared here.
 type ConfigWithSwitches = {
   experimental?: { switches?: Partial<Record<SwitchKey, boolean>> }
-  memory?: { embedding?: boolean }
+  memory?: { embedding?: boolean; rerank?: boolean }
 }
 
 
@@ -105,11 +110,12 @@ export function DialogSwitches() {
     sandbox: switches?.sandbox ?? false,
     hashline: switches?.hashline ?? false,
     embedding: config.memory?.embedding ?? false,
+    rerank: config.memory?.rerank ?? false,
   } satisfies SwitchState
 
   // An environment variable that is set wins over the config value; it is shown next to the row.
   const envValue = (key: RowKey): string | undefined => {
-    if (key === "embedding") return undefined
+    if (key === "embedding" || key === "rerank") return undefined
     const fromConfig = (process.env.HORDECODE_SWITCHES_FROM_CONFIG ?? "").split(",")
     if (fromConfig.includes(SWITCH_ENV[key])) return undefined
     const value = process.env[SWITCH_ENV[key]]
@@ -168,6 +174,7 @@ export function DialogSwitches() {
       sandbox: store.sandbox,
       hashline: store.hashline,
       embedding: store.embedding,
+      rerank: store.rerank,
     }
     const res = await sdk.client.global.config.update({ config: switchesPatch(state) as any })
     if (res.error) {
@@ -205,10 +212,10 @@ export function DialogSwitches() {
               }}
             >
               <box flexDirection="row" gap={2}>
-                <text fg={store.active === index() ? theme.primary : theme.textMuted}>
+                <text fg={store.active === index() ? theme.primaryText : theme.textMuted}>
                   {store[row.key] ? "[x]" : "[ ]"}
                 </text>
-                <text fg={store.active === index() ? theme.primary : theme.text}>{row.label}</text>
+                <text fg={store.active === index() ? theme.primaryText : theme.text}>{row.label}</text>
                 <Show when={envValue(row.key) !== undefined}>
                   <text fg={theme.textMuted}>{t("tui.switches.env", { value: envValue(row.key) ?? "" })}</text>
                 </Show>

@@ -14,10 +14,10 @@ live there -- tell every subagent to `cd` into the worktree first. Otherwise the
 current checkout is correct.
 
 **1. Create and bind a task before dispatching.** Before the implementer runs, create
-a work-item with the task tool and capture its TID. Dispatch the implementer bound to
-that task by passing --task TID on the supervisor call. Binding auto-starts the task to
-in_progress with the subagent as owner. Do NOT mark the task done here -- completion
-is gated on review (step 4).
+a work-item with the `task` tool and capture its TID. Dispatch the implementer bound to
+that task by passing `"task_id": "T1"` (the captured TID) in the `supervisor` tool's
+JSON operation. Binding auto-starts the task to in_progress with the subagent as owner.
+Do NOT mark the task done here -- completion is gated on review (step 4).
 
 **2. Inject intent before dispatching the implementer.** Read the task's Covers:
 field, pull the verbatim text of those [Sn] spec sections, and paste it into the
@@ -58,6 +58,12 @@ Use the least powerful model that can handle each role.
 
 **Reviewer tier:** Dispatch spec reviewer at least as capable as implementer. A weaker
 reviewer shares its blind spots and rubber-stamps the same misreadings.
+
+## Prompt Templates
+
+- Implementer: `<harness:subagent>/implementer-prompt.md`
+- Spec compliance reviewer: `<harness:subagent>/spec-reviewer-prompt.md`
+- Code quality reviewer: `<harness:subagent>/code-quality-reviewer-prompt.md`
 
 ## Handling Implementer Status
 
@@ -162,7 +168,10 @@ Done!
 **Required workflow skills:**
 - harness:worktree - Isolated workspace
 - harness:plan - Creates the plan
+- harness:verify - Verify implementation before review
 - harness:review - Code review template
+- harness:report - Write the final report
+- harness:eval - Measure pipeline quality
 - harness:merge - Complete development
 
 **Subagents should use:**

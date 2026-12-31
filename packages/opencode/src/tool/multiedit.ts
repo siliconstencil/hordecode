@@ -1,9 +1,10 @@
 import * as path from "path"
-import { Effect, Schema, Semaphore } from "effect"
+import { permissionPaths } from "@/project/instance-context"
+import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffLines } from "diff"
-// FORK_DELTA: TL2 port of MiMo v0.1.16 packages/cli/src/tool/multiedit.txt:1;
+// FORK_DELTA: port of MiMo v0.1.16 packages/cli/src/tool/multiedit.txt:1;
 // create-new-file guidance is omitted because this tool rejects empty oldString.
 import DESCRIPTION from "./multiedit.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
@@ -12,8 +13,12 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Format } from "../format"
 import { InstanceState } from "@/effect/instance-state"
 import { assertWriteAllowed, askEditUnlessMemory } from "./external-directory"
+import { assertFileRead } from "./read-state"
+import { SessionCwd } from "@opencode-ai/core/tool/session-cwd"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Bom from "@/util/bom"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import { watchFile, withFileLock, withMemoryLock } from "./file-lock"
 
 function normalizeLineEndings(text: string): string {
   return text.replaceAll("\r\n", "\n")
@@ -29,20 +34,9 @@ function convertToLineEnding(text: string, ending: "\n" | "\r\n"): string {
 }
 
 function replace(content: string, oldString: string, newString: string, replaceAll = false): string {
-  if (replaceAll) return content.replaceAll(oldString, newString)
-  return content.replace(oldString, newString)
-}
-
-const locks = new Map<string, Semaphore.Semaphore>()
-
-function lock(filePath: string) {
-  const resolvedFilePath = FSUtil.resolve(filePath)
-  const hit = locks.get(resolvedFilePath)
-  if (hit) return hit
-
-  const next = Semaphore.makeUnsafe(1)
-  locks.set(resolvedFilePath, next)
-  return next
+  // A function, so "$$" or "$&" in newString is written as it is.
+  if (replaceAll) return content.replaceAll(oldString, () => newString)
+  return content.replace(oldString, () => newString)
 }
 
 const EditEntry = Schema.Struct({
@@ -67,6 +61,7 @@ export const MultiEditTool = Tool.define(
     const afs = yield* FSUtil.Service
     const format = yield* Format.Service
     const events = yield* EventV2Bridge.Service
+    const flock = yield* EffectFlock.Service
 
     return {
       description: DESCRIPTION,
@@ -86,18 +81,21 @@ export const MultiEditTool = Tool.define(
           }
 
           const instance = yield* InstanceState.context
+          // Session cwd (change_directory) anchors relative paths, as in edit.ts:86.
           const filePath = path.isAbsolute(params.filePath)
             ? params.filePath
-            : path.join(instance.directory, params.filePath)
+            : path.join(SessionCwd.get(ctx.sessionID, instance.directory), params.filePath)
           yield* assertWriteAllowed(ctx, filePath)
 
           const info = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
           if (!info) throw new Error(`File ${filePath} not found`)
           if (info.type === "Directory") throw new Error(`Path is a directory, not a file: ${filePath}`)
+          assertFileRead(ctx, filePath, "multiedit", instance.directory)
 
-          const result = yield* lock(filePath).withPermits(1)(
+          const result = yield* withMemoryLock(flock, "multiedit", filePath)(withFileLock([filePath])(
             Effect.gen(function* () {
-              const source = yield* Bom.readFile(afs, filePath)
+              const unchanged = yield* watchFile(afs, filePath)
+              const source = yield* Bom.readText(afs, filePath)
               let contentOld = source.text
               const ending = detectLineEnding(contentOld)
               let contentNew = contentOld
@@ -150,11 +148,12 @@ export const MultiEditTool = Tool.define(
 
               const desiredBom = source.bom
               yield* askEditUnlessMemory(ctx, filePath, {
-                patterns: [path.relative(instance.worktree, filePath)],
+                patterns: permissionPaths(filePath, instance),
                 diff: allFiles.map((f) => f.patch).join("\n"),
                 files: allFiles,
               })
 
+              yield* unchanged
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
               if (yield* format.file(filePath)) {
                 contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
@@ -177,7 +176,7 @@ export const MultiEditTool = Tool.define(
 
               return { diff, contentOld, contentNew, allFiles, totalReplacements }
             }).pipe(Effect.orDie),
-          )
+          ))
 
           yield* ctx.metadata({
             metadata: {

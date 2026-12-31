@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { formatDuration } from "../../src/util/format"
+import { formatDuration, formatRetryAttempt } from "../../src/util/format"
 
 describe("util.format", () => {
   describe("formatDuration", () => {
@@ -54,6 +54,14 @@ describe("util.format", () => {
       expect(formatDuration(86400)).toBe("~1 day")
       expect(formatDuration(604799)).toBe("~6 days")
       expect(formatDuration(604800)).toBe("~1 week")
+    })
+  })
+
+  describe("formatRetryAttempt", () => {
+    test("keeps the attempt number and adds the max when known", () => {
+      expect(formatRetryAttempt(2, 8)).toBe("attempt #2/8")
+      expect(formatRetryAttempt(1, 2)).toBe("attempt #1/2")
+      expect(formatRetryAttempt(3)).toBe("attempt #3")
     })
   })
 })

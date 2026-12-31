@@ -1,5 +1,7 @@
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { describe, test, expect } from "bun:test"
-import { Effect, Layer, Ref } from "effect"
+import { Effect, Layer, Ref, Option } from "effect"
 import { Bus } from "@opencode-ai/bus"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor"
 import { Inbox } from "@opencode-ai/inbox"
@@ -26,7 +28,9 @@ function log(line: string) {
 // Mock Session that satisfies Inbox.drain's dependency
 function mockSessionLayer() {
   const svc = Session.Service.of({
-    // only messages + updateMessage + updatePart needed by drain
+    // what Inbox.send and drain read and write
+    get: (id: any) => Effect.succeed({ id } as any),
+    findMessage: () => Effect.succeed(Option.none()),
     messages: (_input: any) =>
       Effect.succeed([
         {
@@ -59,9 +63,10 @@ describe("stress supervisor/inbox sequential READY harness", () => {
     } as any
 
     const layer = Layer.mergeAll(Bus.defaultLayer).pipe(
+      Layer.provideMerge(Inbox.layer),
       Layer.provideMerge(mockSessionLayer()),
       Layer.provideMerge(SupervisorRegistryService.defaultLayer),
-      Layer.provideMerge(Inbox.defaultLayer),
+      Layer.provideMerge(Bus.layer),
       // Database.Service layer init runs DatabaseMigration.apply, which creates
       // the `inbox` table on the shared test DB (same file the static
       // `Database.use()`/`Client()` opens via HORDECODE_DB/OPENCODE_DB).
@@ -89,10 +94,8 @@ describe("stress supervisor/inbox sequential READY harness", () => {
         yield* Effect.sync(() =>
           StorageDb.use((db) => {
             try {
-              const { SessionTable } = require("@opencode-ai/core/session/sql")
-              const { ProjectTable } = require("@opencode-ai/core/project/sql")
               db.insert(ProjectTable)
-                .values({ id: "test", worktree: "/tmp", sandboxes: [] })
+                .values({ id: "test" as any, worktree: "/tmp" as any, sandboxes: [] })
                 .onConflictDoNothing()
                 .run()
               db.insert(SessionTable)
@@ -100,8 +103,8 @@ describe("stress supervisor/inbox sequential READY harness", () => {
                   id: sessionID,
                   slug: sessionID,
                   parent_id: null,
-                  project_id: "test",
-                  directory: "/tmp",
+                  project_id: "test" as any,
+                  directory: "/tmp" as any,
                   title: "stress",
                   version: "test",
                   time_created: Date.now(),
@@ -111,6 +114,7 @@ describe("stress supervisor/inbox sequential READY harness", () => {
               log(`session inserted ${sessionID}`)
             } catch (e) {
               log(`session insert err: ${String(e).slice(0, 300)}`)
+              throw e
             }
           }),
         )

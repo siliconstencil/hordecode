@@ -38,6 +38,7 @@ interface LifecycleServerState {
   resourceTemplatePages?: Record<string, Page<{ name: string; uriTemplate: string; description?: string }>>
   listToolsError?: string
   requestDelay?: number
+  readError?: string
   roots?: Array<{ uri: string; name?: string }>
   requests: string[]
   aborted: number
@@ -97,6 +98,7 @@ function lifecycleServer(input?: { capabilities?: ServerCapabilities; instructio
           })
           protocol.setRequestHandler(ReadResourceRequestSchema, async (request) => {
             if (state.requestDelay) await Bun.sleep(state.requestDelay)
+            if (state.readError) throw new Error(state.readError)
             return { contents: [{ uri: request.params.uri, text: "resource result" }] }
           })
         }
@@ -181,7 +183,8 @@ function statusName(status: Record<string, MCPNS.Status> | MCPNS.Status, server:
   return status[server]?.status
 }
 
-const remote = (url: string, timeout?: number) => ({ type: "remote" as const, url, oauth: false as const, timeout })
+const remote = (url: string, timeout?: number | { startup?: number; catalog?: number; idle?: number; execution?: number }) =>
+  ({ type: "remote" as const, url, oauth: false as const, timeout })
 
 it.instance("advertises and lists the instance directory as its root", () =>
   Effect.gen(function* () {
@@ -427,10 +430,25 @@ it.instance("uses per-server timeouts for prompt and resource requests", () =>
     const server = yield* lifecycleServer()
     server.state.requestDelay = 200
     const mcp = yield* MCP.Service
-    yield* mcp.add("timeout-server", remote(server.url, 50))
+    yield* mcp.add("timeout-server", remote(server.url, { execution: 50 }))
 
-    expect(yield* mcp.getPrompt("timeout-server", "test")).toBeUndefined()
-    expect(yield* mcp.readResource("timeout-server", "test://resource")).toBeUndefined()
+    expect((yield* mcp.getPrompt("timeout-server", "test").pipe(Effect.flip)).message).toContain("timed out")
+    expect((yield* mcp.readResource("timeout-server", "test://resource").pipe(Effect.flip)).message).toContain(
+      "timed out",
+    )
+  }),
+)
+
+it.instance("a refused resource read carries the server's text", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("refusing-server", remote(server.url))
+    server.state.readError = "boom read failed"
+    const refused = yield* mcp.readResource("refusing-server", "test://resource").pipe(Effect.flip)
+    expect(refused.message).toContain("boom read failed")
+    const missing = yield* mcp.readResource("no-such-server", "test://resource").pipe(Effect.flip)
+    expect(missing.message).toContain('"no-such-server" is not connected')
   }),
 )
 
@@ -504,10 +522,16 @@ it.instance("local stdio timeout terminates the real server process", () =>
       type: "local",
       command: [process.execPath, stdioFixture, "--hang"],
       environment: { MCP_LIFECYCLE_PID_FILE: pidFile },
-      timeout: 100,
+      timeout: { startup: 100 },
     })
 
     expect(statusName(result.status, "hanging-stdio")).toBe("failed")
+    const stdioEntry = "status" in result.status ? result.status : result.status["hanging-stdio"]
+    if (stdioEntry?.status === "failed") {
+      expect(stdioEntry.error).toContain(
+        "MCP server hanging-stdio timed out: startup 100ms (mcp.hanging-stdio.timeout.startup)",
+      )
+    }
     const pid = yield* pollWithTimeout(
       Effect.promise(async () => {
         const file = Bun.file(pidFile)
@@ -554,9 +578,15 @@ it.instance("remote timeout aborts both real HTTP transport attempts", () =>
   Effect.gen(function* () {
     const server = yield* hangingLifecycleServer()
     const mcp = yield* MCP.Service
-    const result = yield* mcp.add("hanging-remote", remote(server.url, 100))
+    const result = yield* mcp.add("hanging-remote", remote(server.url, { startup: 100 }))
 
     expect(statusName(result.status, "hanging-remote")).toBe("failed")
+    const remoteEntry = "status" in result.status ? result.status : result.status["hanging-remote"]
+    if (remoteEntry?.status === "failed") {
+      expect(remoteEntry.error).toContain(
+        "MCP server hanging-remote timed out: startup 100ms (mcp.hanging-remote.timeout.startup)",
+      )
+    }
     yield* pollWithTimeout(
       Effect.sync(() => (server.aborted() >= 2 ? server.aborted() : undefined)),
       "remote transport requests were not aborted",

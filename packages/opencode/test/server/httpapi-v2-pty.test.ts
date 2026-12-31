@@ -180,8 +180,6 @@ describe("v2 pty HttpApi", () => {
     () =>
       Effect.gen(function* () {
         const dir = yield* tmpdirScoped({ git: true, config: { formatter: false, lsp: false } })
-        // K2: project plugin code only loads for a trusted worktree.
-        yield* Effect.promise(() => TrustGate.trust(dir))
         const plugin = path.join(dir, "plugin.ts")
         const cwd = path.join(dir, "child")
         yield* Effect.promise(() => mkdir(cwd))
@@ -207,6 +205,9 @@ describe("v2 pty HttpApi", () => {
             JSON.stringify({ plugin: [pathToFileURL(plugin).href], formatter: false, lsp: false }),
           ),
         )
+        // K2: project plugin code only loads for a trusted worktree. Trust is recorded after the
+        // config is written: a gated key added after trust restricts the project again.
+        yield* Effect.promise(() => TrustGate.trust(dir))
 
         const created = yield* HttpClientRequest.post("/api/pty").pipe(
           directoryHeader(dir),

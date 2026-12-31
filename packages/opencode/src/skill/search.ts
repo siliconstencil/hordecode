@@ -17,13 +17,6 @@ export interface SkillSearchModel {
   api?: { id?: string }
 }
 
-export function isHarnessSkill(skill: Info) {
-  return (
-    skill.name === "harness-next" ||
-    skill.name.startsWith("harness:")
-  )
-}
-
 export function isSkillSearchDisabled(model: SkillSearchModel | undefined) {
   if (!model) return false
   const pattern = /(^|[^a-z0-9])(claude|gpt)($|[^a-z0-9])/i
@@ -87,8 +80,9 @@ function tokenize(value: string) {
   })
 }
 
-export function searchSkills(query: string, skills: Info[]): SearchResult[] {
-  const eligible = skills.filter((skill) => !isHarnessSkill(skill))
+// Hordecode: the caller's permission filter alone decides what is searchable. MiMo 0.1.12
+// skill/search.ts:88-89 also drops its compose namespace here, which hid skills the catalog listed.
+export function searchSkills(query: string, eligible: Info[]): SearchResult[] {
   const exact = eligible
     .filter((skill) =>
       [skill.name, ...(skill.aliases ?? []), ...localizedAliases(skill)].some((value) =>
@@ -154,7 +148,12 @@ export function searchSkills(query: string, skills: Info[]): SearchResult[] {
     })
 
   const exactIDs = new Set(exact.map((result) => result.skill_id))
-  return [...exact, ...bm25.filter((result) => !exactIDs.has(result.skill_id))].slice(
+  // Hordecode: the best description match always scores at least the BM25 weight, so a floor above it
+  // is what turns "some skill shares one word with the query" into an empty result.
+  return [
+    ...exact,
+    ...bm25.filter((result) => !exactIDs.has(result.skill_id) && result.score >= Flag.HORDECODE_SKILL_SEARCH_MIN_SCORE),
+  ].slice(
     0,
     Flag.HORDECODE_SKILL_SEARCH_MAX_RESULTS,
   )

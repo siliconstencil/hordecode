@@ -3,8 +3,7 @@ Performs multiple exact string replacements in a single file in one operation.
 Use this when you need to make several find-and-replace edits to the same file efficiently.
 
 Before using this tool:
-1. Use the `read` tool to understand the file's contents and context
-   (This tool does not check that the file was read; `edit` does.)
+1. Use the `read` tool first: like `edit`, this tool refuses an existing file that was not read (or written) earlier in this conversation, and refuses a file changed on disk since then.
 2. Verify the directory path is correct
 
 To make multiple file edits, provide:

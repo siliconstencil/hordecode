@@ -37,9 +37,11 @@ export const CommandExecute = Event.define({
   },
 })
 
+// Optional sessionID scopes a toast to one session (opencode 1.19.6 packages/schema/src/tui-event.ts:40-50).
 export const ToastShow = Event.define({
   type: "tui.toast.show",
   schema: {
+    sessionID: optional(SessionID),
     title: optional(Schema.String),
     message: Schema.String,
     variant: Schema.Literals(["info", "success", "warning", "error"]),

@@ -10,6 +10,11 @@
         "command": ["startup-mcp"],
         "timeout": { "startup": 1000, "catalog": 3000, "execution": 3000 },
       },
+      "interactive": {
+        "type": "remote",
+        "url": "https://example.com/mcp",
+        "timeout": { "catalog": 5000, "idle": 6000, "execution": 7000 },
+      },
     },
   },
 }

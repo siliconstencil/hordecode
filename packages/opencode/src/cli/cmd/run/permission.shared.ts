@@ -14,6 +14,7 @@
 // permissionInfo() extracts display info (icon, title, lines, diff) from
 // the request, delegating to tool.ts for tool-specific formatting.
 import type { PermissionRequest } from "@opencode-ai/sdk/v2"
+import { isEachTimeAsk, isExplicitAsk } from "@opencode-ai/core/permission/forced-ask"
 import type { PermissionReply } from "./types"
 import { toolPath, toolPermissionInfo } from "./tool"
 
@@ -28,6 +29,8 @@ export type PermissionBodyState = {
   selected: PermissionOption
   message: string
   submitting: boolean
+  /** Whether "Allow always" is offered. */
+  lasting?: boolean
 }
 
 export type PermissionInfo = {
@@ -67,8 +70,16 @@ function patterns(request: PermissionRequest): string[] {
   return request.patterns.filter((item): item is string => typeof item === "string")
 }
 
-export function createPermissionBodyState(requestID: string): PermissionBodyState {
+// Hordecode-own, as tui util/permission-auto.ts offersAlways (opencode 1.19.6 offers it for every ask): the server counts
+// an "always" to a delete or a push as once, so the button would promise what does not happen.
+export function offersAlways(request: PermissionRequest): boolean {
+  if ((request as { forced?: boolean }).forced !== true) return true
+  return isExplicitAsk(request.permission) && !isEachTimeAsk(request.permission)
+}
+
+export function createPermissionBodyState(requestID: string, lasting = true): PermissionBodyState {
   return {
+    lasting,
     requestID,
     stage: "permission",
     selected: "once",
@@ -77,9 +88,9 @@ export function createPermissionBodyState(requestID: string): PermissionBodyStat
   }
 }
 
-export function permissionOptions(stage: PermissionStage): PermissionOption[] {
+export function permissionOptions(stage: PermissionStage, lasting = true): PermissionOption[] {
   if (stage === "permission") {
-    return ["once", "always", "reject"]
+    return lasting ? ["once", "always", "reject"] : ["once", "reject"]
   }
 
   if (stage === "always") {
@@ -125,11 +136,11 @@ export function permissionInfo(request: PermissionRequest): PermissionInfo {
 
 export function permissionAlwaysLines(request: PermissionRequest): string[] {
   if (request.always.length === 1 && request.always[0] === "*") {
-    return [`This will allow ${request.permission} until OpenCode is restarted.`]
+    return [`This will allow ${request.permission} until Hordecode is restarted.`]
   }
 
   return [
-    "This will allow the following patterns until OpenCode is restarted.",
+    "This will allow the following patterns until Hordecode is restarted.",
     ...request.always.map((item) => `- ${item}`),
   ]
 }
@@ -151,7 +162,7 @@ export function permissionReply(requestID: string, reply: PermissionReply["reply
 }
 
 export function permissionShift(state: PermissionBodyState, dir: -1 | 1): PermissionBodyState {
-  const list = permissionOptions(state.stage)
+  const list = permissionOptions(state.stage, state.lasting)
   if (list.length === 0) {
     return state
   }

@@ -1,6 +1,9 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { NON_INTERACTIVE_REJECTION } from "../../src/permission/non-interactive"
 import { test, expect } from "bun:test"
 import os from "os"
+import path from "path"
+import { InstanceState } from "../../src/effect/instance-state"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -587,6 +590,51 @@ it.instance(
   { git: true },
 )
 
+// opencode 4abc488 (#75588): an absolute-path rule matches the worktree-relative pattern file tools ask with.
+it.instance(
+  "ask - absolute path deny rule matches a relative file pattern",
+  () =>
+    Effect.gen(function* () {
+      const instance = yield* InstanceState.context
+      const secret = path.join(instance.worktree, "secret")
+      for (const permission of ["read", "edit"]) {
+        const err = yield* fail(
+          ask({
+            sessionID: SessionID.make("session_test"),
+            permission,
+            patterns: ["secret/key.txt"],
+            metadata: {},
+            always: [],
+            ruleset: [
+              { permission, pattern: "*", action: "allow" },
+              { permission, pattern: secret + "/*", action: "deny" },
+            ],
+          }),
+        )
+        expect(err).toBeInstanceOf(PermissionV1.DeniedError)
+      }
+      // A relative pattern that leaves the worktree is aliased lexically too; non-path permissions are not aliased.
+      const kept = yield* fail(
+        ask({
+          sessionID: SessionID.make("session_test"),
+          permission: "edit",
+          patterns: ["../outside.txt"],
+          metadata: {},
+          always: [],
+          ruleset: [
+            { permission: "edit", pattern: "*", action: "allow" },
+            { permission: "edit", pattern: path.join(path.dirname(instance.worktree), "outside.txt"), action: "deny" },
+          ],
+        }),
+      )
+      expect(kept).toBeInstanceOf(PermissionV1.DeniedError)
+      expect(Permission.pathForms("bash", "secret/key.txt", instance.worktree)).toEqual(["secret/key.txt"])
+      expect(Permission.pathForms("read", "/abs/x", instance.worktree)).toEqual(["/abs/x"])
+      expect(Permission.pathForms("read", "*", instance.worktree)).toEqual(["*"])
+    }),
+  { git: true },
+)
+
 it.instance(
   "ask - throws DeniedError when action is deny",
   () =>
@@ -850,6 +898,78 @@ it.instance(
       expect(Exit.isFailure(ea)).toBe(true)
       expect(Exit.isFailure(eb)).toBe(true)
       if (Exit.isFailure(ea)) expect(Cause.squash(ea.cause)).toBeInstanceOf(PermissionV1.RejectedError)
+      if (Exit.isFailure(eb)) expect(Cause.squash(eb.cause)).toBeInstanceOf(PermissionV1.RejectedError)
+    }),
+  { git: true },
+)
+
+it.instance(
+  "reply - horde run refusal passes its correction to the other pending asks",
+  () =>
+    Effect.gen(function* () {
+      const a = yield* ask({
+        id: PermissionV1.ID.make("per_test4c"),
+        sessionID: SessionID.make("session_same"),
+        permission: "bash",
+        patterns: ["ls"],
+        metadata: {},
+        always: [],
+        ruleset: [],
+      }).pipe(Effect.forkScoped)
+
+      const b = yield* ask({
+        id: PermissionV1.ID.make("per_test4d"),
+        sessionID: SessionID.make("session_same"),
+        permission: "edit",
+        patterns: ["foo.ts"],
+        metadata: {},
+        always: [],
+        ruleset: [],
+      }).pipe(Effect.forkScoped)
+
+      yield* waitForPending(2)
+      yield* reply({ requestID: PermissionV1.ID.make("per_test4c"), reply: "reject", message: NON_INTERACTIVE_REJECTION + "nobody can approve" })
+
+      const [ea, eb] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
+      expect(Exit.isFailure(ea)).toBe(true)
+      expect(Exit.isFailure(eb)).toBe(true)
+      if (Exit.isFailure(ea)) expect(Cause.squash(ea.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
+      if (Exit.isFailure(eb)) expect(Cause.squash(eb.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
+    }),
+  { git: true },
+)
+
+it.instance(
+  "reply - TUI reject with feedback keeps the bare rejection for the other pending asks",
+  () =>
+    Effect.gen(function* () {
+      const a = yield* ask({
+        id: PermissionV1.ID.make("per_test4e"),
+        sessionID: SessionID.make("session_same"),
+        permission: "bash",
+        patterns: ["ls"],
+        metadata: {},
+        always: [],
+        ruleset: [],
+      }).pipe(Effect.forkScoped)
+
+      const b = yield* ask({
+        id: PermissionV1.ID.make("per_test4f"),
+        sessionID: SessionID.make("session_same"),
+        permission: "edit",
+        patterns: ["foo.ts"],
+        metadata: {},
+        always: [],
+        ruleset: [],
+      }).pipe(Effect.forkScoped)
+
+      yield* waitForPending(2)
+      yield* reply({ requestID: PermissionV1.ID.make("per_test4e"), reply: "reject", message: "Use a safer command" })
+
+      const [ea, eb] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
+      expect(Exit.isFailure(ea)).toBe(true)
+      expect(Exit.isFailure(eb)).toBe(true)
+      if (Exit.isFailure(ea)) expect(Cause.squash(ea.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
       if (Exit.isFailure(eb)) expect(Cause.squash(eb.cause)).toBeInstanceOf(PermissionV1.RejectedError)
     }),
   { git: true },

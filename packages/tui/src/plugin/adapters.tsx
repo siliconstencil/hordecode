@@ -48,7 +48,10 @@ function routeNavigate(route: ReturnType<typeof useRoute>, name: string, params?
   if (name === "session") {
     const sessionID = params?.sessionID
     if (typeof sessionID !== "string") return
-    route.navigate({ type: "session", sessionID })
+    // Hordecode: optional agentID opens a subagent's slice (sidebar Subagents rows); departs from
+    // opencode-1.19.6 plugin/adapters.tsx (sessionID only).
+    const agentID = params?.agentID
+    route.navigate(typeof agentID === "string" ? { type: "session", sessionID, agentID } : { type: "session", sessionID })
     return
   }
 
@@ -99,6 +102,8 @@ function mapOptionCb<Value>(cb?: (item: TuiDialogSelectOption<Value>) => void) {
 function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
   return {
     cron() {
+      // With scheduled jobs switched off a waiting job does not run, so it is not shown as armed (/loops is gone too).
+      if (sync.data.command.length > 0 && !sync.data.command.some((item) => item.name === "loops")) return []
       return sync.data.cron ?? []
     },
     supervisor() {
@@ -168,6 +173,9 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
       },
       goal(sessionID) {
         return sync.data.session_goal[sessionID]
+      },
+      contract(sessionID) {
+        return sync.data.session_contract[sessionID]
       },
       task(sessionID) {
         return (sync.data.task[sessionID] ?? []) as ReadonlyArray<TuiSidebarTaskItem>

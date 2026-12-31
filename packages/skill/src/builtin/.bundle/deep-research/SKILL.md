@@ -1,6 +1,6 @@
 ---
 name: deep-research
-description: Deep research on any topic using parallel sub-agents and built-in tools only (WebSearch/WebFetch + free APIs, no keys). Use when the user asks for a thorough multi-source investigation with a cited report — "深度调研X"、"deep research"、"帮我全面研究一下"、"多方求证"、"写一份调研报告". NOT for simple lookups (single WebSearch suffices) and NOT for academic literature surveys (use super-research skill instead).
+description: Deep research on any topic using parallel sub-agents and built-in tools only (WebSearch/WebFetch + free APIs, no keys). Use when the user asks for a thorough multi-source investigation with a cited report — "深度调研X"、"deep research"、"帮我全面研究一下"、"多方求证"、"写一份调研报告". NOT for simple lookups (single WebSearch suffices) and NOT for academic literature surveys (use the research pipeline instead).
 ---
 
 # Deep Research
@@ -26,16 +26,16 @@ These are hard budgets. Reflection (Phase 4) can spend them but never exceed the
 
 ## Workspace
 
-All state lives on disk at `./research/<slug>/` — never only in context (survives compaction):
+All state lives on disk under the single research output root `findings/<run-id>/` — never only in context (survives compaction):
 
 ```
-research/<slug>/
+findings/<run-id>/
 ├── brief.md         # research brief — the single contract for all phases
 ├── findings/        # F1.md, F2.md ... one per sub-agent, structured evidence
 └── REPORT.md        # final deliverable
 ```
 
-On resume: re-read `brief.md` + list `findings/`, skip completed angles, continue.
+On resume with the same run id: re-read `brief.md` + list `findings/`, skip completed angles, continue. A new run always gets a new run id and never reads a previous run's files.
 
 ## Phase 1 — Scope
 
@@ -45,7 +45,7 @@ Then write `brief.md`: refined question, scope boundaries (in/out), assumptions,
 
 ## Phase 2 — Plan
 
-Decompose the brief into 3-8 **independent** research angles. Pull from these lenses as applicable: core facts/definitions · recent developments (last 12 months) · quantitative data/benchmarks · counter-arguments & failure cases · practitioner experience (forums, issues) · academic work · key players/alternatives.
+Decompose the brief into 3-8 **independent** research angles. Pull from these lenses as applicable: core facts/definitions · recent developments · quantitative data/benchmarks · counter-arguments & failure cases · practitioner experience (forums, issues) · academic work · key players/alternatives.
 
 List angles in `brief.md` under `## Angles`. For deep mode or contested topics, show the angle list to the user for a quick confirm before spending budget.
 
@@ -81,19 +81,18 @@ Finally, give the user a 5-10 line summary of key conclusions and the report pat
 
 ## Alternative: scripted workflow (unattended runs)
 
-The same pipeline exists as a deterministic workflow script at `/Users/mi/claude-workspace/.hordecode/workflows/deep-research-pro.js` — use it instead of the manual phases above when the run should be fully autonomous, resumable, or batch-invoked. It is convergent: re-running with the same `dir` skips completed phases (brief.md / plan.json / findings/F*.md / reflect.json / REPORT.md act as checkpoints).
+The same pipeline is available as the built-in `deep-research` workflow — use it instead of the manual phases above when the run should be fully autonomous or batch-invoked. Every artifact is written under `findings/<runId>/` (brief.md, plan.json, findings/F*.md, reflect.json, REPORT.md); a new run gets a fresh runId and never reuses a previous run's files.
 
-Invocation (workflow tool; custom scripts must be passed inline via `script`, not `name`):
+Invocation (workflow tool; run the built-in by name):
 
 ```
 workflow({
   operation: "run",
-  script: <full text of deep-research-pro.js, Read it first>,
-  workspace: "<ABS_DIR>",            # same value as args.dir
+  name: "deep-research",
   args: {
-    dir: "<ABS_DIR>",                # e.g. /path/to/research/<slug> — mkdir -p <ABS_DIR>/findings first
     question: "<refined research question>",
-    today: "<YYYY-MM-DD>",           # REQUIRED — run `date +%Y-%m-%d` first; sandbox has no Date
+    dir: "<ABS_DIR>",                # workspace root; artifacts go to <ABS_DIR>/findings/<runId>/
+    today: "<YYYY-MM-DD>",           # host injects it for built-in runs
     depth: "standard",               # quick | standard | deep
     context: "<audience/language notes, optional>"
   }
@@ -102,5 +101,6 @@ workflow({
 
 Notes:
 - Do HITL clarification BEFORE invoking (the script never asks the user); fold answers into `question`/`context`.
-- Interrupted or failed run? Re-invoke with identical args — it resumes from the last checkpoint. `workflow({operation:"resume", run_id})` also works.
-- Returns `{ angles, deltaAngles, findingsFiles, reviewCritical, report }`.
+- Interrupted or failed run? Re-invoke with the same `args.runId` (or `workflow({operation:"resume", run_id})`) to resume that run's directory; without a runId the host mints a fresh one.
+- If web search is unavailable and produces no sourced findings, the workflow fails with `research unavailable` instead of writing an unsourced report.
+- Returns `{ runId, outputDir, angles, deltaAngles, findingsFiles, reviewCritical, report }`.

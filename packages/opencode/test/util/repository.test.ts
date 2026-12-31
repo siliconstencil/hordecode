@@ -90,4 +90,25 @@ describe("util.repository", () => {
     expect(() => validateRepositoryBranch("bad branch")).toThrow("Branch must contain only alphanumeric characters")
     expect(() => validateRepositoryBranch("bad branch")).toThrow(InvalidRepositoryBranchError)
   })
+
+  test("reads HORDECODE_REPO_CLONE_GITHUB_BASE_URL before OPENCODE_", () => {
+    const previousHC = process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL
+    const previousOC = process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL
+    try {
+      delete process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL
+      delete process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL
+      process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL = "https://mirror.hc.example/"
+      expect(parseRemoteRepositoryReference("owner/repo").remote).toBe("https://mirror.hc.example/owner/repo.git")
+      delete process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL
+      process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL = "https://mirror.oc.example/"
+      expect(parseRemoteRepositoryReference("owner/repo").remote).toBe("https://mirror.oc.example/owner/repo.git")
+      process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL = "https://mirror.hc.example/"
+      expect(parseRemoteRepositoryReference("owner/repo").remote).toBe("https://mirror.hc.example/owner/repo.git")
+    } finally {
+      if (previousHC === undefined) delete process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL
+      else process.env.HORDECODE_REPO_CLONE_GITHUB_BASE_URL = previousHC
+      if (previousOC === undefined) delete process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL
+      else process.env.OPENCODE_REPO_CLONE_GITHUB_BASE_URL = previousOC
+    }
+  })
 })

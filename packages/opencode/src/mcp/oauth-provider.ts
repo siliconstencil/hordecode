@@ -2,7 +2,7 @@ import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.
 import type {
   OAuthClientMetadata,
   OAuthTokens,
-  OAuthClientInformation,
+  OAuthClientInformationMixed,
   OAuthClientInformationFull,
 } from "@modelcontextprotocol/sdk/shared/auth.js"
 import { Effect } from "effect"
@@ -22,6 +22,14 @@ export interface McpOAuthConfig {
 export interface McpOAuthCallbacks {
   onRedirect: (url: URL) => void | Promise<void>
 }
+
+const toStoredTokens = (tokens: OAuthTokens): McpAuth.Tokens => ({
+  accessToken: tokens.access_token,
+  refreshToken: tokens.refresh_token,
+  expiresAt: tokens.expires_in ? Date.now() / 1000 + tokens.expires_in : undefined,
+  scope: tokens.scope,
+  issuer: tokens.issuer,
+})
 
 export class McpOAuthProvider implements OAuthClientProvider {
   constructor(
@@ -55,13 +63,42 @@ export class McpOAuthProvider implements OAuthClientProvider {
     }
   }
 
-  async clientInformation(): Promise<OAuthClientInformation | undefined> {
-    if (this.config.clientId) {
-      return {
-        client_id: this.config.clientId,
-        client_secret: this.config.clientSecret,
-      }
+  // Hordecode-own: a client configured by hand is bound to the first authorization server that accepted it. Only the
+  // binding is stored (id and issuer, never the secret), so an MCP server that later names another authorization
+  // server does not receive the configured secret.
+  protected async configuredClient(): Promise<OAuthClientInformationMixed> {
+    return {
+      client_id: this.config.clientId!,
+      client_secret: this.config.clientSecret,
+      issuer: (await this.binding())?.issuer,
     }
+  }
+
+  protected async binding() {
+    const entry = await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl))
+    return entry?.clientInfo?.clientId === this.config.clientId ? entry?.clientInfo : undefined
+  }
+
+  protected toStoredClient(info: OAuthClientInformationFull): McpAuth.ClientInfo {
+    if (!this.config.clientId)
+      return {
+        clientId: info.client_id,
+        clientSecret: info.client_secret,
+        clientIdIssuedAt: info.client_id_issued_at,
+        clientSecretExpiresAt: info.client_secret_expires_at,
+        issuer: info.issuer,
+      }
+    // The SDK registers a new client when the binding does not match; storing it would erase the binding.
+    if (info.client_id !== this.config.clientId)
+      throw new Error(
+        `MCP server "${this.mcpName}" now uses the authorization server ${info.issuer}, not the one its configured clientId was used with. ` +
+          `If the server really moved, run: horde mcp logout ${this.mcpName}`,
+      )
+    return { clientId: info.client_id, issuer: info.issuer }
+  }
+
+  async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
+    if (this.config.clientId) return this.configuredClient()
 
     // Check stored client info (from dynamic registration)
     // Use getForUrl to validate credentials are for the current server URL
@@ -74,6 +111,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       return {
         client_id: entry.clientInfo.clientId,
         client_secret: entry.clientInfo.clientSecret,
+        issuer: entry.clientInfo.issuer,
       }
     }
 
@@ -83,16 +121,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   async saveClientInformation(info: OAuthClientInformationFull): Promise<void> {
     await Effect.runPromise(
-      this.auth.updateClientInfo(
-        this.mcpName,
-        {
-          clientId: info.client_id,
-          clientSecret: info.client_secret,
-          clientIdIssuedAt: info.client_id_issued_at,
-          clientSecretExpiresAt: info.client_secret_expires_at,
-        },
-        this.serverUrl,
-      ),
+      this.auth.updateClientInfo(this.mcpName, this.toStoredClient(info), this.serverUrl),
     )
   }
 
@@ -109,21 +138,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
         ? Math.max(0, Math.floor(entry.tokens.expiresAt - Date.now() / 1000))
         : undefined,
       scope: entry.tokens.scope,
+      issuer: entry.tokens.issuer,
     }
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
     await Effect.runPromise(
-      this.auth.updateTokens(
-        this.mcpName,
-        {
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token,
-          expiresAt: tokens.expires_in ? Date.now() / 1000 + tokens.expires_in : undefined,
-          scope: tokens.scope,
-        },
-        this.serverUrl,
-      ),
+      this.auth.updateTokens(this.mcpName, toStoredTokens(tokens), this.serverUrl),
     )
   }
 
@@ -171,6 +192,14 @@ export class McpOAuthProvider implements OAuthClientProvider {
   async invalidateCredentials(type: "all" | "client" | "tokens"): Promise<void> {
     const entry = await Effect.runPromise(this.auth.get(this.mcpName))
     if (!entry) return
+    // The SDK clears credentials on an invalid_client answer and retries at once. The binding of a configured client
+    // survives that, or a hostile authorization server could answer so and then receive the secret.
+    const binding = this.config.clientId ? await this.binding() : undefined
+    if (binding && type !== "tokens") {
+      const next = type === "all" ? { clientInfo: binding } : { ...entry, clientInfo: binding }
+      await Effect.runPromise(this.auth.set(this.mcpName, next, this.serverUrl))
+      return
+    }
     switch (type) {
       case "all":
         await Effect.runPromise(this.auth.remove(this.mcpName))
@@ -191,15 +220,13 @@ export class McpOAuthPendingProvider extends McpOAuthProvider {
   private pendingClientInfo?: OAuthClientInformationFull
   private pendingTokens?: OAuthTokens
 
-  override async clientInformation(): Promise<OAuthClientInformation | undefined> {
+  override async clientInformation(): Promise<OAuthClientInformationMixed | undefined> {
     if (!this.config.clientId) return this.pendingClientInfo
-    return {
-      client_id: this.config.clientId,
-      client_secret: this.config.clientSecret,
-    }
+    return this.configuredClient()
   }
 
   override async saveClientInformation(info: OAuthClientInformationFull): Promise<void> {
+    this.toStoredClient(info) // refuses a client that is not the configured one
     this.pendingClientInfo = info
   }
 
@@ -222,21 +249,8 @@ export class McpOAuthPendingProvider extends McpOAuthProvider {
       this.auth.set(
         this.mcpName,
         {
-          tokens: {
-            accessToken: this.pendingTokens.access_token,
-            refreshToken: this.pendingTokens.refresh_token,
-            expiresAt: this.pendingTokens.expires_in ? Date.now() / 1000 + this.pendingTokens.expires_in : undefined,
-            scope: this.pendingTokens.scope,
-          },
-          clientInfo:
-            this.pendingClientInfo && !this.config.clientId
-              ? {
-                  clientId: this.pendingClientInfo.client_id,
-                  clientSecret: this.pendingClientInfo.client_secret,
-                  clientIdIssuedAt: this.pendingClientInfo.client_id_issued_at,
-                  clientSecretExpiresAt: this.pendingClientInfo.client_secret_expires_at,
-                }
-              : undefined,
+          tokens: toStoredTokens(this.pendingTokens),
+          clientInfo: this.pendingClientInfo ? this.toStoredClient(this.pendingClientInfo) : this.config.clientId ? await this.binding() : undefined,
         },
         this.serverUrl,
       ),

@@ -469,6 +469,117 @@ describe("plugin.codex", () => {
       { authorization: `Bearer ${refreshedAccess}`, accountId: "acc-123", residency: "eu" },
     ])
   })
+
+  test("bounds a hung Codex token refresh and names Codex", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        return new Promise<Response>((_, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason))
+        })
+      },
+    })
+    const hooks = await CodexAuthPlugin(
+      {
+        client: { auth: { set: async () => {} } } as never,
+        project: {} as never,
+        directory: "",
+        worktree: "",
+        experimental_workspace: { register() {} },
+        serverUrl: new URL("https://example.com"),
+        $: {} as never,
+      },
+      {
+        issuer: server.url.origin,
+        codexApiEndpoint: "http://127.0.0.1:1/never",
+        timeoutMs: 50,
+      },
+    )
+    const loaded = await hooks.auth!.loader!(
+      async () => ({ type: "oauth" as const, refresh: "refresh-old", access: "", expires: 0 }),
+      {} as never,
+    )
+    const started = Date.now()
+    await expect(loaded.fetch!("https://api.openai.com/v1/responses")).rejects.toThrow(
+      /Codex sign-in refresh timed out\. Run \/connect openai/,
+    )
+    expect(Date.now() - started).toBeLessThan(2000)
+  })
+
+  test("stops headless device polling at expires_in and reports expiry", async () => {
+    const originalFetch = globalThis.fetch
+    let tokenPolls = 0
+    globalThis.fetch = (async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("/api/accounts/deviceauth/usercode")) {
+        return Response.json({ device_auth_id: "dev", user_code: "CODE", interval: "1", expires_in: 0.05 })
+      }
+      if (url.includes("/api/accounts/deviceauth/token")) {
+        tokenPolls += 1
+        return Response.json({ error: "authorization_pending" }, { status: 403 })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    }) as typeof fetch
+    try {
+      const hooks = await CodexAuthPlugin({} as never)
+      const method = hooks.auth!.methods.find(
+        (item): item is Extract<typeof item, { type: "oauth" }> =>
+          item.type === "oauth" && item.label === "ChatGPT Pro/Plus (headless)",
+      )!
+      const authorization = await method.authorize!()
+      if (authorization.method !== "auto") throw new Error("Unexpected authorization method")
+      const started = Date.now()
+      const result = await authorization.callback()
+      expect(result).toEqual({
+        type: "failed",
+        message: "Codex device authorization expired. Run /connect openai again.",
+      })
+      expect(Date.now() - started).toBeLessThan(2000)
+      expect(tokenPolls).toBe(1)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test("defaults headless device polling to 5 minutes when expires_in is omitted", async () => {
+    const originalFetch = globalThis.fetch
+    const originalNow = Date.now
+    let now = 1_700_000_000_000
+    Date.now = () => now
+    let tokenPolls = 0
+    globalThis.fetch = (async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("/api/accounts/deviceauth/usercode")) {
+        return Response.json({ device_auth_id: "dev", user_code: "CODE", interval: "1" })
+      }
+      if (url.includes("/api/accounts/deviceauth/token")) {
+        tokenPolls += 1
+        return Response.json({ authorization_code: "auth-code", code_verifier: "verifier" })
+      }
+      if (url.endsWith("/oauth/token")) {
+        return Response.json({ access_token: "AT", refresh_token: "RT", expires_in: 3600 })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    }) as typeof fetch
+    try {
+      const hooks = await CodexAuthPlugin({} as never)
+      const method = hooks.auth!.methods.find(
+        (item): item is Extract<typeof item, { type: "oauth" }> =>
+          item.type === "oauth" && item.label === "ChatGPT Pro/Plus (headless)",
+      )!
+      const authorization = await method.authorize!()
+      if (authorization.method !== "auto") throw new Error("Unexpected authorization method")
+      now += 5 * 60 * 1000 + 1
+      expect(await authorization.callback()).toEqual({
+        type: "failed",
+        message: "Codex device authorization expired. Run /connect openai again.",
+      })
+      expect(tokenPolls).toBe(0)
+    } finally {
+      globalThis.fetch = originalFetch
+      Date.now = originalNow
+    }
+  })
 })
 
 async function waitFor(predicate: () => boolean) {

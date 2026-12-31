@@ -1,5 +1,9 @@
+import { PeerPresence } from "@/peer/presence"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { NON_INTERACTIVE_REJECTION } from "../../permission/non-interactive"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+// Kill tracked detached shell groups on one-shot signal exit; MiMo v0.1.12 packages/opencode/src/cli/cmd/run.ts:727 has no exit cleanup.
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 // CLI entry point for `opencode run` and `opencode --mini`.
 //
 // Handles three modes:
@@ -23,15 +27,22 @@ import { effectCmd } from "../effect-cmd"
 import { armShutdownWatchdog } from "../run-shutdown"
 // Fork: exit drain of in-flight checkpoint writers from MiMo v0.1.11 packages/opencode/src/cli/bootstrap.ts:27.
 import { drainCheckpointWriters } from "../checkpoint-drain"
-import { CHECKPOINT_DRAIN_SIGNAL_TIMEOUT_MS, installCheckpointDrainSignalHandlers } from "../checkpoint-signal"
+import { CHECKPOINT_DRAIN_SIGNAL_TIMEOUT_MS, installCheckpointDrainSignalHandlers, installRunInterruptSignalHandlers } from "../checkpoint-signal"
+// Shared interrupted-run settle for run and serve signal exits.
+import { settleInterruptedRun } from "../run-state-settle"
 // Fork: the signal exit flushes the last OTLP span batch like packages/opencode/src/index.ts:162.
 import { Otlp } from "@opencode-ai/core/observability/otlp"
 import { AppRuntime } from "@/effect/app-runtime"
+import { PeerIdentity } from "@/peer/identity"
+import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { EOL } from "os"
 import { Filesystem } from "@/util/filesystem"
 import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
+import type { SessionID } from "@opencode-ai/core/session/schema"
 import { FormatError, FormatUnknownError } from "../error"
+import { readPipedStdin } from "./run-piped-stdin"
 import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { errorMessage } from "@/util/error"
 
 type ModelInput = Parameters<OpencodeClient["session"]["prompt"]>[0]["model"]
 
@@ -64,6 +75,12 @@ type FilePart = {
 }
 
 const ATTACH_FILE_MAX_BYTES = 10 * 1024 * 1024
+// Bound one-shot signal cleanup; MiMo v0.1.12 packages/opencode/src/cli/cmd/run.ts:727 dies without settling the turn.
+const RUN_SIGNAL_CLEANUP_TIMEOUT_MS = 2_000
+// The abort RPC waits for the
+// session's durable event commit, which retries up to 120 s under a writer
+// lock; cap it inside the 2 s signal budget.
+const RUN_SIGNAL_ABORT_TIMEOUT_MS = 400
 
 type Inline = {
   icon: string
@@ -130,6 +147,23 @@ async function toolError(part: ToolPart) {
   }
 }
 
+// Text a non-interactive run returns to the model for a refused permission ask. A doom_loop ask gets none: its
+// rejection is meant to stop the repeating call (processor.ts catches only RejectedError there).
+export function nonInteractiveRejection(permission: string, patterns: readonly string[]): string | undefined {
+  if (permission === "doom_loop") return undefined
+  if (permission === "webfetch_local")
+    return NON_INTERACTIVE_REJECTION + "Loopback and private addresses are not fetched in a non-interactive run. They are allowed with HORDECODE_WEBFETCH_ALLOW_LOCAL=1 or the permission.webfetch_local config key. Continue without this address."
+  if (permission === "session_contact")
+    return NON_INTERACTIVE_REJECTION + "Reaching another conversation needs its user's agreement, and nobody can give it in a non-interactive run. The permission.session_contact config key allows it. Continue without that session."
+  // Hordecode-own (session_approval consent): answering or pre-approving a child's permission question needs the user.
+  if (permission === "session_approval")
+    return NON_INTERACTIVE_REJECTION + "Answering a child's permission question needs the user's agreement, and nobody can give it in a non-interactive run. The permission.session_approval config key allows it. Leave the pending question for the user."
+  if (permission === "bash_publish")
+    return NON_INTERACTIVE_REJECTION + "Pushing and publishing need the user's agreement, and nobody can give it in a non-interactive run. The permission.bash_publish config key allows it. Leave the push or publish to the user and report what is ready."
+  const what = patterns.length ? `${permission} (${patterns.join(", ")})` : permission
+  return `${NON_INTERACTIVE_REJECTION}permission for ${what} was refused: this is a non-interactive run and nobody can approve it. Continue without this action: use a tool or path the current permissions allow, or report what is blocked.`
+}
+
 export const RunCommand = effectCmd({
   command: "run [message..]",
   describe: "run hordecode with a message",
@@ -142,7 +176,7 @@ export const RunCommand = effectCmd({
   builder: (yargs: Argv) =>
     yargs
       .positional("message", {
-        describe: "message to send",
+        describe: "message to send; piped input is added to it, or is the message when none is given",
         type: "string",
         array: true,
         default: [],
@@ -284,6 +318,8 @@ export const RunCommand = effectCmd({
     yield* Effect.promise(async () => {
       const rawMessage = [...args.message, ...(args["--"] || [])].join(" ")
       const interactive = args.mini
+      // Hordecode-own (peer relay): a headless run has nobody to show another session's permission ask to.
+      if (!interactive && !args.attach) PeerPresence.headless = true
       const auto = args.auto || args.yolo || args["dangerously-skip-permissions"]
       const thinking = interactive ? (args.thinking ?? true) : (args.thinking ?? false)
       const die = (message: string): never => {
@@ -426,7 +462,9 @@ export const RunCommand = effectCmd({
         }
       }
 
-      const piped = process.stdin.isTTY ? undefined : await Bun.stdin.text()
+      const piped = process.stdin.isTTY
+        ? undefined
+        : await readPipedStdin(process.stdin, { bounded: Boolean(message.trim() || args.command) })
       message = resolveRunInput(message, piped) ?? ""
       const initialInput = resolveRunInput(rawMessage, piped)
 
@@ -535,7 +573,9 @@ export const RunCommand = effectCmd({
         })
         const id = result.data?.id
         if (!id) {
-          return
+          // Not "Session not found": the server says why it could not make one (a full disk, a broken config).
+          UI.error(`The session could not be created: ${errorMessage(result.error)}`)
+          process.exit(1)
         }
 
         return {
@@ -814,6 +854,13 @@ export const RunCommand = effectCmd({
               break
             }
 
+            // Hordecode-own: a wait for a rate limit or a busy provider looked like a hang (upstream 1.19.6 prints nothing).
+            if (event.type === "session.status" && event.properties.sessionID === sessionID && event.properties.status.type === "retry") {
+              const { message, attempt, next } = event.properties.status
+              const seconds = Math.max(0, Math.ceil((next - Date.now()) / 1000))
+              process.stderr.write(`Waiting ${seconds} s, then trying again (attempt ${attempt}): ${message}${EOL}`)
+            }
+
             if (event.type === "permission.asked") {
               const permission = event.properties
               if (!sessions.has(permission.sessionID)) continue
@@ -823,6 +870,7 @@ export const RunCommand = effectCmd({
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "once",
+                  automatic: true,
                 })
               } else {
                 UI.println(
@@ -832,9 +880,14 @@ export const RunCommand = effectCmd({
                       forced ? "forced ask cannot be auto-approved" : "auto-rejecting"
                     }`,
                 )
+                const rejection = nonInteractiveRejection(permission.permission, permission.patterns)
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "reject",
+                  // Fork delta (upstream 1.19.6 run.ts:806-809 rejects with no message, which ends the step as a
+                  // RejectedError): a message makes every rejection a correction, so the model gets an error result
+                  // for that call and the turn continues without the refused action.
+                  ...(rejection ? { message: rejection } : {}),
                 })
               }
             }
@@ -850,27 +903,130 @@ export const RunCommand = effectCmd({
         await share(client, sessionID)
 
         if (!interactive) {
-          const events = await client.event.subscribe()
-          const completed = loop(client, events).catch((e) => {
-            console.error(e)
-            process.exitCode = 1
-            return e
-          })
-          async function finish() {
-            if (args.attach) return
-            const error = await completed
-            if (error) process.exitCode = 1
+          // Report failed MCP servers on stderr in run mode; TUI shows them,
+          // MiMo v0.1.12 packages/opencode/src/cli/cmd/run.ts:727 does not.
+          const mcpStatus = await client.mcp.status({ wait: "true" }).catch(() => undefined)
+          for (const [name, status] of Object.entries(mcpStatus?.data ?? {})) {
+            if (status.status !== "failed") continue
+            const error = status.error.replace(/\s+/g, " ").trim()
+            process.stderr.write(`Warning: MCP server "${name}" failed to start${error ? `: ${error}` : ""}\n`)
           }
+          let interrupted = false
+          let cleanup: Promise<unknown> = Promise.resolve()
+          // Settle interrupted tool parts, run state, and supervisor rows directly on
+          // SIGINT/SIGTERM, bounded under 5s; the first settle uses a short 100 ms
+          // busy_timeout so it waits for the killed tool child to release the lock while
+          // bounding signal latency; MiMo v0.1.12 packages/opencode/src/cli/cmd/run.ts:727
+          // exits mid-turn with no cleanup.
+          // The registry instance id is read ahead of the signal so the handler stays synchronous.
+          let supervisorInstanceID: string | undefined
+          void AppRuntime.runPromise(
+            SupervisorRegistryService.Service.use((registry) => Effect.succeed(registry.instanceID)),
+          ).then(
+            (id) => {
+              supervisorInstanceID = id
+            },
+            () => undefined,
+          )
+          const settleLocalRunState = (busyTimeoutMs: number) => {
+            if (args.attach) return
+            settleInterruptedRun({
+              sessionID: sessionID as SessionID,
+              owner: PeerIdentity.id,
+              supervisorInstanceID,
+              busyTimeoutMs,
+            })
+          }
+          const removeInterruptHandlers = installRunInterruptSignalHandlers({
+            interrupt: () => {
+              interrupted = true
+              const deadline = Date.now() + RUN_SIGNAL_CLEANUP_TIMEOUT_MS
+              // Keep abort inside the 2 s
+              // signal budget so the final settle still fits after it.
+              const remaining = () => Math.max(0, deadline - Date.now())
+              const bound = <T>(work: Promise<T>, fallback: T, timeoutMs: number) =>
+                Promise.race([
+                  work,
+                  new Promise<T>((resolve) =>
+                    setTimeout(() => resolve(fallback), Math.min(timeoutMs, remaining())),
+                  ),
+                ])
+              // Settle before any await: a repeat signal (GNU timeout sends the pid
+              // signal then the group signal back to back) can exit at once.
+              const killed = CrossSpawnSpawner.killTrackedProcessGroups().catch(() => undefined)
+              settleLocalRunState(100)
+              cleanup = (async () => {
+                await bound(killed, undefined, remaining())
+                await bound(
+                  Promise.resolve()
+                    .then(() => client.session.abort({ sessionID }))
+                    .then(
+                      () => undefined,
+                      () => undefined,
+                    ),
+                  undefined,
+                  RUN_SIGNAL_ABORT_TIMEOUT_MS,
+                )
+                settleLocalRunState(Math.min(1000, remaining()))
+              })()
+              return cleanup
+            },
+            exit: (code) => {
+              process.exitCode = code
+              void Otlp.flush().finally(() => process.exit(code))
+            },
+          })
+          try {
+            const events = await client.event.subscribe()
+            const completed = loop(client, events).catch((e) => {
+              console.error(e)
+              process.exitCode = 1
+              return e
+            })
+            async function finish() {
+              if (args.attach) return
+              const error = await completed
+              if (interrupted) {
+                await cleanup
+                return
+              }
+              if (error) process.exitCode = 1
+            }
 
-          if (args.command) {
-            const result = await client.session.command({
+            if (args.command) {
+              const result = await client.session.command({
+                sessionID,
+                agent,
+                model: args.model,
+                command: args.command,
+                arguments: message,
+                variant: args.variant,
+              })
+              if (interrupted) {
+                await cleanup
+                return
+              }
+              if (result.error) {
+                if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
+                process.exitCode = 1
+                return
+              }
+              await finish()
+              return
+            }
+
+            const model = pick(args.model)
+            const result = await client.session.prompt({
               sessionID,
               agent,
-              model: args.model,
-              command: args.command,
-              arguments: message,
+              model,
               variant: args.variant,
+              parts: [...files, { type: "text", text: message }],
             })
+            if (interrupted) {
+              await cleanup
+              return
+            }
             if (result.error) {
               if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
               process.exitCode = 1
@@ -878,22 +1034,12 @@ export const RunCommand = effectCmd({
             }
             await finish()
             return
+          } catch (error) {
+            if (!interrupted) throw error
+            await cleanup
+          } finally {
+            removeInterruptHandlers()
           }
-
-          const model = pick(args.model)
-          const result = await client.session.prompt({
-            sessionID,
-            agent,
-            model,
-            variant: args.variant,
-            parts: [...files, { type: "text", text: message }],
-          })
-          if (result.error) {
-            if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-            process.exitCode = 1
-            return
-          }
-          await finish()
           return
         }
 
@@ -995,9 +1141,12 @@ export const RunCommand = effectCmd({
         void Otlp.flush().finally(() => process.exit(code))
       },
     })
+    // The answer is out, but the process may stay for a minute; without a word that reads as a hang.
+    const notice = setTimeout(() => process.stderr.write("Finishing background work. Ctrl+C ends it now." + EOL), 3_000)
     try {
       yield* drainCheckpointWriters()
     } finally {
+      clearTimeout(notice)
       removeSignalHandlers()
     }
   // Bound the unbounded dispose in effect-cmd.ts; upstream v1.19.5 cli/cmd/tui.ts:265 uses withTimeout(..., 5000) for the worker.

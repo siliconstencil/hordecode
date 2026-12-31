@@ -234,6 +234,7 @@ function withProject<A, E, E2 = never>(
     const directory = yield* tmpdirScoped({
       git: options.git ?? false,
       config: { formatter: false, lsp: false, ...options.config },
+      trust: true,
     })
     yield* options.setup?.(directory) ?? Effect.void
     return yield* run({ sdk: yield* client(serverPath, directory), directory })

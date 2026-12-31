@@ -1,10 +1,14 @@
+import { toolInputRunaway } from "./degenerate-step"
+import { abortReason } from "./stop-reason"
 import * as CacheWatch from "./cache-watch"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { createRepetitionMonitor } from "./degenerate-step"
+// MiMo 0.1.12 packages/opencode/src/session/processor.ts:27 (text n-gram monitor).
+import { createTextNgramMonitor } from "@opencode-ai/core/session/prompt/text-ngram-detection"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Layer, Context, Option, Scope, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import type { ModelMessage } from "ai"
 import { Agent } from "@/agent/agent"
@@ -21,11 +25,14 @@ import { PartID } from "./schema"
 import { Token } from "@/util/token"
 import type { SessionID } from "./schema"
 import { SessionRetry } from "./retry"
+import { SessionToolChoice } from "./tool-choice"
+import { confirmsToolCalls } from "./llm/tool-release"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
+import { askTimeoutNoteText, duration as askDuration, parseAskTimeout } from "./ask-timeout-note"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Bus } from "@opencode-ai/bus"
@@ -38,8 +45,8 @@ import { chatSpanAttributes, chatSpanName, recordChatMetrics, type ChatSpanInput
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Otlp } from "@opencode-ai/core/observability/otlp"
 import { healDsmlToolCalls, type DsmlCall } from "@opencode-ai/core/session/dsml"
+import { DOOM_LOOP_THRESHOLD, isDoomLoop } from "./doom-loop"
 
-const DOOM_LOOP_THRESHOLD = 3
 
 // Type extraction helpers for version mismatches between opencode and core
 function extractModelId(model: unknown): string | null {
@@ -77,7 +84,27 @@ function describeTryBest(incident: TryBestIncident) {
   if (incident.reason === "bash_retry") return `The same failing command was retried ${incident.evidence.count} times without an intervening successful edit.`
   return `${incident.evidence.count} consecutive ${incident.evidence.action ?? "same-kind"} actions made no observable progress.`
 }
-export type Result = "compact" | "stop" | "continue"
+export const rollbackStepParts = Effect.fn("SessionProcessor.rollbackStepParts")(function* (input: {
+  getPart: (partID: PartID) => Effect.Effect<SessionV1.Part | undefined>
+  removePart: (partID: PartID) => Effect.Effect<unknown>
+  partIDs: readonly PartID[]
+}) {
+  yield* Effect.forEach(
+    input.partIDs,
+    (partID) =>
+      Effect.gen(function* () {
+        const part = yield* input.getPart(partID)
+        // MiMo 0.1.12 packages/opencode/src/session/processor.ts:820-832.
+        // Deviation: keep tool parts that already left `pending` so a completed side effect
+        // keeps its record when the step is retried; remove all other step parts.
+        if (part?.type === "tool" && part.state.status !== "pending") return
+        yield* input.removePart(partID).pipe(Effect.ignore)
+      }),
+    { discard: true },
+  )
+})
+
+export type Result = "compact" | "stop" | "continue" | "text-repeat" | "recover"
 
 function coerceStringifiedJSON(value: unknown): unknown {
   if (typeof value === "string") {
@@ -168,7 +195,7 @@ export type ReplayInput = {
   providerMetadata?: Record<string, any>
   tools: Record<string, { execute?: (input: Record<string, unknown>, options: Record<string, unknown>) => Promise<unknown> }>
   messages: ModelMessage[]
-  selection?: { winner: number; total: number }
+  selection?: { winner: number; total: number; unjudged?: boolean }
   thinkingMs?: number
   overhead?: { cost: number; tokensIn: number; tokensOut: number }
 }
@@ -190,6 +217,7 @@ export interface Handle {
   ) => Effect.Effect<void>
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
   readonly replay: (input: ReplayInput) => Effect.Effect<Result>
+  readonly recoveryError?: SessionV1.Assistant["error"]
 }
 
 type Input = {
@@ -222,6 +250,15 @@ interface ProcessorContext extends Input {
   stepFinished: boolean
   monitoring: boolean
   sawToolCall: boolean
+  // Bytes and start time of each streaming tool-call input.
+  toolInput: Map<string, { bytes: number; start: number }>
+  // Tool calls already checked for doom_loop in the current step (one ask per step).
+  doomLoopChecked: Set<string>
+  sawVisibleText: boolean
+  retryStop?: SessionRetry.PolicyStop
+  // A transient/capacity failure after streamed output: the typed error to surface if the
+  // loop's bounded continuation is exhausted, instead of ending this step.
+  recoveryError?: SessionV1.Assistant["error"]
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   stopReason?: string | null
@@ -230,6 +267,12 @@ interface ProcessorContext extends Input {
   tools?: ReplayInput["tools"]
   /** The calls of a healed DSML envelope, waiting to run. */
   healed?: DsmlCall[]
+  // MiMo 0.1.12 packages/opencode/src/session/processor.ts:820-832 (roll back
+  // the parts created by a step whose stream errored, so the retry does not stack on them).
+  stepPartIds: SessionV1.ToolPart["id"][]
+  // MiMo 0.1.12 packages/opencode/src/session/processor.ts:183,239 (text n-gram cut).
+  textNgramRepeat: boolean
+  textNgramMonitor: ReturnType<typeof createTextNgramMonitor>
 }
 
 type StreamEvent = LLMEvent
@@ -253,6 +296,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const bus = yield* Bus.Service
     const database = yield* Database.Service
+    const turnBudgets = new Map<string, { turnID: string; budget: SessionRetry.TurnBudget }>()
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
@@ -273,10 +317,18 @@ const layer = Layer.effect(
         stepFinished: false,
         monitoring: false,
         sawToolCall: false,
+        toolInput: new Map(),
+        doomLoopChecked: new Set(),
+        sawVisibleText: false,
+        retryStop: undefined,
+        recoveryError: undefined,
         currentText: undefined,
         reasoningMap: {},
         tools: undefined,
         healed: undefined,
+        stepPartIds: [],
+        textNgramRepeat: false,
+        textNgramMonitor: createTextNgramMonitor(),
       }
       let aborted = false
       // F4b: one monitor per processor, reset for every step.
@@ -417,6 +469,33 @@ const layer = Layer.effect(
         yield* settleToolCall(toolCallID)
       })
 
+      const writeAskTimeoutNote = Effect.fn("SessionProcessor.writeAskTimeoutNote")(function* (
+        messageID: SessionV1.Info["id"],
+        text: string,
+        meta: Record<string, unknown>,
+        key: "permissionTimeout" | "permissionRejected" = "permissionTimeout",
+      ) {
+        const enabled = yield* config.get().pipe(
+          Effect.map((c) => c.notices !== false),
+          Effect.orElseSucceed(() => true),
+        )
+        if (!enabled) return
+        const now = Date.now()
+        yield* session
+          .updatePart({
+            id: PartID.ascending(),
+            messageID,
+            sessionID: ctx.assistantMessage.sessionID,
+            type: "text",
+            text: `permission: ${text}`,
+            synthetic: true,
+            ignored: true,
+            time: { start: now, end: now },
+            metadata: { [key]: meta },
+          })
+          .pipe(Effect.ignore)
+      })
+
       const failToolCall = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
         const match = yield* readToolCall(toolCallID)
         if (!match || match.part.state.status !== "running") return false
@@ -435,7 +514,22 @@ const layer = Layer.effect(
           },
         })
         yield* detectTryBest(part)
+        // Hordecode: an unanswered permission prompt that timed out gets one visible info note next to the row
+        // (one per tool call: failToolCall returns early once the part is no longer running).
+        const timedOut = part.state.status === "error" ? parseAskTimeout(part.tool, part.state.error) : undefined
+        if (timedOut) yield* writeAskTimeoutNote(part.messageID, askTimeoutNoteText(timedOut), { ...timedOut, callID: part.callID })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
+          // Hordecode-own: the rejection ends the turn without a reply of the model, so one line says why it
+          // stopped. One Reject answers every waiting call; only the first of them writes it.
+          if (ctx.shouldBreak && !ctx.blocked)
+            yield* writeAskTimeoutNote(
+              part.messageID,
+              error instanceof Question.RejectedError
+                ? "The question was dismissed, so the turn stopped. Send a message to go on."
+                : `${part.tool} was rejected, so the turn stopped. Send a message to go on.`,
+              { tool: part.tool, callID: part.callID },
+              "permissionRejected",
+            )
           ctx.blocked = ctx.shouldBreak
           if (ctx.blocked) {
             ctx.stopReason = "permission_deny"
@@ -485,6 +579,7 @@ const layer = Layer.effect(
           state: { status: "pending", input: {}, raw: "" },
           metadata: input.providerExecuted ? { providerExecuted: true } : undefined,
         } satisfies SessionV1.ToolPart)
+        ctx.stepPartIds.push(part.id)
         ctx.toolcalls[input.id] = {
           done: yield* Deferred.make<void>(),
           partID: part.id,
@@ -517,6 +612,26 @@ const layer = Layer.effect(
         }
       }
 
+      // MiMo 0.1.12 packages/opencode/src/session/processor.ts:404-407 (during-stream n-gram check).
+      const checkTextNgram = Effect.fnUntraced(function* (text: string) {
+        if (!ctx.monitoring || ctx.textNgramRepeat || !ctx.textNgramMonitor) return
+        if (!ctx.textNgramMonitor.append(text)) return
+        ctx.textNgramRepeat = true
+        const now = Date.now()
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: ctx.assistantMessage.id,
+          sessionID: ctx.assistantMessage.sessionID,
+          type: "text",
+          text: "",
+          synthetic: true,
+          ignored: true,
+          time: { start: now, end: now },
+          metadata: { textNgramRepeat: true },
+        } satisfies SessionV1.TextPart)
+        yield* Effect.logInfo("text-ngram:cut", { "session.id": ctx.sessionID })
+      })
+
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         // F4c: a cut can end the step before any step-finish; keep the last usage the provider sent.
         if ((value as { usage?: Usage }).usage) ctx.partialUsage = (value as { usage: Usage }).usage
@@ -533,6 +648,7 @@ const layer = Layer.effect(
               metadata: value.providerMetadata,
             }
             yield* session.updatePart(ctx.reasoningMap[value.id])
+            ctx.stepPartIds.push(ctx.reasoningMap[value.id].id)
             return
 
           case "reasoning-delta":
@@ -547,6 +663,8 @@ const layer = Layer.effect(
               field: "text",
               delta: value.text,
             })
+
+            yield* checkTextNgram(value.text)
 
             // F4b: never cut after a tool call, while a DSML envelope is streaming, or on a replay.
             if (ctx.monitoring && !ctx.repetitionCut && !ctx.sawToolCall && !value.text.includes("\uFF5CDSML\uFF5C") && repetition.append(value.text)) {
@@ -581,9 +699,18 @@ const layer = Layer.effect(
             yield* ensureToolCall(value)
             return
 
-          case "tool-input-delta":
+          case "tool-input-delta": {
+            // Hordecode-own: a model streamed one `compress` call's arguments for 9+ min
+            // (5 MB); bytes kept arriving, so the chunk timeout never fired and the turn looked frozen. One tool
+            // input is capped by size and time; the turn stops with a message that names the tool.
+            const seen = ctx.toolInput.get(value.id) ?? { bytes: 0, start: Date.now() }
+            seen.bytes += value.text.length
+            ctx.toolInput.set(value.id, seen)
+            const runaway = toolInputRunaway(seen, Date.now())
+            if (runaway) throw new Error(runaway)
             yield* ensureToolCall(value)
             return
+          }
 
           case "tool-input-end": {
             yield* ensureToolCall(value)
@@ -614,25 +741,26 @@ const layer = Layer.effect(
                 : value.providerMetadata,
             }))
 
-            const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
+            // Hordecode-own (doom_loop unit, session/doom-loop.ts): count consecutive steps, not the
+            // parallel calls of one step; departs from opencode 1.19.6 session/processor.ts:353-369.
+            const signature = `${value.name}\u0000${JSON.stringify(input)}`
+            if (ctx.doomLoopChecked.has(signature)) return
+            ctx.doomLoopChecked.add(signature)
+            const recent = yield* MessageV2.page({
+              sessionID: ctx.assistantMessage.sessionID,
+              limit: DOOM_LOOP_THRESHOLD + 1,
+              agentID: ctx.assistantMessage.agentID ?? "main",
+            }).pipe(
               Effect.provideService(Database.Service, database),
+              Effect.catch(() => Effect.succeed({ items: [] as Parameters<typeof isDoomLoop>[0][number][] })),
             )
-            const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)
-
-            if (
-              recentParts.length !== DOOM_LOOP_THRESHOLD ||
-              !recentParts.every(
-                (part) =>
-                  part.type === "tool" &&
-                  part.tool === value.name &&
-                  part.state.status !== "pending" &&
-                  JSON.stringify(part.state.input) === JSON.stringify(input),
-              )
-            ) {
-              return
-            }
+            if (!isDoomLoop(recent.items, ctx.assistantMessage.id, value.name, input)) return
 
             const agent = yield* agents.get(ctx.assistantMessage.agent)
+            // Hordecode-own: the session's own rules count as for every other tool ask (session/tools.ts:159);
+            // opencode 1.19.6 session/processor.ts:377 passes agent.permission only, which ignored a session
+            // allow-all once repeats across steps could reach this ask.
+            const info = yield* session.get(ctx.assistantMessage.sessionID).pipe(Effect.option)
             yield* permission
               .ask({
                 permission: "doom_loop",
@@ -640,15 +768,24 @@ const layer = Layer.effect(
                 sessionID: ctx.assistantMessage.sessionID,
                 metadata: { tool: value.name, input },
                 always: [value.name],
-                ruleset: agent.permission,
+                ruleset: Agent.runtimePermission(agent, Option.isSome(info) ? info.value.permission : undefined),
               })
               .pipe(
                 Effect.catchIf(
                   (error) =>
                     error instanceof PermissionV1.DeniedError ||
-                    error instanceof PermissionV1.RejectedError,
-                  () =>
-                    Effect.sync(() => {
+                    error instanceof PermissionV1.RejectedError ||
+                    // Hordecode-own: an unanswered ask (permission/index.ts timeout) stops as a doom_loop too.
+                    error instanceof PermissionV1.TimeoutError,
+                  (error) =>
+                    Effect.gen(function* () {
+                      // Hordecode: an unanswered repeated-call ask stops the turn; leave one visible note.
+                      if (error instanceof PermissionV1.TimeoutError)
+                        yield* writeAskTimeoutNote(
+                          ctx.assistantMessage.id,
+                          `The repeated-call prompt for ${value.name} timed out after ${askDuration(error.seconds)}; the turn stopped.`,
+                          { tool: value.name, seconds: error.seconds, command: false, doomLoop: true },
+                        )
                       ctx.stopReason = "doom_loop"
                       ctx.stopErrorType = "doom_loop"
                       ctx.blocked = ctx.shouldBreak
@@ -699,16 +836,19 @@ const layer = Layer.effect(
           case "provider-error":
             throw new Error(value.message)
 
-          case "step-start":
+          case "step-start": {
+            ctx.doomLoopChecked.clear()
             if (!ctx.snapshot) ctx.snapshot = yield* snapshot.track()
-            yield* session.updatePart({
+            const part = yield* session.updatePart({
               id: PartID.ascending(),
               messageID: ctx.assistantMessage.id,
               sessionID: ctx.sessionID,
               snapshot: ctx.snapshot,
               type: "step-start",
             })
+            ctx.stepPartIds.push(part.id)
             return
+          }
 
           case "step-finish": {
             // F4c: a real step-finish owns the accounting; the cut path below must not add a second one.
@@ -735,6 +875,9 @@ const layer = Layer.effect(
               metadata: value.providerMetadata,
             })
             ctx.assistantMessage.finish = value.reason
+            // Hordecode: persist the provider raw finish reason for diagnostics.
+            const rawFinish = (value as { rawFinish?: unknown }).rawFinish
+            if (typeof rawFinish === "string" && rawFinish.length > 0) ctx.assistantMessage.rawFinish = rawFinish
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             if (ctx.model.cost.cache.read > 0 && CacheWatch.observe(ctx.assistantMessage.sessionID, usage.tokens)) {
@@ -836,11 +979,13 @@ const layer = Layer.effect(
               metadata: value.providerMetadata,
             }
             yield* session.updatePart(ctx.currentText)
+            ctx.stepPartIds.push(ctx.currentText.id)
             return
 
           case "text-delta":
             if (!ctx.currentText) return
             ctx.currentText.text += value.text
+            if (value.text.length > 0) ctx.sawVisibleText = true
             if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
             yield* session.updatePartDelta({
               sessionID: ctx.currentText.sessionID,
@@ -849,6 +994,8 @@ const layer = Layer.effect(
               field: "text",
               delta: value.text,
             })
+
+            yield* checkTextNgram(value.text)
 
             // F4b: never cut after a tool call, while a DSML envelope is streaming, or on a replay.
             if (ctx.monitoring && !ctx.repetitionCut && !ctx.sawToolCall && !value.text.includes("\uFF5CDSML\uFF5C") && repetition.append(value.text)) {
@@ -1069,17 +1216,50 @@ const layer = Layer.effect(
           // DBX: name the native lock cause and the operation in the log too.
           database: databaseErrorInfo(e),
         })
-        const error = parse(e)
-        if (SessionV1.ContextOverflowError.isInstance(error)) {
+        const original = parse(e)
+        if (SessionV1.ContextOverflowError.isInstance(original)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
-            ctx.assistantMessage.error = error
+            ctx.assistantMessage.error = original
             ctx.assistantMessage.finish = "error"
-            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error: original })
             yield* status.set(ctx.sessionID, { type: "idle" })
             return
           }
           ctx.needsCompaction = true
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error: original })
+          return
+        }
+        const api = SessionV1.APIError.isInstance(original) ? original.data : undefined
+        const stop = ctx.retryStop
+        const error =
+          stop && (api || stop.class !== "permanent")
+            ? (new SessionV1.APIError({
+                message: stop.message,
+                ...(api?.statusCode !== undefined ? { statusCode: api.statusCode } : {}),
+                isRetryable: false,
+                ...(api?.responseHeaders ? { responseHeaders: api.responseHeaders } : {}),
+                ...(api?.responseBody !== undefined ? { responseBody: api.responseBody } : {}),
+                metadata: {
+                  ...api?.metadata,
+                  retryClass: stop.class,
+                  retryStop: stop.reason,
+                  ...(stop.resetAt !== undefined ? { resetAt: String(stop.resetAt) } : {}),
+                  ...(stop.action ? { action: JSON.stringify(stop.action) } : {}),
+                },
+              }).toObject() as NonNullable<typeof ctx.assistantMessage.error>)
+            : original
+        if (
+          stop &&
+          stop.reason === "no_replay" &&
+          (stop.class === "transient" || stop.class === "capacity") &&
+          (ctx.sawVisibleText || ctx.sawToolCall)
+        ) {
+          ctx.recoveryError = error
+          yield* Effect.logInfo("midstream:recover", {
+            "session.id": ctx.sessionID,
+            messageID: ctx.assistantMessage.id,
+            class: stop.class,
+          })
           return
         }
         ctx.assistantMessage.error = error
@@ -1120,11 +1300,23 @@ const layer = Layer.effect(
         // F4b: the window is per step, so the retry starts with a clean buffer.
         repetition.reset()
         ctx.repetitionCut = false
+        ctx.stepPartIds = []
+        // MiMo 0.1.12 packages/opencode/src/session/processor.ts:799-800 (per-step reset).
+        ctx.textNgramRepeat = false
+        ctx.textNgramMonitor = createTextNgramMonitor()
         ctx.monitoring = true
         ctx.sawToolCall = false
+        ctx.sawVisibleText = false
+        ctx.retryStop = undefined
+        ctx.recoveryError = undefined
         ctx.shouldBreak = cfg.experimental?.continue_loop_on_deny !== true
         // The tools of this turn: a DSML envelope is healed only into a tool this turn may call.
         ctx.tools = streamInput.tools as never
+        const turnID = streamInput.user.id
+        const current = turnBudgets.get(input.sessionID)
+        const budget = current?.turnID === turnID ? current.budget : { spentMs: 0 }
+        turnBudgets.set(input.sessionID, { turnID, budget })
+        const isMain = !ctx.assistantMessage.agentID || ctx.assistantMessage.agentID === "main"
         const ctrl = new AbortController()
 
         return yield* Effect.gen(function* () {
@@ -1144,16 +1336,27 @@ const layer = Layer.effect(
                 }),
               ),
               // F4b: the cut ends the stream here; the provider request is aborted by the scope.
-              Stream.takeUntil(() => ctx.needsCompaction || ctx.repetitionCut),
+              // MiMo 0.1.12 packages/opencode/src/session/processor.ts:805 (cut on n-gram repeat).
+              Stream.takeUntil(() => ctx.needsCompaction || ctx.repetitionCut || ctx.textNgramRepeat),
               Stream.runDrain,
             )
+            // Hordecode-own (opencode 1.19.6 and MiMo 0.1.12 have no wait budget): the provider answered, so the budget
+            // starts again. It bounds waiting without progress; summed over a turn of hours it ended the work at a
+            // limit that was open again 19 s later.
+            budget.spentMs = 0
 
             // FORK_DELTA: no upstream counterpart - a DSML envelope healed in the stream runs here,
             // through the same tool path a structured call takes. The turn goes on because the
             // assistant message holds a tool part, so the retry and salvage paths never see this stop.
             const healed = ctx.healed
             const tools = ctx.tools
-            if (healed && tools && healed.length > 0 && !ctx.needsCompaction) {
+            // opencode 132d6f2c8 (#75446) packages/ai/src/loop.ts pendingCalls: a cut-off or refused reply runs no call.
+            const cutOff = !confirmsToolCalls(
+              ctx.assistantMessage.finish,
+              ctx.assistantMessage.rawFinish,
+              (yield* config.get()).provider?.[ctx.model.providerID]?.options?.["requireFinishReason"] !== false,
+            )
+            if (healed && tools && healed.length > 0 && !ctx.needsCompaction && !cutOff) {
               ctx.healed = undefined
               for (const [index, call] of healed.entries()) {
                 yield* executeToolCall({
@@ -1195,6 +1398,29 @@ const layer = Layer.effect(
               }
               ctx.assistantMessage.finish = "stop"
               yield* session.updateMessage(ctx.assistantMessage)
+            } else if (ctx.textNgramRepeat) {
+              // MiMo 0.1.12 packages/opencode/src/session/processor.ts:854 (text-repeat step end).
+              if (!ctx.stepFinished) {
+                const usage = Session.getUsage({
+                  model: ctx.model,
+                  usage: ctx.partialUsage ?? new Usage({}),
+                  metadata: undefined,
+                })
+                ctx.assistantMessage.cost += usage.cost
+                ctx.assistantMessage.tokens = usage.tokens
+                yield* session.updatePart({
+                  id: PartID.ascending(),
+                  reason: "stop",
+                  snapshot: yield* snapshot.track(),
+                  messageID: ctx.assistantMessage.id,
+                  sessionID: ctx.assistantMessage.sessionID,
+                  type: "step-finish",
+                  tokens: usage.tokens,
+                  cost: usage.cost,
+                })
+              }
+              ctx.assistantMessage.finish = "stop"
+              yield* session.updateMessage(ctx.assistantMessage)
             }
           }).pipe(
             Effect.onInterrupt(() =>
@@ -1202,7 +1428,7 @@ const layer = Layer.effect(
                 aborted = true
                 ctrl.abort()
                 if (!ctx.assistantMessage.error) {
-                  yield* halt(new DOMException("Aborted", "AbortError"))
+                  yield* halt(new DOMException(abortReason(ctx.sessionID), "AbortError"))
                 }
               }),
             ),
@@ -1210,19 +1436,51 @@ const layer = Layer.effect(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => Effect.fail(Cause.squash(cause)),
             ),
+            Effect.tapError(() => {
+              const ids = ctx.stepPartIds
+              ctx.stepPartIds = []
+              return rollbackStepParts({
+                partIDs: ids,
+                getPart: (partID) =>
+                  session.getPart({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.id, partID }),
+                removePart: (partID) =>
+                  session.removePart({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.id, partID }),
+              })
+            }),
+            // The endpoint refused a forced tool choice: the same step once more without it, before the normal retry rules.
+            Effect.retry({
+              times: 1,
+              while: (error) => {
+                if (ctx.sawVisibleText || ctx.sawToolCall) return false
+                const parsed = parse(error)
+                return (
+                  SessionV1.APIError.isInstance(parsed) &&
+                  SessionToolChoice.learnRefusal(streamInput.model, streamInput.toolChoice, parsed.data.message)
+                )
+              },
+            }),
             Effect.retry(
               SessionRetry.policy({
                 provider: input.model.providerID,
                 parse,
-                set: (info) => {
-                  return status.set(ctx.sessionID, {
-                    type: "retry",
-                    attempt: info.attempt,
-                    message: info.message,
-                    action: info.action,
-                    next: info.next,
-                  })
-                },
+                budget,
+                headless: !isMain,
+                canRetry: () => !(ctx.sawVisibleText || ctx.sawToolCall),
+                onStop: (info) =>
+                  Effect.sync(() => {
+                    ctx.retryStop = info
+                  }),
+                set: (info) =>
+                  isMain
+                    ? status.set(ctx.sessionID, {
+                        type: "retry",
+                        attempt: info.attempt,
+                        max: info.max,
+                        message: info.message,
+                        action: info.action,
+                        next: info.next,
+                      })
+                    : Effect.void,
               }),
             ),
             Effect.catch(halt),
@@ -1230,6 +1488,9 @@ const layer = Layer.effect(
           )
 
           if (ctx.needsCompaction) return "compact"
+          // MiMo 0.1.12 packages/opencode/src/session/processor.ts:854.
+          if (ctx.textNgramRepeat) return "text-repeat"
+          if (ctx.recoveryError) return "recover"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
           return "continue"
         })
@@ -1250,7 +1511,9 @@ const layer = Layer.effect(
             // opencode/src/session/processor.ts:966 (constructed step-start event) vs StreamEvent union
             yield* handleEvent({ type: "step-start", index: 0 } as unknown as StreamEvent)
             const selectionNote = input.selection
-              ? `[max mode] selected candidate ${input.selection.winner + 1} of ${input.selection.total}`
+              ? input.selection.unjudged
+                ? `[max mode] no judgement, used candidate ${input.selection.winner + 1} of ${input.selection.total}`
+                : `[max mode] selected candidate ${input.selection.winner + 1} of ${input.selection.total}`
               : undefined
             const reasoningText = [selectionNote, input.reasoning].filter(Boolean).join("\n\n")
             if (reasoningText) {
@@ -1323,7 +1586,7 @@ const layer = Layer.effect(
                 aborted = true
                 ctrl.abort()
                 if (!ctx.assistantMessage.error) {
-                  yield* halt(new DOMException("Aborted", "AbortError"))
+                  yield* halt(new DOMException(abortReason(ctx.sessionID), "AbortError"))
                 }
               }),
             ),
@@ -1348,6 +1611,9 @@ const layer = Layer.effect(
         completeToolCall,
         process,
         replay,
+        get recoveryError() {
+          return ctx.recoveryError
+        },
       } satisfies Handle
     })
 

@@ -12,7 +12,11 @@ export function buildMemoryInstructions(input: { memoryRoot: string; writable: b
   const globalMemoryFile = path.join(input.memoryRoot, "global", "MEMORY.md")
   const notesFile = path.join(sessionMemoryDir, "notes.md")
 
-  const projectMemoryLine = `- Project memory at \`${projectMemoryFile}\` - persistent across all sessions in this project. Contains: project context, rules, architecture decisions, durable cross-task knowledge.`
+  // Hordecode: with writes off the project MEMORY.md is never created, so the block names no path for it;
+  // the memory paths reminder (session/reminders.ts) states whether the file exists.
+  const projectMemoryLine = !input.writable
+    ? "- Project memory (MEMORY.md): the memory paths reminder in the conversation names its real path only when the file exists; if it does not name one, none exists - do not read for it."
+    : `- Project memory at \`${projectMemoryFile}\` - persistent across all sessions in this project. Contains: project context, rules, architecture decisions, durable cross-task knowledge.`
   const globalMemoryLine = `- Global memory at \`${globalMemoryFile}\` - user-level preferences and cross-project feedback that persist across all projects.`
 
   const files = [
@@ -21,8 +25,8 @@ export function buildMemoryInstructions(input: { memoryRoot: string; writable: b
       ? `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` - current session's structured state, maintained by the checkpoint-writer subagent; do not edit it. Five sections covering execution context, live resources, session metadata, discovered, and dead ends. Task content lives inside ### Execution context.`
       : `- Session checkpoint at \`${path.join(sessionMemoryDir, "checkpoint.md")}\` - maintained by the checkpoint-writer subagent when writing is enabled; do not edit.`,
     input.writable
-      ? `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` - writer-derived splitover from session-level progress.md (not LLM-written). When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`
-      : `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` - writer-derived; do not edit.`,
+      ? `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` - written by the subagent bound to that task (a postStop check asks it to); the checkpoint writer folds it into checkpoint.md. When you spawn a subagent on a task, the subagent may be handed this path for reading; you do not maintain it.`
+      : `- Per-task progress at \`${path.join(sessionMemoryDir, "tasks", "<id>", "progress.md")}\` - written by the subagent bound to that task; do not edit.`,
     input.writable
       ? `${globalMemoryLine} Auto-injected into rebuild context under the "## Global memory" header when present.`
       : `${globalMemoryLine} This global memory is not auto-loaded while writing is off; read it directly.`,
@@ -56,19 +60,18 @@ This is your ONLY legal scratchpad - don't create \`learning.md\`, \`scratch.md\
   const readOnlySections = [
     `## Writing is disabled
 
-Memory writing is disabled in this project (\`memory.disable_write\`): do not edit MEMORY.md or notes.md, do not call memory_add, and do not create memory files. Existing memory is readable; search with the \`memory\` tool or Grep/Read.`,
+Memory writing is disabled in this project (\`memory.disable_write\`): do not edit MEMORY.md or notes.md, do not call memory_add, and do not create memory files. Existing memory is readable; search with \`memory\` or Grep/Read.`,
   ]
 
   const whatNotToDo = input.writable
     ? [
         "- Don't edit checkpoint.md - that's the writer's domain.",
-        "- Hordecode's `memory` tool searches this same tree; use it or Grep/Read.",
         "- Don't create memory files other than notes.md (no learning.md, no scratch.md). Use notes.md for any free-form entry.",
-        "- Don't ask the user about something memory may already record - search first via the Grep and Read tools.",
+        "- Don't ask the user about something memory may already record - search first with the `memory` tool, or Grep/Read.",
       ].join("\n")
     : [
         "- Don't edit or create memory files.",
-        "- Don't ask the user about something memory may already record - search first via the `memory` tool, Grep and Read.",
+        "- Don't ask the user about something memory may already record - search first with the `memory` tool, or Grep/Read.",
       ].join("\n")
 
   const sections = [
@@ -81,37 +84,13 @@ ${files.join("\n")}
 \`<project_id>\` and \`<session_id>\` in these paths stand for the current project and session. Their real paths are given in a system reminder in the conversation history; use those real paths in tool calls.`,
     ...(input.writable
       ? [
-          "The checkpoint writer maintains the structured files. You don't maintain them mid-task - the writer extracts everything from the conversation at checkpoint events.",
+          "The checkpoint writer maintains the structured files: it extracts everything from the conversation at checkpoint events, so you do not maintain them mid-task. Only MEMORY.md is also yours to edit, in the cases below.",
           ...writableSections,
         ]
       : readOnlySections),
     `## What NOT to do
 
 ${whatNotToDo}`,
-    ...(input.writable
-      ? [
-          `## Active recall protocol
-
-After a checkpoint rebuild, the following dumps may be already in your context (look for the "Summary of previous conversation from checkpoint files:" header followed by these dumps):
-
-- checkpoint.md (full or budget-truncated)
-- MEMORY.md (full or budget-truncated)
-- notes.md (full or budget-truncated)
-- global/MEMORY.md (full or budget-truncated)
-
-If these dumps are visible in your context:
-
-- Do NOT read them again as whole files. The bytes are already in front of you.
-- For specific past details (a particular turn's content, a specific tool output, an old command), use the Grep tool with a keyword pattern to target the exact item - do not pull a whole file.
-- For files NOT in the rebuild dump (per-task splitover progress.md files for tasks you don't actively need, spillover files, older session checkpoints in other sessions), read on demand.
-
-If a dump is budget-truncated, retrieve only the missing section when you need it: use the Read tool with offset/limit.
-
-Memory entries name functions, files, flags, paths - those are CLAIMS about a point in time when they were written. Verify before acting on a specific name.
-
-Don't ask the user about something memory may already record.`,
-        ]
-      : []),
   ]
 
   return sections.join("\n\n")

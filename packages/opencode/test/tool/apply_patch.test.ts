@@ -7,8 +7,10 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Cause, Effect, Exit, Schema } from "effect"
 import { ApplyPatchTool } from "../../src/tool/apply_patch"
+import { ReadLedger } from "../../src/tool/read-ledger"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { Format } from "../../src/format"
 import { Agent } from "../../src/agent/agent"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -17,9 +19,18 @@ import { TestInstance } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { testEffect } from "../lib/effect"
 
+// Memory lock deps
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([LSP.node, FSUtil.node, Format.node, EventV2Bridge.node, Truncate.node, Agent.node]),
+    LayerNode.group([
+      LSP.node,
+      FSUtil.node,
+      Format.node,
+      EventV2Bridge.node,
+      Truncate.node,
+      Agent.node,
+      EffectFlock.node,
+    ]),
   ),
 )
 
@@ -89,6 +100,31 @@ const expectFailure = <A, E, R>(effect: Effect.Effect<A, E, R>, message?: string
 const expectReadFailure = (filepath: string) => expectFailure(readText(filepath))
 
 describe("tool.apply_patch freeform", () => {
+  const patched = (before: string, body: string) =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const target = path.join(test.directory, "crlf.txt")
+      yield* Effect.promise(() => fs.writeFile(target, before))
+      yield* execute(
+        { patchText: `*** Begin Patch\n*** Update File: crlf.txt\n@@\n${body}\n*** End Patch` },
+        makeCtx().ctx,
+      )
+      return yield* Effect.promise(() => fs.readFile(target, "utf8"))
+    })
+
+  for (const [name, before, body, after] of [
+    ["change and add", "a\r\nb\r\nc\r\n", " a\n-b\n+B\n+new\n c", "a\r\nB\r\nnew\r\nc\r\n"],
+    ["add only", "a\r\nb\r\n", " a\n+new\n b", "a\r\nnew\r\nb\r\n"],
+    ["last line without an ending", "a\r\nb", "-b\n+B", "a\r\nB\r\n"],
+    ["mixed file, LF part", "a\r\nb\r\nc\r\nd\ne\n", " d\n-e\n+E", "a\r\nb\r\nc\r\nd\nE\n"],
+    ["LF file", "a\nb\n", " a\n-b\n+B", "a\nB\n"],
+  ])
+    it.instance(`keeps line endings: ${name}`, () =>
+      Effect.gen(function* () {
+        expect(yield* patched(before!, body!)).toBe(after!)
+      }),
+    )
+
   it.live("requires patchText", () =>
     Effect.gen(function* () {
       const { ctx } = makeCtx()
@@ -195,6 +231,8 @@ describe("tool.apply_patch freeform", () => {
         expect(calls.length).toBe(1)
         const permissionCall = calls[0]
         expect(permissionCall.metadata.files).toHaveLength(1)
+        // A move writes its target too, so a rule on the target folder must see it.
+        expect(permissionCall.patterns).toEqual(["old/name.txt", "renamed/dir/name.txt"])
 
         const moveFile = permissionCall.metadata.files[0]
         expect(moveFile.type).toBe("move")
@@ -315,7 +353,7 @@ describe("tool.apply_patch freeform", () => {
     }),
   )
 
-  it.instance("moves file overwriting existing destination", () =>
+  it.instance("moves over an existing destination only after a read of it", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
       const { ctx } = makeCtx()
@@ -329,6 +367,11 @@ describe("tool.apply_patch freeform", () => {
       const patchText =
         "*** Begin Patch\n*** Update File: old/name.txt\n*** Move to: renamed/dir/name.txt\n@@\n-from\n+new\n*** End Patch"
 
+      yield* expectFailure(execute({ patchText }, ctx), "has not been read in this conversation")
+      expect(yield* readText(original)).toBe("from\n")
+      expect(yield* readText(destination)).toBe("existing\n")
+
+      ReadLedger.note({ sessionID: baseCtx.sessionID, tool: "read", args: { filePath: destination } })
       yield* execute({ patchText }, ctx)
 
       yield* expectReadFailure(original)
@@ -336,18 +379,99 @@ describe("tool.apply_patch freeform", () => {
     }),
   )
 
-  it.instance("adds file overwriting existing file", () =>
+  it.instance("keeps a file that is moved to its own path or to another name of itself", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { ctx } = makeCtx()
+      const file = path.join(test.directory, "self.txt")
+      yield* writeText(file, "from\n")
+      yield* execute(
+        { patchText: "*** Begin Patch\n*** Update File: self.txt\n*** Move to: ./self.txt\n@@\n-from\n+new\n*** End Patch" },
+        ctx,
+      )
+      expect(yield* readText(file)).toBe("new\n")
+
+      // A directory link gives the same file a second path, as a case-only rename does on macOS and Windows.
+      yield* makeDir(path.join(test.directory, "real"))
+      yield* Effect.promise(() => fs.symlink(path.join(test.directory, "real"), path.join(test.directory, "link")))
+      const real = path.join(test.directory, "real", "a.txt")
+      yield* writeText(real, "from\n")
+      yield* execute(
+        { patchText: "*** Begin Patch\n*** Update File: real/a.txt\n*** Move to: link/a.txt\n@@\n-from\n+new\n*** End Patch" },
+        ctx,
+      )
+      expect(yield* readText(real)).toBe("new\n")
+
+      yield* Effect.promise(() => fs.symlink(real, path.join(test.directory, "alias.txt")))
+      yield* execute(
+        { patchText: "*** Begin Patch\n*** Update File: alias.txt\n*** Move to: real/a.txt\n@@\n-new\n+last\n*** End Patch" },
+        ctx,
+      )
+      expect(yield* readText(real)).toBe("last\n")
+    }),
+  )
+
+  it.instance("adds file overwriting existing file after a read", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
       const { ctx } = makeCtx()
       const target = path.join(test.directory, "duplicate.txt")
       yield* writeText(target, "old content\n")
+      ReadLedger.note({ sessionID: baseCtx.sessionID, tool: "read", args: { filePath: target } })
 
       const patchText = "*** Begin Patch\n*** Add File: duplicate.txt\n+new content\n*** End Patch"
 
       yield* execute({ patchText }, ctx)
       expect(yield* readText(target)).toBe("new content\n")
     }),
+  )
+
+  it.instance("refuses add over an existing file never read", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { ctx } = makeCtx()
+      const target = path.join(test.directory, "unread.txt")
+      yield* writeText(target, "old content\n")
+
+      const patchText = "*** Begin Patch\n*** Add File: unread.txt\n+new content\n*** End Patch"
+
+      yield* expectFailure(execute({ patchText }, ctx), "has not been read in this conversation")
+      expect(yield* readText(target)).toBe("old content\n")
+    }),
+  )
+
+  it.instance("allows add over an empty existing file without a read", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { ctx } = makeCtx()
+      const target = path.join(test.directory, "empty-existing.txt")
+      yield* writeText(target, "")
+
+      const patchText = "*** Begin Patch\n*** Add File: empty-existing.txt\n+new content\n*** End Patch"
+
+      yield* execute({ patchText }, ctx)
+      expect(yield* readText(target)).toBe("new content\n")
+    }),
+  )
+
+  it.instance(
+    "refuses to rewrite a file that is not valid UTF-8",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const { ctx } = makeCtx()
+        const target = path.join(test.directory, "binary.bin")
+        const original = Buffer.from([0x66, 0x6f, 0x80, 0x6f, 0x0a])
+        yield* Effect.promise(() => fs.writeFile(target, original))
+
+        const patchText = "*** Begin Patch\n*** Update File: binary.bin\n@@\n-foo\n+bar\n*** End Patch"
+        yield* expectFailure(execute({ patchText }, ctx), "not valid UTF-8")
+        const over = "*** Begin Patch\n*** Add File: binary.bin\n+bar\n*** End Patch"
+        yield* expectFailure(execute({ patchText: over }, ctx), "not valid UTF-8")
+
+        expect(Buffer.from(yield* Effect.promise(() => fs.readFile(target)))).toEqual(original)
+      }),
+    { git: true },
   )
 
   it.instance("rejects update when target file is missing", () =>

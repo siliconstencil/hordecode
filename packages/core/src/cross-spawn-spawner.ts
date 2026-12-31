@@ -23,10 +23,57 @@ import {
 } from "effect/unstable/process/ChildProcessSpawner"
 import * as NodeChildProcess from "node:child_process"
 import { PassThrough } from "node:stream"
+import { setTimeout } from "node:timers/promises"
 import launch from "cross-spawn"
 import { makeGlobalNode } from "./effect/app-node"
 import { filesystem, path } from "./effect/app-node-platform"
 import * as InstanceState from "./effect/instance-state"
+
+// Track detached process groups so TUI worker shutdown can kill shell children before the
+// parent terminates the worker (opencode/MiMo workers have no process-group cleanup).
+const trackedProcessGroups = new Set<number>()
+const PROCESS_GROUP_KILL_DELAY_MS = 200
+
+const signalTrackedGroup = (pid: number, signal: NodeJS.Signals) => {
+  try {
+    globalThis.process.kill(-pid, signal)
+  } catch {}
+}
+
+export async function killTrackedProcessGroups() {
+  const pids = [...trackedProcessGroups]
+  if (pids.length === 0) return
+  if (globalThis.process.platform === "win32") {
+    await Promise.all(
+      pids.map(
+        (pid) =>
+          new Promise<void>((resolve) => {
+            NodeChildProcess.exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, () => resolve())
+          }),
+      ),
+    )
+    return
+  }
+  for (const pid of pids) signalTrackedGroup(pid, "SIGTERM")
+  await setTimeout(PROCESS_GROUP_KILL_DELAY_MS)
+  for (const pid of pids) {
+    if (trackedProcessGroups.has(pid)) signalTrackedGroup(pid, "SIGKILL")
+  }
+}
+
+interface Leftover {
+  /** The code of the process itself; "close" (exitCode) also waits for everything that inherited its output. */
+  readonly exited: Deferred.Deferred<number | null>
+  readonly release: () => void
+}
+const leftovers = new WeakMap<ChildProcessHandle, Leftover>()
+
+/**
+ * Hordecode-own (opencode 1.19.6, 2.5.0 and MiMo 0.1.12 wait for "close"): `cd x && server > log &` ends at once, but the
+ * background subshell keeps the output pipe open, so `exitCode` waited for the server. `exited` answers when the process
+ * itself ended; `release` then ends `exitCode` with that code and leaves what still runs alone.
+ */
+export const leftover = (handle: ChildProcessHandle) => leftovers.get(handle)
 
 const toError = (err: unknown): Error => (err instanceof globalThis.Error ? err : new globalThis.Error(String(err)))
 
@@ -266,24 +313,48 @@ export const make = Effect.gen(function* () {
   }
 
   const spawn = (command: ChildProcess.StandardCommand, opts: NodeChildProcess.SpawnOptions) =>
-    Effect.callback<readonly [NodeChildProcess.ChildProcess, ExitSignal], PlatformError.PlatformError>((resume) => {
+    Effect.callback<
+      readonly [NodeChildProcess.ChildProcess, ExitSignal, Leftover],
+      PlatformError.PlatformError
+    >((resume) => {
       const signal = Deferred.makeUnsafe<readonly [code: number | null, signal: NodeJS.Signals | null]>()
       const proc = launch(command.command, command.args, opts)
+      const pid = proc.pid
+      if (opts.detached && pid !== undefined) trackedProcessGroups.add(pid)
+      const exited = Deferred.makeUnsafe<number | null>()
+      const release = () => {
+        if (end || !exit) return
+        end = true
+        if (pid !== undefined) trackedProcessGroups.delete(pid)
+        for (const stream of [proc.stdout, proc.stderr]) {
+          if (!stream) continue
+          // The reader closes the pipe when it stops, which would end the process at its next line of output.
+          stream.destroy = () => stream
+          stream.on("error", () => {})
+          queueMicrotask(() => stream.resume())
+          if ("unref" in stream && typeof stream.unref === "function") stream.unref()
+        }
+        Deferred.doneUnsafe(signal, Exit.succeed(exit))
+      }
       let end = false
       let exit: readonly [code: number | null, signal: NodeJS.Signals | null] | undefined
       proc.on("error", InstanceState.bind((err: NodeJS.ErrnoException) => {
+        if (pid !== undefined) trackedProcessGroups.delete(pid)
         resume(Effect.fail(toPlatformError("spawn", err, command)))
       }))
       proc.on("exit", InstanceState.bind((...args: readonly [code: number | null, signal: NodeJS.Signals | null]) => {
         exit = args
+        Deferred.doneUnsafe(exited, Exit.succeed(args[0]))
       }))
       proc.on("close", InstanceState.bind((...args: readonly [code: number | null, signal: NodeJS.Signals | null]) => {
+        if (pid !== undefined) trackedProcessGroups.delete(pid)
         if (end) return
         end = true
         Deferred.doneUnsafe(signal, Exit.succeed(exit ?? args))
       }))
       proc.on("spawn", InstanceState.bind(() => {
-        resume(Effect.succeed([proc, signal]))
+        if (opts.detached && proc.pid !== undefined) trackedProcessGroups.add(proc.pid)
+        resume(Effect.succeed([proc, signal, { exited, release }]))
       }))
       return Effect.sync(() => {
         proc.kill("SIGTERM")
@@ -371,7 +442,7 @@ export const make = Effect.gen(function* () {
           const extra = fds(command.options)
           const dir = yield* cwd(command.options)
 
-          const [proc, signal] = yield* Effect.acquireRelease(
+          const [proc, signal, left] = yield* Effect.acquireRelease(
             spawn(command, {
               cwd: dir,
               env: env(command.options),
@@ -406,7 +477,7 @@ export const make = Effect.gen(function* () {
           const fd = yield* setupFds(command, proc, extra)
           const out = setupOutput(command, proc, sout, serr)
           let ref = true
-          return makeHandle({
+          const handle = makeHandle({
             pid: ProcessId(proc.pid!),
             stdin: yield* setupStdin(command, proc, sin),
             stdout: out.stdout,
@@ -449,6 +520,8 @@ export const make = Effect.gen(function* () {
               })
             }),
           })
+          leftovers.set(handle, left)
+          return handle
         }
         case "PipedCommand": {
           const flat = flatten(command)

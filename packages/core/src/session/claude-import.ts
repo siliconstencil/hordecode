@@ -1,7 +1,8 @@
 import path from "path"
 import { idle as waitWriterIdle } from "../database/writer-gate"
 import { existsSync } from "fs"
-import { readFile } from "fs/promises"
+import { createReadStream } from "fs"
+import { createInterface } from "readline"
 import { Slug } from "@opencode-ai/shared/util/slug"
 import { Glob } from "@opencode-ai/shared/util/glob"
 import { Path } from "@opencode-ai/global"
@@ -51,20 +52,21 @@ function stringifyToolContent(content: unknown): string {
 
 type Built = { info: MessageV2.Info; parts: { part: MessageV2.Part; time: number }[] }
 
-function parse(text: string, sessionId: SessionID) {
-  const entries = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line)]
-      } catch {
-        return []
-      }
-    })
-  if (entries.length === 0) return undefined
+// Hordecode: stream the transcript line by line. Reading the whole file, splitting and parsing every line
+// up front peaked at 8.6 GB RSS for 2.7 GB of ~/.claude/projects (largest file 888 MB); MiMo 0.1.18 claude-import.ts
+// reads it whole the same way.
+async function* readEntries(file: string): AsyncGenerator<any> {
+  const lines = createInterface({ input: createReadStream(file, { encoding: "utf-8" }), crlfDelay: Infinity })
+  for await (const raw of lines) {
+    const line = raw.trim()
+    if (!line) continue
+    try {
+      yield JSON.parse(line)
+    } catch {}
+  }
+}
 
+async function parse(entries: AsyncIterable<any>, sessionId: SessionID) {
   let cwd: string | undefined
   let version: string | undefined
   let timeCreated: number | undefined
@@ -82,7 +84,7 @@ function parse(text: string, sessionId: SessionID) {
     current = null
   }
 
-  for (const entry of entries) {
+  for await (const entry of entries) {
     if (entry.type !== "user" && entry.type !== "assistant") continue
     const t = entry.timestamp ? Date.parse(entry.timestamp) : Date.now()
     if (!cwd && entry.cwd) cwd = entry.cwd
@@ -282,12 +284,12 @@ export async function run(opts?: { force?: boolean }) {
       }
 
       const sessionId = existing ? existing.session_id : SessionID.descending()
-      const parsed = parse(await readFile(file, "utf-8"), sessionId)
+      const parsed = await parse(readEntries(file), sessionId)
       if (!parsed || parsed.messages.length === 0) {
         stats.skipped++
         continue
       }
-      // SX3b: refuse to move an existing id; the row is untouched.
+      // Refuse to move an existing id; the row is untouched.
       if (existing && importDirectoryConflict(existingDirectory, parsed.cwd)) {
         stats.skipped++
         stats.errors.push(`Session ${existing.session_id} already exists in another directory; refusing to import`)
@@ -299,7 +301,7 @@ export async function run(opts?: { force?: boolean }) {
       const now = Date.now()
       const messageIds = parsed.messages.map((m) => m.info.id)
 
-      Database.transaction((tx) => {
+      await Database.transactionAsync((tx) => {
         tx.insert(ProjectTable)
           .values({
             id: project.id,
@@ -375,7 +377,7 @@ export async function run(opts?: { force?: boolean }) {
             set: { session_id: sessionId, source_path: file, source_mtime: mtime, time_imported: now, message_ids: messageIds },
           })
           .run()
-      })
+      }, { label: "session.claudeImport" })
 
       if (existing) stats.resynced++
       else stats.imported++

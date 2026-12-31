@@ -206,8 +206,7 @@ describe("rebuild boundary placement (B-1)", () => {
     expect(result.boundaryID).not.toBe(result.covered)
   })
 
-  // I2-D2 / I2-D3, reports/0.1.6/i2-b1-rebuild-boundary.md:209-217.
-  it("refuses to insert a boundary when the boundary time is unknown everywhere (I2-D2)", async () => {
+  it("refuses to insert a boundary when the boundary time is unknown everywhere", async () => {
     const { runWithCheckpoint } = await import("../lib/checkpoint-harness")
     type Result = { inserted: boolean; before: number; after: number; boundaries: number }
     const result = (await runWithCheckpoint((svc) =>
@@ -242,7 +241,7 @@ describe("rebuild boundary placement (B-1)", () => {
     expect(result.boundaries).toBe(0)
   })
 
-  it("a second rebuild whose window lost the boundary inserts at the DB-resolved time (I2-D3)", async () => {
+  it("a second rebuild whose window lost the boundary inserts at the DB-resolved time", async () => {
     const { runWithCheckpoint } = await import("../lib/checkpoint-harness")
     type Result = {
       base: number
@@ -386,8 +385,7 @@ describe("rebuild boundary placement (B-1)", () => {
     expect(result.boundariesAfter).toBe(result.boundariesBefore)
   })
 
-  // J ruling [4] = I2-D6, reports/0.1.6/i2-b1-rebuild-boundary.md:219.
-  it("step 2 fits and inserts from the same fresh window (I2-D6)", async () => {
+  it("step 2 fits and inserts from the same fresh window", async () => {
     const { runWithCheckpointAndDatabase } = await import("../lib/checkpoint-harness")
     type Result = {
       attempt: string
@@ -468,6 +466,79 @@ describe("rebuild boundary placement (B-1)", () => {
     expect(result.rebuildCalls).toBe(1)
     expect(result.seenAll).toEqual(result.windowAll)
     expect(result.sawFreshBoundary).toBe(true)
+    expect(result.attempt).toBe("rebuilt")
+  })
+
+  // The automatic overflow wait ends when a settled writer slice
+  // leaves a boundary that fits; the writer itself may still be running.
+  const earlyExit = async (trigger: "overflow" | "rebuild", writerWaitMs: number, emptyReads = 2) => {
+    const { runWithCheckpointAndDatabase } = await import("../lib/checkpoint-harness")
+    type Result = { attempt: string; elapsed: number; skipWriterWait: boolean | undefined; rebuildCalls: number }
+    return (await runWithCheckpointAndDatabase((svc, database) =>
+      Effect.gen(function* () {
+        const { sessionID } = yield* Effect.sync(() => seedParent())
+        const base = Date.now() - 10_000
+        yield* Effect.sync(() => seedMessage(sessionID, "user", "x".repeat(40_000), base))
+        const fresh = yield* Effect.sync(() => seedMessage(sessionID, "assistant", "slice boundary", base + 1000))
+        yield* Effect.sync(() => seedMessage(sessionID, "user", "tail after the slice boundary", base + 2000))
+        yield* Effect.promise(() => writeCheckpoint(sessionID))
+        const window = (yield* MessageV2.filterCompactedEffect(sessionID)) as SessionV1.WithParts[]
+        // No boundary until the first slice settles (third read), and the
+        // writer run never finishes inside the test.
+        let reads = 0
+        const checkpoint: typeof svc = new Proxy(svc, {
+          get(target, prop) {
+            if (prop === "lastBoundary") return () => Effect.sync(() => (reads++ < emptyReads ? undefined : fresh))
+            if (prop === "hasCheckpoint") return () => Effect.succeed(false)
+            if (prop === "isWriterRunning") return () => Effect.succeed(true)
+            if (prop === "waitForWriter") return () => Effect.never
+            return Reflect.get(target, prop)
+          },
+        })
+        let rebuildCalls = 0
+        let skipWriterWait: boolean | undefined
+        const started = Date.now()
+        const attempt = yield* rebuildEnsuringCheckpoint(
+          {
+            sessionID,
+            msgs: window,
+            agent: "build",
+            model: { providerID: "test", id: "test-model" },
+            writerWaitMs,
+            boundaryPollMs: 20,
+            trigger,
+            contextTokens: 60_000,
+            usableLimit: 56_000,
+          },
+          {
+            memoryWriteEnabled: true,
+            checkpoint,
+            database,
+            rebuild: (input) =>
+              Effect.sync(() => {
+                rebuildCalls += 1
+                skipWriterWait = input.skipWriterWait
+                return true
+              }),
+          },
+        )
+        return { attempt, elapsed: Date.now() - started, skipWriterWait, rebuildCalls } satisfies Result
+      }),
+    )) as Result
+  }
+
+  it("overflow wait ends early once a settled slice boundary fits", async () => {
+    const result = await earlyExit("overflow", 20_000)
+    expect(result.attempt).toBe("rebuilt")
+    expect(result.rebuildCalls).toBe(1)
+    expect(result.skipWriterWait).toBe(true)
+    expect(result.elapsed).toBeLessThan(5_000)
+  })
+
+  it("manual /rebuild keeps the full wait and the writer wait on insert", async () => {
+    const result = await earlyExit("rebuild", 600, 0)
+    expect(result.elapsed).toBeGreaterThanOrEqual(550)
+    expect(result.skipWriterWait).toBeUndefined()
     expect(result.attempt).toBe("rebuilt")
   })
 })

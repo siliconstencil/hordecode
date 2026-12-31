@@ -491,6 +491,132 @@ describe("Session", () => {
     }),
   )
 
+  it.instance("forks a conversation with its subagent sessions", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const created = yield* Effect.acquireRelease(session.create({ title: "fork-tree" }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const child = yield* session.create({ parentID: created.id, title: "explore (@explore subagent)" })
+      const grandchild = yield* session.create({ parentID: child.id, title: "go-dev (@go-dev subagent)" })
+
+      const writeUserText = (sessionID: SessionID, text: string, agentID?: string) =>
+        Effect.gen(function* () {
+          const messageID = MessageID.ascending()
+          yield* session.updateMessage({
+            id: messageID,
+            sessionID,
+            role: "user",
+            time: { created: Date.now() },
+            agent: "user",
+            ...(agentID ? { agentID } : {}),
+            model: { providerID: "test", modelID: "test" },
+          } as SessionV1.User)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID,
+            sessionID,
+            type: "text",
+            text,
+            time: { start: Date.now() },
+          } as unknown as SessionV1.Part)
+        })
+
+      yield* writeUserText(child.id, "child work")
+      yield* writeUserText(child.id, "supervisor child work", "general-1")
+      yield* writeUserText(grandchild.id, "grandchild work")
+
+      const messageID = MessageID.ascending()
+      yield* session.updateMessage({
+        id: messageID,
+        sessionID: created.id,
+        role: "user",
+        time: { created: Date.now() },
+        agent: "user",
+        model: { providerID: "test", modelID: "test" },
+      } as SessionV1.User)
+      yield* session.updatePart({
+        id: PartID.ascending(),
+        messageID,
+        sessionID: created.id,
+        type: "tool",
+        callID: "call_spawn",
+        tool: "task",
+        state: {
+          status: "completed",
+          input: { description: "explore" },
+          output: "subagent finished",
+          title: "Spawned explore",
+          metadata: { sessionId: child.id, sessionID: child.id, supervisorId: child.id, supervisorID: child.id },
+          time: { start: Date.now(), end: Date.now() },
+        },
+      } as unknown as SessionV1.Part)
+
+      yield* writeUserText(created.id, "parent supervisor work", "general-1")
+
+      // The fork point must be strictly later than the child sessions.
+      yield* Effect.sleep("5 millis")
+      const forkPoint = MessageID.ascending()
+      yield* session.updateMessage({
+        id: forkPoint,
+        sessionID: created.id,
+        role: "user",
+        time: { created: Date.now() },
+        agent: "user",
+        model: { providerID: "test", modelID: "test" },
+      } as SessionV1.User)
+      const late = yield* session.create({ parentID: created.id, title: "late (@late subagent)" })
+
+      const forked = yield* Effect.acquireRelease(session.fork({ sessionID: created.id, messageID: forkPoint }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+
+      const forkChildren = yield* session.children(forked.id)
+      expect(forkChildren.map((info) => info.title)).toEqual(["explore (@explore subagent)"])
+      const clonedChild = forkChildren[0]!
+      expect(clonedChild.id).not.toBe(child.id)
+      expect(clonedChild.parentID).toBe(forked.id)
+
+      const clonedGrandchildren = yield* session.children(clonedChild.id)
+      expect(clonedGrandchildren.map((info) => info.title)).toEqual(["go-dev (@go-dev subagent)"])
+      const clonedGrandchild = clonedGrandchildren[0]!
+      expect(clonedGrandchild.id).not.toBe(grandchild.id)
+      expect(clonedGrandchild.parentID).toBe(clonedChild.id)
+
+      expect((yield* session.messages({ sessionID: clonedChild.id })).map((msg) => msg.info.role)).toEqual(["user"])
+      const clonedChildAll = yield* session.messages({ sessionID: clonedChild.id, agentID: "*" })
+      expect([...new Set(clonedChildAll.map((msg) => msg.info.agentID ?? "main"))].sort()).toEqual([
+        "general-1",
+        "main",
+      ])
+      expect(
+        clonedChildAll.some((msg) =>
+          msg.parts.some((part) => part.type === "text" && part.text === "supervisor child work"),
+        ),
+      ).toBe(true)
+      expect((yield* session.messages({ sessionID: clonedGrandchild.id })).map((msg) => msg.info.role)).toEqual([
+        "user",
+      ])
+
+      const forkedTool = (yield* session.messages({ sessionID: forked.id }))
+        .flatMap((msg) => msg.parts)
+        .find((part) => part.type === "tool")
+      expect(forkedTool?.type).toBe("tool")
+      const forkedAll = yield* session.messages({ sessionID: forked.id, agentID: "*" })
+      expect(forkedAll.some((msg) => msg.info.agentID === "general-1")).toBe(true)
+      const metadata =
+        forkedTool?.type === "tool" && forkedTool.state.status === "completed" ? forkedTool.state.metadata : {}
+      expect(metadata.sessionId).toBe(clonedChild.id)
+      expect(metadata.sessionID).toBe(clonedChild.id)
+      expect(metadata.supervisorId).toBe(clonedChild.id)
+      expect(metadata.supervisorID).toBe(clonedChild.id)
+
+      expect((yield* session.children(created.id)).map((info) => info.id).sort()).toEqual([child.id, late.id].sort())
+      expect((yield* session.messages({ sessionID: child.id })).length).toBe(1)
+      expect((yield* session.messages({ sessionID: grandchild.id })).length).toBe(1)
+    }),
+  )
+
   it.instance("omits metadata when not provided", () =>
     Effect.gen(function* () {
       const session = yield* SessionNs.Service
@@ -554,6 +680,20 @@ describe("session create with a caller-supplied id", () => {
 
       expect(conflict._tag).toBe("SessionIDConflict")
       expect(conflict.sessionID).toBe(id)
+    }),
+  )
+})
+
+describe("session fork provenance through the event path", () => {
+  it.instance("contextFrom and contextWatermark reach the session row", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const parent = yield* session.create({})
+      const watermark = MessageID.ascending()
+      const child = yield* session.create({ parentID: parent.id, contextFrom: parent.id, contextWatermark: watermark })
+      const stored = yield* session.get(child.id)
+      expect(stored.contextFrom).toBe(parent.id)
+      expect(stored.contextWatermark).toBe(watermark)
     }),
   )
 })

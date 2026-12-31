@@ -27,13 +27,16 @@ const dir = A.dir
 for (const k of ["dir", "goal", "metric", "evalCmd", "editable"])
   if (!A[k]) throw new Error(`args.${k} is required`)
 const lowerIsBetter = A.lowerIsBetter ?? true
-const maxIters = A.maxIters ?? 15
+const MAX_ITERS = 100
+const requestedMaxIters = Number(A.maxIters ?? 15)
+const maxIters = Math.max(1, Math.min(MAX_ITERS, Number.isFinite(requestedMaxIters) ? Math.floor(requestedMaxIters) : 15))
+if (requestedMaxIters > MAX_ITERS) log(`maxIters clamped to ${MAX_ITERS} (requested ${requestedMaxIters})`)
 const guardCmd = A.guardCmd || null
 
-// Subagents locate the auto-research skill themselves -- its extraction path is
+// Subagents locate the super-research skill themselves -- its extraction path is
 // version-dependent, so prompts must not hardcode it.
 const SKILL_HINT =
-  'Load the "auto-research" skill (skill tool) if you need its scripts (paper_search.py etc.) or its references/experiment-loop.md.'
+  'Load the "super-research" skill (skill tool) if you need its scripts (paper_search.py etc.) or its references/experiment-loop.md.'
 
 const better = (a, b) => (lowerIsBetter ? a < b : a > b)
 const runSchema = {
@@ -60,7 +63,7 @@ Repo: ${dir}. Goal: ${A.goal}.
 4. ${guardCmd ? `Run guard: ${guardCmd}; report exit status.` : "No guard configured; report guardPass=true."}
 5. Create ${dir}/artifacts/results.tsv with header "iter\\tcommit\\tmetric\\tdelta\\tverdict\\tdescription" and the baseline row.
 Do NOT modify any source file in this step.`,
-    { schema: runSchema, steps: 8 },
+    { schema: runSchema, steps: 8, timeoutMs: 30 * 60 * 1000 },
   )
   if (!r || r.metricValue === null)
     throw new Error(`baseline failed: ${r ? r.error : "agent failed"} — fix the eval command and rerun`)
@@ -96,7 +99,7 @@ while (state.iter < maxIters) {
     "PIVOT-NEW":
       "5 consecutive fails: abandon this direction entirely. Pick a hypothesis from an ORTHOGONAL family (different mechanism, not a variation).",
     RESEARCH:
-      "2 pivots without progress: first search literature with the auto-research skill's scripts/paper_search.py — mine abstracts for an approach not yet tried, then implement it.",
+      "2 pivots without progress: first search literature with the super-research skill's scripts/paper_search.py — mine abstracts for an approach not yet tried, then implement it.",
   }[state.mode]
 
   const r = await agent(
@@ -128,10 +131,14 @@ Report the extracted metric (null if the run crashed), guardPass, and the one-li
     state.mode = "NORMAL"
   } else {
     state.fails++
-    await agent(
+    const undone = await agent(
       `In repo ${dir}: the last trial commit failed its gate (${verdict}). Revert with "git reset --hard HEAD~1" ONLY IF the latest commit message starts with "trial iter ${state.iter}:". Otherwise do nothing and report what you see. ${dir}/artifacts and ${dir}/LOG.md must survive (they should be gitignored; if tracked, use git checkout on source files instead).`,
-    { label: "revert", steps: 3 },
+    { label: "revert", steps: 3, timeoutMs: 30 * 60 * 1000 },
     )
+    // Going on would build the next trial on the failed change and count its effect as the new trial's.
+    if (!undone) {
+      throw new Error(`research-experiment failed at iteration ${state.iter}: the step that undoes the failed trial returned no result. Check "git log" in ${dir}; the last commit may be the failed trial. Partial outputs: ${dir}.`)
+    }
   }
 
   const row = `${state.iter}\t${verdict === "KEPT" ? "kept" : "reverted"}\t${m ?? "NA"}\t${m !== null ? (m - prevBest).toFixed(6) : "NA"}\t${verdict}\t${r ? r.hypothesis : "agent failure"}`
@@ -156,6 +163,7 @@ Question: does any kept change game the metric instead of genuinely improving it
 Write findings to ${dir}/artifacts/AUDIT.md.`,
   {
     steps: 8,
+    timeoutMs: 30 * 60 * 1000,
     schema: {
       type: "object",
       properties: { clean: { type: "boolean" }, findings: { type: "string" } },
@@ -163,21 +171,30 @@ Write findings to ${dir}/artifacts/AUDIT.md.`,
     },
   },
 )
-log(`audit: ${audit ? (audit.clean ? "clean" : "FINDINGS: " + audit.findings) : "auditor failed"}`)
+if (!audit || typeof audit !== "object") {
+  throw new Error(`research-experiment failed at Audit: auditor returned no result. Partial outputs: ${dir}.`)
+}
+log(`audit: ${audit.clean ? "clean" : "FINDINGS: " + audit.findings}`)
 
 // ---------- Report  ----------
 phase("Report")
-await agent(
+const report = await agent(
   `Write ${dir}/REPORT.md for this experiment run. Sources of truth: ${dir}/PLAN.md, ${dir}/artifacts/results.tsv, ${dir}/LOG.md, ${dir}/artifacts/AUDIT.md, git log.
 Contents: baseline vs final metric; table of KEPT changes with per-change delta (from results.tsv only — never narrate numbers not in the tsv); dead ends and why they failed; audit outcome; exact reproduce command. Stop reason: ${stopReason}.`,
-  { label: "report", steps: 8 },
+  { label: "report", steps: 8, timeoutMs: 30 * 60 * 1000 },
 )
+if (!report) {
+  throw new Error(`research-experiment failed at Report: report agent returned no result. Partial outputs: ${dir}.`)
+}
+if (!(await exists(`${dir}/REPORT.md`))) {
+  throw new Error(`research-experiment failed at Report: REPORT.md not created. Partial outputs: ${dir}.`)
+}
 
 return {
   baseline: state.baseline,
   best: state.best,
   iterations: state.iter,
   stopReason,
-  auditClean: audit ? audit.clean : null,
+  auditClean: audit.clean,
   report: `${dir}/REPORT.md`,
 }

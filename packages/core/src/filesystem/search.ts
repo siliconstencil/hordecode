@@ -236,7 +236,7 @@ export const fffLayer = Layer.effect(
 
 // FORK_DELTA: port of opencode 2.2.5 packages/core/src/filesystem/search.ts:233 - fff (which
 // recursively inotify-watches its base path) only for a VCS location outside home; ripgrep
-// otherwise. 1.19.3 used fff everywhere and exhausted the inotify quota on large non-git dirs (P12).
+// otherwise. 1.19.3 used fff everywhere and exhausted the inotify quota on large non-git dirs.
 export function shouldUseFff(input: {
   vcs?: { type: string }
   directory: string

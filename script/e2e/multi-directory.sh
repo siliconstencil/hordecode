@@ -51,6 +51,9 @@ export XDG_DATA_HOME="$SCRATCH/xdg-data"
 export XDG_CACHE_HOME="$SCRATCH/xdg-cache"
 export XDG_STATE_HOME="$SCRATCH/xdg-state"
 export HORDECODE_CONFIG="$SCRATCH/config.json"
+# The server asks for a login; a throwaway password for this run only.
+export HORDECODE_SERVER_USERNAME=e2e
+export HORDECODE_SERVER_PASSWORD="e2e-$$-$RANDOM"
 export HORDECODE_DISABLE_AUTOUPDATE=1
 export HORDECODE_DISABLE_EXTERNAL_SKILLS=1
 export TMPDIR="$SCRATCH/tmp"
@@ -91,23 +94,24 @@ for _ in $(seq 1 100); do
 done
 grep -q "listening on http" "$SCRATCH/serve.log" || { cat "$SCRATCH/serve.log" >&2; fail "serve ready"; }
 
+api() { curl -u "$HORDECODE_SERVER_USERNAME:$HORDECODE_SERVER_PASSWORD" "$@"; }
 create() {
-  curl -fsS -X POST "$BASE/session" \
+  api -fsS -X POST "$BASE/session" \
     -H "x-opencode-directory: $1" \
     -H "content-type: application/json" \
     -d "{\"title\":\"$2\"}" | jq -r '.id'
 }
 list_ids() {
-  curl -fsS "$BASE/session" -H "x-opencode-directory: $1" | jq -r '.[].id' | sort
+  api -fsS "$BASE/session" -H "x-opencode-directory: $1" | jq -r '.[].id' | sort
 }
 history_ids() {
-  curl -fsS -X POST "$BASE/sync/history" \
+  api -fsS -X POST "$BASE/sync/history" \
     -H "x-opencode-directory: $1" \
     -H "content-type: application/json" \
     -d '{}' | jq -r '.[].aggregate_id' | sort -u
 }
 status() {
-  curl -sS -o /dev/null -w '%{http_code}' "$BASE/session/$2" -H "x-opencode-directory: $1"
+  api -sS -o /dev/null -w '%{http_code}' "$BASE/session/$2" -H "x-opencode-directory: $1"
 }
 contains() { printf '%s\n' "$1" | grep -qx "$2"; }
 

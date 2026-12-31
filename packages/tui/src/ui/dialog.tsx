@@ -102,6 +102,15 @@ function init() {
     }, 1)
   }
 
+  // Hordecode-own: a pushed step pops back to the dialog below it instead of closing everything.
+  function pop() {
+    const current = store.stack.at(-1)
+    current?.onClose?.()
+    const next = store.stack.slice(0, -1)
+    setStore("stack", next)
+    if (next.length === 0) refocus()
+  }
+
   useBindings(() => ({
     enabled: store.stack.length > 0 && !renderer.getSelection()?.getSelectedText(),
     bindings: [
@@ -113,10 +122,7 @@ function init() {
           if (renderer.getSelection()) {
             renderer.clearSelection()
           }
-          const current = store.stack.at(-1)
-          current?.onClose?.()
-          setStore("stack", store.stack.slice(0, -1))
-          refocus()
+          pop()
         },
       },
       {
@@ -127,10 +133,7 @@ function init() {
           if (renderer.getSelection()) {
             renderer.clearSelection()
           }
-          const current = store.stack.at(-1)
-          current?.onClose?.()
-          setStore("stack", store.stack.slice(0, -1))
-          refocus()
+          pop()
         },
       },
     ],
@@ -162,6 +165,14 @@ function init() {
           onClose,
         },
       ])
+    },
+    // Hordecode-own: keep the current dialog under a pushed step so Esc can return to it.
+    push(input: any, onClose?: () => void) {
+      if (store.stack.length === 0) {
+        focus = renderer.currentFocusedRenderable
+        focus?.blur()
+      }
+      setStore("stack", [...store.stack, { element: input, onClose }])
     },
     get stack() {
       return store.stack

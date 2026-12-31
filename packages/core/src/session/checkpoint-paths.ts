@@ -32,7 +32,7 @@ export function checkpointPath(sessionID: SessionID): string {
  * file stays on disk but is not read for a non-git directory; there is no
  * fallback, because it would reintroduce the cross-directory leak.
  */
-// SX2: MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30 keys by
+// MiMo 0.1.16 packages/cli/src/session/checkpoint-paths.ts:29-30 keys by
 // project id only; the directory-derived key for non-git projects is the departure.
 export function projectMemoryKey(input: { projectID: ProjectID; directory: string }): string {
   if (input.projectID !== ProjectID.global) return input.projectID
@@ -82,6 +82,30 @@ export async function migrateProjectMemory(projectKey: string): Promise<void> {
  */
 export function notesPath(sessionID: SessionID): string {
   return path.join(metaDir(sessionID), "notes.md")
+}
+
+/**
+ * Idle-review mark at `<sid>/idle-reviewed`: the id of the last parent message
+ * present when a checkpoint writer run started that then succeeded (rewrote
+ * checkpoint.md, or cleanly chose not to). Only the idle trigger reads it, so a
+ * delta with no new tool work is not re-run on every idle; the rebuild
+ * watermark (last_checkpoint_message_id) is never moved by it.
+ * Hordecode own (MiMo v0.1.11/v0.1.12 have no idle trigger).
+ */
+export function idleReviewedPath(sessionID: SessionID): string {
+  return path.join(metaDir(sessionID), "idle-reviewed")
+}
+
+/**
+ * Crossed checkpoint thresholds at `<sid>/thresholds-crossed`: JSON
+ * `{ level, thresholds }`, the token level of the last threshold pass that
+ * crossed something and the threshold values crossed so far. prune.ts seeds
+ * its per-process crossed set from it, so a new process (`horde run
+ * --continue`) does not re-fire thresholds an earlier process already fired.
+ * Hordecode own (MiMo v0.1.11 prune.ts:176 keeps the set in process memory).
+ */
+export function thresholdsCrossedPath(sessionID: SessionID): string {
+  return path.join(metaDir(sessionID), "thresholds-crossed")
 }
 
 /**

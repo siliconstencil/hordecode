@@ -174,6 +174,10 @@ export function parseSpec(text: string): Spec | string {
 }
 
 const contracts = new Map<string, Contract>()
+// Change counter per session for the TUI event (changedSince); updated_at has millisecond ties.
+const revisions = new Map<string, number>()
+let revision = 0
+const bump = (sessionID: string) => revisions.set(sessionID, ++revision)
 
 export const get = (sessionID: string) => contracts.get(sessionID)
 
@@ -219,6 +223,7 @@ export const arm = (input: {
     updated_at: now,
   }
   contracts.set(input.session_id, contract)
+  bump(input.session_id)
   return contract
 }
 
@@ -227,6 +232,7 @@ const put = (sessionID: string, next: (c: Contract) => Contract) => {
   if (!current) return undefined
   const updated = { ...next(current), updated_at: Date.now() }
   contracts.set(sessionID, updated)
+  bump(sessionID)
   return updated
 }
 
@@ -270,9 +276,16 @@ export const bumpReentry = (sessionID: string) => put(sessionID, (c) => ({ ...c,
 export const finish = (sessionID: string, status: Exclude<Status, "active">, reason: string) =>
   put(sessionID, (c) => ({ ...c, status, reason }))
 
-export const disarm = (sessionID: string) => contracts.delete(sessionID)
+export const disarm = (sessionID: string) => {
+  bump(sessionID)
+  return contracts.delete(sessionID)
+}
 
-export const __resetForTest = () => contracts.clear()
+export const __resetForTest = () => {
+  contracts.clear()
+  revisions.clear()
+  published.clear()
+}
 
 export const tail = (text: string, chars: number) => (text.length > chars ? "..." + text.slice(text.length - chars) : text)
 
@@ -292,4 +305,33 @@ export function reentryText(contract: Contract, failed: { criterion: Criterion; 
     `Re-entry ${contract.reentries} of ${contract.envelope.max_react}. The product re-runs the criteria itself when you stop; claims in text do not count.`,
     "</system-reminder>",
   ].join("\n")
+}
+
+const CONTRACT_OBJECTIVE_CHARS = 200
+
+/** Compact view for the TUI sidebar event; undefined when no contract is armed. */
+export const summary = (sessionID: string) => {
+  const c = contracts.get(sessionID)
+  if (!c) return undefined
+  const required = c.criteria.filter((k) => k.required)
+  return {
+    id: c.id,
+    objective: c.objective.length > CONTRACT_OBJECTIVE_CHARS ? c.objective.slice(0, CONTRACT_OBJECTIVE_CHARS - 3) + "..." : c.objective,
+    status: c.status,
+    ...(c.reason ? { reason: c.reason } : {}),
+    passed: required.filter((k) => k.state === "passed").length,
+    total: required.length,
+    reentries: c.reentries,
+    unattended: c.unattended,
+  }
+}
+
+const published = new Map<string, number>()
+
+/** The change stamp to publish, or undefined when the TUI already has this state (one Map read per call). */
+export const changedSince = (sessionID: string) => {
+  const stamp = revisions.get(sessionID)
+  if (stamp === undefined || published.get(sessionID) === stamp) return undefined
+  published.set(sessionID, stamp)
+  return stamp
 }

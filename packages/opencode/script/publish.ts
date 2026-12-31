@@ -114,27 +114,22 @@ const repoRaw = "https://raw.githubusercontent.com/siliconstencil/hordecode/main
 const repoBlob = "https://github.com/siliconstencil/hordecode/blob/main/"
 const readme = (await Bun.file("../../README.md").text())
   .replaceAll('src="assets/', `src="${repoRaw}assets/`)
-  .replaceAll('href="LICENSE"', `href="${repoBlob}LICENSE"`)
+  .replace(/href="(LICENSE|(?:README|CHANGELOG)[\w.]*\.md)"/g, (_m, rel: string) => `href="${repoBlob}${rel}"`)
   .replace(/\]\((?!https?:|#)([^)]+)\)/g, (_m, rel: string) => `](${repoBlob}${rel})`)
 await Bun.file(`./dist/${pkg.name}/README.md`).write(readme)
-// Placeholder shims for both commands; postinstall.mjs replaces them with the platform binary.
+// Both commands start as a small node launcher that finds the platform package, so the CLI works when the
+// package manager runs no install script (npm 12 default, pnpm, --ignore-scripts). Where postinstall.mjs
+// runs it replaces them with the binary itself. Departs from opencode 1.19.6 publish.ts:44-61, whose
+// placeholder only prints an error. The published package has no "type", so the launcher is CommonJS.
 const bins = Object.keys(pkg.bin) as string[]
+const launcherSource = (await Bun.file("./bin/hordecode").text()).replaceAll("\r\n", "\n") // a Windows checkout has CRLF
+const esmHeader = /import \{ createRequire \} from "node:module"\nimport \{ fileURLToPath \} from "node:url"\n\nconst require = createRequire\(import\.meta\.url\)\nconst __filename = fileURLToPath\(import\.meta\.url\)\n/
+if (!esmHeader.test(launcherSource)) throw new Error("bin/hordecode header changed: update the launcher step in publish.ts")
+const launcher = launcherSource.replace(esmHeader, "")
 for (const bin of bins) {
-  await Bun.file(`./dist/${pkg.name}/bin/${bin}.exe`).write(
-    [
-      `echo "Error: ${pkg.name}'s postinstall script was not run." >&2`,
-      'echo "" >&2',
-      'echo "This occurs when using --ignore-scripts during installation, or when using a" >&2',
-      'echo "package manager like pnpm that does not run postinstall scripts by default." >&2',
-      'echo "" >&2',
-      'echo "To fix this, run the postinstall script manually:" >&2',
-      `echo "  cd node_modules/${pkg.name} && node postinstall.mjs" >&2`,
-      'echo "" >&2',
-      `echo "Or reinstall ${pkg.name} without the --ignore-scripts flag." >&2`,
-      "exit 1",
-      "",
-    ].join("\n"),
-  )
+  const file = `./dist/${pkg.name}/bin/${bin}.exe`
+  await fs.promises.rm(file, { force: true })
+  await Bun.file(file).write(launcher)
 }
 
 await Bun.file(`./dist/${pkg.name}/package.json`).write(
@@ -142,13 +137,14 @@ await Bun.file(`./dist/${pkg.name}/package.json`).write(
     {
       name: pkg.name,
       description:
-        "Hordecode: AI coding agent for the terminal, a friendly fork of opencode with a MiMo Code delta-port",
+        "Hordecode: the AI coding agent for work that doesn't fit in one turn",
       bin: Object.fromEntries(bins.map((bin) => [bin, `./bin/${bin}.exe`])),
       scripts: {
         postinstall: "node ./postinstall.mjs",
       },
       version: version,
       license: pkg.license,
+      author: "Silicon Stencil (https://siliconstencil.com)",
       homepage: "https://hordecode.com",
       repository: { type: "git", url: "git+https://github.com/siliconstencil/hordecode.git" },
       bugs: { url: "https://github.com/siliconstencil/hordecode/issues" },

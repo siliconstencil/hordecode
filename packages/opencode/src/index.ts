@@ -11,6 +11,7 @@ import { AgentCommand } from "./cli/cmd/agent"
 import { UpgradeCommand } from "./cli/cmd/upgrade"
 import { UninstallCommand } from "./cli/cmd/uninstall"
 import { ModelsCommand } from "./cli/cmd/models"
+import { flushOutput } from "./cli/flush-output"
 import { UI } from "./cli/ui"
 import { Log } from "@opencode-ai/core/util"
 import { Installation } from "./installation"
@@ -23,7 +24,7 @@ import { StatsCommand } from "./cli/cmd/stats"
 import { McpCommand } from "./cli/cmd/mcp"
 import { GithubCommand } from "./cli/cmd/github"
 import { ExportCommand } from "./cli/cmd/export"
-// SX3: PARITY cli/cmd/import.ts stays untouched; the preflight wrapper adds the
+// PARITY cli/cmd/import.ts stays untouched; the preflight wrapper adds the
 // exact-directory refusal.
 import { ImportIsolatedCommand } from "./cli/cmd/import-guard"
 import { AttachCommand } from "./cli/cmd/attach"
@@ -36,9 +37,12 @@ import { SessionCommand } from "./cli/cmd/session"
 import { DbCommand } from "./cli/cmd/db"
 import { MemoryCommand } from "./cli/cmd/memory"
 import { PeerCommand } from "./cli/cmd/peer"
+import { TrustCommand, UntrustCommand } from "./cli/cmd/trust"
 import { errorMessage } from "./util/error"
 import { PluginCommand } from "./cli/cmd/plug"
 import { Heap } from "./cli/heap"
+import { Uncaught } from "./cli/uncaught"
+import { keepDetached } from "./cli/hangup"
 import path from "path"
 
 const args = hideBin(process.argv)
@@ -76,7 +80,11 @@ const cli = yargs(args)
     type: "boolean",
   })
   .middleware(async (opts) => {
-    if (opts.printLogs) process.env.OPENCODE_PRINT_LOGS = "1"
+    // HORDECODE_ first per docs/NETWORK.md:6
+    if (opts.printLogs) {
+      process.env.HORDECODE_PRINT_LOGS = "1"
+      process.env.OPENCODE_PRINT_LOGS = "1"
+    }
     if (opts.logLevel) {
       process.env.HORDECODE_LOG_LEVEL = opts.logLevel
       process.env.OPENCODE_LOG_LEVEL = opts.logLevel
@@ -95,6 +103,13 @@ const cli = yargs(args)
       })(),
     })
     Heap.start()
+    if (Uncaught.carriesSessions(opts._[0])) {
+      // On the full screen a line on stderr would break the picture; the log has it.
+      const screen = opts._[0] === undefined || opts._[0] === "attach"
+      Uncaught.install("process", screen ? undefined : (line) => process.stderr.write(line + EOL))
+      Uncaught.endWithOutput()
+      keepDetached()
+    }
 
     // TG1c: the TUI marker is process-local; a nested CLI must not inherit it.
     delete process.env.HORDECODE_TUI
@@ -106,6 +121,8 @@ const cli = yargs(args)
   .completion("completion", "generate shell completion script")
   .command(AcpCommand)
   .command(McpCommand)
+  .command(TrustCommand)
+  .command(UntrustCommand)
   .command(TuiThreadCommand)
   .command(AttachCommand)
   .command(RunCommand)
@@ -130,15 +147,23 @@ const cli = yargs(args)
   .command(MemoryCommand)
   .command(PeerCommand)
   .fail((msg, err) => {
+    // Hordecode: a mistyped word printed the whole help first and the reason last (opencode 1.19.6 src/index.ts:104-115).
+    if (msg?.startsWith("Unknown argument")) {
+      process.stderr.write(`${msg}\nSee what is possible with --help after the command.\n`)
+      process.exit(1)
+    }
     if (
-      msg?.startsWith("Unknown argument") ||
       msg?.startsWith("Not enough non-option arguments") ||
-      msg?.startsWith("Invalid values:")
+      msg?.startsWith("Invalid values:") ||
+      // Hordecode (departs from opencode 1.19.6 src/index.ts:104-115): a missing
+      // required option exited 1 with no output.
+      msg?.startsWith("Missing required argument")
     ) {
       if (err) throw err
       cli.showHelp(show)
     }
     if (err) throw err
+    if (msg) process.stderr.write("\n" + msg + "\n")
     process.exit(1)
   })
   .strict()
@@ -168,5 +193,6 @@ try {
   // Explicitly exit to avoid any hanging subprocesses.
   // Hordecode: flush the last OTLP span batch first; process.exit() skips layer finalizers.
   await Otlp.flush()
+  await flushOutput()
   process.exit()
 }

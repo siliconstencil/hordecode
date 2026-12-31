@@ -1,10 +1,10 @@
 import { TextAttributes } from "@opentui/core"
-import { useKeyboard } from "@opentui/solid"
 import type { VcsFileStatus } from "@opencode-ai/sdk/v2"
 import { createMemo, For } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Locale } from "../util/locale"
 import { useTheme } from "../context/theme"
+import { useBindings } from "../keymap"
 import { useTuiConfig } from "../config"
 import { useDialog, type DialogContext } from "../ui/dialog"
 import { getScrollAcceleration } from "../util/scroll"
@@ -43,27 +43,16 @@ export function DialogWorkspaceFileChanges(props: {
     dialog.clear()
   }
 
-  useKeyboard((evt) => {
-    if (evt.name === "return") {
-      evt.preventDefault()
-      evt.stopPropagation()
-      confirm()
-      return
-    }
-    if (evt.name === "left") {
-      evt.preventDefault()
-      evt.stopPropagation()
-      const index = options.indexOf(store.active)
-      setStore("active", options[Math.max(index - 1, 0)])
-      return
-    }
-    if (evt.name === "right") {
-      evt.preventDefault()
-      evt.stopPropagation()
-      const index = options.indexOf(store.active)
-      setStore("active", options[Math.min(index + 1, options.length - 1)])
-    }
-  })
+  const move = (step: number) =>
+    setStore("active", options[Math.min(Math.max(options.indexOf(store.active) + step, 0), options.length - 1)])
+  // Through the keymap: a raw useKeyboard "return" or arrow never arrives (see dialog-switches.tsx).
+  useBindings(() => ({
+    bindings: [
+      { key: "return", desc: "Choose", group: "Dialog", cmd: () => confirm() },
+      { key: "left", desc: "Previous option", group: "Dialog", cmd: () => move(-1) },
+      { key: "right", desc: "Next option", group: "Dialog", cmd: () => move(1) },
+    ],
+  }))
 
   return (
     <box gap={1}>

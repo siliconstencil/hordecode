@@ -72,11 +72,17 @@ export class ConfigService extends Context.Service<ConfigService, Config>()("@op
 /** Isolates the retained product environment contract from the generic tool implementation. */
 export const defaultConfigLayer = Layer.sync(ConfigService, () => {
   const provider = process.env.HORDECODE_WEBSEARCH_PROVIDER ?? process.env.OPENCODE_WEBSEARCH_PROVIDER
+  // HORDECODE_ first per docs/NETWORK.md:6
+  const selectedKey = (hc: string, oc: string) => (process.env[hc] !== undefined ? hc : oc)
   return ConfigService.of({
     provider: provider === "exa" || provider === "parallel" ? provider : undefined,
-    enableExa: truthy("OPENCODE_EXPERIMENTAL") || truthy("OPENCODE_ENABLE_EXA") || truthy("OPENCODE_EXPERIMENTAL_EXA"),
+    enableExa:
+      truthy(selectedKey("HORDECODE_EXPERIMENTAL", "OPENCODE_EXPERIMENTAL")) ||
+      truthy(selectedKey("HORDECODE_ENABLE_EXA", "OPENCODE_ENABLE_EXA")) ||
+      truthy(selectedKey("HORDECODE_EXPERIMENTAL_EXA", "OPENCODE_EXPERIMENTAL_EXA")),
     enableParallel:
-      truthy("HORDECODE_ENABLE_PARALLEL") || truthy("OPENCODE_ENABLE_PARALLEL") || truthy("OPENCODE_EXPERIMENTAL_PARALLEL"),
+      truthy(selectedKey("HORDECODE_ENABLE_PARALLEL", "OPENCODE_ENABLE_PARALLEL")) ||
+      truthy(selectedKey("HORDECODE_EXPERIMENTAL_PARALLEL", "OPENCODE_EXPERIMENTAL_PARALLEL")),
     exaApiKey: process.env.EXA_API_KEY,
     parallelApiKey: process.env.PARALLEL_API_KEY,
   })

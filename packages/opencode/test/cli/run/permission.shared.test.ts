@@ -5,7 +5,10 @@ import {
   permissionAlwaysLines,
   permissionCancel,
   permissionEscape,
+  offersAlways,
   permissionInfo,
+  permissionOptions,
+  permissionShift,
   permissionReject,
   permissionRun,
 } from "@/cli/cmd/run/permission.shared"
@@ -23,6 +26,18 @@ function req(input: Partial<PermissionRequest> = {}): PermissionRequest {
 }
 
 describe("run permission shared", () => {
+  test("a delete or a push offers no lasting yes", () => {
+    for (const permission of ["bash_delete", "bash_publish"]) {
+      const request = { ...req({ permission }), forced: true }
+      expect(offersAlways(request)).toBe(false)
+      const state = createPermissionBodyState("perm-1", offersAlways(request))
+      expect(permissionOptions(state.stage, state.lasting)).toEqual(["once", "reject"])
+      expect(permissionShift(state, 1).selected).toBe("reject")
+    }
+    expect(offersAlways({ ...req({ permission: "webfetch_local" }), forced: true })).toBe(true)
+    expect(offersAlways(req({ permission: "bash" }))).toBe(true)
+  })
+
   test("replies immediately for allow once", () => {
     const out = permissionRun(createPermissionBodyState("perm-1"), "perm-1", "once")
 
@@ -133,11 +148,11 @@ describe("run permission shared", () => {
 
   test("formats always-allow copy for wildcard and explicit patterns", () => {
     expect(permissionAlwaysLines(req({ permission: "bash", always: ["*"] }))).toEqual([
-      "This will allow bash until OpenCode is restarted.",
+      "This will allow bash until Hordecode is restarted.",
     ])
 
     expect(permissionAlwaysLines(req({ always: ["src/**/*.ts", "src/**/*.tsx"] }))).toEqual([
-      "This will allow the following patterns until OpenCode is restarted.",
+      "This will allow the following patterns until Hordecode is restarted.",
       "- src/**/*.ts",
       "- src/**/*.tsx",
     ])

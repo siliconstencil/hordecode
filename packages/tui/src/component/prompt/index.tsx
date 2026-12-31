@@ -1,3 +1,6 @@
+import { hasOpenExchange } from "../../routes/session/peer-view"
+import { filterSupervisorList } from "../../feature-plugins/sidebar/supervisor"
+import { dedupeSupervisors } from "../../context/supervisor-rows"
 import {
   BoxRenderable,
   RGBA,
@@ -23,14 +26,17 @@ import { Spinner } from "../spinner"
 import { useSDK } from "../../context/sdk"
 import { useRoute } from "../../context/route"
 import { useProject } from "../../context/project"
-import { useSync } from "../../context/sync"
+import { selectMessages, useSync } from "../../context/sync"
+import { QUEUE_LEFT_TEXT, queuedText, takeQueued } from "./queued"
+import { matchFindInput, setFindRequest } from "../../routes/session/find-request"
 import { useEvent } from "../../context/event"
 import { editorSelectionKey, useEditorContext, type EditorSelection } from "../../context/editor"
 import { normalizePromptContent, openEditor } from "../../editor"
-import { useExit } from "../../context/exit"
+// Shared Ctrl+C and /exit intent (opencode 1.19.6 packages/tui/src/component/prompt/index.tsx:413-441).
+import { useExitIntent } from "../../exit-intent"
 import { promptOffsetWidth } from "../../prompt/display"
 import { createStore, produce, unwrap } from "solid-js/store"
-import { usePromptHistory, type PromptInfo } from "../../prompt/history"
+import { sessionPromptHistory, usePromptHistory, type PromptInfo } from "../../prompt/history"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
@@ -38,17 +44,18 @@ import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import type { AssistantMessage, FilePart, UserMessage } from "@opencode-ai/sdk/v2"
-import { contextUsage, pressureColor } from "../../util/context-usage"
+import { contextAnswer, contextUsage } from "../../util/context-usage"
 import { Locale } from "../../util/locale"
 import { clampStatusMessage } from "./footer"
 import { errorMessage } from "../../util/error"
-import { formatDuration } from "../../util/format"
+import { formatDuration, formatRetryAttempt } from "../../util/format"
 import { formatCost } from "../../util/cost"
+import { subagentSpend } from "../../util/session-spend"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
-import { askSideQuestion, BTW_NO_SESSION, matchBtwInput, openSideQuestion } from "../btw"
+import { askSideQuestion, BTW_NO_SESSION, btwHandoffText, matchBtwInput, openSideQuestion } from "../btw"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
 import { createFadeIn } from "../../util/signal"
@@ -56,15 +63,19 @@ import { DialogSkill } from "../dialog-skill"
 import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { useArgs } from "../../context/args"
 import { DialogAgreement, FREE_AGREEMENT_KEY, FREE_MODEL_IDS } from "../dialog-agreement"
-import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { useLocation } from "../../context/location"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
-import { advisorActive } from "../advisor-state"
+import { advisorActive, latestAdvisorReview } from "../advisor-state"
+import { goUsage, loadGoUsage } from "../go-usage"
+import { goLimitLabel } from "../../util/go-usage"
 
 export type PromptProps = {
+  /** Columns left for the prompt when the route shows a sidebar; the terminal width otherwise. */
+  availableWidth?: number
   sessionID?: string
   visible?: boolean
   disabled?: boolean
@@ -94,6 +105,8 @@ export type PromptRef = {
   focused: boolean
   current: PromptInfo
   set(prompt: PromptInfo): void
+  /** Put text and its attachments before the current draft; the draft stays. A plugin prompt may not have it. */
+  prepend?(prompt: PromptInfo): void
   reset(): void
   blur(): void
   focus(): void
@@ -139,6 +152,82 @@ function formatEditorContext(selection: EditorSelection) {
 
 let stashed: { prompt: PromptInfo; cursor: number } | undefined
 
+// Reset the module-level draft stash between app mounts in tests.
+export function resetPromptStash() {
+  stashed = undefined
+}
+
+// Hordecode-own (dialog draft): a permission or question prompt replaces the composer (it unmounts and
+// its draft waits in `stashed`). Text typed while the prompt is up used to reach nobody and was gone
+// after Ctrl+C rejected the prompt (5/5). opencode 1.19.6 routes/session/index.tsx
+// unmounts the composer the same way and drops those keys; here they extend the stashed draft instead.
+export function appendToDraft(text: string) {
+  const input = (stashed?.prompt.input ?? "") + text
+  stashed = { prompt: { ...(stashed?.prompt ?? { parts: [] }), input }, cursor: input.length }
+}
+
+// Removes up to `count` characters from the end of the stashed draft (backspace over dialog-typed text).
+export function trimDraft(count: number) {
+  if (!stashed || count <= 0) return
+  const input = stashed.prompt.input.slice(0, Math.max(0, stashed.prompt.input.length - count))
+  stashed = { prompt: { ...stashed.prompt, input }, cursor: Math.min(stashed.cursor, input.length) }
+}
+
+export function stashedDraft() {
+  return stashed?.prompt.input
+}
+
+// Prompt suggestion gating (MiMo 0.1.18 packages/cli/src/cli/cmd/tui/component/prompt/index.tsx:470-521).
+export function promptSuggestionEnabled(config: { experimental?: { predict_next_prompt?: boolean } } | undefined) {
+  return config?.experimental?.predict_next_prompt !== false
+}
+
+export function shouldAcceptPromptSuggestion(input: {
+  suggestion: string
+  text: string
+  cursorOffset: number
+  mode: string
+  autocomplete: boolean
+  disabled: boolean
+}) {
+  return (
+    input.suggestion.length > 0 &&
+    input.text.length === input.cursorOffset &&
+    input.mode === "normal" &&
+    !input.autocomplete &&
+    !input.disabled
+  )
+}
+
+export function canRequestPromptSuggestion(input: {
+  enabled: boolean
+  eligible: boolean
+  previousStatus: string
+  status: string
+  hasText: boolean
+}) {
+  return (
+    input.enabled &&
+    input.eligible &&
+    input.previousStatus !== "idle" &&
+    input.status === "idle" &&
+    !input.hasText
+  )
+}
+
+// Reopened root sessions reuse the same cached prediction as a live turn end.
+export function canRequestReopenPromptSuggestion(input: {
+  enabled: boolean
+  eligible: boolean
+  status: string
+  hasText: boolean
+  finishedLastTurn: boolean
+}) {
+  return input.enabled && input.eligible && input.status === "idle" && !input.hasText && input.finishedLastTurn
+}
+
+const startModelUsed = new WeakSet<object>()
+
 export function Prompt(props: PromptProps) {
   let input: TextareaRenderable
   let anchor: BoxRenderable
@@ -157,10 +246,42 @@ export function Prompt(props: PromptProps) {
   const route = useRoute()
   const project = useProject()
   const sync = useSync()
+  const answeringPeer = createMemo(() => {
+    if (!props.sessionID) return false
+    const messages = Object.values(sync.data.message[props.sessionID] ?? {}).flat()
+    return messages.slice(-30).some((message) => hasOpenExchange(sync.data.part[message.id] ?? []))
+  })
+  // A child turn no supervisor row owns (a peer `session send` turn) can run while this
+  // root is idle; Esc Esc here must still reach it. The server cancel
+  // stops only such unowned child turns, so background subagents keep running.
+  const childBusy = createMemo(() => {
+    if (!props.sessionID) return false
+    return sync.data.session.some(
+      (item) =>
+        item.parentID === props.sessionID && (sync.data.session_status?.[item.id]?.type ?? "idle") !== "idle",
+    )
+  })
   const advisorOn = createMemo(() => {
     const advisor = (sync.data.config as { experimental?: { advisor?: { enabled?: boolean; model?: string } } })
       .experimental?.advisor
     return advisorActive(advisor)
+  })
+  // True when the most recent review of this session was served by a model after the first one in the chain.
+  const advisorOnBackup = createMemo(() => {
+    if (!props.sessionID) return false
+    const messages = Object.values(sync.data.message[props.sessionID] ?? {}).flat() // bucketed
+    return latestAdvisorReview(messages, sync.data.part as never)?.backup === true
+  })
+  const advisorLabel = createMemo(() => (advisorOn() ? (advisorOnBackup() ? "+ advisor (backup)" : "+ advisor") : ""))
+  const goLimit = createMemo(() => {
+    const selected = local.model.current()
+    if (!selected) return
+    return goLimitLabel(selected.providerID, goUsage().data)
+  })
+  createEffect(() => {
+    const selected = local.model.current()
+    if (!selected || selected.providerID !== "opencode-go") return
+    void loadGoUsage(sdk.client)
   })
   const tuiConfig = useTuiConfig()
   const dialog = useDialog()
@@ -170,12 +291,21 @@ export function Prompt(props: PromptProps) {
   const mcpCount = createMemo(() => Object.values(sync.data.mcp ?? {}).filter((x: { status?: string }) => x.status === "connected").length)
   const mcpHasError = createMemo(() => Object.values(sync.data.mcp ?? {}).some((x: { status?: string }) => x.status === "failed"))
   const history = usePromptHistory()
+  const sessionHistory = createMemo(() => {
+    if (!props.sessionID) return []
+    const agentID = route.data.type === "session" ? (route.data.agentID ?? "main") : "main"
+    const messages = selectMessages(sync.data.message[props.sessionID], agentID, props.sessionID)
+    return sessionPromptHistory(
+      messages.map((message) => ({ role: message.role, parts: sync.data.part[message.id] ?? [] })),
+    )
+  })
   const stash = usePromptStash()
   const keymap = useOpencodeKeymap()
+  const slashCommands = useCommandSlashes()
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
   const renderer = useRenderer()
-  const exit = useExit()
+  const exitIntent = useExitIntent()
   const dimensions = useTerminalDimensions()
   const { theme, syntax } = useTheme()
   const kv = useKV()
@@ -270,20 +400,111 @@ export function Prompt(props: PromptProps) {
     return messages.findLast((m): m is UserMessage => m.role === "user")
   })
 
+  const finishedLastTurnAt = createMemo(() => {
+    if (!props.sessionID) return undefined
+    const messages = Object.values(sync.data.message[props.sessionID] ?? {}).flat()
+    const last = messages.findLast((message) => message.role === "user" || message.role === "assistant")
+    if (!last || last.role !== "assistant") return undefined
+    return last.time.completed
+  })
+
+  // Prompt suggestion state machine (MiMo 0.1.18 packages/cli/src/cli/cmd/tui/component/prompt/index.tsx:470-521).
+  const [suggestion, setSuggestion] = createSignal("")
+  let suggestionRequest = 0
+  const suggestionEnabled = createMemo(() =>
+    promptSuggestionEnabled(sync.data.config as { experimental?: { predict_next_prompt?: boolean } } | undefined),
+  )
+  const suggestionEligible = createMemo(() => {
+    if (!props.sessionID) return false
+    if (route.data.type === "session" && route.data.agentID) return false
+    return !sync.session.get(props.sessionID)?.parentID
+  })
+
+  function clearSuggestion() {
+    suggestionRequest++
+    if (suggestion()) setSuggestion("")
+  }
+
+  async function fetchSuggestion(sessionID: string) {
+    if (!input || input.isDestroyed || input.plainText !== "" || store.prompt.input !== "") return
+    const token = ++suggestionRequest
+    const res = await sdk.client.session.predict({ sessionID }).catch(() => undefined)
+    const text = res?.data?.prediction?.trim()
+    if (!text) return
+    if (token !== suggestionRequest) return
+    if (props.sessionID !== sessionID) return
+    if (status().type !== "idle") return
+    if (!input || input.isDestroyed || input.plainText !== "" || store.prompt.input !== "") return
+    setSuggestion(text)
+  }
+
+  let trackedStatus = { sessionID: props.sessionID, type: status().type }
+  let reopenRequest: { sessionID: string; completed: number } | undefined
+  createEffect(
+    on(
+      () => [props.sessionID, status().type, finishedLastTurnAt()] as const,
+      ([sessionID, type, completed]) => {
+        const previous = trackedStatus
+        trackedStatus = { sessionID, type }
+        if (previous.sessionID !== sessionID) clearSuggestion()
+        if (type !== "idle") {
+          clearSuggestion()
+          return
+        }
+        if (!sessionID) return
+        const hasText = !input || input.isDestroyed ? true : input.plainText !== "" || store.prompt.input !== ""
+        if (
+          previous.sessionID === sessionID &&
+          canRequestPromptSuggestion({
+            enabled: suggestionEnabled(),
+            eligible: suggestionEligible(),
+            previousStatus: previous.type,
+            status: type,
+            hasText,
+          })
+        ) {
+          void fetchSuggestion(sessionID)
+          return
+        }
+        if (completed === undefined) return
+        if (reopenRequest?.sessionID === sessionID && reopenRequest.completed === completed) return
+        if (
+          !canRequestReopenPromptSuggestion({
+            enabled: suggestionEnabled(),
+            eligible: suggestionEligible(),
+            status: type,
+            hasText,
+            finishedLastTurn: true,
+          })
+        )
+          return
+        reopenRequest = { sessionID, completed }
+        void fetchSuggestion(sessionID)
+      },
+    ),
+  )
+
   const usage = createMemo(() => {
     if (!props.sessionID) return
     const session = sync.session.get(props.sessionID)
     const msg = sync.data.message[props.sessionID]?.["main"] ?? []
-    const last = msg.findLast((item): item is AssistantMessage => item.role === "assistant" && item.tokens.output > 0)
-    if (!last) return
+    const answer = contextAnswer(msg)
+    if (!answer) return
+    const last = answer.message
     const model = sync.data.provider.find((item) => item.id === last.providerID)?.models[last.modelID]
     if (!model) return
-    const ctx = contextUsage({ tokens: last.tokens, model, config: sync.data.config })
-    const cost = session?.cost ?? 0
+    const ctx = contextUsage({ tokens: answer.tokens, model, config: sync.data.config })
+    // Hordecode: subagents run in child sessions; the conversation's cost includes them.
+    const spend = subagentSpend(props.sessionID, (id) => sync.data.session.filter((item) => item.parentID === id))
+    const cost = (session?.cost ?? 0) + spend.cost
     return {
       context: ctx.percent !== null
-        ? `${Locale.number(ctx.tokens)} / ${Locale.number(ctx.limit)} (${ctx.percent}%)`
-        : Locale.number(ctx.tokens),
+        ? `${Locale.number(ctx.tokens)} / ${Locale.number(ctx.limit)} (${ctx.percent}%)` +
+          // Hordecode G2: the configured compaction limit; opencode 1.19.6 prompt/index.tsx shows used/window only.
+          (ctx.cap !== null ? ` · limit ${Locale.number(ctx.cap)}` : "")
+        : ctx.tokens > 0
+          ? Locale.number(ctx.tokens)
+          : undefined,
       // Hordecode: sub-cent and plan markers, upstream prompt/index.tsx:280.
       cost: formatCost(cost, model, last.providerID),
       percent: ctx.percent,
@@ -296,12 +517,6 @@ export function Prompt(props: PromptProps) {
   // Context-usage color for the invader spinner's trailing dust: warm (danger,
   // uncompressed) as usage climbs, cool (safe) while it stays low. Driven by the
   // same 4-level compaction pressure (50/70/85%) as the sidebar — one source of truth.
-  const contextColor = createMemo(() => {
-    const u = usage()
-    if (!u || u.percent === null) return theme.textMuted
-    return pressureColor(theme, u.pressure)
-  })
-
   const [store, setStore] = createStore<{
     prompt: PromptInfo
     mode: "normal" | "shell"
@@ -343,9 +558,14 @@ export function Prompt(props: PromptProps) {
       // Only set agent if it's a primary agent (not a subagent)
       const isPrimaryAgent = local.agent.list().some((x) => x.name === msg.agent)
       if (msg.agent && isPrimaryAgent) {
+        // Hordecode-own: --model also wins over the stored model, for the session opened at start only.
+        const atStart = (args.sessionID || args.continue) && !startModelUsed.has(args)
+        const start = args.model && atStart ? local.model.current() : undefined
+        startModelUsed.add(args)
         // Keep command line --agent if specified.
         if (!args.agent) local.agent.set(msg.agent)
-        if (msg.model) {
+        if (start) local.model.set(start)
+        else if (msg.model) {
           local.model.set(msg.model)
           local.model.variant.set(msg.model.variant)
         }
@@ -361,6 +581,12 @@ export function Prompt(props: PromptProps) {
         category: "Prompt",
         hidden: true,
         run: () => {
+          // Busy Ctrl+C cancels the turn and keeps the draft; armed Ctrl+C exits.
+          if (status().type !== "idle" || exitIntent.armed()) {
+            exitIntent.ctrlC()
+            return
+          }
+          exitIntent.disarm()
           clearPrompt()
           dialog.clear()
         },
@@ -415,10 +641,14 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         hidden: true,
-        enabled: status().type !== "idle",
+        // Hordecode-own (peer visibility): an idle session being asked about can be interrupted too.
+        enabled: status().type !== "idle" || answeringPeer() || childBusy(),
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
+          // Hordecode ESC-DIALOG-FIRST: Esc with a dialog open closes the dialog only; it must not
+          // count toward the double-Esc interrupt of the running turn.
+          if (dialog.stack.length > 0) return
           // TODO: this should be its own command
           if (store.mode === "shell") {
             setStore("mode", "normal")
@@ -433,10 +663,22 @@ export function Prompt(props: PromptProps) {
           }, 5000)
 
           if (store.interrupt >= 2) {
-            void sdk.client.session.abort({
-              sessionID: props.sessionID,
-            })
+            const sessionID = props.sessionID
             setStore("interrupt", 0)
+            // Hordecode (queued.ts): a queued prompt is handed back to the prompt box instead of being left unanswered.
+            void takeQueued({
+              client: sdk.client,
+              sessionID,
+              messages: () => selectMessages(sync.data.message[sessionID], "main", sessionID),
+              parts: (id) => (sync.data.part[id] ?? []) as Parameters<typeof queuedText>[1] extends (id: string) => infer R ? R : never,
+              idle: () => (sync.data.session_status?.[sessionID]?.type ?? "idle") === "idle",
+            }).then((taken) => {
+              if (!taken) return void sdk.client.session.abort({ sessionID })
+              if (taken.left > 0) toast.show({ message: QUEUE_LEFT_TEXT, variant: "warning" })
+              if (!taken.text) return
+              prepend({ input: taken.text, parts: taken.parts as PromptInfo["parts"] })
+              if (taken.left === 0) toast.show({ message: "Turn stopped. Your queued message is back in the prompt.", variant: "info" })
+            })
           }
           dialog.clear()
         },
@@ -618,6 +860,9 @@ export function Prompt(props: PromptProps) {
       restoreExtmarksFromParts(prompt.parts)
       input.gotoBufferEnd()
     },
+    prepend(prompt) {
+      prepend(prompt)
+    },
     reset() {
       input.clear()
       input.extmarks.clear()
@@ -674,6 +919,35 @@ export function Prompt(props: PromptProps) {
       }),
     }
   })
+
+  // insertText moves the draft's own marks along, so its pasted text and attachments stay.
+  function prepend(prompt: PromptInfo) {
+    input.cursorOffset = 0
+    input.insertText(input.plainText.trim() ? `${prompt.input}\n\n` : prompt.input)
+    // The editor counts display columns, with one for each line break.
+    const column = (index: number) => {
+      const lines = prompt.input.slice(0, index).split("\n")
+      return lines.reduce((sum, line) => sum + Bun.stringWidth(line), lines.length - 1)
+    }
+    for (const part of prompt.parts) {
+      const range = part.type === "agent" ? part.source : part.source?.text
+      if (!range) continue
+      const extmarkId = input.extmarks.create({
+        start: column(range.start),
+        end: column(range.end),
+        virtual: true,
+        styleId: part.type === "agent" ? agentStyleId : fileStyleId,
+        typeId: promptPartTypeId,
+      })
+      setStore(
+        produce((draft) => {
+          draft.extmarkToPartIndex.set(extmarkId, draft.prompt.parts.length)
+          draft.prompt.parts.push(part)
+        }),
+      )
+    }
+    input.gotoBufferEnd()
+  }
 
   function restoreExtmarksFromParts(parts: PromptInfo["parts"]) {
     input.extmarks.clear()
@@ -897,13 +1171,15 @@ export function Prompt(props: PromptProps) {
               return false
             }
 
-            const item = history.move(-1, input.plainText)
+            const item = history.move(-1, input.plainText, sessionHistory())
             if (!item) return false
             input.setText(item.input)
             setStore("prompt", item)
             setStore("mode", item.mode ?? "normal")
             restoreExtmarksFromParts(item.parts)
             input.cursorOffset = 0
+            // Select a recalled home draft so typing replaces it instead of editing across history (opencode 1.19.6 packages/tui/src/component/prompt/index.tsx:880-887).
+            if (!props.sessionID && item.input) input.selectAll()
           },
         },
       ],
@@ -933,7 +1209,7 @@ export function Prompt(props: PromptProps) {
               return false
             }
 
-            const item = history.move(1, input.plainText)
+            const item = history.move(1, input.plainText, sessionHistory())
             if (!item) return false
             input.setText(item.input)
             setStore("prompt", item)
@@ -946,6 +1222,50 @@ export function Prompt(props: PromptProps) {
       bindings: tuiConfig.keybinds.get("prompt.history.next"),
     }
   })
+
+  function acceptSuggestion() {
+    const value = suggestion()
+    if (!value) return
+    clearSuggestion()
+    if (input && !input.isDestroyed) {
+      input.setText(value)
+      input.gotoBufferEnd()
+      input.extmarks.clear()
+    }
+    setStore("prompt", { input: value, parts: [] })
+    setCursorVersion((value) => value + 1)
+  }
+
+  // Right-arrow accept layer; active only while a suggestion is shown
+  // and the cursor is at the end of the input (MiMo 0.1.18 prompt/index.tsx:470-521 ghost state).
+  useBindings(() => ({
+    target: inputTarget,
+    mode: OPENCODE_BASE_MODE,
+    priority: 1,
+    enabled: (() => {
+      cursorVersion()
+      return shouldAcceptPromptSuggestion({
+        suggestion: suggestion(),
+        text: input?.plainText ?? "",
+        cursorOffset: input?.cursorOffset ?? -1,
+        mode: store.mode,
+        autocomplete: !!auto()?.visible,
+        disabled: !!props.disabled,
+      })
+    })(),
+    commands: [
+      {
+        name: "prompt.suggestion.accept",
+        title: "Accept suggested prompt",
+        category: "Prompt",
+        hidden: true,
+        run() {
+          acceptSuggestion()
+        },
+      },
+    ],
+    bindings: tuiConfig.keybinds.get("prompt.suggestion.accept"),
+  }))
 
   let submitting = false
   let submitLock = false
@@ -980,11 +1300,22 @@ export function Prompt(props: PromptProps) {
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
     if (!store.prompt.input) return false
+    const trimmed = store.prompt.input.trim()
+    // Run an exact local palette slash command even when autocomplete timing hid it (opencode 1.19.6 packages/tui/src/component/prompt/index.tsx:1072-1078).
+    const localCommand = slashCommands().find((item) => item.display === trimmed || item.aliases?.includes(trimmed))
+    if (localCommand) {
+      clearSuggestion()
+      input.extmarks.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      input.clear()
+      localCommand.onSelect?.()
+      return true
+    }
     const agent = local.agent.current()
     if (!agent) return false
-    const trimmed = store.prompt.input.trim()
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
-      void exit()
+      exitIntent.exitCommand()
       return true
     }
     const selectedModel = local.model.current()
@@ -1032,6 +1363,14 @@ export function Prompt(props: PromptProps) {
       return true
     }
 
+    // Hordecode: /recover and /find act on an open session; on the home screen they used to reach the
+    // server as unknown commands. Say what they need instead.
+    if (props.sessionID == null && /^\/(recover|find)(\s|$)/.test(store.prompt.input.trim())) {
+      const name = store.prompt.input.trim().split(/\s/)[0]
+      void DialogAlert.show(dialog, name, `${name} works inside a session. Open one with ctrl+x l (or /sessions), then run it there.`)
+      return true
+    }
+
     const variant = local.model.variant.current()
     let sessionID = props.sessionID
     let finishMoveProgress = false
@@ -1059,7 +1398,7 @@ export function Prompt(props: PromptProps) {
         console.log("Creating a session failed:", res.error)
 
         toast.show({
-          message: "Creating a session failed. Open console for more details.",
+          message: `Creating a session failed: ${errorMessage(res.error)}`,
           variant: "error",
         })
 
@@ -1114,6 +1453,12 @@ export function Prompt(props: PromptProps) {
         command: inputText,
       })
       setStore("mode", "normal")
+    } else if (matchFindInput(inputText) !== undefined) {
+      // Hordecode find-request.ts: `/find <query>` opens the find bar with the query instead of reaching the server.
+      setFindRequest(matchFindInput(inputText))
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      return
     } else if (matchBtwInput(inputText)) {
       // Inline side question. Client slashes match the exact `/btw` token and
       // drop arguments, so the arg-bearing form runs before the client-slash
@@ -1129,6 +1474,15 @@ export function Prompt(props: PromptProps) {
         busyText: "Thinking...",
         placeholder: "Ask a side question...",
         onError: (message: string) => toast.show({ message, variant: "error" }),
+        onStart: () => toast.show({ message: "/btw: answering in the background; keep working", variant: "info" }),
+        onHandoff: (question: string, answer: string) => {
+          // Keep a draft the user already typed; the side answer goes after it.
+          // insertText (not setText) so pasted text and attachments of that draft survive.
+          input.gotoBufferEnd()
+          input.insertText((input.plainText.trim() ? "\n\n" : "") + btwHandoffText(question, answer))
+          input.gotoBufferEnd()
+          input.focus()
+        },
       }
       if (btw.question) void askSideQuestion({ ...side, question: btw.question })
       else void openSideQuestion(side)
@@ -1187,6 +1541,7 @@ export function Prompt(props: PromptProps) {
       ...store.prompt,
       mode: currentMode,
     })
+    clearSuggestion()
     input.extmarks.clear()
     setStore("prompt", {
       input: "",
@@ -1357,6 +1712,15 @@ export function Prompt(props: PromptProps) {
     return local.agent.color(agent.name)
   })
 
+  // Text twin of highlight(): border and spinner keep the agent colour, the name text uses its text-safe form.
+  const highlightText = createMemo(() => {
+    if (leader()) return theme.border
+    if (store.mode === "shell") return theme.primaryText
+    const agent = local.agent.current()
+    if (!agent) return theme.border
+    return local.agent.textColor(agent.name)
+  })
+
   const showVariant = createMemo(() => {
     const variants = local.model.variant.list()
     if (variants.length === 0) return false
@@ -1374,6 +1738,7 @@ export function Prompt(props: PromptProps) {
 
   const placeholderText = createMemo(() => {
     if (props.showPlaceholder === false) return undefined
+    if (store.mode === "normal" && suggestion()) return suggestion()
     if (store.mode === "shell") {
       if (!shell().length) return undefined
       const example = shell()[store.placeholder % shell().length]
@@ -1383,20 +1748,25 @@ export function Prompt(props: PromptProps) {
     return `Ask anything… "${list()[store.placeholder % list().length]}"`
   })
 
+  // Reverted to upstream opencode 1.19.6 prompt/index.tsx:1322-1345:
+  // the working spinner is the "blocks" scanner in the running agent's colour, not MiMo's
+  // "plane" (a sliding saucer emoji) coloured by context pressure.
   const spinnerDef = createMemo(() => {
-    const color = contextColor()
+    const agent =
+      status().type !== "idle"
+        ? (local.agent.list().find((a) => a.name === lastUserMessage()?.agent) ?? local.agent.current())
+        : local.agent.current()
+    const color = agent ? local.agent.color(agent.name) : theme.border
     return {
       frames: createFrames({
         color,
-        style: "plane",
-        width: 8,
+        style: "blocks",
         inactiveFactor: 0.6,
         minAlpha: 0.3,
       }),
       color: createColors({
         color,
-        style: "plane",
-        width: 8,
+        style: "blocks",
         inactiveFactor: 0.6,
         minAlpha: 0.3,
       }),
@@ -1404,10 +1774,25 @@ export function Prompt(props: PromptProps) {
   })
   const maxHeight = createMemo(() => tuiConfig.prompt?.max_height ?? Math.max(6, Math.floor(dimensions().height / 3)))
   const moveLabelWidth = createMemo(() => Math.max(12, Math.min(44, dimensions().width - 48)))
-  // The footer hint row (switch mode, settings, attach file, subagent,
-  // commands) needs about 120 columns next to the usage and LSP/MCP counters;
-  // narrower terminals show the counters only instead of clipped hints.
-  const hintsVisible = createMemo(() => dimensions().width >= 120)
+  // Hints that do not fit beside the working line, the usage and the LSP/MCP counters are left out
+  // whole instead of being clipped (hintsShown).
+  const hintWidth = () => props.availableWidth ?? dimensions().width
+  const keyHintsVisible = createMemo(() => hintsShown(hintWidth(), props.availableWidth !== undefined).keys)
+  const hintsVisible = createMemo(() => hintsShown(hintWidth(), props.availableWidth !== undefined).input)
+  // Hordecode: while the session tree has subagent children, name the session-list keybind so the
+  // finished and running children stay discoverable. Departs
+  // from opencode-1.19.6 component/prompt/index.tsx (no such hint).
+  const sessionListShortcut = useCommandShortcut("session.list")
+  const hasSubagentChildren = createMemo(() => {
+    const sid = props.sessionID
+    if (!sid) return false
+    return filterSupervisorList(dedupeSupervisors(Object.values(sync.data.supervisor).flat()), sid, {
+      get: (id) => sync.session.get(id),
+    }).some((row) => row.mode === "subagent")
+  })
+  const sessionListHintVisible = createMemo(() =>
+    sessionListHintShown(hintWidth(), hasSubagentChildren(), Boolean(sessionListShortcut())),
+  )
 
   return (
     <>
@@ -1441,6 +1826,7 @@ export function Prompt(props: PromptProps) {
               onContentChange={() => {
                 const value = input.plainText
                 setStore("prompt", "input", value)
+                if (value !== "") clearSuggestion()
                 auto()?.onInput(value)
                 syncExtmarksWithPromptParts()
                 setCursorVersion((value) => value + 1)
@@ -1513,19 +1899,14 @@ export function Prompt(props: PromptProps) {
                     <>
                       {/* Hordecode: labels never wrap mid-word in the narrow home prompt; the provider label gives way
                           first (wrapMode="none" as upstream prompt/index.tsx:1667). */}
-                      <text fg={fadeColor(highlight(), agentMetaAlpha())} wrapMode="none" flexShrink={0}>
+                      <text fg={fadeColor(highlightText(), agentMetaAlpha())} wrapMode="none" flexShrink={0}>
                         {store.mode === "shell" ? "Shell" : Locale.titlecase(agent().name)}
                       </text>
                       <Show when={store.mode === "normal" && permission.mode === "auto"}>
-                        <text fg={fadeColor(theme.error, agentMetaAlpha())} wrapMode="none" flexShrink={0}>auto</text>
+                        <text fg={fadeColor(theme.textMuted, agentMetaAlpha())} wrapMode="none" flexShrink={0}>auto</text>
                       </Show>
                       <Show when={store.mode === "normal" && permission.mode === "careful"}>
                         <text fg={fadeColor(theme.warning, agentMetaAlpha())} wrapMode="none" flexShrink={0}>careful</text>
-                      </Show>
-                      {/* Hordecode: the advisor is on (experimental.advisor with a model); next to the
-                          guardrail label after upstream's agent name (prompt/index.tsx:1450). */}
-                      <Show when={store.mode === "normal" && advisorOn()}>
-                        <text fg={fadeColor(theme.accent, agentMetaAlpha())} wrapMode="none" flexShrink={0}>advisor</text>
                       </Show>
                       <Show when={store.mode === "normal"}>
                         <box flexDirection="row" gap={1}>
@@ -1553,6 +1934,19 @@ export function Prompt(props: PromptProps) {
                                 {" "}
                                 «never-ask»
                               </span>
+                            </text>
+                          </Show>
+                          {/* Hordecode: the advisor is on (experimental.advisor with a model); last in the model
+                              group so it reads as part of the model line, not of the permission badge. It gives way
+                              before the model name on narrow terminals (flexShrink 1 vs 0). */}
+                          <Show when={advisorLabel()}>
+                            <text fg={fadeColor(theme.advisor, modelMetaAlpha())} wrapMode="none" flexShrink={1}>
+                              {advisorLabel()}
+                            </text>
+                          </Show>
+                          <Show when={goLimit()}>
+                            <text fg={fadeColor(theme.error, modelMetaAlpha())} wrapMode="none" flexShrink={1}>
+                              {goLimit()}
                             </text>
                           </Show>
                         </box>
@@ -1595,8 +1989,17 @@ export function Prompt(props: PromptProps) {
             }
           />
         </box>
-        <box width="100%" flexDirection="row" justifyContent="space-between">
+        {/* keep one blank column between the notice row and the hint row. */}
+        <box width="100%" flexDirection="row" justifyContent="space-between" gap={1}>
           <Switch>
+            <Match when={exitIntent.notice()}>
+              {(notice) => (
+                <box paddingLeft={3} flexShrink={0}>
+                  {/* status line for Ctrl+C and /exit while a turn runs. */}
+                  <text fg={theme.accent}>{notice()}</text>
+                </box>
+              )}
+            </Match>
             <Match when={status().type !== "idle"}>
               <box
                 flexDirection="row"
@@ -1644,15 +2047,18 @@ export function Prompt(props: PromptProps) {
                         return r.message.length > 120
                       })
                       const [seconds, setSeconds] = createSignal(0)
-                      onMount(() => {
+                      createEffect(() => {
+                        const next = retry()?.next
+                        if (!next) {
+                          setSeconds(0)
+                          return
+                        }
+                        setSeconds(Math.round((next - Date.now()) / 1000))
                         const timer = setInterval(() => {
-                          const next = retry()?.next
-                          if (next) setSeconds(Math.round((next - Date.now()) / 1000))
+                          const current = retry()?.next
+                          if (current) setSeconds(Math.round((current - Date.now()) / 1000))
                         }, 1000)
-
-                        onCleanup(() => {
-                          clearInterval(timer)
-                        })
+                        onCleanup(() => clearInterval(timer))
                       })
                       const handleMessageClick = () => {
                         const r = retry()
@@ -1668,7 +2074,7 @@ export function Prompt(props: PromptProps) {
                         const baseMessage = message()
                         const truncatedHint = isTruncated() ? " (click to expand)" : ""
                         const duration = formatDuration(seconds())
-                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}attempt #${r.attempt}]`
+                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}${formatRetryAttempt(r.attempt, r.max)}]`
                         return baseMessage + truncatedHint + retryInfo
                       }
 
@@ -1682,9 +2088,9 @@ export function Prompt(props: PromptProps) {
                     })()}
                   </box>
                 </box>
-                <text fg={store.interrupt > 0 ? theme.primary : theme.text}>
+                <text fg={store.interrupt > 0 ? theme.primaryText : theme.text} wrapMode="none" flexShrink={0}>
                   esc{" "}
-                  <span style={{ fg: store.interrupt > 0 ? theme.primary : theme.textMuted }}>
+                  <span style={{ fg: store.interrupt > 0 ? theme.primaryText : theme.textMuted }}>
                     {store.interrupt > 0 ? "again to interrupt" : "interrupt"}
                   </span>
                 </text>
@@ -1764,7 +2170,7 @@ export function Prompt(props: PromptProps) {
                           </text>
                         )}
                       </Show>
-                      <Show when={store.prompt.input === "" && hintsVisible()}>
+                      <Show when={store.prompt.input === "" && keyHintsVisible()}>
                         <box gap={2} flexDirection="row">
                           <text fg={theme.text} wrapMode="none">
                             {agentShortcut()} <span style={{ fg: theme.textMuted }}>switch mode</span>
@@ -1772,6 +2178,11 @@ export function Prompt(props: PromptProps) {
                           <text fg={theme.text} wrapMode="none">
                             {paletteShortcut()} <span style={{ fg: theme.textMuted }}>settings</span>
                           </text>
+                          <Show when={sessionListHintVisible()}>
+                            <text fg={theme.text} wrapMode="none">
+                              {sessionListShortcut()} <span style={{ fg: theme.textMuted }}>sessions</span>
+                            </text>
+                          </Show>
                         </box>
                       </Show>
                     </box>
@@ -1857,4 +2268,18 @@ export function Prompt(props: PromptProps) {
       />
     </>
   )
+}
+
+// Columns for the hint groups. In a session the working line, the usage and the counters take about 70 columns; the key
+// hints (switch mode, settings) need 34 more and the input hints (@ $ /) another 37. Home has no such line: its
+// box is at most 75 columns beside 4 of padding, and both groups fill 72 of them, so 80 columns show all.
+export function hintsShown(width: number, session: boolean) {
+  return session ? { keys: width >= 104, input: width >= 141 } : { keys: width >= 40, input: width >= 79 }
+}
+
+// The session-list hint needs room beyond the base hint row (shown from 120 columns), so it appears
+// from 140 columns, only with subagent children and a bound key.
+export const SESSION_LIST_HINT_MIN_WIDTH = 140
+export function sessionListHintShown(width: number, hasSubagentChildren: boolean, hasShortcut: boolean) {
+  return hasSubagentChildren && hasShortcut && width >= SESSION_LIST_HINT_MIN_WIDTH
 }

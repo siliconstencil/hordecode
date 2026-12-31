@@ -4,7 +4,8 @@
 export type Git = { code: number; out: string; err: string }
 
 export async function git(cwd: string, args: string[]): Promise<Git> {
-  const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
+  // Hordecode R6: no repo-configured fsmonitor (hooks stay: merge-back is a user-visible git operation).
+  const proc = Bun.spawn(["git", "-c", "core.fsmonitor=false", ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
   return { code, out: out.trim(), err: err.trim() }
 }

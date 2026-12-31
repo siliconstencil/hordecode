@@ -1,4 +1,6 @@
 import { NamedError } from "@opencode-ai/core/util/error"
+import { DiskFull } from "@opencode-ai/core/util/disk-full"
+import { ColdStorage } from "@opencode-ai/core/database/cold"
 import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
 import { Cause, Effect } from "effect"
 import { HttpRouter, HttpServerError, HttpServerRespondable, HttpServerResponse } from "effect/unstable/http"
@@ -32,7 +34,12 @@ export const errorLayer = HttpRouter.middleware<{ handles: unknown }>()((effect)
         Effect.as(
           HttpServerResponse.jsonUnsafe(
             new NamedError.Unknown({
-              message: "Unexpected server error. Check server logs for details.",
+              // Own (opencode 1.19.6 middleware/error.ts hides every defect): a session whose archive file is
+              // missing or damaged must say so, only the user can put the file back.
+              message:
+                error instanceof ColdStorage.ColdRestoreError
+                  ? error.message
+                  : (DiskFull.message(error) ?? "Unexpected server error. Check server logs for details."),
               ref,
             }).toObject(),
             { status: 500 },

@@ -108,6 +108,7 @@ const layer = Layer.effect(
     const computeDiff = Effect.fn("SessionSummary.computeDiff")(function* (input: { messages: SessionV1.WithParts[] }) {
       let from: string | undefined
       let to: string | undefined
+      let observedTo = Number.NEGATIVE_INFINITY
       for (const item of input.messages) {
         if (!from) {
           for (const part of item.parts) {
@@ -117,8 +118,19 @@ const layer = Layer.effect(
             }
           }
         }
+        let finish: string | undefined
         for (const part of item.parts) {
-          if (part.type === "step-finish" && part.snapshot) to = part.snapshot
+          if (part.type === "step-finish" && part.snapshot) finish = part.snapshot
+        }
+        if (!finish) continue
+        // A background child's message can be created before the parent's last
+        // message yet finish afterwards. Pick `to` by when each message was
+        // observed, not by message creation order, so the diff covers it.
+        const observed =
+          item.info.role === "assistant" ? (item.info.time.completed ?? item.info.time.created) : item.info.time.created
+        if (observed >= observedTo) {
+          to = finish
+          observedTo = observed
         }
       }
       if (from && to) return yield* snapshot.diffFull(from, to)
@@ -130,7 +142,9 @@ const layer = Layer.effect(
       messageID: MessageID
     }) {
       if ((yield* config.get()).snapshot === false) return
-      const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+      // Ported from MiMo 0.1.12 packages/opencode/src/session/summary.ts:106:
+      // summarize the main slice only; subagent slices own separate diffs.
+      const all = yield* sessions.messages({ sessionID: input.sessionID, agentID: "main" }).pipe(Effect.orDie)
       if (!all.length) return
 
       const messages = all.filter(
@@ -154,7 +168,8 @@ const layer = Layer.effect(
     })
 
     const diff = Effect.fn("SessionSummary.diff")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {
-      const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+      // MiMo 0.1.12 packages/opencode/src/session/summary.ts:133 reads every agent slice.
+      const all = yield* sessions.messages({ sessionID: input.sessionID, agentID: "*" }).pipe(Effect.orDie)
       if (!input.messageID) return aggregateDiffs(all)
       const message = all.find((item) => item.info.id === input.messageID)
       if (!message || message.info.role !== "user") return []

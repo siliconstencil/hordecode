@@ -5,7 +5,7 @@ export type SessionListFilter = { path?: string }
 
 export type SessionSummary = { id: string; parentID?: string; agent?: string; time: { updated: number } }
 
-// SX1: the list is scoped to the instance directory and a user toggle cannot widen
+// The list is scoped to the instance directory and a user toggle cannot widen
 // it. Follows mimocode-v0.1.11 packages/opencode/src/session/session.ts:868-871
 // (exact directory); the upstream opencode 9209c04370 (#24849) path-prefix and
 // `scope: "project"` widening is rejected for Hordecode.
@@ -15,7 +15,7 @@ export function sessionListQuery(input: { worktree?: string; directory?: string 
   return relative ? { path: relative } : {}
 }
 
-// SX1: `-c` continues the newest root session of the directory-scoped list, and
+// `-c` continues the newest root session of the directory-scoped list, and
 // never a runtime-spawned root (dream/distill) or a child (RV1 rules 5, 6).
 export function latestRootSessionID(sessions: readonly SessionSummary[]) {
   return sessions

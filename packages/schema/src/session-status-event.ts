@@ -13,6 +13,7 @@ export const Info = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("retry"),
     attempt: NonNegativeInt,
+    max: optional(NonNegativeInt),
     message: Schema.String,
     action: optional(
       Schema.Struct({

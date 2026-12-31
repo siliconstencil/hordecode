@@ -1,8 +1,10 @@
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import path from "path"
 import { Effect, Layer, Context, Schema } from "effect"
 import { NamedError } from "@opencode-ai/core/util/error"
 import type { Agent } from "@/agent/agent"
+import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { Global } from "@opencode-ai/core/global"
@@ -10,8 +12,10 @@ import { SkillPlugin } from "@opencode-ai/core/plugin/skill"
 import { Permission } from "@/permission"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Config } from "@/config/config"
+import { ConfigPaths } from "@/config/paths"
 import { FrontmatterError } from "@opencode-ai/core/v1/config/error"
 import { ConfigMarkdown } from "@/config/markdown"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Glob } from "@opencode-ai/core/util/glob"
 import { Discovery } from "./discovery"
@@ -125,13 +129,13 @@ export interface Interface {
   readonly refresh: () => Effect.Effect<void>
 }
 
-const add = Effect.fnUntraced(function* (
-  state: State,
-  match: string,
-  bundledRoots: string[],
-  events: EventV2Bridge.Service["Service"],
-) {
-  const md = yield* Effect.tryPromise({
+// Fork delta: upstream 1.19.6 and MiMo <=0.1.16 parse and register in one
+// unbounded-concurrency pass, so a duplicate name from two roots is won by
+// whichever file finishes last and can flip between turns. Split parse from
+// registration so parses stay concurrent while registration replays discovery
+// order (MiMo 0.1.18 skill/index.ts:283-330).
+const parse = Effect.fnUntraced(function* (match: string, events: EventV2Bridge.Service["Service"]) {
+  return yield* Effect.tryPromise({
     try: () => ConfigMarkdown.parse(match),
     catch: (err) => err,
   }).pipe(
@@ -140,17 +144,29 @@ const add = Effect.fnUntraced(function* (
         const message = FrontmatterError.isInstance(err) ? err.data.message : `Failed to parse skill ${match}`
         const { Session } = yield* Effect.promise(() => import("@/session/session"))
         yield* events.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() })
+        // The event is lost when no client listens yet, and `horde run` shows none of them.
+        reportLoadProblem(`Skill ${match} could not be loaded: ${reason(err)}`)
         yield* Effect.logError("failed to load skill", { skill: match, error: err })
         return undefined
       }),
     ),
   )
+})
 
+const register = Effect.fnUntraced(function* (
+  state: State,
+  match: string,
+  md: Awaited<ReturnType<typeof ConfigMarkdown.parse>> | undefined,
+  bundledRoots: string[],
+) {
   if (!md) return
 
-  if (!isSkillFrontmatter(md.data)) return
-
   const isBundled = bundledRoots.some((root) => match.startsWith(root))
+  if (!isSkillFrontmatter(md.data)) {
+    if (!isBundled) reportLoadProblem(`Skill ${match} is ignored: its frontmatter needs a "name" (text) and, if present, a "description" as text`)
+    return
+  }
+
   const existing = state.skills[md.data.name]
 
   if (existing) {
@@ -160,10 +176,12 @@ const add = Effect.fnUntraced(function* (
     } else {
       // User-visible layering: the same frontmatter-named skill is reachable
       // from more than one default root (multi-root). The user copied the same
-      // skill into multiple tool-specific directories on purpose; we keep
-      // first-registered-wins semantics but warn-on-every-discovery is just
-      // noise on every boot. Downgraded to debug; promote back if this ever
-      // hides a real conflict.
+      // skill into multiple tool-specific directories on purpose; the last
+      // match in deterministic discovery order wins, so warn-on-every-discovery
+      // is just noise on every boot. Downgraded to debug; promote back if this
+      // ever hides a real conflict.
+      if (existing.content !== md.content)
+        reportLoadProblem(`Two different skills are named "${md.data.name}": ${match} is used, ${existing.location} is not`)
       yield* Effect.logDebug("duplicate skill name", {
         name: md.data.name,
         existing: existing.location,
@@ -249,7 +267,17 @@ const discoverSkills = Effect.fnUntraced(function* (
     }
   }
 
-  const configDirs = yield* config.directories()
+  // Hordecode-own (departs from opencode 1.19.6 skill/index.ts, which reads only the cached
+  // config.directories()): that list is fixed when the instance starts, so a .hordecode/ or
+  // .opencode/ folder created later (skill-creator writing .hordecode/skills/<name>/) was never
+  // scanned until restart. Re-walk the config folders on each discovery (per user turn): a few
+  // stat calls up to the worktree root.
+  // Same order as config loading; the cached list is the fallback when the walk fails.
+  const fresh = yield* ConfigPaths.directories(directory, worktree).pipe(
+    Effect.provideService(FSUtil.Service, fsys),
+    Effect.catch(() => Effect.succeed(undefined)),
+  )
+  const configDirs = fresh ?? (yield* config.directories())
   for (const dir of configDirs) {
     yield* scan(state, dir, OPENCODE_SKILL_PATTERN)
   }
@@ -269,18 +297,29 @@ const discoverSkills = Effect.fnUntraced(function* (
   for (const url of cfg.skills?.urls ?? []) {
     const pulledDirs = yield* discovery.pull(url)
     for (const dir of pulledDirs) {
+      const before = state.matches.size
       yield* scan(state, dir, SKILL_PATTERN)
+      // Fork delta: upstream 1.19.6 only scans **/SKILL.md here, so a pulled
+      // skill whose entry file is <name>.md is downloaded but never registered.
+      // Ported from opencode 2.2.5 packages/core/src/config/plugin/skill-scan.ts:29-36,
+      // narrowed to the single <dirname>.md entry file for pulled directories.
+      if (state.matches.size !== before) continue
+      const named = path.join(dir, `${path.basename(dir)}.md`)
+      if (!(yield* fsys.existsSafe(named))) continue
+      state.matches.add(named)
     }
   }
 
   // Discover builtin skills from @opencode-ai/skill bundle
-  const builtinRoot = yield* extractBuiltinBundle(fsys as never).pipe(
-    Effect.catch((e) =>
-      Effect.logWarning("failed to extract builtin skills", { error: e }).pipe(
-        Effect.as("" as string),
-      ),
-    ),
-  )
+  const builtinRoot = Flag.HORDECODE_DISABLE_BUILTIN_SKILLS
+    ? ""
+    : yield* extractBuiltinBundle(fsys as never).pipe(
+        Effect.catch((e) =>
+          Effect.logWarning("failed to extract builtin skills", { error: e }).pipe(
+            Effect.as("" as string),
+          ),
+        ),
+      )
   if (builtinRoot) {
     bundledRoots.push(builtinRoot)
     yield* scan(state, builtinRoot, SKILL_PATTERN, { dot: true, scope: "builtin" })
@@ -328,10 +367,18 @@ const loadSkills = Effect.fnUntraced(function* (
   discovered: DiscoveryState,
   events: EventV2Bridge.Service["Service"],
 ) {
-  yield* Effect.forEach(discovered.matches, (match) => add(state, match, discovered.bundledRoots, events), {
-    concurrency: "unbounded",
-    discard: true,
-  })
+  const matches = Array.from(discovered.matches)
+  // Fork delta: bounded-concurrency parse, then ordered registration so the
+  // last match in discovery order deterministically wins a duplicate name.
+  // Matches upstream 1.19.6's scan order (.claude before .agents) while
+  // removing its unbounded-concurrency race.
+  const parsed = yield* Effect.forEach(matches, (match) => parse(match, events), { concurrency: 8 })
+
+  yield* Effect.forEach(
+    matches,
+    (match, index) => register(state, match, parsed[index], discovered.bundledRoots),
+    { concurrency: 1, discard: true },
+  )
 
   yield* Effect.logInfo("init", { count: Object.keys(state.skills).length })
 })
@@ -423,6 +470,9 @@ const layer = Layer.effect(
     // Everything the model may see or act on. Ported from MiMo 0.1.16
     // packages/cli/src/skill/index.ts:346-349.
     const modelInvocable = Effect.fn("Skill.modelInvocable")(function* (agent?: Agent.Info) {
+      // Own design: the checkpoint writer and dream never invoke skills, so they get no catalog.
+      // distill keeps it: it inventories existing skills, builtin bundles included, to avoid proposing duplicates.
+      if (agent && SYSTEM_SPAWNED_AGENT_TYPES.has(agent.name) && agent.name !== "distill") return []
       return (yield* available(agent)).filter((skill) => !skill.disable_model_invocation)
     })
 

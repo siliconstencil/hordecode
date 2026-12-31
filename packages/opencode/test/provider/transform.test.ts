@@ -6503,7 +6503,7 @@ describe("ProviderTransform.message - prompt image cap on image attachments", ()
 describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
   const sessionID = "test-session-headers"
 
-  const prepare = (providerID: string, client: string) => {
+  const prepare = (providerID: string, client: string, parentSessionID?: string) => {
     const model = {
       id: `${providerID}/test-model`,
       providerID,
@@ -6535,12 +6535,13 @@ describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
           model: { providerID, modelID: "test-model" },
         } as any,
         sessionID,
+        parentSessionID,
         model,
         agent: { name: "test", mode: "primary", options: {}, permission: [] } as any,
         system: [],
         messages: [{ role: "user", content: "Hello" }],
         tools: {},
-        provider: { id: providerID, options: {} } as any,
+        provider: { id: providerID, options: { setCacheKey: true } } as any,
         auth: undefined,
         plugin: {
           trigger: (_name: string, _input: unknown, output: unknown) => Effect.succeed(output),
@@ -6552,6 +6553,11 @@ describe("LLMRequestPrep.prepare - Hordecode identity headers", () => {
       }),
     )
   }
+
+  test("child requests reuse the parent session as the prompt cache key", async () => {
+    const result = await prepare("opencode-go", "tui", "parent-session-id")
+    expect((result.params.options as { promptCacheKey?: string }).promptCacheKey).toBe("parent-session-id")
+  })
 
   test("hosted providers send the Hordecode user agent and client header", async () => {
     const result = await prepare("opencode-go", "tui")

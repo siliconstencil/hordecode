@@ -128,7 +128,7 @@ describe("checkpoint-paths", () => {
   })
 })
 
-describe("projectMemoryKey (SX2-B)", () => {
+describe("projectMemoryKey", () => {
   const A = "/work/non-git/A"
   const B = "/work/non-git/B"
   const SUB = "/work/non-git/A/sub"

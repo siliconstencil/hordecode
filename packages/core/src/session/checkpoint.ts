@@ -1,10 +1,16 @@
+import { TuiEvent } from "@opencode-ai/cli/cmd/tui/event"
 import fs from "fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/global"
 import { Bus } from "@opencode-ai/bus"
+import { waitIdle as waitWriterIdle } from "../database/writer-gate"
 import { Config } from "../config/index"
 import * as DatabaseModule from "../database/database"
 import { Memory } from "@opencode-ai/memory"
+import { AppNodeBuilder } from "../effect/app-node-builder"
+import { LayerNode } from "../effect/layer-node"
+import { FSUtil } from "../fs-util"
+import { EffectFlock } from "../util/effect-flock"
 import { MemoryFtsTable } from "@opencode-ai/memory/fts.sql"
 import { isMemoryWriteEnabled } from "@opencode-ai/memory/write-gate"
 import { TaskRegistry } from "@opencode-ai/task/registry"
@@ -12,25 +18,34 @@ import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import type { AgentOutcome, FailureInfo, ForkContext } from "@opencode-ai/supervisor/spawn"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
 import { prefixCaptureRef } from "./prefix-capture-ref"
+import { isMainRequestActive } from "./request-activity"
+import { spendCapRef } from "./spend-cap-state"
 import { Database, and, eq, or } from "@opencode-ai/core/storage"
-import { SessionStatus } from "./status"
+import { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
+import { isSystemSession } from "./auto-dream"
+import { isSystemSpawnedAgent } from "./visibility"
 import { Instance } from "@opencode-ai/project/instance"
 import { ProjectID } from "@opencode-ai/project/schema"
-import { InstanceState } from "@opencode-ai/core/effect"
+import { fromRow } from "@opencode-ai/project/project"
+import { EffectLogger } from "@opencode-ai/core/effect"
 import { InstanceRef, WorkspaceRef } from "@opencode-ai/core/effect/instance-ref"
 import { LocalContext } from "@opencode-ai/core/util"
 import { WorkspaceContext } from "@opencode-ai/control-plane/workspace-context"
 import { SessionTable } from "./session.sql"
+import { ProjectTable } from "../project/sql"
 import * as Session from "./session"
 import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Log, Token } from "../util"
-import { Effect, Layer, Deferred, Context, Scope, Fiber, Exit, Stream, Option } from "effect"
+import { Effect, Layer, Deferred, Context, Scope, Fiber, Exit, Stream } from "effect"
 import { makeRuntime } from "@opencode-ai/core/effect/run-service"
-import type { SupervisorPromptOps } from "./supervisor-prompt-ops"
-import { ProviderID, ModelID } from "../provider/schema"
+import type { SupervisorPromptOps } from "./prompt"
+import type { ProviderID, ModelID } from "../provider/schema"
+import { ModelV2 } from "../model"
+import { ProviderV2 } from "../provider"
 import { Provider } from "../provider/index"
 import PROMPT_CHECKPOINT_WRITER from "@opencode-ai/agent/prompt/checkpoint-writer.txt"
+import { NamedError } from "@opencode-ai/shared/util/error"
 import { WriterCachePerf } from "@opencode-ai/supervisor/events"
 import {
   metaDir,
@@ -38,6 +53,7 @@ import {
   memoryPath,
   projectMemoryKey,
   notesPath,
+  idleReviewedPath,
   globalMemoryPath,
   migrateProjectMemory,
 } from "./checkpoint-paths"
@@ -45,8 +61,9 @@ import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
 import type { LastMessageInfo } from "./last-message-info"
 import { CHECKPOINT_WRITER_TOOLS } from "../tool/memory-path-guard"
 import { CHECKPOINT_TEMPLATE, MEMORY_TEMPLATE, NOTES_TEMPLATE, CHECKPOINT_SECTION_BUDGETS } from "./checkpoint-templates"
+import { collectLiveResources, formatLiveResources } from "./live-resources"
 import { adjustBoundaryForApiInvariants } from "./boundary"
-import { alignToNonToolResultUser } from "./checkpoint-align"
+import { EscapeTags } from "./escape-tags"
 import { loadPriorDiscoveredTitles } from "./checkpoint-retry"
 import * as CheckpointContext from "./checkpoint-context"
 import { buildProgressDiff } from "./checkpoint-progress-reconcile"
@@ -54,6 +71,9 @@ import { EventV2 } from "../event"
 import { SessionV1 } from "../v1/session"
 
 const log = Log.create({ service: "session.checkpoint" })
+
+/** Last checkpoint warnings shown per session (bounded, in memory); read by tests and diagnostics. */
+export const recentCheckpointNotices = new Map<string, string[]>()
 
 // REV1 I4: project-memory migration is a filesystem upgrade, not turn work.
 // A rejected migration promise is a skipped migration: it must never defect the
@@ -84,13 +104,19 @@ export const migrateProjectMemoryBestEffort = (projectKey: string) =>
 // this -- a shorter wait cannot observe a settlement the writer itself would
 // still have produced, it only abandons a writer that was about to finish.
 //
-// The exit drain bounds are this value on purpose. The 0.1.6 lab measured
+// The exit drain bounds are this value on purpose. Measured:
 // 10/10 discarded paid writer runs dying exactly at the drain's old 60 s
 // bound (build-worktrees/tmp/g2b-step1-findings.md): 0.0725 of the 0.0811 USD
 // discarded cost was billed inside the drain window. The longest measured
 // writer run was 55.2 s over 36 runs, so any bound below the writer's own
 // timeout throws away writers that were already in flight.
 export const CHECKPOINT_WRITER_TIMEOUT_MS = 600_000
+
+// Bound the serialized delta handed to one writer call. Field failures cluster
+// above ~177 KB while every ~52 KB call succeeds; split larger deltas into
+// sequential calls at this cap and advance the watermark only on success.
+// A single message larger than the cap is still passed as its own chunk.
+const CHECKPOINT_WRITER_DELTA_MIN_BYTES = 40 * 1024
 
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max - 60) + "\n... (truncated, full body at file)"
@@ -99,16 +125,14 @@ function truncate(s: string, max: number): string {
 /**
  * Truncate verbatim user input that exceeds per-message cap. Keeps head (~60%)
  * + tail (~30%) with an elision marker pointing at messageID for full recall
- * via the history tool's operation=around. ~4 chars/token approximation matches
+ * via the history tool's operation=around. Slices by UTF-8 bytes to match
  * Token.estimate.
  */
 function truncateVerbatimUserMsg(text: string, capTokens: number, messageID: string): string {
   if (Token.estimate(text) <= capTokens) return text
-  // slice() cuts on UTF-16 code units, which can split a surrogate pair at the
-  // boundary; trim a dangling high surrogate off the head and a leading low
-  // surrogate off the tail so emoji / non-BMP chars don't render as garbage.
-  const head = text.slice(0, Math.floor(capTokens * 0.6) * 4).replace(/[\uD800-\uDBFF]$/, "")
-  const tail = text.slice(-Math.floor(capTokens * 0.3) * 4).replace(/^[\uDC00-\uDFFF]/, "")
+  // MiMo 58f9aa6 (#2922) packages/cli/src/session/checkpoint.ts truncateVerbatimUserMsg: byte budgets.
+  const head = Token.slicePrefix(text, Math.floor(capTokens * 0.6) * Token.BYTES_PER_TOKEN)
+  const tail = Token.sliceSuffix(text.slice(head.length), Math.floor(capTokens * 0.3) * Token.BYTES_PER_TOKEN)
   const elidedTokens = Token.estimate(text) - Token.estimate(head) - Token.estimate(tail)
   return [
     head,
@@ -129,7 +153,15 @@ function userMsgText(parts: Array<{ type: string; text?: string; synthetic?: boo
     .join("\n")
 }
 
-type CheckpointWriterModel = { providerID: string; modelID: string }
+type CheckpointWriterModel = { providerID: string; modelID: string; contextLimit?: number }
+
+// Fork revision: scale the split cap with the resolved writer model's context
+// limit (25% of context in bytes at 4 bytes/token), never below the measured
+// 40 KiB safe floor; unknown limits keep the 40 KiB fallback.
+function writerDeltaCapBytes(model: CheckpointWriterModel): number {
+  const scaled = model.contextLimit === undefined ? 0 : Math.floor(model.contextLimit * 4 * 0.25)
+  return Math.max(CHECKPOINT_WRITER_DELTA_MIN_BYTES, scaled)
+}
 
 function parseConfiguredWriterModel(value: string): CheckpointWriterModel | undefined {
   if (value.length === 0 || /\s/.test(value)) return undefined
@@ -171,8 +203,25 @@ function toolResultContinueReminder(): string {
   ].join("\n")
 }
 
+/**
+ * Hordecode-own (MiMo 0.1.12 session/checkpoint.ts asks only whether the file exists): the saved
+ * position in the session row is worth something only while checkpoint.md holds the state before it. An empty,
+ * unreadable or untouched template file does not, and a rebuild on it dropped the history without a word.
+ */
+async function checkpointUsable(sessionID: SessionID): Promise<boolean> {
+  const text = (await Bun.file(checkpointPath(sessionID)).text().catch(() => "")).trim()
+  return text !== "" && text !== CHECKPOINT_TEMPLATE.trim()
+}
+
+/** Told to the model in a rebuild: a file that is there but cannot be read must not look like an empty one. */
+async function unreadableNote(file: string, read: unknown): Promise<string[]> {
+  if (read !== undefined || !(await fs.stat(file).then(() => true, () => false))) return []
+  return [`${file} exists but could not be read, so its content is missing here. Tell the user.`, ""]
+}
+
 async function ensureCheckpointTemplate(checkpointFile: string): Promise<void> {
-  if (!(await Bun.file(checkpointFile).exists())) {
+  const text = await Bun.file(checkpointFile).text().catch(() => undefined)
+  if (text !== undefined ? !text.trim() : !(await Bun.file(checkpointFile).exists())) {
     await fs.mkdir(path.dirname(checkpointFile), { recursive: true })
     await Bun.write(checkpointFile, CHECKPOINT_TEMPLATE)
   }
@@ -215,39 +264,89 @@ const TAIL_MIN_TEXT_BLOCK_MESSAGES = 5
 // checkpoint.md at all. This trigger is a SECOND independent path that fires
 // on session idle, additive to compaction, reusing the same writer.
 //
-// 3 user turns / 2 tool calls is the empirical sweet spot -- mirrors the
-// threshold-picking style at line 148 (20K tail sweet spot):
-// - 1 turn = greeting / trivial Q&A -- never worth checkpointing (noise).
-// - 2 turns = common follow-up but usually ephemeral; still below recall value.
-// - 3 user turns signals sustained intent worth remembering (real task, not a probe).
-// - 2 tool calls signals real execution (e.g. read+edit, bash+write) even in
-//   a 1-2 turn session -- should be captured without waiting for a third turn.
+// Gate: >= 2 tool calls in the delta since the last checkpoint
+// watermark or idle-review mark. 2 tool calls signals real execution (read +
+// edit, bash + write). User turns alone no longer qualify: the earlier
+// "3 user turns OR 2 tool calls" gate on session totals fired after nearly
+// every Q&A turn of a long session (42-61% of session spend).
 // - Tool-call threshold counts actual `tool` parts (completed/running/error),
-//   excluding synthetic checkpoint/compaction markers. Trivial single-shot
-//   "what's 2+2" with 0-1 tool calls correctly falls below the gate.
+//   excluding synthetic checkpoint/compaction markers.
 // - Debounce (30s) prevents rapid idle flaps in interactive use from
 //   spawning duplicate writers; compaction already owns its own dedupe.
-const IDLE_MIN_USER_TURNS = 3
 const IDLE_MIN_TOOL_CALLS = 2
 const IDLE_DEBOUNCE_MS = 30_000
+// CHECKPOINT-FREQUENCY (4 writer runs in 3 min on an idle session after a deterministic
+// failure, each paid and each leaving the watermark unchanged). After a failed or no-rewrite run the idle trigger
+// waits this long; the context-threshold trigger is unchanged, so growing work is still covered.
+export const IDLE_RETRY_AFTER_UNSAVED_MS = 10 * 60_000
+// FORK_ONLY (exitdrain): in the interactive TUI the idle trigger waits this
+// long before it decides, so an idle that is the first step of an exit starts
+// no writer. A Ctrl+C on a busy turn makes the session idle, and the second
+// press inside the TUI exit window (packages/tui/src/exit-intent.ts
+// CTRL_C_EXIT_WINDOW_MS, 2 s) exits; without the wait the idle writer started
+// about 1 s before exit and was aborted by the exit drain at every busy exit
+// (measured). 5 s is the exit window plus the
+// measured 1.1-1.6 s busy exit, with margin. The default is 0: headless `run`
+// and `serve` keep the immediate trigger, because `run` exits right after the
+// turn and its drain awaits the idle writer. MiMo v0.1.11 has no idle trigger;
+// opencode 1.19.6 has no checkpoint writer.
+export const IDLE_START_GRACE_MS = 5_000
+let idleStartGraceMs = 0
+/** Set the idle start grace for this process (the TUI worker sets IDLE_START_GRACE_MS). */
+export function setIdleStartGraceMs(ms: number) {
+  idleStartGraceMs = Math.max(0, ms)
+}
 export const IDLE_TRIGGER_CONFIG = {
-  minUserTurns: IDLE_MIN_USER_TURNS,
   minToolCalls: IDLE_MIN_TOOL_CALLS,
   debounceMs: IDLE_DEBOUNCE_MS,
 } as const
 
 /**
- * Returns true when the session slice has "meaningful" content worth
- * checkpointing on idle. Predicate is OR: >=3 user turns OR >=2 tool calls.
- * Empty/trivial (1-line Q&A, 0-1 tool calls, <3 turns) returns false.
+ * Returns true when the delta since the last checkpoint watermark (or the
+ * idle-review mark, whichever is later) has content worth checkpointing on
+ * idle: at least IDLE_MIN_TOOL_CALLS tool calls. User turns alone no longer
+ * qualify: measurements showed the idle writer firing after nearly every
+ * no-tool Q&A turn once 3 user turns existed (42-61% of session spend). Threshold and overflow
+ * writers still cover Q&A-only deltas. userTurns stays in the signal for logs.
  */
 export function isIdleCheckpointEligible(input: {
   userTurns: number
   toolCalls: number
 }): boolean {
-  if (input.userTurns >= IDLE_MIN_USER_TURNS) return true
-  if (input.toolCalls >= IDLE_MIN_TOOL_CALLS) return true
-  return false
+  return input.toolCalls >= IDLE_MIN_TOOL_CALLS
+}
+
+/**
+ * Index of the first message of the idle delta: one past the later of the
+ * rebuild watermark and the idle-review mark (the last parent message a
+ * successful writer run started on). A mark or watermark that left the filtered slice (compacted away)
+ * counts as "not found", so the delta starts at the slice start.
+ */
+export function idleDeltaStart(
+  msgs: ReadonlyArray<{ info: { id: string; role: string }; parts: Array<{ type: string }> }>,
+  marks: ReadonlyArray<string | undefined>,
+): number {
+  let last = -1
+  for (const mark of marks) {
+    if (!mark) continue
+    const idx = msgs.findIndex((m) => m.info.id === mark)
+    if (idx > last) last = idx
+  }
+  // Counting only: no alignment. Aligning walks back to the turn's user
+  // message and would count tool calls the mark already covers.
+  return last + 1
+}
+
+async function readIdleReviewed(sessionID: SessionID): Promise<MessageID | undefined> {
+  const text = await fs.readFile(idleReviewedPath(sessionID), "utf8").catch(() => "")
+  const id = text.trim()
+  return id ? (id as MessageID) : undefined
+}
+
+async function writeIdleReviewed(sessionID: SessionID, messageID: MessageID): Promise<void> {
+  const file = idleReviewedPath(sessionID)
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await fs.writeFile(file, `${messageID}\n`)
 }
 
 /**
@@ -323,20 +422,21 @@ function estimateMessageTokens(m: { parts: Array<{ type: string; [k: string]: un
   return sum
 }
 
-// Fork-only (Hordecode). A rebuild inserts its synthetic boundary message
-// back-dated to the coveredUpTo message's timestamp, so filterCompacted keeps
-// the boundary and everything after it: the messages strictly before the
-// boundary are exactly what a rebuild discards. Callers use this to reject a
-// checkpoint whose boundary is too old to bound the context. No MiMo
-// v0.1.11/0.1.12 equivalent (they reuse coveredUpTo without this check).
+// A rebuild replaces the boundary message with a new
+// synthetic boundary back-dated to the coveredUpTo message's timestamp, so
+// filterCompacted keeps the new boundary and everything after it: the boundary
+// message itself and every message before it are what the rebuild discards.
+// Callers use this to reject a checkpoint whose boundary is too old to bound the
+// context. No MiMo v0.1.11/0.1.12 equivalent (they reuse coveredUpTo without
+// this check).
 export function estimateTokensBeforeBoundary(
   msgs: ReadonlyArray<{ info: { id: string }; parts: Array<{ type: string; [k: string]: unknown }> }>,
   boundary: string,
 ): number {
   const index = msgs.findIndex((m) => m.info.id === boundary)
-  if (index <= 0) return 0
+  if (index < 0) return 0
   let sum = 0
-  for (let i = 0; i < index; i++) sum += estimateMessageTokens(msgs[i])
+  for (let i = 0; i <= index; i++) sum += estimateMessageTokens(msgs[i])
   return sum
 }
 
@@ -486,10 +586,14 @@ function composeWriterPrompt(input: {
   notesFile: string
   rangeDesc: string
   progressDiff: string  // Spec ② Chain 2: empty string when nothing to reconcile
+  // runtime-collected branch and uncommitted files (live-resources.ts).
+  liveResources?: string
 }): string {
   return [
+    // MiMo 0.1.12 session/checkpoint.ts:332 names write and edit only; GPT-5+ models are offered apply_patch in their place
+    // (opencode tool/registry.ts usePatch), so the list says which of the two a model has.
     "<system-reminder>",
-    "You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The read, write, edit, glob, grep, and task tools are available; do not invoke others.",
+    "You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The read, glob, grep, and task tools are available, plus write and edit (on GPT-5+ models apply_patch instead of those two); do not invoke others.",
     "",
     "========================================================================",
     "ABSOLUTE PATHS — USE THESE VERBATIM. NEVER COMPUTE, INFER, OR MODIFY.",
@@ -500,16 +604,21 @@ function composeWriterPrompt(input: {
     `TASK_MEM_DIR    = ${input.taskMemDir}`,
     `NOTES_PATH      = ${input.notesFile}`,
     "",
-    "When using the Write tool, the first arg MUST be one of these literal",
-    "absolute paths (or for task narrative, TASK_MEM_DIR + '/' + task_id +",
-    "'/progress.md' or '/notes.md'). Do NOT abbreviate. Do NOT change",
-    "parent directories. Do NOT insert paths from memory of similar projects.",
-    "If you find yourself typing '/data/checkpoints/' as a parent, STOP — that",
-    "is the legacy v2 layout and is wrong. The current parent for the",
-    "checkpoint file is the directory portion of CHECKPOINT_PATH above.",
+    // TASK_MEM_DIR/<id>/progress.md is written only by subagents (checkpoint-writer.txt);
+    // the old clause here allowed what the persona prompt forbids.
+    "When using the Write tool, the first arg MUST be one of these literal paths above, or a spill file next to CHECKPOINT_PATH or MEMORY_PATH as the rules below describe. Never write under TASK_MEM_DIR. Do NOT abbreviate, change parent directories, or insert paths from memory of similar projects. '/data/checkpoints/' is the legacy v2 layout and is wrong: the checkpoint parent is the directory portion of CHECKPOINT_PATH.",
     "========================================================================",
     "",
-    input.progressDiff,
+    // opencode f03a54b64 (#71620): quoted file text stays inside this reminder.
+    EscapeTags.closing(input.progressDiff),
+    "",
+    EscapeTags.closing(input.liveResources ?? ""),
+    "",
+    // The persona prompt asks for notes.md to be reset to NOTES_TEMPLATE byte-for-byte.
+    "NOTES_TEMPLATE (exact text for the notes.md reset):",
+    "<<<",
+    NOTES_TEMPLATE.trimEnd(),
+    ">>>",
     "",
     PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS)),
     "</system-reminder>",
@@ -518,7 +627,8 @@ function composeWriterPrompt(input: {
     "",
     input.rangeDesc,
     "",
-    "Use the `task` tool for ALL task state ops (create / start / progress / done / abandon / approve / rename / block / unblock / batch_create). Use the Write tool for the checkpoint, memory, and task narrative files at the CHECKPOINT_PATH / MEMORY_PATH / TASK_MEM_DIR locations declared above. After all writes and tool calls, stop immediately.",
+    // The action list matches tool/task.ts; progress, approve and batch_create never existed.
+    "Use the `task` tool for ALL task state ops (create / list / get / start / block / unblock / done / abandon / rename). Use the Write tool only for the CHECKPOINT_PATH, MEMORY_PATH and NOTES_PATH files declared above and their spill files. After all writes and tool calls, reply with exactly CHECKPOINT_COMPLETE and nothing else: no further tool calls and no summary.",
   ].join("\n")
 }
 
@@ -572,6 +682,9 @@ export type TryStartCheckpointWriterInput = {
   // or an older level than the running writer cannot cover new history and is
   // skipped instead of queued (duplicate startup writer pair).
   level?: number
+  // Why the writer was started. Persisted on the writer session metadata so
+  // the spend can be attributed to a trigger without a schema migration.
+  trigger?: "threshold" | "overflow" | "rebuild" | "idle"
 }
 
 /**
@@ -582,7 +695,7 @@ export type TryStartCheckpointWriterInput = {
  *              settles. If a pending request already exists it's evicted --
  *              newest wins because its range is a strict superset of the
  *              older pending range, so the older one would just duplicate
- *              work. (F40)
+ *              work.
  * - "skipped": the request was rejected outright -- empty session, system-
  *              spawned subagent, or Supervisor service unavailable. No writer
  *              will fire for this request now or later.
@@ -703,6 +816,8 @@ export interface Interface {
     agent: string
     model: { providerID: string; modelID: string }
     boundaryCreatedAt?: number
+    /** Render from the on-disk checkpoint without waiting for an in-flight writer (overflow early exit). */
+    skipWriterWait?: boolean
   }) => Effect.Effect<boolean>
 }
 
@@ -775,6 +890,9 @@ export const layer = Layer.effect(
     const memory = yield* Memory.Service
     const taskRegistry = yield* TaskRegistry.Service
     const supervisorRegistry = yield* SupervisorRegistryService.Service
+    // Taken here, not per call: a run started from the idle watcher has no provider in its own context. It then knew no
+    // model limits, cut the history into 40 KiB slices and never checked `checkpoint.model`.
+    const provider = yield* Provider.Service
 
     // A checkpoint-writer child session carries a supervisor registered with
     // agent "checkpoint-writer" (supervisor.spawn stores agentType verbatim at
@@ -799,7 +917,6 @@ export const layer = Layer.effect(
 
     // Plain Map in the layer closure -- same approach as compaction.ts
     const writers = new Map<SessionID, WriterState>()
-    // G3-D7, reports/0.1.6/g3-one-writer-record.md:214
     // The settlement must outlive the map entry: a caller (prune) waits only
     // after tryStartCheckpointWriter returned "started", and a fast writer can
     // finish inside that window. One record per session, replaced by the next
@@ -818,18 +935,72 @@ export const layer = Layer.effect(
     let drainInProgress = false
     // debounce per-session idle triggers to avoid flaps
     const idleLastTrigger = new Map<SessionID, number>()
+    // Checkpoint warnings and notices toggle.
+    const configFallbackNotified = new Map<SessionID, Set<string>>()
+    // Runs that left the delta uncovered, for the idle retry wait; the user is told only of a failure, once per streak.
+    const writerWarnStreak = new Set<SessionID>()
+    const failureShown = new Set<SessionID>()
+    const noticeEnabled = () =>
+      config.get().pipe(
+        Effect.map((cfg) => cfg.notices !== false),
+        Effect.catchCause(() => Effect.succeed(true)),
+      )
+    // Checkpoint work is not news for the user. A start, a retry on the session model and a run that
+    // had nothing new are log lines only. A toast is left for what the user can lose or fix: work that was not saved
+    // and a wrong checkpoint.model.
+    const warnUser = (sessionID: SessionID, text: string) =>
+      Effect.gen(function* () {
+        log.info("checkpoint notice", { sessionID, text })
+        const recent = recentCheckpointNotices.get(sessionID) ?? []
+        recent.push(text)
+        recentCheckpointNotices.set(sessionID, recent.slice(-20))
+        if (recentCheckpointNotices.size > 200) recentCheckpointNotices.delete(recentCheckpointNotices.keys().next().value!)
+        yield* bus.publish(TuiEvent.ToastShow, { message: text, variant: "warning", duration: 8000 })
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => log.warn("checkpoint notice failed", { sessionID, cause: String(cause) })),
+        ),
+      )
+    // Once per failure streak. Never a session.error: the writer runs behind the user's turn, and `horde run` exits 1 on
+    // that event.
+    const noteUnsaved = Effect.fnUntraced(function* (sessionID: SessionID) {
+      if (failureShown.has(sessionID)) return
+      failureShown.add(sessionID)
+      if (!(yield* noticeEnabled())) return
+      yield* warnUser(
+        sessionID,
+        "Checkpoint writer could not save the latest work; it will try again on the next checkpoint.",
+      )
+    })
+    const notifyConfigFallback = (sessionID: SessionID, reason: string, text: string) =>
+      Effect.gen(function* () {
+        if (!(yield* noticeEnabled())) return
+        const seen = configFallbackNotified.get(sessionID) ?? new Set<string>()
+        if (seen.has(reason)) return
+        seen.add(reason)
+        configFallbackNotified.set(sessionID, seen)
+        yield* warnUser(sessionID, text)
+      })
 
     // checkpoint.model is an explicit writer-model setting. Absent means the
     // parent session's selected model, which the caller already resolved. A
     // malformed or unavailable value logs and falls back instead of failing the
     // background writer (and its billed spawn).
+    const modelWithContextLimit = Effect.fnUntraced(function* (model: CheckpointWriterModel) {
+      const lookup = yield* provider
+        .getModel(ProviderV2.ID.make(model.providerID), ModelV2.ID.make(model.modelID))
+        .pipe(Effect.exit)
+      if (Exit.isFailure(lookup)) return model
+      return { ...model, contextLimit: lookup.value.limit.context }
+    })
+
     const resolveWriterModel = Effect.fnUntraced(function* (
       cfg: { checkpoint?: { model?: string } },
       sessionID: SessionID,
       parent: CheckpointWriterModel,
     ) {
       const value = cfg.checkpoint?.model
-      if (value === undefined) return parent
+      if (value === undefined) return yield* modelWithContextLimit(parent)
       const parsed = parseConfiguredWriterModel(value)
       if (!parsed) {
         log.warn("checkpoint.model is not a valid provider/model reference; using the parent session model", {
@@ -837,24 +1008,33 @@ export const layer = Layer.effect(
           value,
           fallback: parent,
         })
-        return parent
+        // Config fallback note.
+        yield* notifyConfigFallback(
+          sessionID,
+          "invalid",
+          "checkpoint.model is not a valid provider/model reference; using the parent session model.",
+        )
+        return yield* modelWithContextLimit(parent)
       }
-      const provider = yield* Effect.serviceOption(Provider.Service)
-      if (Option.isSome(provider)) {
-        const lookup = yield* provider.value
-          .getModel(ProviderID.make(parsed.providerID), ModelID.make(parsed.modelID))
-          .pipe(Effect.exit)
-        if (Exit.isFailure(lookup)) {
-          log.warn("checkpoint.model is not an available model; using the parent session model", {
-            sessionID,
-            value,
-            fallback: parent,
-          })
-          return parent
-        }
+      const lookup = yield* provider
+        .getModel(ProviderV2.ID.make(parsed.providerID), ModelV2.ID.make(parsed.modelID))
+        .pipe(Effect.exit)
+      if (Exit.isFailure(lookup)) {
+        log.warn("checkpoint.model is not an available model; using the parent session model", {
+          sessionID,
+          value,
+          fallback: parent,
+        })
+        // Config fallback note.
+        yield* notifyConfigFallback(
+          sessionID,
+          "unavailable",
+          "checkpoint.model is not an available model; using the parent session model.",
+        )
+        return yield* modelWithContextLimit(parent)
       }
       log.info("checkpoint.model overrides the checkpoint writer model", { sessionID, model: parsed, parent })
-      return parsed
+      return { ...parsed, contextLimit: lookup.value.limit.context }
     })
 
     const tryStartCheckpointWriter = Effect.fn("SessionCheckpoint.tryStartCheckpointWriter")(function* (
@@ -868,6 +1048,18 @@ export const layer = Layer.effect(
       // delta is re-covered by the next writer.
       if (drainInProgress) {
         log.info("drain in progress, refusing to start a checkpoint writer", { sessionID: input.sessionID })
+        return "skipped" as const
+      }
+
+      if (isMainRequestActive(input.sessionID)) {
+        log.info("checkpoint writer deferred - parent main request in flight", { sessionID: input.sessionID })
+        return "skipped" as const
+      }
+
+      // Hordecode-own: no writer session while the tree is over a spend cap. The writer
+      // could only stop at the cap, leaving an empty child session and its own budget error.
+      if (spendCapRef.current && (yield* spendCapRef.current(input.sessionID))) {
+        log.info("checkpoint writer skipped - spend cap reached", { sessionID: input.sessionID })
         return "skipped" as const
       }
 
@@ -948,10 +1140,24 @@ export const layer = Layer.effect(
       // unfiltered session stream would let computeBoundary land on a
       // subagent/prior-writer assistant turn and misalign the prefix cache.
       const sessionInfo = yield* session.get(input.sessionID)
+      const parentRow = yield* Effect.sync(() =>
+        Database.use((d) =>
+          d.select({ last: SessionTable.last_checkpoint_message_id })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, input.sessionID))
+            .get(),
+        ),
+      ).pipe(Effect.catch(() => Effect.succeed(undefined as { last: MessageID | null } | undefined)))
+      // A lost checkpoint is written again from the whole window, not from the saved position on.
+      const usable = yield* Effect.promise(() => checkpointUsable(input.sessionID))
+      if (parentRow?.last && !usable)
+        log.warn("checkpoint.md is empty or unreadable, writing it again from the whole window", { sessionID: input.sessionID })
+      const lastCheckpointMessageID = usable ? (parentRow?.last ?? undefined) : undefined
       const msgs = yield* MessageV2.filterCompactedEffect(input.sessionID, {
         contextFrom: sessionInfo.contextFrom,
         contextWatermark: sessionInfo.contextWatermark,
         agentID: "main",
+        until: lastCheckpointMessageID,
       })
       if (msgs.length === 0) {
         log.info("no messages, skipping checkpoint", { sessionID: input.sessionID })
@@ -992,7 +1198,7 @@ export const layer = Layer.effect(
       // detached fiber may not carry Instance.current, and falling back to
       // "global" keys every non-git directory into one memory file.
       const projectID = sessionInfo.projectID as ProjectID
-      // SX2: git keeps the project id; a non-git project is keyed by its exact directory.
+      // Git keeps the project id; a non-git project is keyed by its exact directory.
       const memoryKey = projectMemoryKey({ projectID, directory: sessionInfo.directory })
       const sessMemDir = metaDir(input.sessionID)
       const projectMemDir = path.join(Global.Path.memory, "projects", memoryKey)
@@ -1015,31 +1221,9 @@ export const layer = Layer.effect(
       yield* Effect.promise(() => ensureMemoryTemplate(memoryFile))
       yield* Effect.promise(() => ensureNotesTemplate(notesFile))
 
-      // Snapshot the checkpoint file before the writer runs. A writer turn can
-      // report success without ever rewriting this file (the turn completed,
-      // but the delta was not captured), so the settle watcher below advances
-      // the watermark only when the file actually changed.
-      const checkpointMtimeBefore = yield* Effect.promise(async () => {
-        const file = Bun.file(checkpointFile)
-        if (!(await file.exists())) return undefined
-        return (await file.stat()).mtimeMs
-      })
-
-      // v5: single-file checkpoint, check if prior content exists
-      const checkpointExists = yield* Effect.promise(() => Bun.file(checkpointFile).exists())
-      const memoryExists = yield* Effect.promise(() => Bun.file(memoryFile).exists())
-      const rangeDesc = checkpointExists
-        ? [
-            `Previous checkpoint: ${checkpointFile}`,
-            memoryExists ? `Previous memory: ${memoryFile}` : "",
-            "Read BOTH the prior checkpoint (to dedupe Discovered/Dead-end titles AND to carry forward Live Resources, Execution-context frames, and Session-metadata fields that are still alive) AND the prior memory (project memory) before writing yours.",
-          ]
-            .filter((s) => s.length > 0)
-            .join("\n")
-        : "This is the first checkpoint of this session. No prior checkpoint exists; MEMORY.md and the task narrative directory likely don't exist yet either."
-
-      const progressDiff = yield* Effect.promise(() => buildProgressDiff(input.sessionID))
-      const promptText = composeWriterPrompt({ checkpointFile, memoryFile, taskMemDir, notesFile, rangeDesc, progressDiff })
+      // The checkpoint mtime snapshot, prompt, and writer child session are
+      // prepared per writer call below so a split delta advances the watermark
+      // only when that call actually rewrites checkpoint.md.
 
       // v6: spawn writer as subagent -- shared sessionID, automatic
       // SupervisorRegistryService registration, automatic tool whitelist enforcement
@@ -1066,17 +1250,18 @@ export const layer = Layer.effect(
       // (Anthropic) who want to retain the prefix-cache benefit must set
       // `checkpoint.fork: true` in their config.
       const cfg = yield* config.get()
-      const forkMode = cfg.checkpoint?.fork ?? false
-
-      const parentRow = yield* Effect.sync(() =>
-        Database.use((d) =>
-          d.select({ last: SessionTable.last_checkpoint_message_id })
-            .from(SessionTable)
-            .where(eq(SessionTable.id, input.sessionID))
-            .get(),
-        ),
-      ).pipe(Effect.catch(() => Effect.succeed(undefined as { last: MessageID | null } | undefined)))
-      const lastCheckpointMessageID = parentRow?.last ?? undefined
+      const writerModel = yield* resolveWriterModel(cfg, input.sessionID, input.model)
+      const forkRequested = cfg.checkpoint?.fork ?? false
+      const sameModel =
+        writerModel.providerID === input.model.providerID && writerModel.modelID === input.model.modelID
+      if (forkRequested && !sameModel) {
+        log.info("checkpoint fork disabled: writer model differs from parent model", {
+          sessionID: input.sessionID,
+          parentModel: `${input.model.providerID}/${input.model.modelID}`,
+          writerModel: `${writerModel.providerID}/${writerModel.modelID}`,
+        })
+      }
+      const forkMode = forkRequested && sameModel
 
       // Hoisted watermark + delta computation: must run BEFORE session.create
       // so an empty-delta fork:false call short-circuits to "skipped" without
@@ -1093,25 +1278,22 @@ export const layer = Layer.effect(
         return "skipped" as const
       }
 
-      // For fork:false only: precompute the aligned delta and bail if empty.
+      // For fork:false only: precompute the delta and bail if empty.
       // fork:true uses msgs.slice(0, watermarkIdx + 1) which is never empty
       // given msgs.length > 0 and watermarkIdx >= 0.
       const lastIdx = lastCheckpointMessageID
         ? msgs.findIndex((m) => m.info.id === lastCheckpointMessageID)
         : -1
-      const rawDeltaStart = lastIdx >= 0 ? lastIdx + 1 : 0
-      const alignedStart = alignToNonToolResultUser(
-        msgs.map((m) => ({ info: { role: m.info.role }, parts: m.parts })),
-        rawDeltaStart,
-      )
-      const delta = forkMode ? [] : msgs.slice(alignedStart, watermarkIdx + 1)
+      // Hordecode: the delta starts right after the watermark. MiMo (checkpoint.ts:787 at v0.1.11) walks back
+      // to the turn's user message to avoid an orphan tool result; here a tool result lives in the same message
+      // as its call, and walking back made every writer of a long turn re-read the whole turn.
+      const deltaStart = lastIdx >= 0 ? lastIdx + 1 : 0
+      const delta = forkMode ? [] : msgs.slice(deltaStart, watermarkIdx + 1)
       if (!forkMode && delta.length === 0) {
-        // Empty delta under fork:false signals either (a) a degenerate
-        // session, or (b) a bug elsewhere advanced last_checkpoint_message_id
-        // past the watermark. Either way, spawning a writer would be a
-        // silent no-op that would still advance the watermark on settle --
-        // skip visibly so it's observable in logs.
-        log.warn("tryStartCheckpointWriter: empty delta under fork:false, skipping", {
+        // Everything up to the boundary is already saved (the boundary keeps a
+        // recent tail out). A writer would be a no-op that still advances the
+        // watermark on settle, so none is started.
+        log.info("tryStartCheckpointWriter: empty delta under fork:false, skipping", {
           sessionID: input.sessionID,
           endMessageID,
           lastCheckpointMessageID,
@@ -1122,10 +1304,11 @@ export const layer = Layer.effect(
       // Fork-only (Hordecode). The per-call fork mode was recorded nowhere, so
       // the two writer populations (fork and delta-only) could not be separated
       // from stored data after the fact. Keep the trigger-time numbers here:
-      // the fork mode, the size of the delta the writer was handed, and the
-      // parent message count at trigger time.
-      const deltaMessages = forkMode ? watermarkIdx + 1 : delta.length
+      // the fork mode, the size of the delta each writer call was handed, and
+      // the parent message count at trigger time.
       const parentMessages = msgs.length
+      // Last parent message when this run started (idle-review mark on success).
+      const seenMessageID = msgs[msgs.length - 1].info.id as MessageID
 
       // Capture parent's view at the watermark for prefix-cache alignment.
       //
@@ -1145,69 +1328,107 @@ export const layer = Layer.effect(
         })
         return "skipped" as const
       }
-      const writerModel = yield* resolveWriterModel(cfg, input.sessionID, input.model)
-      const forkCtx: ForkContext | undefined = yield* (buildPrefix
-        ? Effect.gen(function* () {
-            const watermarkMsg = msgs[watermarkIdx]
-            const parentAgentName = (watermarkMsg.info as { agent?: string }).agent
-            // NOTE: parentAgentName guard is scoped to the forkMode:true branch only --
-            // fork:false is agent-name-independent (always passes "checkpoint-writer"
-            // to buildPrefix), so a missing parent agent field must not gate it.
+      type WriterChunk = {
+        deltaMsgs: typeof delta
+        endMessageID: MessageID
+        deltaMessages: number
+        deltaApproxBytes: number
+        forkCtx: ForkContext | undefined
+      }
 
-            if (forkMode) {
-              if (!parentAgentName) {
-                log.warn(
-                  "tryStartCheckpointWriter: watermark has no agent, fork:true requires parent agent — falling back to no forkContext",
-                  { sessionID: input.sessionID, endMessageID },
-                )
-                return undefined as ForkContext | undefined
-              }
-              // fork:true -- preserve existing prefix-cache parent-fork behavior.
-              // Build system + tools + inheritedMessages snapshot via capture ref
-              // using the parent agent's identity and the full slice up to watermark.
-              // The closure inside SessionPrompt.layer resolves Agent.Info and Provider.Model.
-              const msgsAtWatermark = msgs.slice(0, watermarkIdx + 1)
-              const prefix = yield* buildPrefix({
-                sessionID: input.sessionID,
-                agentName: parentAgentName,
-                providerID: writerModel.providerID,
-                modelID: writerModel.modelID,
-                msgs: msgsAtWatermark,
-              })
-              return {
-                system: prefix.system,
-                tools: prefix.tools,
-                inheritedMessages: prefix.inheritedMessages,
-                parentPermission: prefix.parentPermission,
-                watermarkMsgID: endMessageID as MessageID,
-                model: {
-                  providerID: writerModel.providerID as ProviderID,
-                  modelID: writerModel.modelID as ModelID,
-                },
-              } satisfies ForkContext
-            }
-
-            // fork:false -- cold-start: use the writer's own system + tools and
-            // a delta slice since the last checkpoint. capture() resolves the
-            // checkpoint-writer agent's own definition when agentName is
-            // "checkpoint-writer", so a single call returns:
-            //   - system + tools = writer's (because agentName === "checkpoint-writer"),
-            //   - inheritedMessages = the delta we pass in, converted to ModelMessage[],
-            //   - parentPermission = writer's own permission (used for tool-availability filter).
-            // Earlier draft considered two buildPrefix calls (one with msgs:[] for
-            // system+tools, one with msgs:delta for messages); rejected because
-            // buildLLMRequestPrefix `Effect.die`s if msgs has no user message.
-            // Delta is precomputed (and the empty-delta case is short-circuited)
-            // above, before session.create.
-            const writerPrefix = yield* buildPrefix({
+      const deltaCap = writerDeltaCapBytes(writerModel)
+      const writerChunks: WriterChunk[] = []
+      if (forkMode) {
+        const forkCtx: ForkContext | undefined = yield* Effect.gen(function* () {
+          const watermarkMsg = msgs[watermarkIdx]
+          const parentAgentName = (watermarkMsg.info as { agent?: string }).agent
+          // NOTE: parentAgentName guard is scoped to the forkMode:true branch only --
+          // fork:false is agent-name-independent (always passes "checkpoint-writer"
+          // to buildPrefix), so a missing parent agent field must not gate it.
+          if (!parentAgentName) {
+            log.warn(
+              "tryStartCheckpointWriter: watermark has no agent, fork:true requires parent agent — falling back to no forkContext",
+              { sessionID: input.sessionID, endMessageID },
+            )
+            return undefined as ForkContext | undefined
+          }
+          // fork:true -- preserve existing prefix-cache parent-fork behavior.
+          // Build system + tools + inheritedMessages snapshot via capture ref
+          // using the parent agent's identity and the full slice up to watermark.
+          const msgsAtWatermark = msgs.slice(0, watermarkIdx + 1)
+          const prefix = yield* buildPrefix({
+            sessionID: input.sessionID,
+            agentName: parentAgentName,
+            providerID: writerModel.providerID,
+            modelID: writerModel.modelID,
+            msgs: msgsAtWatermark,
+          })
+          return {
+            system: prefix.system,
+            tools: prefix.tools,
+            inheritedMessages: prefix.inheritedMessages,
+            parentPermission: prefix.parentPermission,
+            watermarkMsgID: endMessageID as MessageID,
+            model: {
+              providerID: writerModel.providerID as ProviderID,
+              modelID: writerModel.modelID as ModelID,
+            },
+          } satisfies ForkContext
+        })
+        writerChunks.push({
+          deltaMsgs: delta,
+          endMessageID: endMessageID as MessageID,
+          deltaMessages: watermarkIdx + 1,
+          deltaApproxBytes: JSON.stringify(forkCtx?.inheritedMessages ?? []).length,
+          forkCtx,
+        })
+      } else {
+        // Field evidence: writer deltas above ~177 KB failed while every ~52 KB
+        // call succeeded. Split the delta into sequential calls whose
+        // serialized inheritedMessages stay at the cap; a single oversized
+        // message remains its own chunk because message boundaries are the
+        // smallest safe unit.
+        const rawSizes = delta.map((m) => JSON.stringify(m).length)
+        let start = 0
+        while (start < delta.length) {
+          let end = start + 1
+          let rawAccum = rawSizes[start]
+          while (end < delta.length && rawAccum + rawSizes[end] <= deltaCap) {
+            rawAccum += rawSizes[end]
+            end += 1
+          }
+          let chunkMsgs = delta.slice(start, end)
+          let writerPrefix = yield* buildPrefix({
+            sessionID: input.sessionID,
+            agentName: "checkpoint-writer",
+            providerID: writerModel.providerID,
+            modelID: writerModel.modelID,
+            msgs: chunkMsgs,
+          })
+          let approxBytes = JSON.stringify(writerPrefix.inheritedMessages).length
+          while (approxBytes > deltaCap && chunkMsgs.length > 1) {
+            const nextLength = Math.max(
+              1,
+              Math.min(chunkMsgs.length - 1, Math.floor((chunkMsgs.length * deltaCap) / approxBytes)),
+            )
+            end = start + nextLength
+            chunkMsgs = delta.slice(start, end)
+            writerPrefix = yield* buildPrefix({
               sessionID: input.sessionID,
               agentName: "checkpoint-writer",
               providerID: writerModel.providerID,
               modelID: writerModel.modelID,
-              msgs: delta,
+              msgs: chunkMsgs,
             })
-
-            return {
+            approxBytes = JSON.stringify(writerPrefix.inheritedMessages).length
+          }
+          const chunkEndMessageID = chunkMsgs[chunkMsgs.length - 1].info.id as MessageID
+          writerChunks.push({
+            deltaMsgs: chunkMsgs,
+            endMessageID: chunkEndMessageID,
+            deltaMessages: chunkMsgs.length,
+            deltaApproxBytes: approxBytes,
+            forkCtx: {
               system: writerPrefix.system,
               tools: writerPrefix.tools,
               // The writer can only execute this contract, so the request carries
@@ -1215,180 +1436,368 @@ export const layer = Layer.effect(
               toolSchema: [...CHECKPOINT_WRITER_TOOLS],
               inheritedMessages: writerPrefix.inheritedMessages,
               parentPermission: writerPrefix.parentPermission,
-              watermarkMsgID: endMessageID as MessageID,
+              watermarkMsgID: chunkEndMessageID,
               model: {
                 providerID: writerModel.providerID as ProviderID,
                 modelID: writerModel.modelID as ModelID,
               },
-            } satisfies ForkContext
+            } satisfies ForkContext,
           })
-        : Effect.succeed(undefined as ForkContext | undefined))
-
-      // Axis A: writer always runs in a fresh child session. This isolates the
-      // writer's messages and supervisor registration from the parent so:
-      //   - parent's message table sees zero new rows,
-      //   - parent's `sync.data.supervisor[parent]` does not include the writer,
-      //   - Ctrl+X subagent cycle / SubagentFooter / DialogSubagent / etc. are
-      //     all naturally clean (they all key on sessionID).
-      // The writer's checkpoint.md / memory.md / progress paths are absolute and
-      // computed from input.sessionID (parent) above, so file writes still target
-      // the parent's artifacts. Settle watcher below also targets parent.
-      const writerChildSession = yield* session.create({
-        parentID: input.sessionID,
-        title: `checkpoint-writer: ${rangeDesc}`,
-      })
-      writerChildSessionID = writerChildSession.id
-
-      // Estimate delta tokens for observability. forkCtx.inheritedMessages is
-      // ModelMessage[]; an exact count requires the tokenizer, but a rough
-      // length heuristic is sufficient for the log line.
-      const deltaApproxBytes = JSON.stringify(forkCtx?.inheritedMessages ?? []).length
-      // Fork-only (Hordecode). The writer session row carries the trigger-time
-      // numbers, so the fork and delta-only populations can be separated from
-      // stored data afterwards instead of being inferred.
-      const writerMetadata = {
-        checkpointForkMode: forkMode,
-        checkpointDeltaMessages: deltaMessages,
-        checkpointDeltaBytes: deltaApproxBytes,
-        checkpointParentMessages: parentMessages,
+          start = end
+        }
       }
-      yield* Effect.sync(() =>
-        Database.use((d) =>
-          d
-            .update(SessionTable)
-            .set({ metadata: writerMetadata })
-            .where(eq(SessionTable.id, writerChildSession.id))
-            .run(),
-        ),
-      )
-      // G2c D1: the entry check above races a drain that begins while this
-      // writer is between it and the spawn -- the child session and the delta
-      // are already built by then. Re-check now, right before the billed spawn;
-      // this refusal releases the entry (created at entry, before the build)
-      // and the child session through the single refusal finalizer. No await
-      // sits between this check and spawn, so the refusal is atomic.
-      // Provenance: report section 10 D1, coordinator audit 2026-11-15.
-      if (drainInProgress) {
-        log.info("drain in progress, refusing to start a checkpoint writer", { sessionID: input.sessionID })
-        return "skipped" as const
-      }
-      log.info("tryStartCheckpointWriter spawning", {
-        sessionID: input.sessionID,
-        childSessionID: writerChildSession.id,
-        mode: forkMode ? "fork" : "no-fork",
-        model: writerModel,
-        deltaApproxBytes,
-        forkMode,
-        deltaMessages,
-        parentMessages,
-        rangeDesc,
-      })
 
-      // J open decision [7], reports/0.1.6/j-cleanup-batch.md: the handoff and
-      // the settle-watcher fork sit in the SAME uninterruptible region as the
-      // billed spawn. An interrupt that lands after `supervisor.spawn` returns
-      // must not reach the refusal finalizer while the writer is live and
-      // watcherless -- it is delivered when this region ends, with
-      // `handedOff = true` and the watcher already forked.
-      yield* Effect.uninterruptible(
+      const prepareWriterCall = (chunk: WriterChunk, index: number) =>
         Effect.gen(function* () {
-          const result = yield* supervisor.spawn({
-            mode: "subagent",
-            sessionID: writerChildSession.id,
-            // Axis A: writer runs under child session, but its checkpoint.md /
-            // memory.md / progress paths AND CheckpointContext entries are keyed
-            // on the PARENT. The splitover plugin reads these via supervisor.preStop
-            // and must see parentSessionID to re-derive the right paths -- without
-            // it, checkpointPath(child) returns an empty file and the plugin
-            // emits a false topic-missing reflection that loops the writer up to
-            // MAX_PRE_REACT.
-            parentSessionID: input.sessionID,
-            // The host above IS the writer's session: without this, spawnSubagent
-            // nests a second child under it and the host stays an empty session
-            // carrying only a "main" row, visible to the fleet dashboard and to
-            // visibility.ts.
-            ownsSession: true,
-            agentType: "checkpoint-writer",
-            description: `checkpoint writer for session ${input.sessionID} covering ${rangeDesc}`,
-            task: promptText,
-            context: "full",
-            // CW1: contract is read/write/edit/glob/grep/task. The fork:false
-            // writer request advertises exactly this contract (ForkContext.toolSchema).
-            // opencode/MiMo checkpoint.ts:1056 also lists apply_patch; departed
-            // because the writer prompt and owner decision C exclude it.
-            tools: ["read", "write", "edit", "glob", "grep", "task"],
-            model: {
-              providerID: writerModel.providerID as ProviderID,
-              modelID: writerModel.modelID as ModelID,
-            },
-            background: true,
-            forkContext: forkCtx,
-          }).pipe(
-            // Set immediately after the billed spawn: from here the writer owns its
-            // child session, and the refusal finalizer must never remove it.
-            // G3-D1, reports/0.1.6/g3-one-writer-record.md:197
-            Effect.tap(() => Effect.sync(() => (spawned = true))),
+          if (drainInProgress) {
+            log.info("drain in progress, refusing to start a checkpoint writer", { sessionID: input.sessionID })
+            return undefined
+          }
+          // Snapshot the checkpoint file before this call runs. The settle
+          // watcher advances the watermark for this chunk only when the writer
+          // actually rewrites checkpoint.md.
+          const checkpointMtimeBefore = yield* Effect.promise(async () => {
+            const file = Bun.file(checkpointFile)
+            if (!(await file.exists())) return undefined
+            return (await file.stat()).mtimeMs
+          })
+          // v5: single-file checkpoint, check if prior content exists.
+          const checkpointExists = yield* Effect.promise(() => Bun.file(checkpointFile).exists())
+          const memoryExists = yield* Effect.promise(() => Bun.file(memoryFile).exists())
+          const rangeDesc = checkpointExists
+            ? [
+                `Previous checkpoint: ${checkpointFile}`,
+                memoryExists ? `Previous memory: ${memoryFile}` : "",
+                "Read BOTH the prior checkpoint (to dedupe Discovered/Dead-end titles AND carry forward still-alive Live Resources, Execution-context frames, and Session-metadata fields) AND the prior memory (project memory) before writing yours.",
+              ]
+                .filter((s) => s.length > 0)
+                .join("\n")
+            : "This is the first checkpoint of this session. No prior checkpoint exists; MEMORY.md and the task narrative directory likely don't exist yet either."
+
+          const progressDiff = yield* Effect.promise(() => buildProgressDiff(input.sessionID))
+          const chunkNote =
+            writerChunks.length > 1
+              ? `Writer call ${index + 1} of ${writerChunks.length}: this call covers only the next slice of the parent delta; earlier slices already updated checkpoint.md on disk. Continue from the checkpoint on disk instead of re-summarizing earlier slices.`
+              : ""
+          // After a fallback compaction the delta starts with the
+          // compaction summary (the watermark predates it); tell the writer to
+          // seed checkpoint.md from it rather than treat it as chat.
+          const seedNote = chunk.deltaMsgs.some(
+            (m) => m.info.role === "assistant" && (m.info as MessageV2.Assistant).summary === true,
           )
+            ? "The parent delta contains a compaction summary that replaced the history before it. Treat it as authoritative state for that earlier part: carry its decisions, rejected options, constraints and files into checkpoint.md."
+            : ""
+          const notes = [rangeDesc, chunkNote, seedNote].filter((s) => s.length > 0).join("\n\n")
+          const promptText = composeWriterPrompt({
+            checkpointFile,
+            memoryFile,
+            taskMemDir,
+            notesFile,
+            rangeDesc: notes,
+            progressDiff,
+            liveResources: formatLiveResources(
+              yield* Effect.promise(() => collectLiveResources({ cwd: sessionInfo.directory })),
+            ),
+          })
 
+          // Axis A: writer always runs in a fresh child session. This isolates the
+          // writer's messages and supervisor registration from the parent so:
+          //   - parent's message table sees zero new rows,
+          //   - parent's `sync.data.supervisor[parent]` does not include the writer,
+          //   - Ctrl+X subagent cycle / SubagentFooter / DialogSubagent / etc. are
+          //     all naturally clean (they all key on sessionID).
+          // The writer's checkpoint.md / memory.md / progress paths are absolute and
+          // computed from input.sessionID (parent) above, so file writes still target
+          // the parent's artifacts. Settle watcher below also targets parent.
+          const writerChildSession = yield* session.create({
+            parentID: input.sessionID,
+            title: `checkpoint-writer: ${rangeDesc}`,
+          })
+          writerChildSessionID = writerChildSession.id
+
+          // The writer session row carries the trigger-time
+          // numbers for this writer call.
+          const writerMetadata = {
+            checkpointForkMode: forkMode,
+            checkpointDeltaMessages: chunk.deltaMessages,
+            checkpointDeltaBytes: chunk.deltaApproxBytes,
+            checkpointParentMessages: parentMessages,
+            checkpointTrigger: input.trigger ?? "unknown",
+          }
+          // Sync legacy writes once per checkpoint chunk: wait for an open Effect-client transaction.
+          yield* waitWriterIdle("checkpoint.writerMetadata")
+          yield* Effect.sync(() =>
+            Database.use((d) =>
+              d
+                .update(SessionTable)
+                .set({ metadata: writerMetadata })
+                .where(eq(SessionTable.id, writerChildSession.id))
+                .run(),
+            ),
+          )
+          // The entry check above races a drain that begins while this
+          // writer is between it and the spawn. Re-check now, right before the
+          // billed spawn.
+          if (drainInProgress) {
+            log.info("drain in progress, refusing to start a checkpoint writer", { sessionID: input.sessionID })
+            yield* session.remove(writerChildSession.id).pipe(Effect.ignore)
+            writerChildSessionID = undefined
+            return undefined
+          }
+          log.info("tryStartCheckpointWriter spawning", {
+            sessionID: input.sessionID,
+            childSessionID: writerChildSession.id,
+            writerCall: index + 1,
+            writerCalls: writerChunks.length,
+            mode: forkMode ? "fork" : "no-fork",
+            model: writerModel,
+            deltaApproxBytes: chunk.deltaApproxBytes,
+            forkMode,
+            deltaMessages: chunk.deltaMessages,
+            parentMessages,
+            rangeDesc,
+          })
+
+          const result = yield* supervisor
+            .spawn({
+              mode: "subagent",
+              sessionID: writerChildSession.id,
+              // Axis A: writer runs under child session, but its checkpoint.md /
+              // memory.md / progress paths AND CheckpointContext entries are keyed
+              // on the PARENT. The splitover plugin reads these via supervisor.preStop
+              // and must see parentSessionID to re-derive the right paths -- without
+              // it, checkpointPath(child) returns an empty file and the plugin
+              // emits a false topic-missing reflection that loops the writer up to
+              // MAX_PRE_REACT.
+              parentSessionID: input.sessionID,
+              // The host above IS the writer's session: without this, spawnSubagent
+              // nests a second child under it and the host stays an empty session
+              // carrying only a "main" row, visible to the fleet dashboard and to
+              // visibility.ts.
+              ownsSession: true,
+              agentType: "checkpoint-writer",
+              description: `checkpoint writer for session ${input.sessionID} covering ${rangeDesc}`,
+              task: promptText,
+              context: "full",
+              // The writer contract, apply_patch included as in MiMo
+              // checkpoint.ts:1056 (GPT-5+ models get apply_patch instead of
+              // edit/write). The fork:false request advertises exactly this set.
+              tools: [...CHECKPOINT_WRITER_TOOLS],
+              model: {
+                providerID: writerModel.providerID as ProviderID,
+                modelID: writerModel.modelID as ModelID,
+              },
+              background: true,
+              forkContext: chunk.forkCtx,
+            })
+            .pipe(
+              // Set immediately after the billed spawn: from here the writer owns its
+              // child session, and the refusal finalizer must never remove it.
+              // 197
+              Effect.tap(() => Effect.sync(() => (spawned = true))),
+              Effect.catchCause((cause) =>
+                Effect.gen(function* () {
+                  if (handedOff) yield* session.remove(writerChildSession.id).pipe(Effect.ignore)
+                  return yield* Effect.failCause(cause)
+                }),
+              ),
+            )
           const supervisorID = result.supervisorID
-
-          // Capture priorTitles (from checkpoint.md as it stood at the watermark)
-          // and register the per-supervisor context entry BEFORE the writer's first
-          // turn so the splitover plugin's preStop hook can read it. The set
-          // runs in microseconds; the writer's first LLM round-trip takes
-          // seconds -- no race in practice.
+          const activeChildSessionID = writerChildSession.id as SessionID
           const priorTitles = yield* Effect.promise(() => loadPriorDiscoveredTitles(input.sessionID))
           CheckpointContext.set(input.sessionID, supervisorID, {
             priorTitles,
             expectedRevisions: [],
           })
-
-          // Bookkeeping: the parent's last_checkpoint_message_id (the delta
-          // watermark -- the point future rebuilds compute the message tail from)
-          // advances ONLY when the writer SUCCEEDS. This is a transactional
-          // invariant: the on-disk checkpoint content and the watermark move
-          // together, or neither moves. If the writer failed/was cancelled (e.g.
-          // `Aborted process` from worker teardown), advancing the watermark would
-          // "consume" messages the failed checkpoint never actually captured --
-          // silently dropping that span of context from every subsequent rebuild.
-          // Leaving the watermark put means the next writer re-covers the same
-          // delta, so nothing is lost. Fork into the layer's scope so the watcher
-          // survives tryStartCheckpointWriter returning (background: true) but stays
-          // tied to the layer's lifetime -- no orphan fiber on shutdown.
-          //
-          // Defensive: writers.set + spawn watcher is wrapped so a throw between
-          // set and successful forkIn cleans the map (otherwise isWriterRunning
-          // leaks "running" forever). Fork is multi-process:
-          // CHECKPOINT_WRITER_TIMEOUT_MS bounds the writer Deferred.await at 10 min
-          // so a hung cross-process writer cannot starve checkpointing or title
-          // generation forever. The single-process version has no such timeout
-          // (Effect.forkIn(scope) lets the scope interrupt the writer fiber);
-          // without this timeout in fork mode, a dead cross-process writer would
-          // otherwise hang isWriterRunning forever and block prune/fireCheckpoints.
-          // Native setTimeout fallback handles writer Deferred leak; Effect.timeout
-          // alone never fired because the Effect scheduler itself starved.
           const nativeTimer = setTimeout(() => {
             try {
               if (writers.get(input.sessionID) === state) {
-                // Timeout outcome when checkpoint writer exceeds deadline
                 Effect.runSync(Deferred.done(result.outcome, Exit.succeed({ status: "timeout" as const })))
               }
             } catch {}
           }, CHECKPOINT_WRITER_TIMEOUT_MS + 10_000)
           if (nativeTimer.unref) nativeTimer.unref()
+          return {
+            chunk,
+            index,
+            rangeDesc,
+            promptText,
+            checkpointMtimeBefore,
+            writerChildSessionID: writerChildSession.id as SessionID,
+            writerMetadata,
+            result,
+            supervisorID,
+            activeChildSessionID,
+            nativeTimer,
+          }
+        })
+
+      // The handoff and
+      // the settle-watcher fork sit in the SAME uninterruptible region as the
+      // billed spawn. An interrupt that lands after `supervisor.spawn` returns
+      // must not reach the refusal finalizer while the writer is live and
+      // watcherless -- it is delivered when this region ends, with
+      // `handedOff = true` and the watcher already forked.
+      const started = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const first = yield* prepareWriterCall(writerChunks[0], 0)
+          if (!first) return "skipped" as const
           handedOff = true
+          let supervisorID = first.supervisorID
+          let activeChildSessionID = first.activeChildSessionID
           let settledOutcome: WriterOutcome = "failure"
+          let lastOutcome: AgentOutcome = { status: "cancelled" } as AgentOutcome
           yield* Effect.gen(function* () {
-            const outcome = yield* Deferred.await(result.outcome).pipe(
-              Effect.timeout(CHECKPOINT_WRITER_TIMEOUT_MS),
-              // Timeout outcome when waiting for checkpoint writer to complete
-              Effect.orElseSucceed(() => ({ status: "timeout" as const })),
-            )
-            // The turn outcome is forwarded to the entry's `writing` Deferred. The
-            // map entry is NOT replaced: waiters and the drain hold THIS state.
-            yield* Deferred.done(state.writing, Exit.succeed(outcome)).pipe(Effect.ignore)
-            yield* Effect.sync(() => clearTimeout(nativeTimer))
-            if (outcome.status === "success") {
+            for (let index = 0; index < writerChunks.length; index++) {
+              const current =
+                index === 0 ? first : yield* Effect.uninterruptible(prepareWriterCall(writerChunks[index], index))
+              if (!current) {
+                log.info("checkpoint writer stopped before the next slice; drain in progress", {
+                  sessionID: input.sessionID,
+                  writerCall: index + 1,
+                  writerCalls: writerChunks.length,
+                })
+                break
+              }
+              supervisorID = current.supervisorID
+              activeChildSessionID = current.activeChildSessionID
+              let outcome = yield* Deferred.await(current.result.outcome).pipe(
+                Effect.timeout(CHECKPOINT_WRITER_TIMEOUT_MS),
+                // Timeout outcome when waiting for checkpoint writer to complete
+                Effect.orElseSucceed(() => ({ status: "timeout" as const })),
+              )
+              yield* Effect.sync(() => clearTimeout(current.nativeTimer))
+              if (outcome.status === "failure" && outcome.failure && !outcome.failure.retryable && !sameModel) {
+                log.info("checkpoint writer failed on the configured model; retrying the same range once on the parent session model", {
+                  sessionID: input.sessionID,
+                  model: writerModel,
+                  fallbackModel: input.model,
+                  kind: outcome.failure.kind,
+                  reason: outcome.error,
+                })
+                const fallbackPrefix = yield* buildPrefix({
+                  sessionID: input.sessionID,
+                  agentName: "checkpoint-writer",
+                  providerID: input.model.providerID,
+                  modelID: input.model.modelID,
+                  msgs: current.chunk.deltaMsgs,
+                })
+                const fallbackForkCtx = {
+                  system: fallbackPrefix.system,
+                  tools: fallbackPrefix.tools,
+                  toolSchema: [...CHECKPOINT_WRITER_TOOLS],
+                  inheritedMessages: fallbackPrefix.inheritedMessages,
+                  parentPermission: fallbackPrefix.parentPermission,
+                  watermarkMsgID: current.chunk.endMessageID,
+                  model: {
+                    providerID: input.model.providerID as ProviderID,
+                    modelID: input.model.modelID as ModelID,
+                  },
+                } satisfies ForkContext
+                const fallbackChildSession = yield* session.create({
+                  parentID: input.sessionID,
+                  title: `checkpoint-writer: ${current.rangeDesc}`,
+                })
+                yield* waitWriterIdle("checkpoint.fallbackMetadata")
+                yield* Effect.sync(() =>
+                  Database.use((d) =>
+                    d
+                      .update(SessionTable)
+                      .set({ metadata: current.writerMetadata })
+                      .where(eq(SessionTable.id, fallbackChildSession.id))
+                      .run(),
+                  ),
+                )
+                const fallbackResult = yield* Effect.uninterruptible(
+                  supervisor.spawn({
+                    mode: "subagent",
+                    sessionID: fallbackChildSession.id,
+                    parentSessionID: input.sessionID,
+                    ownsSession: true,
+                    agentType: "checkpoint-writer",
+                    description: `checkpoint writer for session ${input.sessionID} covering ${current.rangeDesc}`,
+                    task: current.promptText,
+                    context: "full",
+                    tools: [...CHECKPOINT_WRITER_TOOLS],
+                    model: {
+                      providerID: input.model.providerID as ProviderID,
+                      modelID: input.model.modelID as ModelID,
+                    },
+                    background: true,
+                    forkContext: fallbackForkCtx,
+                  }),
+                )
+                const fallbackSupervisorID = fallbackResult.supervisorID
+                const fallbackPriorTitles = yield* Effect.promise(() => loadPriorDiscoveredTitles(input.sessionID))
+                CheckpointContext.set(input.sessionID, fallbackSupervisorID, {
+                  priorTitles: fallbackPriorTitles,
+                  expectedRevisions: [],
+                })
+                CheckpointContext.remove(input.sessionID, supervisorID)
+                supervisorID = fallbackSupervisorID
+                activeChildSessionID = fallbackChildSession.id as SessionID
+                const fallbackTimer = setTimeout(() => {
+                  try {
+                    if (writers.get(input.sessionID) === state) {
+                      Effect.runSync(Deferred.done(fallbackResult.outcome, Exit.succeed({ status: "timeout" as const })))
+                    }
+                  } catch {}
+                }, CHECKPOINT_WRITER_TIMEOUT_MS + 10_000)
+                if (fallbackTimer.unref) fallbackTimer.unref()
+                outcome = yield* Deferred.await(fallbackResult.outcome).pipe(
+                  Effect.timeout(CHECKPOINT_WRITER_TIMEOUT_MS),
+                  Effect.orElseSucceed(() => ({ status: "timeout" as const })),
+                )
+                yield* Effect.sync(() => clearTimeout(fallbackTimer))
+              }
+              lastOutcome = outcome
+              if (outcome.status === "timeout") {
+                // A hung writer keeps billing and holds the child session. Cancel it
+                // and record the failure so the settlement says why the watermark
+                // stayed put; the parent gets a visible notice.
+                state.failure = { kind: "other", retryable: true, name: "TimeoutError" }
+                yield* supervisor.cancel(activeChildSessionID, supervisorID, "forced").pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.sync(() =>
+                      log.warn("checkpoint writer cancel failed after timeout", {
+                        sessionID: input.sessionID,
+                        supervisorID,
+                        error: String(cause),
+                      }),
+                    ),
+                  ),
+                )
+                log.warn("checkpoint writer timed out; writer cancelled; watermark unchanged so the delta is re-covered", {
+                  sessionID: input.sessionID,
+                  supervisorID,
+                  timeoutMs: CHECKPOINT_WRITER_TIMEOUT_MS,
+                })
+                yield* noteUnsaved(input.sessionID)
+                settledOutcome = "timeout"
+                break
+              }
+              if (outcome.status !== "success") {
+                settledOutcome = "failure"
+                const failure = outcome.status === "failure" ? outcome.failure : undefined
+                if (failure) state.failure = failure
+                const classified = failure ? { kind: failure.kind, cause: failure.name } : {}
+                if (failure && !failure.retryable) {
+                  log.warn(
+                    "checkpoint writer failed deterministically — this will recur at every threshold until the cause is fixed; leaving watermark unchanged so the delta is re-covered",
+                    { sessionID: input.sessionID, status: outcome.status, ...classified },
+                  )
+                  // Deterministic failure warning note once per streak.
+                  writerWarnStreak.add(input.sessionID)
+                  yield* noteUnsaved(input.sessionID)
+                } else {
+                  log.warn("checkpoint writer did not succeed — leaving watermark unchanged so the delta is re-covered", {
+                    sessionID: input.sessionID,
+                    status: outcome.status,
+                    ...classified,
+                  })
+                }
+                break
+              }
               // The supervisor outcome is a turn result, not a file-write
               // guarantee. Advancing the watermark without a fresh checkpoint.md
               // would make every later rebuild drop history the on-disk file never
@@ -1398,45 +1807,96 @@ export const layer = Layer.effect(
                 const file = Bun.file(checkpointFile)
                 if (!(await file.exists())) return false
                 const mtime = (await file.stat()).mtimeMs
-                return checkpointMtimeBefore === undefined || mtime > checkpointMtimeBefore
+                return current.checkpointMtimeBefore === undefined || mtime > current.checkpointMtimeBefore
               })
-              if (written) {
-                yield* Effect.sync(() =>
-                  Database.use((d) =>
-                    d.update(SessionTable)
-                      .set({ last_checkpoint_message_id: endMessageID as MessageID })
-                      .where(eq(SessionTable.id, input.sessionID))
-                      .run(),
-                  ),
-                )
-                settledOutcome = "success"
-              } else {
+              if (!written) {
                 log.warn(
                   "checkpoint writer succeeded without rewriting checkpoint.md — leaving watermark unchanged so the delta is re-covered",
-                  { sessionID: input.sessionID, endMessageID },
+                  { sessionID: input.sessionID, endMessageID: current.chunk.endMessageID },
                 )
+                writerWarnStreak.add(input.sessionID)
+                // Record that this delta was reviewed so the idle
+                // trigger does not re-run it unchanged. Only a clean decision
+                // counts: every writer step ended with finish "stop" and no
+                // tool call errored (a truncated or aborted write leaves no
+                // mark and the delta stays eligible). The rebuild watermark is
+                // not touched.
+                const clean = yield* session
+                  .messages({ sessionID: activeChildSessionID, agentID: "*" })
+                  .pipe(
+                    Effect.map((rows) => {
+                      const steps = rows.filter((m) => m.info.role === "assistant")
+                      const last = steps.at(-1)?.info as MessageV2.Assistant | undefined
+                      return (
+                        last?.finish === "stop" &&
+                        !steps.some((m) => (m.info as MessageV2.Assistant).finish === "length") &&
+                        !rows.some((m) =>
+                          m.parts.some((p) => p.type === "tool" && (p as MessageV2.ToolPart).state.status === "error"),
+                        )
+                      )
+                    }),
+                    Effect.catch(() => Effect.succeed(false)),
+                  )
+                if (clean) {
+                  const reviewed = index === writerChunks.length - 1 ? seenMessageID : current.chunk.endMessageID
+                  const marked = yield* Effect.promise(() =>
+                    writeIdleReviewed(input.sessionID, reviewed).then(
+                      () => true,
+                      () => false,
+                    ),
+                  )
+                  log.info("checkpoint writer reviewed the delta without rewriting", {
+                    sessionID: input.sessionID,
+                    reviewed,
+                    marked,
+                  })
+                }
+                if (index < writerChunks.length - 1) {
+                  log.warn("checkpoint writer call left checkpoint.md unchanged; skipping remaining slices", {
+                    sessionID: input.sessionID,
+                    writerCall: index + 1,
+                    writerCalls: writerChunks.length,
+                  })
+                }
                 // The writer's turn succeeded; settlement stays success even when
                 // the watermark did not move.
                 settledOutcome = "success"
+                break
               }
-            } else {
-              settledOutcome = outcome.status === "timeout" ? "timeout" : "failure"
-              if (outcome.status === "failure" && outcome.failure) state.failure = outcome.failure
-              const failure = outcome.status === "failure" ? outcome.failure : undefined
-              const classified = failure ? { kind: failure.kind, cause: failure.name } : {}
-              if (failure && !failure.retryable) {
-                log.warn(
-                  "checkpoint writer failed deterministically — this will recur at every threshold until the cause is fixed; leaving watermark unchanged so the delta is re-covered",
-                  { sessionID: input.sessionID, status: outcome.status, ...classified },
-                )
-              } else {
-                log.warn("checkpoint writer did not succeed — leaving watermark unchanged so the delta is re-covered", {
+              yield* waitWriterIdle("checkpoint.boundary")
+              yield* Effect.sync(() =>
+                Database.use((d) =>
+                  d
+                    .update(SessionTable)
+                    .set({ last_checkpoint_message_id: current.chunk.endMessageID })
+                    .where(eq(SessionTable.id, input.sessionID))
+                    .run(),
+                ),
+              )
+              // The idle gate counts new work since the last message
+              // this writer run was started on, not since the trailing boundary
+              // (computeBoundary keeps a 10-20K token tail after the watermark,
+              // which would otherwise re-qualify the idle trigger every turn).
+              if (index === writerChunks.length - 1)
+                yield* Effect.promise(() => writeIdleReviewed(input.sessionID, seenMessageID).catch(() => undefined))
+              // Reset warning streak after a rewrite.
+              writerWarnStreak.delete(input.sessionID)
+              failureShown.delete(input.sessionID)
+              settledOutcome = "success"
+              if (index < writerChunks.length - 1) {
+                CheckpointContext.remove(input.sessionID, supervisorID)
+                log.info("checkpoint writer slice succeeded; continuing with the next slice", {
                   sessionID: input.sessionID,
-                  status: outcome.status,
-                  ...classified,
+                  writerCall: index + 1,
+                  writerCalls: writerChunks.length,
+                  endMessageID: current.chunk.endMessageID,
                 })
               }
             }
+
+            // The turn outcome is forwarded to the entry's `writing` Deferred. The
+            // map entry is NOT replaced: waiters and the drain hold THIS state.
+            yield* Deferred.done(state.writing, Exit.succeed(lastOutcome)).pipe(Effect.ignore)
 
             // Complete the public settlement ONLY after the mtime gate and the
             // watermark update, and before the map entry is deleted: a waiter that
@@ -1451,7 +1911,7 @@ export const layer = Layer.effect(
             // F44: aggregate writer slice tokens and emit cache-perf metric so
             // prefix-cache reuse is empirically observable. Degrades to zeros if
             // aggregation fails (e.g. session messages unavailable post-shutdown).
-            const stats = yield* aggregateWriterCacheMetrics(session, input.sessionID, result.supervisorID).pipe(
+            const stats = yield* aggregateWriterCacheMetrics(session, input.sessionID, supervisorID).pipe(
               Effect.catch(() =>
                 Effect.succeed({
                   total_input_tokens: 0,
@@ -1465,8 +1925,8 @@ export const layer = Layer.effect(
             yield* bus
               .publish(WriterCachePerf, {
                 sessionID: input.sessionID,
-                writerSupervisorID: result.supervisorID,
-                status: outcome.status === "success" ? ("completed" as const) : ("failed" as const),  // timeout and cancelled treated as failed
+                writerSupervisorID: supervisorID,
+                status: lastOutcome.status === "success" ? ("completed" as const) : ("failed" as const),  // timeout and cancelled treated as failed
                 ...stats,
               })
               .pipe(Effect.ignore)
@@ -1525,10 +1985,11 @@ export const layer = Layer.effect(
               }).pipe(Effect.flatMap(() => Effect.failCause(cause))),
             ),
           )
+          return "started" as const
         }),
       )
 
-      return "started" as const
+      return started
       })
 
       const releaseOnRefusal = Effect.suspend(() => {
@@ -1561,7 +2022,7 @@ export const layer = Layer.effect(
       sessionID: SessionID,
     ) {
       const state = writers.get(sessionID)
-      // G3-D7, reports/0.1.6/g3-one-writer-record.md:214 -- a writer that
+      // A writer that
       // settled and left the map between its start and this lookup still
       // answers with what it settled to. Reading the record only when no live
       // entry exists keeps an in-flight writer authoritative.
@@ -1652,8 +2113,7 @@ export const layer = Layer.effect(
       // The map is polled instead of snapshotted, and the drain only ends once
       // the map has stayed empty for a short quiescence window, so a writer
       // that registers right after the awaited one left the map is awaited
-      // too. Provenance: G2b lab runs
-      // (build-worktrees/tmp/g2b-step1-findings.md section 3) measured 10/10
+      // too. Measured: 10/10
       // discarded writer runs dying exactly at the drain's 60 s bound and none
       // of them starting late: the bound, not the snapshot, was the measured
       // cause of those discards. The bound is now the writer's own timeout
@@ -1806,13 +2266,13 @@ export const layer = Layer.effect(
       // on the main agent, but the row is the same authority the writer used.
       const sessionInfo = yield* session.get(sessionID)
       const projectID = sessionInfo.projectID as ProjectID
-      // SX2: same per-directory key as the writer; git keeps the project id.
+      // Same per-directory key as the writer; git keeps the project id.
       const memoryKey = projectMemoryKey({ projectID, directory: sessionInfo.directory })
 
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
 
-      // Checkpoint template uses '### ' sections while MEMORY.md uses '## ' (MEM3 reader defect D).
+      // Checkpoint template uses '### ' sections while MEMORY.md uses '## '.
       const checkpointResult = yield* Effect.promise(() =>
         readBudgetedSectionAware(checkpointPath(sessionID), caps.checkpoint ?? 11_000, 3),
       )
@@ -1888,10 +2348,32 @@ export const layer = Layer.effect(
 
       const lines: string[] = []
 
-      // F17: Explicit "already loaded" header. Anchors the active recall
-      // protocol's "look for this header" instruction in buildMemoryInstructions.
+      // Explicit "already loaded" header and memory recall protocol emitted
+      // with every rebuild dump.
       lines.push(
         "The following blocks are auto-loaded from your session memory. They are already in your context — do not Read them as whole files. Use Grep for specific facts instead.",
+      )
+      lines.push("")
+      lines.push("Memory recall protocol for this rebuild:")
+      lines.push(
+        `After a checkpoint rebuild, the following dumps may be already in your context (look for the "Summary of previous conversation from checkpoint files:" header followed by these dumps):
+
+- checkpoint.md (full or budget-truncated)
+- MEMORY.md (full or budget-truncated)
+- notes.md (full or budget-truncated)
+- global/MEMORY.md (full or budget-truncated)
+
+If these dumps are visible in your context:
+
+- Do NOT read them again as whole files. The bytes are already in front of you.
+- For specific past details (a particular turn's content, a specific tool output, an old command), use the Grep tool with a keyword pattern to target the exact item - do not pull a whole file.
+- For files NOT in the rebuild dump (per-task splitover progress.md files for tasks you don't actively need, spillover files, older session checkpoints in other sessions), read on demand.
+
+If a dump is budget-truncated, retrieve only the missing section when you need it: use the Read tool with offset/limit.
+
+Memory entries name functions, files, flags, paths - those are CLAIMS about a point in time when they were written. Verify before acting on a specific name.
+
+Don't ask the user about something memory may already record.`,
       )
       lines.push("")
 
@@ -1931,6 +2413,12 @@ export const layer = Layer.effect(
         lines.push("")
       }
 
+      lines.push(
+        ...(yield* Effect.promise(() => unreadableNote(memoryPath(memoryKey), memoryResult))),
+        ...(yield* Effect.promise(() => unreadableNote(notesPath(sessionID), notesResult))),
+        ...(yield* Effect.promise(() => unreadableNote(globalMemoryPath(), globalResult))),
+      )
+
       // Section 6: active supervisors ledger (one line per running supervisor).
       if (supervisors.length > 0) {
         lines.push("## Active supervisors")
@@ -1946,7 +2434,7 @@ export const layer = Layer.effect(
       }
 
       // Section 6.5: recent user input (verbatim, FIFO, budget-bounded).
-      // Preserves original user prose from the live DB -- writer summaries
+      // Preserves original user prose from the database -- writer summaries
       // paraphrase user commands, losing anchors like exact flags or pasted
       // content. (entries computed earlier so the early-bail guard sees them.)
       if (recentUserEntries.length > 0) {
@@ -1979,7 +2467,7 @@ export const layer = Layer.effect(
       }
 
       // Section 8: memory keys index (paths only, omit already-pushed).
-      // SX2: SQL-scoped to the current session, the per-directory/keyed project
+      // SQL-scoped to the current session, the per-directory/keyed project
       // memory and global memory, so other directories' files are not leaked.
       // Reconcile first so files written off-tool (e.g. by the checkpoint
       // writer subagent) are visible in the FTS index here.
@@ -2067,7 +2555,7 @@ export const layer = Layer.effect(
 
       return lines.join("\n")
     // Effect.fn infers a generic signature; the Interface declares the concrete one.
-    }) as (sessionID: SessionID, opts?: { lastMessageInfo?: LastMessageInfo; agentID?: string }) => Effect.Effect<string>
+    }) as (sessionID: SessionID, opts?: { lastMessageInfo?: LastMessageInfo; agentID?: string; skipWriterWait?: boolean }) => Effect.Effect<string>
 
     const lastBoundary = Effect.fn("SessionCheckpoint.lastBoundary")(function* (sessionID: SessionID) {
       const row = yield* Effect.sync(() =>
@@ -2078,7 +2566,9 @@ export const layer = Layer.effect(
             .get(),
         ),
       )
-      return row?.last_checkpoint_message_id as MessageID | undefined
+      if (!row?.last_checkpoint_message_id) return undefined
+      if (!(yield* Effect.promise(() => checkpointUsable(sessionID)))) return undefined
+      return row.last_checkpoint_message_id as MessageID
     })
 
     const isWriterRunning = Effect.fn("SessionCheckpoint.isWriterRunning")(function* (sessionID: SessionID) {
@@ -2095,9 +2585,18 @@ export const layer = Layer.effect(
       sessionID: SessionID,
     ) {
       const now = Date.now()
+      if (drainInProgress) {
+        log.info("idle checkpoint skipped - exit drain in progress", { sessionID })
+        return "skipped" as const
+      }
+      if (isMainRequestActive(sessionID)) {
+        log.info("idle checkpoint skipped - parent main request in flight", { sessionID })
+        return "skipped" as const
+      }
       const last = idleLastTrigger.get(sessionID) ?? 0
-      if (now - last < IDLE_DEBOUNCE_MS) {
-        log.info("idle checkpoint debounced", { sessionID, sinceMs: now - last })
+      const idleWait = writerWarnStreak.has(sessionID) ? IDLE_RETRY_AFTER_UNSAVED_MS : IDLE_DEBOUNCE_MS
+      if (now - last < idleWait) {
+        log.info("idle checkpoint debounced", { sessionID, sinceMs: now - last, waitMs: idleWait })
         return "skipped" as const
       }
       if (!isMemoryWriteEnabled(yield* config.get())) {
@@ -2118,27 +2617,22 @@ export const layer = Layer.effect(
         log.info("idle checkpoint skipped — session not found", { sessionID })
         return "skipped" as const
       }
-      const msgs = yield* MessageV2.filterCompactedEffect(sessionID, {
-        contextFrom: sessionInfo.contextFrom,
-        contextWatermark: sessionInfo.contextWatermark,
-        agentID: "main",
-      }).pipe(Effect.catch(() => Effect.succeed([] as MessageV2.WithParts[])))
-      if (msgs.length === 0) {
-        log.info("idle checkpoint skipped — no messages", { sessionID })
+      if (sessionInfo.parentID) {
+        log.info("idle checkpoint skipped — child session", { sessionID, parentID: sessionInfo.parentID })
         return "skipped" as const
       }
-      const signals = countIdleSignals(msgs)
-      if (!isIdleCheckpointEligible(signals)) {
-        log.info("idle checkpoint skipped — below meaningful threshold", {
-          sessionID,
-          ...signals,
-          thresholds: IDLE_TRIGGER_CONFIG,
-        })
+      const agent = yield* Effect.sync(() =>
+        Database.use((d) =>
+          d.select({ agent: SessionTable.agent }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get(),
+        ),
+      ).pipe(
+        Effect.map((r) => r?.agent),
+        Effect.catch(() => Effect.succeed(undefined as string | undefined)),
+      )
+      if (isSystemSession(sessionInfo) || isSystemSpawnedAgent(agent)) {
+        log.info("idle checkpoint skipped — system session", { sessionID, title: sessionInfo.title, agent })
         return "skipped" as const
       }
-      // If a checkpoint already exists, only fire when there's new meaningful
-      // delta since lastCheckpointMessageID. Prevents re-checkpointing the
-      // same short session on every idle flap after the first success.
       const lastCheckpointID = yield* Effect.sync(() =>
         Database.use((d) =>
           d.select({ last: SessionTable.last_checkpoint_message_id })
@@ -2150,23 +2644,32 @@ export const layer = Layer.effect(
         Effect.map((r) => r?.last as MessageID | undefined),
         Effect.catch(() => Effect.succeed(undefined as MessageID | undefined)),
       )
-      if (lastCheckpointID) {
-        const lastIdx = msgs.findIndex((m) => m.info.id === lastCheckpointID)
-        const rawStart = lastIdx >= 0 ? lastIdx + 1 : 0
-        const alignedStart = alignToNonToolResultUser(
-          msgs.map((m) => ({ info: { role: m.info.role }, parts: m.parts })),
-          rawStart,
-        )
-        const delta = msgs.slice(alignedStart)
-        const deltaSignals = countIdleSignals(delta)
-        if (!isIdleCheckpointEligible(deltaSignals)) {
-          log.info("idle checkpoint skipped — delta below threshold", {
-            sessionID,
-            deltaUserTurns: deltaSignals.userTurns,
-            deltaToolCalls: deltaSignals.toolCalls,
-          })
-          return "skipped" as const
-        }
+      const msgs = yield* MessageV2.filterCompactedEffect(sessionID, {
+        contextFrom: sessionInfo.contextFrom,
+        contextWatermark: sessionInfo.contextWatermark,
+        agentID: "main",
+        until: lastCheckpointID,
+      }).pipe(Effect.catch(() => Effect.succeed([] as MessageV2.WithParts[])))
+      if (msgs.length === 0) {
+        log.info("idle checkpoint skipped — no messages", { sessionID })
+        return "skipped" as const
+      }
+      // The gate counts only the delta since the later of the rebuild
+      // watermark and the idle-review mark (a writer that reviewed a delta and
+      // chose not to rewrite checkpoint.md), never session totals, so an
+      // unchanged or Q&A-only delta does not start a writer on every idle.
+      const reviewedID = yield* Effect.promise(() => readIdleReviewed(sessionID))
+      const delta = msgs.slice(idleDeltaStart(msgs, [lastCheckpointID, reviewedID]))
+      const signals = countIdleSignals(delta)
+      if (!isIdleCheckpointEligible(signals)) {
+        log.info("idle checkpoint skipped — delta below threshold", {
+          sessionID,
+          deltaUserTurns: signals.userTurns,
+          deltaToolCalls: signals.toolCalls,
+          thresholds: IDLE_TRIGGER_CONFIG,
+          reviewed: reviewedID !== undefined,
+        })
+        return "skipped" as const
       }
 
       // Resolve the parent model for the writer subagent:
@@ -2200,8 +2703,8 @@ export const layer = Layer.effect(
         const cfg = (yield* config.get().pipe(Effect.catch(() => Effect.succeed({})))) as Record<string, unknown>
         const cfgModel = cfg.model
         if (typeof cfgModel === "string" && cfgModel.includes("/")) {
-          const [p, m] = cfgModel.split("/")
-          model = { providerID: p, modelID: m }
+          const [p, ...m] = cfgModel.split("/")
+          model = { providerID: p, modelID: m.join("/") }
         } else if (cfgModel && typeof cfgModel === "object") {
           const cfgObj = cfgModel as Record<string, unknown>
           if (cfgObj.providerID && cfgObj.modelID) {
@@ -2223,11 +2726,13 @@ export const layer = Layer.effect(
       }
       idleLastTrigger.set(sessionID, now)
       log.info("idle checkpoint firing", { sessionID, model, signals })
-      return yield* tryStartCheckpointWriter({
+      const result = yield* tryStartCheckpointWriter({
         sessionID,
         model,
         promptOps: idlePromptOps,
+        trigger: "idle",
       })
+      return result
     })
 
     const insertRebuildBoundary = Effect.fn("SessionCheckpoint.insertRebuildBoundary")(function* (input: {
@@ -2238,10 +2743,12 @@ export const layer = Layer.effect(
       agent: string
       model: { providerID: string; modelID: string }
       boundaryCreatedAt?: number
+      skipWriterWait?: boolean
     }) {
       const rebuildContext = yield* renderRebuildContext(input.sessionID, {
         lastMessageInfo: input.lastMessageInfo,
         agentID: input.agentID,
+        skipWriterWait: input.skipWriterWait,
       }).pipe(Effect.catch(() => Effect.succeed("")))
       if (!rebuildContext) return false
 
@@ -2253,7 +2760,6 @@ export const layer = Layer.effect(
       // closed only when BOTH are unknown: the old Date.now() fallback placed
       // the boundary after the tail (upstream's broken placement) and swallowed
       // the messages the rebuild must keep.
-      // I2-D2, reports/0.1.6/i2-b1-rebuild-boundary.md:209
       const allMsgs = yield* session.messages({ sessionID: input.sessionID, agentID: "*" })
       const boundaryTime =
         input.boundaryCreatedAt ??
@@ -2280,8 +2786,11 @@ export const layer = Layer.effect(
         messageID: msg.id,
         sessionID: input.sessionID,
         type: "checkpoint",
-        checkpointDir: "",
-        checkpointNumber: 0,
+        // Hordecode-own: the rebuild's ordinal in this session (1, 2, ...) and the folder of the
+        // checkpoint file it was built from; both were written as "" / 0 before.
+        checkpointDir: path.dirname(checkpointPath(input.sessionID)),
+        checkpointNumber:
+          allMsgs.reduce((n, m) => n + m.parts.filter((p) => p.type === "checkpoint").length, 0) + 1,
         coveredUpTo: input.boundary,
       })
 
@@ -2354,12 +2863,11 @@ export const layer = Layer.effect(
     // Effect.fn infers a generic signature; the Interface declares the concrete one.
     }) as (input: { sessionID: SessionID; boundary: MessageID; lastMessageInfo?: LastMessageInfo; agentID?: string; agent: string; model: { providerID: string; modelID: string }; boundaryCreatedAt?: number }) => Effect.Effect<boolean>
 
-    // subscribe to SessionStatus.Idle -- fire additive checkpoint on idle.
+    // the live session status publishes idle through EventV2 -- fire additive checkpoint on idle.
     // Uses the same writer path and therefore the same CHECKPOINT_WRITER_TIMEOUT_MS
     // native-timer fallback from 3a3a110e50 (more invocations = more live-fire
     // observation of that fix). The callback re-enters Effect via Effect.runFork
-    // so it never blocks the status publish. Bus `on()` preserves ALS via
-    // InstanceState.bind, but the forked fiber still needs InstanceRef provision
+    // so it never blocks the status publish. The forked fiber needs InstanceRef provided
     // because Effect.runFork does not inherit FiberRefs. Capture at Layer build time.
     const idleInstanceCtx = yield* Effect.gen(function* () {
       const ref = yield* InstanceRef
@@ -2381,25 +2889,66 @@ export const layer = Layer.effect(
         throw e
       }
     })
-    yield* bus
-      .subscribeCallback(
-        SessionStatus.Event.Idle,
-        InstanceState.bind((event: { properties: { sessionID: SessionID } }) => {
-          const sid = event.properties.sessionID
-          let effect: Effect.Effect<void> = maybeCheckpointOnIdle(sid).pipe(
-            Effect.catch((e: unknown) => Effect.sync(() => log.warn("idle checkpoint error", { sessionID: sid, error: String(e) }))),
-            Effect.ignore,
-          ) as Effect.Effect<void>
-          if (idleInstanceCtx) effect = effect.pipe(Effect.provideService(InstanceRef, idleInstanceCtx))
-          if (idleWorkspaceCtx !== undefined) effect = effect.pipe(Effect.provideService(WorkspaceRef, idleWorkspaceCtx))
-          const run = () => Effect.runFork(effect)
-          if (idleInstanceCtx) Instance.restore(idleInstanceCtx, run)
-          else run()
-        }),
+    const resolveIdleContext = (sid: SessionID) => {
+      const session = Database.use((db) =>
+        db
+          .select({
+            directory: SessionTable.directory,
+            project_id: SessionTable.project_id,
+            workspace_id: SessionTable.workspace_id,
+          })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, sid))
+          .get(),
       )
-      .pipe(Effect.ignore)
+      if (!session) return undefined
+      const project = Database.use((db) =>
+        db.select().from(ProjectTable).where(eq(ProjectTable.id, session.project_id)).get(),
+      )
+      if (!project) return undefined
+      return {
+        instance: {
+          directory: session.directory,
+          worktree: project.worktree,
+          project: fromRow(project),
+        },
+        workspaceID: session.workspace_id ?? undefined,
+      }
+    }
+    const triggerIdleCheckpoint = (sid: SessionID) => {
+      const sessionContext = resolveIdleContext(sid)
+      const instance = sessionContext?.instance ?? idleInstanceCtx
+      const workspaceID = sessionContext ? sessionContext.workspaceID : idleWorkspaceCtx
+      const grace = idleStartGraceMs
+      // The wait runs before every gate, so the gates (main request in flight,
+      // drain in progress, writer running) see the state after the grace.
+      let effect: Effect.Effect<void> = (grace > 0
+        ? Effect.sleep(grace).pipe(Effect.andThen(maybeCheckpointOnIdle(sid)))
+        : maybeCheckpointOnIdle(sid)
+      ).pipe(
+        Effect.catchCause((cause) => Effect.sync(() => log.warn("idle checkpoint error", { sessionID: sid, error: String(cause) }))),
+        Effect.ignore,
+      ) as Effect.Effect<void>
+      if (instance) effect = effect.pipe(Effect.provideService(InstanceRef, instance))
+      if (workspaceID !== undefined) effect = effect.pipe(Effect.provideService(WorkspaceRef, workspaceID))
+      // runFork uses the default runtime, whose logger prints to the console and paints log lines
+      // (e.g. Session "created") over the TUI; route them to the Hordecode log like message-v2.ts:934.
+      const run = () => Effect.runFork(effect.pipe(Effect.provide(EffectLogger.layer)))
+      if (instance) Instance.restore(instance, run)
+      else run()
+    }
+    yield* events
+      .subscribe(SessionStatusEvent.Idle)
+      .pipe(
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            triggerIdleCheckpoint(event.data.sessionID)
+          }),
+        ),
+        Effect.forkScoped,
+      )
 
-    // J open decision [1], reports/0.1.6/j-cleanup-batch.md: session removal drops its settlement records.
+    // Session removal drops its settlement records.
     // Session.remove publishes SessionV1.Event.Deleted through EventV2Bridge ->
     // EventV2, never on the typed Bus, so this subscribes to the SAME definition
     // object the removal publishes (one source of truth, one channel).
@@ -2438,70 +2987,6 @@ export const layer = Layer.effect(
     })
   }),
 )
-
-// ---------------------------------------------------------------------------
-// Default layer
-// ---------------------------------------------------------------------------
-
-// `defaultLayer` no longer requires `Supervisor.Service`: SessionCheckpoint reaches
-// the Supervisor implementation through the late-bound `spawnRef` (see
-// `supervisor/spawn-ref.ts`). This deliberately breaks the otherwise-unresolvable
-// layer cycle Supervisor -> SessionPrompt -> SessionCheckpoint -> Supervisor. The AppLayer
-// constructs `Supervisor.defaultLayer` separately; its initialiser populates
-// `spawnRef`, which `tryStartCheckpointWriter` reads at call time.
-export const defaultLayer = Layer.suspend(() =>
-  layer.pipe(
-    Layer.provide(Session.defaultLayer),
-    Layer.provide(Bus.layer),
-    Layer.provide(EventV2.layer),
-    Layer.provide(Config.defaultLayer),
-    Layer.provide(Memory.layer),
-    Layer.provide(TaskRegistry.defaultLayer),
-    Layer.provide(SupervisorRegistryService.defaultLayer),
-    Layer.provide(DatabaseModule.layerFromPath(DatabaseModule.path())),
-  ),
-)
-
-// ---------------------------------------------------------------------------
-// Convenience wrappers
-// ---------------------------------------------------------------------------
-
-// Layer.suspend infers a narrower Service binding than makeRuntime's layer parameter declares.
-const { runPromise } = makeRuntime(Service, defaultLayer as unknown as Layer.Layer<Service, unknown>)
-
-export async function hasCheckpoint(input: { sessionID: SessionID }) {
-  return runPromise((svc) => svc.hasCheckpoint(input.sessionID))
-}
-
-export async function loadLatest(input: { sessionID: SessionID }) {
-  return runPromise((svc) => svc.loadLatest(input.sessionID))
-}
-
-export async function loadCheckpoints(input: { sessionID: SessionID; count: number }) {
-  return runPromise((svc) => svc.loadCheckpoints(input.sessionID, input.count))
-}
-
-export async function renderIndex(input: { sessionID: SessionID }) {
-  return runPromise((svc) => svc.renderIndex(input.sessionID))
-}
-
-export async function renderRebuildContext(input: {
-  sessionID: SessionID
-  lastMessageInfo?: LastMessageInfo
-  agentID?: string
-}) {
-  return runPromise((svc) =>
-    svc.renderRebuildContext(input.sessionID, { lastMessageInfo: input.lastMessageInfo, agentID: input.agentID }),
-  )
-}
-
-export async function lastBoundary(input: { sessionID: SessionID }) {
-  return runPromise((svc) => svc.lastBoundary(input.sessionID))
-}
-
-export async function isWriterRunning(input: { sessionID: SessionID }) {
-  return runPromise((svc) => svc.isWriterRunning(input.sessionID))
-}
 
 export * as SessionCheckpoint from "./checkpoint"
 

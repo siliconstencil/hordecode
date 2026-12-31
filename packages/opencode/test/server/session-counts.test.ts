@@ -3,6 +3,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Layer } from "effect"
 import { Effect } from "effect"
 import { Session as SessionNs } from "@/session/session"
+import { Database } from "@opencode-ai/core/database/database"
+import { MessageTable } from "@opencode-ai/core/session/sql"
 import { MessageID } from "../../src/session/schema"
 import type { SessionID } from "../../src/session/schema"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
@@ -11,7 +13,9 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
 
-const it = testEffect(Layer.mergeAll(LayerNode.compile(SessionNs.node), httpApiLayer))
+const it = testEffect(
+  Layer.mergeAll(LayerNode.compile(LayerNode.group([SessionNs.node, Database.node])), httpApiLayer),
+)
 
 const model = {
   providerID: ProviderV2.ID.make("test"),
@@ -31,24 +35,41 @@ const counts = (sessionID: SessionID, directory: string) =>
     ),
   )
 
+// Seed persisted message rows in one transaction instead of 300
+// durable updateMessage events in setup; matches test/server/session-messages.test.ts
+// fill (opencode 1.19.6 test/server/session-messages.test.ts:48-79). The
+// counts endpoint contract is unchanged.
 const fill = Effect.fn("SessionCountsTest.fill")(function* (sessionID: SessionID, turns: number, directory: string) {
-  const session = yield* SessionNs.Service
+  const { db } = yield* Database.Service
   const start = 1_700_000_000_000
-  yield* Effect.forEach(
-    Array.from({ length: turns }, (_, i) => i),
-    (i) =>
-      Effect.gen(function* () {
-        yield* session.updateMessage({
-          id: MessageID.ascending(),
+  const rows = Array.from({ length: turns }, (_, i) => {
+    const userID = MessageID.ascending()
+    const assistantID = MessageID.ascending()
+    return [
+      {
+        id: userID,
+        session_id: sessionID,
+        agent_id: "main",
+        time_created: start + i * 2,
+        time_updated: start + i * 2,
+        data: {
+          id: userID,
           sessionID,
           role: "user",
           time: { created: start + i * 2 },
           agent: "test",
           model,
           tools: {},
-        })
-        yield* session.updateMessage({
-          id: MessageID.ascending(),
+        } as never,
+      },
+      {
+        id: assistantID,
+        session_id: sessionID,
+        agent_id: "main",
+        time_created: start + i * 2 + 1,
+        time_updated: start + i * 2 + 1,
+        data: {
+          id: assistantID,
           sessionID,
           role: "assistant",
           mode: "build",
@@ -58,11 +79,21 @@ const fill = Effect.fn("SessionCountsTest.fill")(function* (sessionID: SessionID
           tokens: { output: 1, input: 1, reasoning: 0, cache: { read: 0, write: 0 } },
           modelID: model.modelID,
           providerID: model.providerID,
-          parentID: MessageID.ascending(),
+          parentID: userID,
           time: { created: start + i * 2 + 1, completed: start + i * 2 + 1 },
           finish: "end_turn",
-        })
+        } as never,
+      },
+    ]
+  }).flat()
+  yield* db.transaction(
+    (tx) =>
+      Effect.gen(function* () {
+        for (let offset = 0; offset < rows.length; offset += 100) {
+          yield* tx.insert(MessageTable).values(rows.slice(offset, offset + 100)).run()
+        }
       }),
+    { behavior: "immediate" },
   )
 })
 

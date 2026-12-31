@@ -4,7 +4,7 @@ import { spawn } from "bun"
 import fs from "node:fs"
 import path from "node:path"
 
-// XH slice 4 acceptance suite. Two full instances (two `serve` processes, two
+// Peer acceptance suite. Two full instances (two `serve` processes, two
 // directories, one data home) exercise the transport without a model call:
 // the test writes the seed message and the queued rows itself, and measures
 // wake latency with its own clock. Gated because it spawns processes; run:
@@ -270,7 +270,7 @@ suite("peer acceptance (two processes, one data home)", () => {
     expect(part.text).toContain("/compact")
   }, 60_000)
 
-  test("SX1: a foreign-directory sender is refused, audited, and not listed", async () => {
+  test("a foreign-directory sender is refused, audited, and not listed", async () => {
     sqlite
       .query(
         `INSERT OR REPLACE INTO peer_instance (id,pid,directory,protocol,version,started_at,heartbeat_at,state)

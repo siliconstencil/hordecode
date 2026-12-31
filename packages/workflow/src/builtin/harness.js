@@ -16,8 +16,22 @@ export const meta = {
 }
 
 const MAX_TDD_ATTEMPTS = 3
+// A schema agent finishes by calling the injected StructuredOutput tool. When the model answers in prose
+// instead, the runtime re-asks up to retryCount (2) times, and each re-ask is one more step. The step
+// cap must leave room for those re-asks or the last allowed step runs with tools off and the result is
+// null. Provenance: MiMo 0.1.12 workflow/builtin/compose.js sets no step cap on schema agents; the caps
+// here are Hordecode's, so the retry room is added to them.
+// Models fill the empty `amends` slot with a sentence such as "none (initial brainstorm...)"; that is not a
+// feature name. Provenance: MiMo 0.1.12 compose.js treats any non-empty string as an amendment.
+const AMENDS_NONE = /^(none|n\/a|no|null|nil|-+)(\b|$)/i
+// Step caps for steps that load a harness skill: the skill text, its evidence gate and the real commands
+// take about 10 steps, which the earlier caps (written while skill loads failed) did not allow.
+const STRUCTURED_RETRY_STEPS = 2
+const schemaSteps = (n) => n + STRUCTURED_RETRY_STEPS
 const MAX_REVIEW_FIX_ATTEMPTS = 2
 const DEFAULT_MAX_CONCURRENT = 8
+const DEFAULT_AGENT_TIMEOUT_MS = 30 * 60 * 1000
+const MAX_SCRIPT_DEADLINE_MS = 12 * 60 * 60 * 1000
 
 const BRAINSTORM_SHAPE = {
   type: "object",
@@ -126,6 +140,27 @@ const MERGE_SHAPE = {
   },
 }
 
+const MERGE_CHECK_SHAPE = {
+  type: "object",
+  required: ["onBranch", "beyondBase"],
+  properties: {
+    onBranch: { type: "boolean" },
+    beyondBase: { type: "boolean" },
+    clean: { type: "boolean" },
+  },
+}
+
+const BRANCH_SHAPE = {
+  type: "object",
+  required: ["branch", "baseBranch", "headSha"],
+  properties: {
+    branch: { type: "string" },
+    baseBranch: { type: "string" },
+    headSha: { type: "string" },
+    created: { type: "boolean" },
+  },
+}
+
 // Accept args as either an object {task,type?,...} OR a JSON string OR a bare task
 // string, because the AI-SDK tool boundary often serializes nested args as strings.
 let _argsObj
@@ -159,6 +194,10 @@ const isolateBatch = (batchIds) =>
   ISOLATE_OVERRIDE === true ? true : ISOLATE_OVERRIDE === false ? false : batchIds.length > 1
 const MAX_CONCURRENT =
   typeof _argsObj.maxConcurrent === "number" && _argsObj.maxConcurrent > 0 ? _argsObj.maxConcurrent : DEFAULT_MAX_CONCURRENT
+const AGENT_TIMEOUT_MS =
+  typeof _argsObj.agent_timeout_ms === "number" && _argsObj.agent_timeout_ms > 0
+    ? Math.min(_argsObj.agent_timeout_ms, MAX_SCRIPT_DEADLINE_MS)
+    : DEFAULT_AGENT_TIMEOUT_MS
 
 // Docs dir injected by the host (workflow.ts) from ConfigHarness.resolveDocsDir,
 // mirroring the <harness_docs_dir> block prompt.ts gives the interactive harness
@@ -183,11 +222,102 @@ const FEATURE_NAME =
     .slice(0, 60)
     .replace(/-+$/, "")) || "harness-run"
 const REPORT_PATH = REPORTS_DIR + "/" + FEATURE_NAME + ".md"
+let branchGuard = null
+
+const writeShortReport = async (status, reason, details) => {
+  if (SKIP_REPORT) return { path: REPORT_PATH, written: false, skipped: true }
+  const lines = [
+    "---",
+    "feature: " + FEATURE_NAME,
+    "status: " + status,
+    "---",
+    "",
+    "# " + FEATURE_NAME,
+    "",
+    "Status: " + status,
+    "",
+    "## Reason",
+    String(reason || "unspecified"),
+    "",
+    "## Task",
+    TASK,
+    "",
+  ]
+  if (branchGuard) {
+    lines.push("## Workspace")
+    lines.push("- Branch: " + branchGuard.branch)
+    lines.push("- Base branch: " + branchGuard.baseBranch)
+    lines.push("- Head at start: " + branchGuard.headSha)
+    lines.push("")
+  }
+  if (Array.isArray(details) && details.length) {
+    lines.push("## Details")
+    for (const d of details) lines.push("- " + String(d))
+    lines.push("")
+  }
+  try {
+    await writeFile(REPORT_PATH, lines.join("\n") + "\n")
+    return { path: REPORT_PATH, written: await exists(REPORT_PATH) }
+  } catch (e) {
+    return { path: REPORT_PATH, written: false, error: String(e && e.message ? e.message : e) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Branch guard (never commit on the default branch before review)
+// ---------------------------------------------------------------------------
+phase("Brainstorm")
+const runBranchGuard = () => agent(
+  docsBlock + "\n\n" +
+  "Prepare an isolated working branch before the harness pipeline changes any files.\n\n" +
+  "1. Inspect the current branch with `git rev-parse --abbrev-ref HEAD`, the default branch (`git symbolic-ref refs/remotes/origin/HEAD` or `main`/`master`), and HEAD SHA (`git rev-parse HEAD`).\n" +
+  "2. If the current branch is the default branch (or detached on its tip), create and check out a new branch named `harness/" + FEATURE_NAME + "` (add a numeric suffix if it already exists). Never commit on the default branch before review.\n" +
+  "3. If the current branch is already a non-default branch, keep it unchanged.\n" +
+  "4. Do not modify, stage, or commit any files.\n\n" +
+  "Return structured output with `branch` (current branch after step 2), `baseBranch` (default branch), `headSha` (HEAD SHA), and `created` (true if you created the branch).",
+  { label: "branch-guard", phase: "Brainstorm", schema: BRANCH_SHAPE, steps: schemaSteps(6), timeoutMs: AGENT_TIMEOUT_MS }
+)
+const guard = await runBranchGuard()
+if (!guard || typeof guard.branch !== "string" || !guard.branch.trim() || typeof guard.headSha !== "string" || !guard.headSha.trim()) {
+  const report = await writeShortReport("NOT MERGED", "branch-guard-failed: could not establish a working branch", [
+    "Branch guard result: " + JSON.stringify(guard),
+  ])
+  return {
+    error: "branch-guard-failed",
+    message: "Harness stopped: could not establish a non-default working branch. No changes were made.",
+    finalReport: report,
+    report,
+  }
+}
+const guardBranch = guard.branch.trim()
+const guardBase = typeof guard.baseBranch === "string" ? guard.baseBranch.trim() : ""
+if (guardBranch === guardBase || guardBranch === "main" || guardBranch === "master") {
+  const report = await writeShortReport("NOT MERGED", "branch-guard-failed: pipeline is still on the default branch " + guardBranch, [
+    "Branch guard result: " + JSON.stringify(guard),
+  ])
+  return {
+    error: "branch-guard-failed",
+    message: "Harness stopped: refusing to work on default branch " + guardBranch + ". No changes were made.",
+    finalReport: report,
+    report,
+  }
+}
+branchGuard = {
+  branch: guardBranch,
+  baseBranch: guardBase || guardBranch,
+  headSha: guard.headSha.trim(),
+  created: guard.created === true,
+}
+log("Branch guard: working on " + branchGuard.branch + " (base " + branchGuard.baseBranch + ")")
 
 // ---------------------------------------------------------------------------
 // Brainstorm (autonomous-mode contract: context recon only, never-ask)
 // ---------------------------------------------------------------------------
-phase("Brainstorm")
+// The three Design-path prompts embed listings of files that earlier steps of the same run wrote, so after a
+// kill their prompt text differs and the journal would miss them. These keys name the call by task instead,
+// so a resumed run reuses the completed brainstorm/design/extraction results.
+// Provenance: MiMo 0.1.12 compose.js keys replay on the prompt text only and re-runs these agents on resume.
+const REPLAY_PREFIX = "harness:" + TASK + ":"
 const SYNTHETIC_CONTEXT = { projectType: "unknown", conventions: [], recentChanges: [], relevantFiles: [] }
 // Surface any prior harness artifacts so brainstorm can detect an AMENDMENT (a
 // change to an existing feature) vs new work -- enabling incremental re-runs that
@@ -227,9 +357,19 @@ if (SKIP_BRAINSTORM) {
     "- Skim recent commits (`git log --oneline -20`)\n" +
     "- Map top-level directory layout; identify files relevant to the task\n\n" +
     "Return structured output only.",
-    { label: "brainstorm", phase: "Brainstorm", schema: BRAINSTORM_SHAPE, steps: 16 }
+    { label: "brainstorm", phase: "Brainstorm", replayKey: REPLAY_PREFIX + "brainstorm", schema: BRAINSTORM_SHAPE, steps: schemaSteps(16), timeoutMs: AGENT_TIMEOUT_MS }
   )
-  if (!brainstorm || !brainstorm.context) brainstorm = { context: SYNTHETIC_CONTEXT, assumptions: [] }
+  if (!brainstorm || !brainstorm.context) {
+    const report = await writeShortReport("NOT MERGED", "brainstorm-failed: brainstorm agent returned no usable context", [
+      "Brainstorm result: " + JSON.stringify(brainstorm),
+    ])
+    return {
+      error: "brainstorm-failed",
+      message: "Harness stopped: brainstorm failed (no usable context). No changes were made.",
+      finalReport: report,
+      report,
+    }
+  }
 }
 const _arr = (v) => (Array.isArray(v) ? v : [])
 const contextDigest =
@@ -242,7 +382,7 @@ const contextDigest =
   (_arr(brainstorm.approaches).length ? "\nApproaches considered:\n" + _arr(brainstorm.approaches).map((a) => "- " + (a && a.name) + " — " + (a && a.tradeoffs)).join("\n") : "") +
   ((brainstorm.chosenApproach && typeof brainstorm.chosenApproach === "string") ? "\nChosen approach: " + brainstorm.chosenApproach + (brainstorm.chosenRationale ? " (because: " + brainstorm.chosenRationale + ")" : "") : "") +
   (_arr(brainstorm.openQuestions).length ? "\nOpen questions:\n" + _arr(brainstorm.openQuestions).map((q) => "- " + q).join("\n") : "") +
-  ((brainstorm.amends && typeof brainstorm.amends === "string") ? "\nAmends existing feature: " + brainstorm.amends : "")
+  ((brainstorm.amends && typeof brainstorm.amends === "string" && !AMENDS_NONE.test(brainstorm.amends.trim())) ? "\nAmends existing feature: " + brainstorm.amends : "")
 
 // ---------------------------------------------------------------------------
 // Type resolution (no separate Classify phase)
@@ -281,7 +421,7 @@ const PLAN_PATH = PLANS_DIR + "/" + FEATURE_NAME + ".md"
 // Amendment: brainstorm flagged this as a change to an existing feature. Design
 // edits the existing spec/plan in place and re-runs only the affected tasks,
 // instead of regenerating everything.
-const AMENDS = brainstorm && typeof brainstorm.amends === "string" ? brainstorm.amends.trim() : ""
+const AMENDS = brainstorm && typeof brainstorm.amends === "string" && !AMENDS_NONE.test(brainstorm.amends.trim()) ? brainstorm.amends.trim() : ""
 
 // Step 1 -- the AGENT writes (or amends) the spec + plan files. The workflow does
 // NOT write them; it only gates on existence and re-dispatches if skipped. No
@@ -312,7 +452,7 @@ const runDesignWrite = (sharpen) => agent(
       "2. Plan: `" + PLAN_PATH + "` — a bite-sized task list per the skill, each task with id, description, acceptance, optional files, and `dependsOn` (empty for independent tasks; a prerequisite task id otherwise; no cycles).\n\n" +
       (sharpen ? "## You did NOT write the required files last time. Write them NOW with the write tool before finishing.\n\n" : "") +
       "Do the writes with the `write` tool. Do not just describe them."),
-  { label: "design:" + type, phase: "Design", steps: 10 }
+  { label: "design:" + type, phase: "Design", replayKey: REPLAY_PREFIX + "design:" + (sharpen ? "sharpen" : "first"), steps: 10, timeoutMs: AGENT_TIMEOUT_MS }
 )
 await runDesignWrite(false)
 // Gate: the agent owns the writes; the workflow only verifies they happened and
@@ -347,10 +487,13 @@ const design = await agent(
   "Do NOT reply with prose, markdown, XML, or a code block — those do not count and will be rejected. " +
   "The JSON has a `tasks` array; each task: id, description, acceptance, optional files[], and dependsOn[] " +
   "(empty for independent tasks; a prerequisite task id otherwise; no cycles).",
-  { label: "design-extract:" + type, phase: "Design", schema: DESIGN_SHAPE, steps: 4 }
+  { label: "design-extract:" + type, phase: "Design", replayKey: REPLAY_PREFIX + "design-extract", schema: DESIGN_SHAPE, steps: schemaSteps(8), timeoutMs: AGENT_TIMEOUT_MS }
 )
 if (!design || !Array.isArray(design.tasks) || design.tasks.length === 0) {
-  return { error: "design-failed", type, brainstorm, docs: { specWritten, planWritten } }
+  const report = await writeShortReport("NOT MERGED", "design-failed: design extraction returned no tasks", [
+    "Design result: " + JSON.stringify(design),
+  ])
+  return { error: "design-failed", type, brainstorm, docs: { specWritten, planWritten }, finalReport: report, report }
 }
 // Normalize task ids: the extract agent sometimes returns tasks with a missing or
 // blank `id` (schema validation can let an empty string through), which then shows
@@ -395,7 +538,10 @@ const topoSort = (tasks) => {
 }
 const topo = topoSort(design.tasks)
 if (topo.error) {
-  return { error: "design-cycle", cycleNodes: topo.cycleNodes, type, brainstorm, design }
+  const report = await writeShortReport("NOT MERGED", "design-cycle: task dependencies contain a cycle", [
+    "Cycle nodes: " + topo.cycleNodes.join(", "),
+  ])
+  return { error: "design-cycle", cycleNodes: topo.cycleNodes, type, brainstorm, design, finalReport: report, report }
 }
 const batches = topo.batches
 const taskById = Object.create(null)
@@ -424,8 +570,8 @@ const runImplementTask = (task, failuresOrEmpty, isolate) => agent(
   "Actually create the source and test files on disk with the `write` tool — do not just describe them. " +
   (isolate ? "Commit your work inside this worktree." : "Commit your work in the workspace."),
   isolate
-    ? { label: "implement:" + task.id, phase: "Implement", isolation: "worktree", steps: 20 }
-    : { label: "implement:" + task.id, phase: "Implement", steps: 20 }
+    ? { label: "implement:" + task.id, phase: "Implement", isolation: "worktree", steps: 20, timeoutMs: AGENT_TIMEOUT_MS }
+    : { label: "implement:" + task.id, phase: "Implement", steps: 20, timeoutMs: AGENT_TIMEOUT_MS }
 )
 
 const runIntegrate = (kept) => agent(
@@ -435,8 +581,21 @@ const runIntegrate = (kept) => agent(
   "Resolve trivial conflicts (whitespace, import order, formatting) automatically. Surface real conflicts unmodified. " +
   "Then `git worktree remove` each integrated worktree.\n\n" +
   "Return structured output only.",
-  { label: "integrate", phase: "Implement", schema: INTEGRATE_SHAPE, steps: 8 + 2 * kept.length }
+  { label: "integrate", phase: "Implement", schema: INTEGRATE_SHAPE, steps: schemaSteps(8 + 2 * kept.length), timeoutMs: AGENT_TIMEOUT_MS }
 )
+const integrateFailureReason = (result) => {
+  if (result === null || result === undefined) return "integrate agent returned no result"
+  if (typeof result !== "object" || Array.isArray(result)) return "integrate agent returned an unreadable result"
+  if (!Array.isArray(result.merged) || !Array.isArray(result.conflicts) || !Array.isArray(result.skipped_pristine))
+    return "integrate agent returned an invalid result (missing arrays)"
+  return null
+}
+
+// Hordecode-own: the harness skills' gate steps belong to the interactive chain. A workflow run has no eval phase
+// and mints no run id, and agents spent turns looking for both. MiMo 0.1.12 workflow/builtin/compose.js:442-451,
+// 706-720 and its compose skills have no such gate.
+const NO_GATE = "This workflow has no eval phase and passes no run id: write no evidence files and do not run or " +
+  "search for harness-gate.sh. "
 
 const runVerify = () => agent(
   "Apply the `harness:verify` skill. Use the `skill` tool to load it FIRST, then follow its discipline " +
@@ -447,15 +606,16 @@ const runVerify = () => agent(
   "2. Inspect AGENTS.md / CLAUDE.md / package.json for the project's verify commands (typecheck, test, build).\n" +
   "3. Run them via the Bash tool from the correct directory. If a command reports 'file not found' or 0 tests, you are in the wrong directory — `cd` to where the files are and re-run before reporting.\n" +
   "4. Capture passed/failed test counts from the ACTUAL command output. Summarize failures concisely if any.\n\n" +
+  NO_GATE + "Skip the skill's Step 6; the structured output is the verification record.\n\n" +
   "Return structured output only — and it must reflect the real command output, not an assumption.",
-  { label: "verify", phase: "Verify", schema: VERIFY_SHAPE, steps: 8 }
+  { label: "verify", phase: "Verify", schema: VERIFY_SHAPE, steps: schemaSteps(14), timeoutMs: AGENT_TIMEOUT_MS }
 )
 
 const runDebug = (failures) => agent(
   "Apply the `harness:debug` skill. Use the `skill` tool to load it before working.\n\n" +
   "## Verify failures / integrate conflicts\n" + failures + "\n\n" +
   "Identify the root cause and fix it. Do not paper over symptoms.",
-  { label: "debug", phase: "Implement", steps: 15 }
+  { label: "debug", phase: "Implement", steps: 20, timeoutMs: AGENT_TIMEOUT_MS }
 )
 
 const runIterationReport = async (iteration, verifyResult) => {
@@ -472,7 +632,7 @@ const runIterationReport = async (iteration, verifyResult) => {
     "## Verify result\n" + JSON.stringify(verifyResult) + "\n\n" +
     "Read the existing report if present (use `read`), update sections, append a Journey Log entry for this iteration, " +
     "and write the file with the `write` tool. Keep it brief. Writing the file is the deliverable — do not just describe it.",
-    { label: "iteration-report:" + iteration, phase: "Report", steps: 6 }
+    { label: "iteration-report:" + iteration, phase: "Report", steps: 10, timeoutMs: AGENT_TIMEOUT_MS }
   )
   return { iteration, written: await exists(REPORT_PATH) }
 }
@@ -483,6 +643,7 @@ const runBatch = async (batchIds, failuresOrEmpty) => {
   const tasks = batchIds.map((id) => taskById[id])
   const perTaskResults = []
   const kept = []
+  const failedTaskIds = []
   // Per-batch isolation: a batch with >1 independent task auto-isolates (worktree
   // per task) so they can run CONCURRENTLY without clobbering the shared workspace;
   // a single-task batch stays sequential in the main workspace. args.isolate_worktrees
@@ -500,24 +661,42 @@ const runBatch = async (batchIds, failuresOrEmpty) => {
         if (wt && wt.changed) {
           kept.push({ taskId: t.id, _worktree: wt })
           perTaskResults.push({ taskId: t.id, status: "ok", branch: wt.branch })
-        } else if (r === null) {
+        } else if (r == null) {
+          failedTaskIds.push(t.id)
           perTaskResults.push({ taskId: t.id, status: "failed" })
         } else {
           perTaskResults.push({ taskId: t.id, status: "pristine" })
         }
       } else {
         // Non-isolated: the agent wrote directly into the main workspace. A non-null
-        // result means it ran; failure surfaces as null. No worktree to integrate.
-        perTaskResults.push({ taskId: t.id, status: r === null ? "failed" : "ok" })
+        // result means it ran; failure surfaces as null or undefined. No worktree to integrate.
+        if (r == null) failedTaskIds.push(t.id)
+        perTaskResults.push({ taskId: t.id, status: r == null ? "failed" : "ok" })
       }
+    }
+  }
+  // A null implement agent means the task was not implemented: abort the batch so
+  // verification cannot pass over missing work. The TDD outer loop retries the batch.
+  if (failedTaskIds.length) {
+    return {
+      perTaskResults,
+      integrate: null,
+      integrateFailure: null,
+      implementFailure: "implement-agent-failed: " + failedTaskIds.join(", "),
     }
   }
   // Integrate only when isolated worktrees were kept. In non-isolated mode the work
   // already lives in the main workspace, so there is nothing to merge.
-  const integrate = kept.length
+  const rawIntegrate = kept.length
     ? await runIntegrate(kept)
     : { merged: [], conflicts: [], skipped_pristine: perTaskResults.filter((r) => r.status !== "ok").map((r) => r.taskId) }
-  return { perTaskResults, integrate: integrate || { merged: [], conflicts: [], skipped_pristine: [] } }
+  const integrateFailure = kept.length ? integrateFailureReason(rawIntegrate) : null
+  return {
+    perTaskResults,
+    integrate: integrateFailure ? null : rawIntegrate,
+    integrateFailure,
+    implementFailure: null,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -532,16 +711,55 @@ for (let attempt = 0; attempt < MAX_TDD_ATTEMPTS; attempt++) {
   tddAttempts = attempt + 1
   const failures = attempt === 0 ? "" : (verify && verify.failures ? verify.failures : "")
   let attemptConflicts = []
+  let batchFailed = false
   const perTaskResults = []
   const integrateHistory = []
   for (const batchIds of batches) {
     const batchOut = await runBatch(batchIds, failures)
     for (const r of batchOut.perTaskResults) perTaskResults.push(r)
+    if (batchOut.implementFailure) {
+      implementHistory.push({
+        attempt: tddAttempts,
+        perTaskResults,
+        integrate: { batches: integrateHistory },
+        implementFailure: batchOut.implementFailure,
+        verify: null,
+      })
+      if (attempt + 1 === MAX_TDD_ATTEMPTS) {
+        const report = await writeShortReport("NOT MERGED", "implement-failed: " + batchOut.implementFailure, [
+          "Batch: " + batchIds.join(", "),
+          "Per-task results: " + JSON.stringify(perTaskResults),
+        ])
+        return {
+          error: "implement-failed",
+          message: "Harness stopped: implement agent returned no result (" + batchOut.implementFailure + "). Changes were not merged.",
+          type, brainstorm, design, batches, verifyHistory, implementHistory,
+          attempts: MAX_TDD_ATTEMPTS, finalReport: report, report,
+        }
+      }
+      phase("Implement")
+      await runDebug("Implement agent returned no result: " + batchOut.implementFailure)
+      batchFailed = true
+      break
+    }
+    if (batchOut.integrateFailure) {
+      implementHistory.push({ attempt: tddAttempts, perTaskResults, integrate: { batches: integrateHistory } })
+      const report = await writeShortReport("NOT MERGED", "integrate-failed: " + batchOut.integrateFailure, [
+        "Batch: " + batchIds.join(", "),
+        "Per-task results: " + JSON.stringify(perTaskResults),
+      ])
+      return {
+        error: "integrate-failed",
+        message: "Harness stopped: integration failed (" + batchOut.integrateFailure + "). No changes were merged.",
+        type, brainstorm, design, batches, verifyHistory, implementHistory, finalReport: report, report,
+      }
+    }
     integrateHistory.push(batchOut.integrate)
     if (batchOut.integrate.conflicts && batchOut.integrate.conflicts.length) {
       attemptConflicts = attemptConflicts.concat(batchOut.integrate.conflicts)
     }
   }
+  if (batchFailed) continue
 
   phase("Verify")
   verify = await runVerify()
@@ -563,7 +781,19 @@ for (let attempt = 0; attempt < MAX_TDD_ATTEMPTS; attempt++) {
     break
   }
   if (attempt + 1 === MAX_TDD_ATTEMPTS) {
-    return { error: "verify-exhausted", type, brainstorm, design, batches, verifyHistory, implementHistory, attempts: MAX_TDD_ATTEMPTS }
+    const report = await writeShortReport(
+      "NOT MERGED",
+      "verify-exhausted: verification still failing after " + MAX_TDD_ATTEMPTS + " attempts",
+      [
+        "Last verify: " + JSON.stringify(verify),
+        "Integrate conflicts: " + JSON.stringify(attemptConflicts),
+      ]
+    )
+    return {
+      error: "verify-exhausted",
+      type, brainstorm, design, batches, verifyHistory, implementHistory,
+      attempts: MAX_TDD_ATTEMPTS, finalReport: report, report,
+    }
   }
   phase("Implement")
   await runDebug((verify ? (verify.failures || "verify returned no detail") : "verify agent failed (null)") + conflictText)
@@ -589,7 +819,7 @@ const runReview = () => agent(
   "Triage findings into critical (must fix before merge — includes ANY unmet spec/acceptance), important (should fix), and minor (nits). " +
   "Set readyToMerge=true ONLY if critical is empty AND every acceptance criterion is met with evidence.\n\n" +
   "Return structured output only.",
-  { label: "review", phase: "Review", schema: REVIEW_SHAPE, steps: 12 }
+  { label: "review", phase: "Review", schema: REVIEW_SHAPE, steps: schemaSteps(12), timeoutMs: AGENT_TIMEOUT_MS }
 )
 
 const runFixTask = (finding, i, isolate) => agent(
@@ -597,16 +827,84 @@ const runFixTask = (finding, i, isolate) => agent(
   "Use the `skill` tool to load it first.\n\n" +
   "## Critical finding (" + (i + 1) + ")\n" + finding + "\n\n" +
   "Fix it with the `write`/`edit` tools and commit " + (isolate ? "inside this worktree." : "in the workspace."),
-  isolate ? { label: "fix:" + i, phase: "Fix", isolation: "worktree", steps: 12 } : { label: "fix:" + i, phase: "Fix", steps: 12 }
+  isolate
+    ? { label: "fix:" + i, phase: "Fix", isolation: "worktree", steps: 12, timeoutMs: AGENT_TIMEOUT_MS }
+    : { label: "fix:" + i, phase: "Fix", steps: 12, timeoutMs: AGENT_TIMEOUT_MS }
 )
+
+const reviewFailureReason = (result) => {
+  if (result === null || result === undefined) return "review agent returned no result"
+  if (typeof result !== "object" || Array.isArray(result)) return "review agent returned an unreadable result"
+  if (!Array.isArray(result.critical) || !Array.isArray(result.important) || !Array.isArray(result.minor))
+    return "review agent returned an invalid result (missing findings array)"
+  if (typeof result.readyToMerge !== "boolean") return "review agent returned an invalid result (missing readyToMerge)"
+  return null
+}
+const reviewFailed = (reason, extra) => ({
+  error: "review-failed",
+  stage: "review",
+  message: "Harness stopped: review failed (" + reason + "). Changes were not approved or merged.",
+  type,
+  brainstorm,
+  design,
+  batches,
+  verifyHistory,
+  implementHistory,
+  ...extra,
+})
 
 phase("Review")
 let review = await runReview()
-if (!review) review = { critical: [], important: [], minor: [], readyToMerge: true }
+const reviewFailure = reviewFailureReason(review)
+const reviewDetails = (r) => {
+  const lines = []
+  if (branchGuard) {
+    lines.push("Branch: " + branchGuard.branch)
+    lines.push("Base branch: " + branchGuard.baseBranch)
+    lines.push("Head at start: " + branchGuard.headSha)
+  }
+  if (r && typeof r === "object") lines.push("Review: " + JSON.stringify(r))
+  return lines
+}
+const reviewStopped = async (reason, extra, details) => {
+  const report = await writeShortReport("NOT MERGED", "review-failed: " + reason, details || reviewDetails(review))
+  return { ...reviewFailed(reason, extra), finalReport: report, report }
+}
+if (reviewFailure) return await reviewStopped(reviewFailure)
 let reviewFixAttempts = 0
 const fixHistory = []
+const failedFixes = []
+const reconcileHistory = []
+let reconcileUsed = false
 
-if (review.critical && review.critical.length > 0) {
+const reconcileReview = async (where) => {
+  if (reconcileUsed || !review || review.readyToMerge === true || _arr(review.critical).length > 0) return null
+  reconcileUsed = true
+  const before = review
+  const reconciled = await agent(
+    "Reconcile an inconsistent harness review verdict. The reviewer returned readyToMerge=false but listed no critical findings.\n\n" +
+    "## Overall task\n" + TASK + "\n\n" +
+    intentBlock +
+    "## Previous verdict (JSON)\n" + JSON.stringify(before) + "\n\n" +
+    "Either (a) promote the blocking item into `critical` with concrete evidence, or (b) keep `critical` empty and set `readyToMerge=true` if no critical blocker exists. " +
+    "Do not weaken the review standard; important/minor items do not block merge.\n\n" +
+    "Return the complete review object using the same schema.",
+    { label: "review-reconcile", phase: "Review", schema: REVIEW_SHAPE, steps: schemaSteps(8), timeoutMs: AGENT_TIMEOUT_MS }
+  )
+  const reason = reviewFailureReason(reconciled)
+  if (reason) return { failure: reason }
+  review = reconciled
+  reconcileHistory.push({ where, before, after: reconciled })
+  log("Review verdict reconciled at " + where + ": readyToMerge=" + review.readyToMerge + " critical=" + review.critical.length)
+  return null
+}
+
+const initialReconcileFailure = await reconcileReview("initial")
+if (initialReconcileFailure) {
+  return await reviewStopped(initialReconcileFailure.failure, { reconcileHistory })
+}
+
+if (_arr(review.critical).length > 0) {
   phase("Fix")
   for (let attempt = 0; attempt < MAX_REVIEW_FIX_ATTEMPTS; attempt++) {
     reviewFixAttempts = attempt + 1
@@ -635,32 +933,127 @@ if (review.critical && review.critical.length > 0) {
         }
       }
     }
-    const integrate = kept.length ? (await runIntegrate(kept)) || { merged: [], conflicts: [], skipped_pristine: [] } : { merged: [], conflicts: [], skipped_pristine: [] }
+    const rawIntegrate = kept.length
+      ? await runIntegrate(kept)
+      : { merged: [], conflicts: [], skipped_pristine: [] }
+    const integrateFailure = kept.length ? integrateFailureReason(rawIntegrate) : null
+    if (integrateFailure) {
+      fixHistory.push({ attempt: reviewFixAttempts, perTaskResults, integrate: null, verify: null, review })
+      const report = await writeShortReport("NOT MERGED", "integrate-failed: " + integrateFailure, [
+        "Fix attempt: " + reviewFixAttempts,
+        "Per-task results: " + JSON.stringify(perTaskResults),
+      ])
+      return {
+        error: "integrate-failed",
+        message: "Harness stopped: integration during review fixes failed (" + integrateFailure + "). No changes were merged.",
+        type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review,
+        finalReport: report, report,
+        attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+      }
+    }
+    const integrate = rawIntegrate
 
     phase("Verify")
     const reverify = await runVerify()
     if (reverify) verifyHistory.push(reverify)
+    if (!reverify || reverify.allPassed !== true) {
+      fixHistory.push({ attempt: reviewFixAttempts, perTaskResults, integrate, verify: reverify || null, review: null })
+      const report = await writeShortReport(
+        "NOT MERGED",
+        "re-verify-failed: verification after review fixes did not pass",
+        ["Fix attempt: " + reviewFixAttempts, "Re-verify: " + JSON.stringify(reverify)]
+      )
+      return {
+        error: "reverify-failed",
+        stage: "verify",
+        readyToMerge: false,
+        message: "Harness stopped: re-verification after review fixes failed. Changes were not merged.",
+        type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review,
+        finalReport: report, report,
+        attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+      }
+    }
 
     phase("Review")
     review = await runReview()
-    if (!review) review = { critical: [], important: [], minor: [], readyToMerge: false }
+    const fixReviewFailure = reviewFailureReason(review)
+    if (fixReviewFailure) {
+      return await reviewStopped(fixReviewFailure, {
+        fixHistory,
+        reconcileHistory,
+        attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+      }, reviewDetails(null).concat(["Fix attempt: " + reviewFixAttempts]))
+    }
+    const fixReconcileFailure = await reconcileReview("fix-" + reviewFixAttempts)
+    if (fixReconcileFailure) {
+      return await reviewStopped(fixReconcileFailure.failure, {
+        fixHistory,
+        reconcileHistory,
+        attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+      }, reviewDetails(null).concat(["Fix attempt: " + reviewFixAttempts]))
+    }
 
-    fixHistory.push({ attempt: reviewFixAttempts, perTaskResults, integrate, verify: reverify || null, review })
+    fixHistory.push({ attempt: reviewFixAttempts, perTaskResults, integrate, verify: reverify, review })
+    // Hordecode-own: the fresh review decides, but a fix step that gave no result must not be readable only in
+    // fixHistory (MiMo 0.1.12 workflow/builtin/compose.js reports it nowhere else).
+    for (const r of perTaskResults.filter((r) => r.status === "failed")) {
+      failedFixes.push(r.taskId + " (attempt " + reviewFixAttempts + ")")
+      log("WARN: " + r.taskId + " gave no result on fix attempt " + reviewFixAttempts + "; the re-verify and the new review decide")
+    }
 
     phase("Report")
     await runIterationReport(MAX_TDD_ATTEMPTS + reviewFixAttempts, reverify)
 
-    if (!review.critical || review.critical.length === 0) {
+    if (_arr(review.critical).length === 0) {
       log("Critical issues cleared on fix attempt " + reviewFixAttempts)
       break
     }
   }
-  if (review.critical && review.critical.length > 0) {
-    return {
-      readyToMerge: false,
-      type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review,
-      attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
-    }
+}
+if (_arr(review.critical).length > 0) {
+  const report = await writeShortReport(
+    "NOT MERGED",
+    "criticals-remain: review still has critical findings after " + reviewFixAttempts + " fix attempt(s)",
+    reviewDetails(review).concat(["Fix history: " + JSON.stringify(fixHistory)])
+  )
+  return {
+    error: "criticals-remain",
+    readyToMerge: false,
+    reason: "criticals-remain",
+    type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review,
+    reconcileHistory: reconcileHistory.length ? reconcileHistory : undefined,
+    finalReport: report, report,
+    attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+  }
+}
+
+const latestVerify = verifyHistory.length ? verifyHistory[verifyHistory.length - 1] : null
+const canMerge =
+  !!review &&
+  review.readyToMerge === true &&
+  _arr(review.critical).length === 0 &&
+  !!latestVerify &&
+  latestVerify.allPassed === true
+if (!canMerge) {
+  const reason =
+    !latestVerify || latestVerify.allPassed !== true
+      ? "verify-not-passed"
+      : !review || review.readyToMerge !== true
+        ? "verdict-without-blockers"
+        : "not-mergeable"
+  const report = await writeShortReport(
+    "NOT MERGED",
+    reason + ": merge gate not satisfied",
+    reviewDetails(review).concat(["Latest verify: " + JSON.stringify(latestVerify), "Fix history: " + JSON.stringify(fixHistory)])
+  )
+  return {
+    error: "not-merged",
+    readyToMerge: false,
+    reason,
+    type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review,
+    reconcileHistory: reconcileHistory.length ? reconcileHistory : undefined,
+    finalReport: report, report,
+    attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
   }
 }
 
@@ -670,32 +1063,56 @@ if (review.critical && review.critical.length > 0) {
 let finalReport = null
 if (!SKIP_REPORT) {
   phase("Report")
+  // The agent writes the consolidated final report file. Compare content because
+  // an earlier iteration report may already occupy REPORT_PATH.
+  const reportBefore = await readFile(REPORT_PATH)
+  const reportWritten = async () => {
+    const now = await readFile(REPORT_PATH)
+    return typeof now === "string" && now.trim().length > 0 && now !== reportBefore
+  }
   // The agent writes the consolidated final report file; the workflow only gates
-  // on existence. No schema -- writing the markdown is the deliverable.
+  // on a fresh write. No schema -- writing the markdown is the deliverable.
   await agent(
     "Apply the `harness:report` skill in FINAL consolidation mode. Use the `skill` tool to load it first.\n\n" +
     docsBlock + "\n\n" +
     "## Report file you MUST write (read the in-progress per-iteration file, overwrite with canonical final state)\n" + REPORT_PATH + "\n\n" +
     "## Overall task\n" + TASK + "\n\n" +
+    "## Workspace\n" +
+    "Branch: " + (branchGuard ? branchGuard.branch : "unknown") + "\n" +
+    "Base branch: " + (branchGuard ? branchGuard.baseBranch : "unknown") + "\n\n" +
     "## Run history\n" +
     "verifyHistory: " + JSON.stringify(verifyHistory) + "\n" +
     "implementHistory: " + JSON.stringify(implementHistory) + "\n" +
     "reviewFixAttempts: " + reviewFixAttempts + "\n" +
     "review: " + JSON.stringify(review) + "\n\n" +
     "Produce the final-state report (What Was Built / Architecture / Design Decisions / Usage / Verification / Journey Log / Source Materials). " +
-    "Distill the Journey Log to at most 5 entries. Write the file with the `write` tool, then commit it. " +
+    "Include the branch and commit in the report. Distill the Journey Log to at most 5 entries. Write the file with the `write` tool, then commit it. " +
     "Writing the file is the deliverable — do not just describe it.",
-    { label: "final-report", phase: "Report", steps: 8 }
+    { label: "final-report", phase: "Report", steps: 12, timeoutMs: AGENT_TIMEOUT_MS }
   )
   // Re-dispatch once if the agent skipped the write.
-  if (!(await exists(REPORT_PATH))) {
+  if (!(await reportWritten())) {
     await agent(
-      "The final report file `" + REPORT_PATH + "` does not exist yet. Apply `harness:report` and WRITE it now with the `write` tool " +
+      "The final report file `" + REPORT_PATH + "` was not written or updated. Apply `harness:report` and WRITE it now with the `write` tool " +
       "(What Was Built / Architecture / Design Decisions / Usage / Verification / Journey Log / Source Materials) for the task: " + TASK,
-      { label: "final-report-retry", phase: "Report", steps: 4 }
+      { label: "final-report-retry", phase: "Report", steps: 4, timeoutMs: AGENT_TIMEOUT_MS }
     )
   }
-  finalReport = { path: REPORT_PATH, written: await exists(REPORT_PATH) }
+  if (!(await reportWritten())) {
+    finalReport = await writeShortReport("MERGED", "final-report fallback: report agent did not write the report", reviewDetails(review))
+  } else {
+    finalReport = { path: REPORT_PATH, written: true }
+  }
+  if (!finalReport || finalReport.written !== true) {
+    return {
+      error: "final-report-failed",
+      readyToMerge: false,
+      message: "Harness stopped: final report could not be written. Changes were not merged.",
+      type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review, finalReport,
+      report: finalReport,
+      attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -705,31 +1122,74 @@ phase("Merge")
 const merge = await agent(
   "Apply the `harness:merge` skill. Use the `skill` tool to load it before working.\n\n" +
   "## Task\n" + TASK + "\n\n" +
+  "## Workspace\n" +
+  "Working branch: " + (branchGuard ? branchGuard.branch : "unknown") + "\n" +
+  "Default branch (never commit on it): " + (branchGuard ? branchGuard.baseBranch : "unknown") + "\n\n" +
   "## What was built (use this for the commit/PR message)\n" + IMPLEMENTED_DIGEST + "\n\n" +
   ((review && (_arr(review.important).length || _arr(review.minor).length))
     ? "## Review outcome (critical cleared; note any deferred items)\n" +
       (_arr(review.important).length ? "Important (should follow up):\n" + _arr(review.important).map((x) => "- " + x).join("\n") + "\n" : "") +
       (_arr(review.minor).length ? "Minor (nits):\n" + _arr(review.minor).map((x) => "- " + x).join("\n") + "\n" : "") + "\n"
     : "") +
-  "Commit the changes. If the branch tracks a remote and a PR is appropriate, push and open one.\n" +
+  "The workflow merge gate passed (readyToMerge=true, no critical findings, latest verify passed). " +
+  "Commit the changes on the working branch. If the branch tracks a remote and a PR is appropriate, push and open one.\n" +
+  // Hordecode-own: the skill's Step 0 expects harness:eval evidence that this workflow never produces, and the
+  // agent spent its step cap looking for it. MiMo 0.1.12 workflow/builtin/compose.js:706-720 has no such gate.
+  NO_GATE + "Skip the skill's Step 0 and both gate calls, and do not report that an eval ran.\n" +
+  "`committed` is true when the finished work is committed on the working branch, including commits made earlier in this run; " +
+  "report the branch head in `sha`. Use action `none` only when nothing more has to be recorded.\n" +
   "Pick the smallest action that satisfies the goal:\n" +
   "- `commit`: just record locally\n" +
   "- `commit+push`: also push to the existing remote branch\n" +
   "- `commit+pr`: push and open a PR\n\n" +
   "Return structured output only.",
-  { label: "merge", phase: "Merge", schema: MERGE_SHAPE, steps: 8 }
+  { label: "merge", phase: "Merge", schema: MERGE_SHAPE, steps: schemaSteps(8), timeoutMs: AGENT_TIMEOUT_MS }
 )
-if (!merge || !merge.committed) {
+// The agent's `committed` flag can read false although the work already sits in a commit on the branch
+// (earlier steps committed it and merge only had to keep it as is). Trust git, not the flag: when a sha
+// is reported, ask a git-only check whether it is on the working branch and past the branch start.
+// Provenance: MiMo 0.1.12 workflow/builtin/compose.js:720-735 trusts `merge.committed` alone.
+let mergeCommitted = !!(merge && merge.committed)
+// Hordecode-own: a merge agent with no result (step cap, timeout) can leave the work committed, so git answers
+// that case too; without a reported sha the branch head is checked and nothing may be left uncommitted.
+const mergeSha = merge && typeof merge.sha === "string" && /^[0-9a-f]{7,40}$/i.test(merge.sha) ? merge.sha : ""
+if (!mergeCommitted && (!merge || mergeSha)) {
+  const commit = mergeSha || "HEAD"
+  const mergeCheck = await agent(
+    "Check this commit with git only; change nothing.\n" +
+    "Working branch: " + (branchGuard ? branchGuard.branch : "unknown") + "\n" +
+    "Branch start commit: " + (branchGuard ? branchGuard.headSha : "unknown") + "\n" +
+    "Commit to check: " + commit + "\n\n" +
+    "- onBranch: `git merge-base --is-ancestor " + commit + " <working branch>` exits 0.\n" +
+    "- beyondBase: the commit differs from the branch start commit and the branch start commit is an ancestor of it.\n" +
+    (merge ? "" : "- clean: the working branch is checked out and `git status --porcelain` lists no uncommitted source, " +
+      "test or docs file from this task (ignore `.hordecode/` and local config files).\n") +
+    "Return structured output only.",
+    { label: "merge-verify", phase: "Merge", schema: MERGE_CHECK_SHAPE, steps: schemaSteps(4), timeoutMs: AGENT_TIMEOUT_MS }
+  )
+  mergeCommitted = !!(mergeCheck && mergeCheck.onBranch === true && mergeCheck.beyondBase === true && (merge || mergeCheck.clean === true))
+}
+if (!mergeCommitted) {
+  const report = await writeShortReport("NOT MERGED", "merge-failed: merge agent did not complete the commit", [
+    "Merge result: " + JSON.stringify(merge),
+    "Branch: " + (branchGuard ? branchGuard.branch : "unknown"),
+  ])
   return {
     error: "merge-failed",
-    type, brainstorm, design, batches, verifyHistory, implementHistory, review, finalReport,
+    readyToMerge: false,
+    type, brainstorm, design, batches, verifyHistory, implementHistory, fixHistory, review, finalReport: report, report,
     merge: merge || { committed: false, action: "none" },
     attempts: { tdd: tddAttempts, reviewFix: reviewFixAttempts },
   }
 }
 
 return {
+  // First: the tool shows the start of a long result only.
+  warning: failedFixes.length
+    ? "fix step(s) without a result: " + failedFixes.join(", ") + ". The later verify and review passed; check that the finding is really fixed."
+    : undefined,
   brainstorm,
+  branchGuard,
   type,
   design,
   batches,
@@ -737,9 +1197,11 @@ return {
   verifyHistory,
   review,
   fixHistory: fixHistory.length ? fixHistory : undefined,
+  reconcileHistory: reconcileHistory.length ? reconcileHistory : undefined,
   reviewFixes: reviewFixAttempts,
   finalReport,
-  merge,
+  merge: merge || { committed: true, action: "none" },
+  mergeVerifiedFromGit: !(merge && merge.committed) || undefined,
   stats: {
     agents: verifyHistory.length + tddAttempts + reviewFixAttempts + 4, // brainstorm + design-write + design-extract + review + merge (approx)
     phases: 7,

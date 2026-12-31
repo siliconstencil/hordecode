@@ -58,7 +58,7 @@ function message(providerID: ProviderV2.ID, e: APICallError) {
     // provide a human-readable message instead of dumping raw markup
     if (/^\s*<!doctype|^\s*<html/i.test(e.responseBody)) {
       if (e.statusCode === 401) {
-        return "Unauthorized: request was blocked by a gateway or proxy. Your authentication token may be missing or expired — try running `opencode auth login <your provider URL>` to re-authenticate."
+        return "Unauthorized: request was blocked by a gateway or proxy. Your authentication token may be missing or expired — try running `hordecode auth login <your provider URL>` to re-authenticate."
       }
       if (e.statusCode === 403) {
         return "Forbidden: request was blocked by a gateway or proxy. You may not have permission to access this resource — check your account and provider settings."
@@ -155,10 +155,62 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   }
 }
 
+// Hordecode: SSE row 4 -- payload and media phrases ported from the 2.5.0
+// provider-error classifier. A rejection must be reported as itself, never as
+// context overflow, so it cannot trigger compaction.
+const payloadPatterns = [
+  /request entity too large/i,
+  /payload too large/i,
+  /request too large/i,
+  /\bdecoded body exceeds \d+ bytes\b/i,
+  /\brequest bodies must be at most \d+(?:\.\d+)?\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\b/i,
+  /\bmessage size \(\d+ bytes\) exceeds [\d.]+\s*mb limit\b/i,
+  /\brequest body(?: is)? too large\b/i,
+  /\brequest size exceeds the limit of\b/i,
+  /\bexceeds the body size limit\b/i,
+  /\brequest exceeds the maximum (?:size|number of bytes)\b/i,
+  /\buse a smaller request size\b/i,
+]
+const mediaLimitCodes = new Set(["too_many_images", "too_many_videos", "too_many_pdfs", "too_many_audios"])
+const mediaLimitPatterns = [
+  /\btoo many images\b/i,
+  /\btoo many pdfs\b/i,
+  /\btoo many videos\b/i,
+  /\btoo many audios\b/i,
+  /\btoo much media\b/i,
+  /\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max|maximum|limit)\b/i,
+]
+const throttlingPatterns = [
+  /^(throttling error|service unavailable):/i,
+  /rate limit/i,
+  /too many requests/i,
+  /max[_ ]tokens must be less than/i,
+  /too many tokens(?: per day)?, please wait/i,
+]
+const isPayloadTooLarge = (text: string) => payloadPatterns.some((pattern) => pattern.test(text))
+const isMediaLimit = (text: string) => mediaLimitPatterns.some((pattern) => pattern.test(text))
+const isThrottling = (text: string) => throttlingPatterns.some((pattern) => pattern.test(text))
+const payloadTooLargeMessage =
+  "Request payload is too large for the provider. Reduce the request size: remove or shrink attachments, shorten the conversation history, or lower the output token limit."
+const mediaLimitMessage =
+  "Too much media in the request for the provider. Remove some image, audio, video, or PDF attachments or send a smaller file."
+
 export type ParsedAPICallError =
   | {
       type: "context_overflow"
       message: string
+      responseBody?: string
+    }
+  | {
+      type: "payload_too_large"
+      message: string
+      statusCode?: number
+      responseBody?: string
+    }
+  | {
+      type: "media_limit"
+      message: string
+      statusCode?: number
       responseBody?: string
     }
   | {
@@ -174,18 +226,54 @@ export type ParsedAPICallError =
 export function parseAPICallError(input: { providerID: ProviderV2.ID; error: APICallError }): ParsedAPICallError {
   const m = message(input.providerID, input.error)
   const body = json(input.error.responseBody)
+  const status = input.error.statusCode
+  const code = typeof body?.error?.code === "string" ? body.error.code : undefined
+  const throttling = isThrottling(m)
+
+  // Hordecode: the existing overflow patterns win first. Some providers phrase a
+  // payload rejection and a context overflow the same way ("request entity too
+  // large"); the fork contract keeps those as overflow so compaction still runs.
   // Hordecode: MiMo 2ee08a10 (provider/error.ts:377) -- code and type of both overflow names.
   if (
     isContextOverflow(m) ||
-    input.error.statusCode === 413 ||
-    body?.error?.code === "context_length_exceeded" ||
-    body?.error?.code === "context_window_exceeded" ||
+    code === "context_length_exceeded" ||
+    code === "context_window_exceeded" ||
     body?.error?.type === "context_length_exceeded" ||
     body?.error?.type === "context_window_exceeded"
   ) {
     return {
       type: "context_overflow",
       message: m,
+      responseBody: input.error.responseBody,
+    }
+  }
+
+  if (
+    (status === undefined || status === 400 || status === 413 || status === 422) &&
+    !throttling &&
+    ((code !== undefined && mediaLimitCodes.has(code)) || isMediaLimit(m))
+  ) {
+    return { type: "media_limit", message: mediaLimitMessage, statusCode: status, responseBody: input.error.responseBody }
+  }
+
+  if (
+    status !== 429 &&
+    !throttling &&
+    ((code !== undefined && (code === "request_too_large" || code === "user_request_timeout")) || isPayloadTooLarge(m))
+  ) {
+    return {
+      type: "payload_too_large",
+      message: payloadTooLargeMessage,
+      statusCode: status,
+      responseBody: input.error.responseBody,
+    }
+  }
+
+  if (status === 413) {
+    return {
+      type: "payload_too_large",
+      message: payloadTooLargeMessage,
+      statusCode: status,
       responseBody: input.error.responseBody,
     }
   }

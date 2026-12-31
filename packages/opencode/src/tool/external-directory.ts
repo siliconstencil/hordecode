@@ -1,8 +1,9 @@
+import { PathCase } from "@opencode-ai/core/util/path-case"
 import path from "path"
 import { Effect, Option } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import type * as Tool from "./tool"
-import { containsPath } from "../project/instance-context"
+import { containsPath, containsReal, containsRealPath, realpathBestEffort } from "../project/instance-context"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { HarnessEnv } from "@opencode-ai/core/session/harness-env"
@@ -12,6 +13,7 @@ import { InstalledSkill } from "@/permission/installed-skill"
 import { Config } from "@/config/config"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
 import { isPeerOrigin } from "@/peer/origin"
+import { PeerSecrets } from "@/peer/secrets"
 import { isAuthorityPath } from "@/peer/authority"
 import {
   assertAgentWriteSandbox,
@@ -67,18 +69,22 @@ export const assertExternalDirectoryEffect = Effect.fn("Tool.assertExternalDirec
 
   // Credential files are denied before every exemption below, bypass included.
   yield* ProtectedPath.assert(ctx, [target])
+  // Hordecode-own: a turn answering another session never touches credential, key or env files.
+  if (PeerSecrets.isSecretPath(target) && isPeerOrigin(ctx.sessionID, ctx.messageID))
+    yield* Effect.die(new Error(PeerSecrets.REFUSAL))
 
   if (options?.bypass) return false
 
   const ins = yield* InstanceState.context
   const full = process.platform === "win32" ? FSUtil.normalizePath(target) : target
-  if (containsPath(full, ins)) return false
+  // Hordecode R7: real-path containment (symlinks resolved) for the project and every exemption below.
+  if (containsRealPath(full, ins)) return false
 
   // Memory tree has its own finer authority (memory-path-guard), which the
   // write tools invoke right after this call. Defer to it: asking
   // external_directory here is redundant and, in headless run mode (no
   // permission replier), deadlocks on a never-resolved Deferred.
-  if (FSUtil.contains(Global.Path.memory, full)) return false
+  if (containsReal(Global.Path.memory, full)) return false
 
   // Harness evidence of this session (and of the sessions created under it): with a custom harness.docs the
   // evidence directory is <state>/harness-evidence/<hash>, outside the worktree, and the skills read and write
@@ -88,7 +94,7 @@ export const assertExternalDirectoryEffect = Effect.fn("Tool.assertExternalDirec
   // packages/opencode/src/tool/external-directory.ts:26 (containsPath) and :36 (the ask) have no exemptions;
   // MiMo Code v0.1.11 packages/opencode/src/tool/external-directory.ts:34 has the memory-tree exemption only.
   const evidenceRoot = HarnessEnv.get(ctx.sessionID)?.HORDECODE_HARNESS_EVIDENCE
-  if (evidenceRoot && FSUtil.contains(evidenceRoot, full)) return false
+  if (evidenceRoot && containsReal(evidenceRoot, full)) return false
 
   // Orchestrator-created worktrees live under <data>/worktree/<projectID>/<name>.
   // A worktree child is app-managed and trusted to work there freely. But the
@@ -99,10 +105,14 @@ export const assertExternalDirectoryEffect = Effect.fn("Tool.assertExternalDirec
   // permission replier on a background child, deadlocks. Trust the app-managed
   // worktree base exactly as the memory tree above; genuinely external user
   // paths are unaffected and still prompt.
-  if (FSUtil.contains(path.join(Global.Path.data, "worktree"), full)) return false
+  if (containsReal(path.join(Global.Path.data, "worktree"), full)) return false
 
   const kind = options?.kind ?? "file"
-  const dir = kind === "directory" ? full : path.dirname(full)
+  // Hordecode R7: a path that is lexically inside the project but resolves outside asks on its real
+  // target (the in-project spelling would match nothing the user granted). A path already outside keeps
+  // its own spelling, so rules written for an alias still match (upstream behavior).
+  const real = containsPath(full, ins) ? realpathBestEffort(full) : full
+  const dir = kind === "directory" ? real : path.dirname(real)
   const glob =
     process.platform === "win32"
       ? FSUtil.normalizePathPattern(path.join(dir, "*"))
@@ -138,7 +148,7 @@ export const assertDreamReadScope = Effect.fn("Tool.assertDreamReadScope")(funct
 ) {
   if (!target || !DREAM_AGENTS.has(ctx.agent)) return
   const full = FSUtil.resolve(target)
-  if (!FSUtil.contains(Global.Path.memory, full)) return
+  if (!FSUtil.contains(Global.Path.memory, full) && !PathCase.within(Global.Path.memory, full)) return
   const ins = yield* InstanceState.context
   const scope = yield* memoryScopeFor({
     directory: ins.directory,
@@ -160,7 +170,7 @@ const assertDreamWriteScope = Effect.fn("Tool.assertDreamWriteScope")(function* 
 ) {
   if (!DREAM_AGENTS.has(ctx.agent)) return
   const full = FSUtil.resolve(target)
-  if (!FSUtil.contains(Global.Path.memory, full)) return
+  if (!FSUtil.contains(Global.Path.memory, full) && !PathCase.within(Global.Path.memory, full)) return
   const ins = yield* InstanceState.context
   const scope = yield* memoryScopeFor({
     directory: ins.directory,
@@ -223,7 +233,7 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
   // run's own project memory. Must run before the generic memory write allowlist.
   yield* assertDreamWriteScope(ctx, full)
 
-  // XH slice 3 (authority): a turn triggered by a peer message may not rewrite
+  // A turn triggered by a peer message may not rewrite
   // the configuration or agent instructions it runs under. Hard deny, no ask:
   // the human can make the same change from their own turn.
   if (isAuthorityPath(full) && isPeerOrigin(ctx.sessionID, ctx.messageID)) {
@@ -248,8 +258,8 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     agentName: ctx.agent,
     memoryRoot: Global.Path.memory,
     projectID: ins.project.id,
-    // SX2: exact directory so the non-git memory hint names the directory key
-    // (owner decision; mirrors core external-directory.ts).
+    // Exact directory so the non-git memory hint names the directory key
+    // (mirrors core external-directory.ts).
     directory: ins.directory,
     sessionID: ctx.sessionID,
     // Ported from MiMo tool/external-directory.ts:145 (taskId: ctx.taskId).

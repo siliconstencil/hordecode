@@ -1,8 +1,12 @@
+import { hideFromChildren } from "@opencode-ai/core/util/credential-env"
+import { guardRedirects } from "@opencode-ai/core/provider/redirect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { limitSSEEvents } from "./sse-limit"
 import os from "os"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
+import { providerFilterNotice } from "@/config/config"
 import { TrustGate } from "@/project/trust-gate"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
@@ -32,10 +36,19 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+import { CredentialGuard } from "@opencode-ai/core/provider/credential-guard"
 // F5: import for the MiniMax SSE repair wired in timeoutFetch (opencode v1.19.6 provider.ts:123 returns the fetch result there).
 import { applyMinimaxSSE } from "./minimax-sse"
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { Log } from "@opencode-ai/core/util"
 
+const log = Log.create({ service: "provider" })
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
+
+// Follows MiMo 0.1.12 packages/opencode/src/provider/provider.ts:39-40.
+// Hordecode keeps its existing 0 fallback: this port is log-only.
+const DEFAULT_CONTEXT_WINDOW = 0
+const warnedContextDefaults = new Set<string>()
 
 // Reserved built-in model tiers: always resolve, falling back to the default
 // model when not configured in `model_groups` (zero-config never errors).
@@ -100,44 +113,93 @@ function timeoutController(ms: number) {
 
 // Applies the `headerTimeout`, `chunkTimeout` (SSE idle) and `timeout` provider options at the
 // fetch layer, on top of `options.fetch` when a custom fetch is configured.
-export function timeoutFetch(options: Record<string, any>) {
+//
+// Follows opencode 2.5.0 provider.ts `timeouts`: Gemini and DeepSeek queue or think before
+// the first response header, so their default header timeout is ten minutes instead of five.
+const LONG_HEADER_TIMEOUT_MS = 600_000
+const DEFAULT_HEADER_TIMEOUT_MS = 300_000
+
+export function defaultHeaderTimeout(family?: string) {
+  if (family?.startsWith("gemini") || family?.startsWith("deepseek")) return LONG_HEADER_TIMEOUT_MS
+  return DEFAULT_HEADER_TIMEOUT_MS
+}
+
+export function timeoutFetch(options: Record<string, any>, family?: string) {
   const customFetch = options["fetch"]
+  // MiMo 0.1.12 packages/opencode/src/provider/provider.ts:43-48 defaults to
+  // 480_000 (8 min) for slow cold-path TTFT on MiMo Router. Hordecode keeps 300_000:
+  // the 5-minute default upstream opencode set in 8c53b2b470 and Hordecode
+  // restored after upstream disabled the chunk timeout by default in
+  // d69962b0f7.
   const chunkTimeout = options["chunkTimeout"] ?? 300_000
-  const headerTimeout = options["headerTimeout"] ?? 300_000
+  const headerTimeout = options["headerTimeout"] ?? defaultHeaderTimeout(family)
   const timeout = options["timeout"]
 
   return async (input: any, init?: BunFetchRequestInit) => {
-    const fetchFn = customFetch ?? fetch
+    const fetchFn = guardRedirects(customFetch ?? fetch)
     const opts = init ?? {}
     const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
     const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
-    const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
-    const signals: AbortSignal[] = []
-
-    if (opts.signal) signals.push(opts.signal)
-    if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
-    if (headerTimeoutCtl) signals.push(headerTimeoutCtl.signal)
-    if (timeout !== undefined && timeout !== null && timeout !== false) signals.push(AbortSignal.timeout(timeout))
-
-    const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
-    if (combined) opts.signal = combined
+    // Follows opencode 2.5.0 provider.ts `timeouts`: every attempt gets its own header
+    // budget, so the sampling retry is not left without one after the first send clears it.
+    const requestSignal = (header?: { signal: AbortSignal }) => {
+      const signals: AbortSignal[] = []
+      if (opts.signal) signals.push(opts.signal)
+      if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
+      if (header) signals.push(header.signal)
+      if (timeout !== undefined && timeout !== null && timeout !== false) signals.push(AbortSignal.timeout(timeout))
+      if (signals.length === 0) return
+      return signals.length === 1 ? signals[0] : AbortSignal.any(signals)
+    }
 
     // F5: departs from opencode v1.19.6 packages/opencode/src/provider/provider.ts:123-127
     // (`const res = await fetchFn(...)` returned directly): MiniMax tags the last chunk of a
     // tool call with the next block's index, so the SSE bytes are repaired before
     // @ai-sdk/anthropic closes the tool block. Other URLs and content types pass through.
-    const res = applyMinimaxSSE(
-      input,
-      await fetchFn(input, {
+    const send = async (body?: string) => {
+      const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
+      const signal = requestSignal(headerTimeoutCtl)
+      const request = {
         ...opts,
-        // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
         timeout: false,
-      }).finally(() => headerTimeoutCtl?.clear()),
-    )
+        ...(signal ? { signal } : {}),
+        ...(body === undefined ? {} : { body }),
+      }
+      // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
+      const response = await fetchFn(input, request).finally(() => headerTimeoutCtl?.clear())
+      return applyMinimaxSSE(input, limitSSEEvents(response))
+    }
+    // Follows opencode 2.5.0 CHANGELOG PR #69016: a provider that rejects sampling
+    // parameters with a 400 gets one retry without temperature/top_p/top_k.
+    let res = await send()
+    if (res.status === 400 && typeof opts.body === "string") {
+      const message = await res.clone().text()
+      if (/\b(temperature|top_p|top_k)\b/i.test(message)) {
+        const stripped = stripSamplingParameters(opts.body)
+        if (stripped !== undefined) res = await send(stripped)
+      }
+    }
 
     if (!chunkAbortCtl) return res
     return wrapSSE(res, chunkTimeout, chunkAbortCtl)
   }
+}
+
+function stripSamplingParameters(body: string) {
+  let parsed: Record<string, any>
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return
+  }
+  if (!parsed || typeof parsed !== "object") return
+  for (const key of ["temperature", "top_p", "top_k", "topP", "topK"]) delete parsed[key]
+  // @ai-sdk/google and vertex carry the sampling parameters under generationConfig.
+  const generation = parsed.generationConfig
+  if (generation && typeof generation === "object") {
+    for (const key of ["temperature", "topP", "topK"]) delete generation[key]
+  }
+  return JSON.stringify(parsed)
 }
 
 function googleVertexAnthropicBaseURL(project: string | undefined, location: string | undefined) {
@@ -242,16 +304,18 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         Boolean(yield* dep.auth(input.id)) ||
         Boolean((yield* dep.config()).provider?.["opencode"]?.options?.apiKey)
 
-      // Hordecode never surfaces the opencode free tier (cost.input === 0): opencode's server only serves it to
-      // the opencode client. Without credentials the paid models are hidden too. Upstream provider.ts:190-199
-      // keeps the free ones with apiKey "public"; MiMo Code 0.1.11 provider.ts:306-313 is the pattern used here.
-      for (const [key, value] of Object.entries(input.models)) {
-        if (!ok || value.cost.input === 0) delete input.models[key]
+      // Parity with opencode 1.19.6 provider.ts:220-242: without credentials the free models
+      // stay listed with apiKey "public", as in opencode and on /connect.
+      if (!ok) {
+        for (const [key, value] of Object.entries(input.models)) {
+          if (value.cost.input === 0) continue
+          delete input.models[key]
+        }
       }
 
       return {
         autoload: Object.keys(input.models).length > 0,
-        options: {},
+        options: ok ? {} : { apiKey: "public" },
       }
     }),
     openai: () =>
@@ -372,6 +436,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         if (envToken) return envToken
         if (auth?.type === "api") {
           process.env.AWS_BEARER_TOKEN_BEDROCK = auth.key
+          hideFromChildren("AWS_BEARER_TOKEN_BEDROCK")
           return auth.key
         }
         return undefined
@@ -641,6 +706,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         if (envAICoreServiceKey) return envAICoreServiceKey
         if (auth?.type === "api") {
           process.env.AICORE_SERVICE_KEY = auth.key
+          hideFromChildren("AICORE_SERVICE_KEY")
           return auth.key
         }
         return undefined
@@ -862,7 +928,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       if (!apiToken) {
         throw new Error(
           "CLOUDFLARE_API_TOKEN (or CF_AIG_TOKEN) is required for Cloudflare AI Gateway. " +
-            "Set it via environment variable or run `opencode auth cloudflare-ai-gateway`.",
+            "Set it via environment variable or run `hordecode auth login`.",
         )
       }
 
@@ -996,7 +1062,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           autoload: false,
           async getModel() {
             throw new Error(
-              `Snowflake Cortex: missing credentials (${missing}). Provide a bearer token (OAuth, JWT, or PAT) via env var, opencode auth, or provider options.`,
+              `Snowflake Cortex: missing credentials (${missing}). Provide a bearer token (OAuth, JWT, or PAT) via env var, hordecode auth, or provider options.`,
             )
           },
         }
@@ -1223,9 +1289,14 @@ export class ModelNotFoundError extends Schema.TaggedErrorClass<ModelNotFoundErr
   providerID: ProviderV2.ID,
   modelID: ModelV2.ID,
   suggestions: Schema.optional(Schema.Array(Schema.String)),
+  needsCredentials: Schema.optional(Schema.Boolean),
+  // Set when enabled_providers/disabled_providers hides the provider: names the setting and the file it is in.
+  filteredBy: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message() {
+    if (this.filteredBy) return `Model ${this.providerID}/${this.modelID} is not available. ${this.filteredBy}`
+    if (this.needsCredentials) return `Model ${this.providerID}/${this.modelID} needs credentials. Run /connect ${this.providerID}.`
     const suggestions = this.suggestions?.length ? ` Did you mean: ${this.suggestions.join(", ")}?` : ""
     return `Model not found: ${this.providerID}/${this.modelID}.${suggestions}`
   }
@@ -1315,6 +1386,10 @@ interface State {
   // K5: per-provider config provenance, read by resolveSDK at first use (the npm
   // install/import is the code path being gated).
   codeOrigins: Config.CodeOrigins | undefined
+  // Inputs of the credential guard (core/src/provider/credential-guard.ts).
+  layers: CredentialGuard.Layers | undefined
+  modelsDev: Record<string, CredentialGuard.Catalog>
+  auths: Record<string, object>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1656,11 +1731,44 @@ const layer = Layer.effect(
                   read: model?.cost?.cache_read ?? existingModel?.cost?.cache.read ?? 0,
                   write: model?.cost?.cache_write ?? existingModel?.cost?.cache.write ?? 0,
                 },
+                // Hordecode-own: departs from opencode 1.19.6 provider.ts, which drops the long-context prices as soon as
+                // a model is named in the config, so the spend shown and capped was too low above 200K.
+                ...(model.cost ? {} : existingModel?.cost?.tiers && { tiers: existingModel.cost.tiers }),
+                ...(model.cost?.context_over_200k
+                  ? {
+                      experimentalOver200K: {
+                        input: model.cost.context_over_200k.input,
+                        output: model.cost.context_over_200k.output,
+                        cache: {
+                          read: model.cost.context_over_200k.cache_read ?? 0,
+                          write: model.cost.context_over_200k.cache_write ?? 0,
+                        },
+                      },
+                    }
+                  : !model.cost &&
+                    existingModel?.cost?.experimentalOver200K && {
+                      experimentalOver200K: existingModel.cost.experimentalOver200K,
+                    }),
               },
               cachePromptTTL: model.cachePromptTTL ?? existingModel?.cachePromptTTL,
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
               limit: {
-                context: model.limit?.context ?? existingModel?.limit?.context ?? 0,
+                // Follows MiMo 0.1.12 packages/opencode/src/provider/provider.ts:1358-1372.
+                context: (() => {
+                  const explicit = model.limit?.context ?? existingModel?.limit?.context
+                  if (explicit !== undefined) return explicit
+                  const key = `${providerID}/${modelID}`
+                  if (!warnedContextDefaults.has(key)) {
+                    warnedContextDefaults.add(key)
+                    log.warn("limit.context not configured and not found in models.dev", {
+                      providerID,
+                      modelID,
+                      defaulting_to: DEFAULT_CONTEXT_WINDOW,
+                      fix: `Set limit.context explicitly in hordecode.json under provider.${providerID}.models.${modelID}`,
+                    })
+                  }
+                  return DEFAULT_CONTEXT_WINDOW
+                })(),
                 input: model.limit?.input ?? existingModel?.limit?.input,
                 output: model.limit?.output ?? existingModel?.limit?.output ?? 0,
               },
@@ -1686,17 +1794,20 @@ const layer = Layer.effect(
           database[providerID] = parsed
         }
 
-        // load env
-        const envs = yield* env.all()
-        for (const [id, provider] of Object.entries(database)) {
-          const providerID = ProviderV2.ID.make(id)
-          if (disabled.has(providerID)) continue
-          const apiKey = provider.env.map((item) => envs[item]).find(Boolean)
-          if (!apiKey) continue
-          mergeProvider(providerID, {
-            source: "env",
-            key: provider.env.length === 1 ? apiKey : undefined,
-          })
+        // Follows MiMo 0.1.12 packages/opencode/src/provider/provider.ts:1398
+        if (!Flag.HORDECODE_DISABLE_PROVIDER_ENV) {
+          // load env
+          const envs = yield* env.all()
+          for (const [id, provider] of Object.entries(database)) {
+            const providerID = ProviderV2.ID.make(id)
+            if (disabled.has(providerID)) continue
+            const apiKey = provider.env.map((item) => envs[item]).find(Boolean)
+            if (!apiKey) continue
+            mergeProvider(providerID, {
+              source: "env",
+              key: provider.env.length === 1 ? apiKey : undefined,
+            })
+          }
         }
 
         // load apikeys
@@ -1783,6 +1894,11 @@ const layer = Layer.effect(
           }
 
           const configProvider = cfg.provider?.[providerID]
+          // MiMo 0.1.12 provider/provider.ts:1527-1531,1546 opt-in implicit whitelist:
+          // only `only_configured_models: true` with a non-empty `models` map hides the rest.
+          const configModelKeys = Object.keys(configProvider?.models ?? {})
+          const implicitWhitelist =
+            configProvider?.only_configured_models && configModelKeys.length > 0 ? configModelKeys : undefined
 
           for (const [modelID, model] of Object.entries(provider.models)) {
             model.api.id = model.api.id ?? model.id ?? modelID
@@ -1801,7 +1917,8 @@ const layer = Layer.effect(
             if (model.status === "deprecated") delete provider.models[modelID]
             if (
               (configProvider?.blacklist && configProvider.blacklist.includes(modelID)) ||
-              (configProvider?.whitelist && !configProvider.whitelist.includes(modelID))
+              (configProvider?.whitelist && !configProvider.whitelist.includes(modelID)) ||
+              (implicitWhitelist && !implicitWhitelist.includes(modelID))
             )
               delete provider.models[modelID]
 
@@ -1833,6 +1950,9 @@ const layer = Layer.effect(
           modelLoaders,
           varsLoaders,
           codeOrigins: cfg.code_origins,
+          layers: cfg.provider_layers,
+          modelsDev,
+          auths,
         }
       }),
     )
@@ -1886,12 +2006,32 @@ const layer = Layer.effect(
         })
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
+        // opencode b347ff262 (#74596) / 845483f9a (#75464): a Vertex provider's project and location are GCP
+        // settings; another package on it reads `project` as its own (the OpenAI-Project header).
+        if (model.providerID === "google-vertex" && !model.api.npm.startsWith("@ai-sdk/google-vertex")) {
+          delete options.project
+          delete options.location
+        }
         if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
         if (model.headers)
           options["headers"] = {
             ...options["headers"],
             ...model.headers,
           }
+
+        // Hordecode-own: credentials stay on the provider's own origin or one the user configured.
+        const bound = CredentialGuard.check({
+          providerID: model.providerID,
+          modelID: model.id,
+          npm: model.api.npm,
+          options,
+          layers: s.layers,
+          catalogs: s.modelsDev,
+          env: envs,
+          auth: s.auths,
+          userConfig: path.join(Global.Path.config, "hordecode.json"),
+        })
+        if (bound.dropFetch) delete options.fetch
 
         const key = Hash.fast(
           JSON.stringify({
@@ -1903,7 +2043,7 @@ const layer = Layer.effect(
         const existing = s.sdk.get(key)
         if (existing) return existing
 
-        options["fetch"] = timeoutFetch(options)
+        options["fetch"] = timeoutFetch(options, model.family)
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
 
@@ -1957,6 +2097,8 @@ const layer = Layer.effect(
         s.sdk.set(key, loaded)
         return loaded as SDK
       } catch (e) {
+        // Hordecode-own: the refusal reaches the user as written, with the entry that allows the origin.
+        if (e instanceof CredentialGuard.OriginError) throw e
         throw new InitError({ providerID: model.providerID, cause: e })
       }
     }
@@ -1969,13 +2111,19 @@ const layer = Layer.effect(
       const s = yield* InstanceState.get(state)
       const provider = s.providers[providerID]
       if (!provider) {
+        const cfg = yield* config.get()
+        // A provider that does not exist is a typo, not a filtered one; it keeps the suggestions below.
+        const known = Boolean(s.catalog[providerID] ?? cfg.provider?.[providerID])
+        const filteredBy = known ? providerFilterNotice(cfg, providerID) : undefined
+        if (filteredBy) return yield* new ModelNotFoundError({ providerID, modelID, filteredBy })
         const catalogProvider = s.catalog[providerID]
         const suggestions = catalogProvider
           ? modelSuggestions(catalogProvider, modelID, runtimeFlags.enableExperimentalModels)
           : fuzzysort
               .go(providerID, Object.keys({ ...s.catalog, ...s.providers }), { limit: 3, threshold: -10000 })
               .map((m) => m.target)
-        return yield* new ModelNotFoundError({ providerID, modelID, suggestions })
+        const needsCredentials = Boolean(catalogProvider && Object.keys(catalogProvider.models).length > 0)
+        return yield* new ModelNotFoundError({ providerID, modelID, suggestions, needsCredentials })
       }
 
       const info = provider.models[modelID]

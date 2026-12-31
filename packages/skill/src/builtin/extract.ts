@@ -6,6 +6,8 @@ import { Path as GlobalPath } from "@opencode-ai/global"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Log } from "@opencode-ai/core/util"
+import { markVersionUsed, pruneStaleVersions } from "../prune"
+import { bundleMode } from "../bundle-mode"
 import { loadBuiltinBundle } from "./bundle.macro" with { type: "macro" }
 import { loadBuiltinBundle as loadBuiltinBundleDev } from "./bundle.macro"
 
@@ -130,7 +132,10 @@ export const extractBuiltinBundle = Effect.fn("Skill.extractBuiltinBundle")(func
   // embedded bundle or the official-skills flag changes.
   const marker = path.join(root, `.extracted-${bundleIdentity(disableOfficial)}`)
 
-  if (yield* fsys.existsSafe(marker)) return root
+  if (yield* fsys.existsSafe(marker)) {
+    yield* Effect.promise(() => markVersionUsed(root))
+    return root
+  }
 
   // Files are independent; writing them concurrently takes a third of the time of one at a time.
   yield* Effect.forEach(
@@ -140,12 +145,14 @@ export const extractBuiltinBundle = Effect.fn("Skill.extractBuiltinBundle")(func
     ([skillName, files]) =>
       Effect.forEach(
         Object.entries(files),
-        ([relPath, content]) => fsys.writeWithDirs(path.join(skillsRoot, skillName, relPath), content),
+        ([relPath, content]) => fsys.writeWithDirs(path.join(skillsRoot, skillName, relPath), content, bundleMode(content)),
         { concurrency: 16, discard: true },
       ),
     { concurrency: 4, discard: true },
   )
   yield* fsys.writeWithDirs(marker, InstallationVersion)
   log.info("extracted builtin skills", { root })
+  yield* Effect.promise(() => markVersionUsed(root))
+  yield* Effect.promise(() => pruneStaleVersions(path.dirname(root), InstallationVersion))
   return root
 })

@@ -14,6 +14,16 @@ const LogQuery = Schema.Struct({
   workspace: Schema.optional(Schema.String),
 })
 
+export class AuthStoreError extends Schema.ErrorClass<AuthStoreError>("AuthStoreError")(
+  {
+    name: Schema.Literal("AuthStoreError"),
+    data: Schema.Struct({
+      message: Schema.String,
+    }),
+  },
+  { httpApiStatus: 400 },
+) {}
+
 export const LogInput = Schema.Struct({
   service: Schema.String.annotate({ description: "Service name for the log entry" }),
   level: Schema.Union([
@@ -40,7 +50,7 @@ export const ControlApi = HttpApi.make("control").add(
         params: AuthParams,
         payload: Auth.Info,
         success: described(Schema.Boolean, "Successfully set authentication credentials"),
-        error: HttpApiError.BadRequest,
+        error: AuthStoreError,
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "auth.set",
@@ -51,7 +61,7 @@ export const ControlApi = HttpApi.make("control").add(
       HttpApiEndpoint.delete("authRemove", ControlPaths.auth, {
         params: AuthParams,
         success: described(Schema.Boolean, "Successfully removed authentication credentials"),
-        error: HttpApiError.BadRequest,
+        error: AuthStoreError,
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "auth.remove",

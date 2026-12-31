@@ -1,56 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { GlobalBus } from "@opencode-ai/bus/global"
-import { parseSSE } from "../src/sse"
 import { waitEvent } from "../src/util"
 import { WorkspaceContext } from "../src/workspace-context"
 import { WorkspaceID } from "../src/schema"
 import { WorkspaceInfo } from "../src/types"
-
-const stream = (...chunks: string[]) =>
-  new ReadableStream<Uint8Array>({
-    start(controller) {
-      chunks.forEach((chunk) => controller.enqueue(new TextEncoder().encode(chunk)))
-      controller.close()
-    },
-  })
-
-const collect = async (...chunks: string[]) => {
-  const events: unknown[] = []
-  await parseSSE(stream(...chunks), new AbortController().signal, (event) => events.push(event))
-  return events
-}
-
-describe("parseSSE", () => {
-  test("parses JSON data events", async () => {
-    expect(await collect('data: {"type":"a","n":1}\n\ndata: {"type":"b"}\n\n')).toEqual([{ type: "a", n: 1 }, { type: "b" }])
-  })
-
-  test("reassembles an event split across chunks and accepts CRLF", async () => {
-    expect(await collect('data: {"type":', '"a"}\r\n\r\n')).toEqual([{ type: "a" }])
-  })
-
-  test("joins multi-line data and ignores comment-only blocks", async () => {
-    expect(await collect(": keepalive\n\ndata: {\ndata: \"type\": \"a\"\ndata: }\n\n")).toEqual([{ type: "a" }])
-  })
-
-  test("non-JSON data becomes an sse.message carrying id and retry", async () => {
-    expect(await collect("id: 7\nretry: 2500\ndata: hello\n\n")).toEqual([
-      { type: "sse.message", properties: { data: "hello", id: "7", retry: 2500 } },
-    ])
-  })
-
-  test("a trailing event without the blank-line terminator is not delivered", async () => {
-    expect(await collect('data: {"type":"a"}')).toEqual([])
-  })
-
-  test("an aborted signal stops reading", async () => {
-    const abort = new AbortController()
-    abort.abort()
-    const events: unknown[] = []
-    await parseSSE(stream('data: {"type":"a"}\n\n'), abort.signal, (event) => events.push(event))
-    expect(events).toEqual([])
-  })
-})
 
 describe("waitEvent", () => {
   const event = (type: string) => ({ directory: "/d", payload: { type } })

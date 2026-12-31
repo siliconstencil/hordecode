@@ -469,13 +469,12 @@ export function Autocomplete(props: {
     }))
   })
 
-  const options = createMemo((prev: AutocompleteOption[] | undefined) => {
+  function filtered(searchValue: string, prev?: AutocompleteOption[]): AutocompleteOption[] {
     const filesValue = files()
     const referenceMatchValue = referenceMatch()
     const agentsValue = agents()
     const referenceAliasesValue = referenceAliases()
     const commandsValue = commands()
-    const searchValue = search()
 
     if (store.visible === "@" && referenceMatchValue) {
       return referenceAliasesValue.filter((item) => item.display === `@${referenceMatchValue.name}`)
@@ -507,8 +506,12 @@ export function Autocomplete(props: {
           ...(store.visible === "/" ? ["description" as const] : []),
           (obj) => obj.aliases?.join(" ") ?? "",
         ],
+        // Hordecode: opencode 1.19.6 autocomplete.tsx:510 keeps any match in "/" mode, so Enter on a command that is
+        // not available here ran another one ("/undo" -> "Scheduled jobs and loops").
+        threshold: 0.01,
         limit: 10,
         scoreFn: (objResults) => {
+          if (store.visible === "/" && weakSlashMatch(objResults[0].score, objResults[1].score, objResults[2].score)) return 0
           const displayResult = objResults[0]
           let score = objResults.score
           if (displayResult && displayResult.target.startsWith(store.visible + searchValue)) {
@@ -521,7 +524,9 @@ export function Autocomplete(props: {
       .map((arr) => arr.obj)
 
     return [...fuzziedNonFiles, ...fileOptions].slice(0, 10)
-  })
+  }
+
+  const options = createMemo((prev: AutocompleteOption[] | undefined) => filtered(search(), prev))
 
   createEffect(() => {
     filter()
@@ -550,7 +555,33 @@ export function Autocomplete(props: {
   }
 
   function select() {
-    const selected = options()[store.selected]
+    // Resolve exact local slash commands from input text and reconcile the live query in key bursts (opencode 1.19.6 packages/tui/src/component/prompt/autocomplete.tsx:552-557).
+    const input = props.input()
+    const exact = input.plainText.trim()
+    const local = slashes().find((item) => item.display === exact || item.aliases?.includes(exact))
+    if (local) {
+      input.setText("")
+      props.setPrompt((draft) => {
+        draft.input = ""
+      })
+      setStore("visible", false)
+      local.onSelect?.()
+      return
+    }
+    // Hordecode: Enter can arrive before onInput saw a burst with arguments ("/contract Create ..."); selecting
+    // would replace the text with "/contract ". Close the list and keep the typed text instead.
+    if (store.visible === "/" && slashHasArgs(input.plainText)) {
+      setStore("visible", false)
+      return
+    }
+    const live = input.getTextRange(store.index + 1, input.cursorOffset)
+    const stale = live !== search()
+    const current = stale ? filtered(live) : options()
+    const selected = current[stale ? 0 : store.selected]
+    if (stale) {
+      setSearch(live)
+      setStore("selected", 0)
+    }
     if (!selected) return
     hide()
     selected.onSelect?.()
@@ -646,9 +677,12 @@ export function Autocomplete(props: {
     })
   }
 
+  // Hordecode: hiding the slash list clears only a bare "/partial" draft. opencode 1.19.6
+  // autocomplete.tsx:652 cleared any slash text not ending in a space, so a fast burst delivered as one
+  // input event ("/contract Create a file ...") was wiped when the space closed the list.
   function hide() {
     const text = props.input().plainText
-    if (store.visible === "/" && !text.endsWith(" ") && text.startsWith("/")) {
+    if (store.visible === "/" && slashDraftOnly(text)) {
       const cursor = props.input().logicalCursor
       props.input().deleteRange(0, 0, cursor.row, cursor.col)
       // Sync the prompt store immediately since onContentChange is async
@@ -804,4 +838,17 @@ export function Autocomplete(props: {
       </scrollbox>
     </box>
   )
+}
+
+// Scattered letters in a description are not a match; the command's own name or alias may match loosely ("/mdl").
+export function weakSlashMatch(name: number, description: number, alias: number) {
+  return name <= 0 && alias <= 0 && description < 0.5
+}
+
+export function slashDraftOnly(text: string) {
+  return text.startsWith("/") && !/\s/.test(text)
+}
+
+export function slashHasArgs(text: string) {
+  return /^\/\S+\s+\S/.test(text)
 }

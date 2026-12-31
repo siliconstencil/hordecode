@@ -263,7 +263,8 @@ export function useCommandSlashes(): Accessor<readonly CommandSlashEntry[]> {
     keymap.getCommandEntries({
       visibility: "reachable",
       namespace: "palette",
-      filter: isVisiblePaletteCommand,
+      // The palette is not listed inside itself, but it has a slash name.
+      filter: (command) => command.name === COMMAND_PALETTE_COMMAND || isVisiblePaletteCommand(command),
     }),
   )
 

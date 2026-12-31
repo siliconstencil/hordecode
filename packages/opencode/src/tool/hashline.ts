@@ -4,7 +4,9 @@
 // applied blindly. The flow mirrors edit.ts (lock, write gate, format, events,
 // LSP block) but needs no assertFileRead: the tag itself proves freshness.
 import * as path from "path"
-import { Effect, Schema, Semaphore } from "effect"
+import { permissionPaths } from "@/project/instance-context"
+import { isUtf8 } from "node:buffer"
+import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
 import { createTwoFilesPatch, diffLines } from "diff"
@@ -18,6 +20,8 @@ import { Snapshot } from "@/snapshot"
 import { RecoverableError } from "@opencode-ai/core/tool/recoverable"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Bom from "@/util/bom"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import { watchFile, withFileLock, withMemoryLock } from "./file-lock"
 import { assertExternalDirectoryEffect, assertWriteAllowed, askEditUnlessMemory } from "./external-directory"
 import { trimDiff } from "./edit"
 import { applyOps, fileTag, HashlineError, render, type HashlineOp } from "./hashline-core"
@@ -25,6 +29,7 @@ import { applyOps, fileTag, HashlineError, render, type HashlineOp } from "./has
 const DEFAULT_READ_LIMIT = 2000
 // Below the generic tool output cap (truncate.ts MAX_BYTES 50 KB) so the header and footer survive.
 const MAX_BYTES = 40 * 1024
+const ENCODING_CHECK_MAX_BYTES = 10 * 1024 * 1024
 
 // Shrinks the row limit so the rendered rows from offset stay within MAX_BYTES (at least one row).
 function fitLimit(text: string, offset: number, limit: number): number {
@@ -94,18 +99,6 @@ export const EditParameters = Schema.Struct({
   ops: Schema.Array(OpSchema).annotate({ description: "The line operations to apply, all against the read numbering" }),
 })
 
-const locks = new Map<string, Semaphore.Semaphore>()
-
-function lock(filePath: string) {
-  const resolvedFilePath = FSUtil.resolve(filePath)
-  const hit = locks.get(resolvedFilePath)
-  if (hit) return hit
-
-  const next = Semaphore.makeUnsafe(1)
-  locks.set(resolvedFilePath, next)
-  return next
-}
-
 function normalizeLineEndings(text: string): string {
   return text.replaceAll("\r\n", "\n")
 }
@@ -154,7 +147,7 @@ export const HashlineReadTool = Tool.define(
 
           yield* ctx.ask({
             permission: "read",
-            patterns: [path.relative(instance.worktree, filePath)],
+            patterns: permissionPaths(filePath, instance),
             always: ["*"],
             metadata: {},
           })
@@ -164,17 +157,20 @@ export const HashlineReadTool = Tool.define(
 
           // Tag and rows are computed on the BOM-free text, the same text
           // hashline_edit tags against.
-          const source = yield* Bom.readFile(fs, filePath).pipe(Effect.orDie)
+          const bytes = yield* fs.readFile(filePath).pipe(Effect.orDie)
+          const source = Bom.split(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes))
           // Same guards as read.ts: binary files are refused (NUL in the first 8 KB) and one
           // view stays under MAX_BYTES; the footer from render names the next offset.
           if (source.text.slice(0, 8192).includes("\u0000")) {
             throw new RecoverableError(`hashline_read: ${filePath} is a binary file and cannot be edited by line.`)
           }
           const offset = Math.max(1, Math.floor(params.offset ?? 1))
-          const output = render(filePath, source.text, {
+          const rendered = render(filePath, source.text, {
             offset,
             limit: fitLimit(source.text, offset, params.limit ?? DEFAULT_READ_LIMIT),
           })
+          const output =
+            bytes.length <= ENCODING_CHECK_MAX_BYTES && !isUtf8(bytes) ? `${rendered}\n${Bom.NOT_UTF8_READ_NOTE}` : rendered
 
           return {
             title: `${path.relative(instance.worktree, filePath)}`,
@@ -193,6 +189,7 @@ export const HashlineEditTool = Tool.define(
     const afs = yield* FSUtil.Service
     const format = yield* Format.Service
     const events = yield* EventV2Bridge.Service
+    const flock = yield* EffectFlock.Service
 
     return {
       description: EDIT_DESCRIPTION,
@@ -216,12 +213,13 @@ export const HashlineEditTool = Tool.define(
           let contentOld = ""
           let contentNew = ""
           let tag = ""
-          yield* lock(filePath).withPermits(1)(
+          yield* withMemoryLock(flock, "hashline_edit", filePath)(withFileLock([filePath])(
             Effect.gen(function* () {
               const info = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
               if (!info) throw new Error(`File ${filePath} not found`)
               if (info.type === "Directory") throw new Error(`Path is a directory, not a file: ${filePath}`)
-              const source = yield* Bom.readFile(afs, filePath)
+              const unchanged = yield* watchFile(afs, filePath)
+              const source = yield* Bom.readText(afs, filePath)
               contentOld = source.text
 
               try {
@@ -241,10 +239,11 @@ export const HashlineEditTool = Tool.define(
                 normalizeLineEndings(contentNew),
               )
               yield* askEditUnlessMemory(ctx, filePath, {
-                patterns: [path.relative(instance.worktree, filePath)],
+                patterns: permissionPaths(filePath, instance),
                 diff: trimDiff(diff),
               })
 
+              yield* unchanged
               yield* afs.writeWithDirs(filePath, Bom.join(contentNew, source.bom))
               if (yield* format.file(filePath)) {
                 contentNew = yield* Bom.syncFile(afs, filePath, source.bom)
@@ -263,7 +262,7 @@ export const HashlineEditTool = Tool.define(
               )
               tag = fileTag(contentNew)
             }).pipe(Effect.orDie),
-          )
+          ))
 
           let additions = 0
           let deletions = 0

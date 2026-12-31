@@ -88,7 +88,8 @@ export type CleanPipeline = {
 }
 
 function shouldSkip(command: string | undefined): boolean {
-  if (process.env["HORDECODE_BASH_RAW"] === "1") return true
+  // Follows MiMo 0.1.12 tool/bash_token_efficient_pipeline.ts:91; Hordecode pairing adds the OPENCODE_ fallback.
+  if ((process.env["HORDECODE_BASH_RAW"] ?? process.env["OPENCODE_BASH_RAW"]) === "1") return true
   if (!command) return false
   return SKIP_MARKERS.some((mark) => command.includes(mark))
 }

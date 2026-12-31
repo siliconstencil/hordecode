@@ -10,6 +10,15 @@ const OAUTH_CALLBACK_HOST = "127.0.0.1"
 const OAUTH_CALLBACK_PATH = "/"
 const OAUTH_TIMEOUT_MS = 5 * 60 * 1000
 const ACCESS_TOKEN_REFRESH_SKEW_MS = 120_000
+const AUTH_REQUEST_TIMEOUT_MS = 30_000
+
+interface SnowflakeCortexAuthPluginOptions {
+  timeoutMs?: number
+}
+
+function isTimeout(error: unknown) {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+}
 
 interface PkceCodes {
   verifier: string
@@ -117,6 +126,12 @@ async function exchangeCodeForToken(account: string, code: string, pkce: PkceCod
       client_id: OAUTH_CLIENT_ID,
       code_verifier: pkce.verifier,
     }).toString(),
+    signal: AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
+  }).catch((error) => {
+    if (isTimeout(error)) {
+      throw new Error("Snowflake sign-in timed out. Run /connect snowflake-cortex or check your network.")
+    }
+    throw error
   })
 
   if (!response.ok) {
@@ -134,7 +149,7 @@ async function exchangeCodeForToken(account: string, code: string, pkce: PkceCod
   return token
 }
 
-async function refreshAccessToken(account: string, refreshToken: string) {
+async function refreshAccessToken(account: string, refreshToken: string, timeoutMs = AUTH_REQUEST_TIMEOUT_MS) {
   const response = await fetch(`https://${account}.snowflakecomputing.com/oauth/token-request`, {
     method: "POST",
     headers: {
@@ -146,11 +161,21 @@ async function refreshAccessToken(account: string, refreshToken: string) {
       refresh_token: refreshToken,
       client_id: OAUTH_CLIENT_ID,
     }).toString(),
+    signal: AbortSignal.timeout(timeoutMs),
+  }).catch((error) => {
+    if (isTimeout(error)) {
+      throw new Error("Snowflake Cortex sign-in refresh timed out. Run /connect snowflake-cortex or check your network.")
+    }
+    throw new Error(
+      `Snowflake token refresh failed: ${error instanceof Error ? error.message : String(error)}. Run /connect snowflake-cortex or check your network.`,
+    )
   })
 
   if (!response.ok) {
     const detail = await response.text().catch(() => "")
-    throw new Error(`Snowflake token refresh failed (${response.status})${detail ? `: ${detail}` : ""}`)
+    throw new Error(
+      `Snowflake token refresh failed (${response.status})${detail ? `: ${detail}` : ""}. Run /connect snowflake-cortex or check your network.`,
+    )
   }
 
   const token = (await response.json()) as TokenResponse
@@ -264,7 +289,11 @@ function waitForOAuthCallback(account: string, pkce: PkceCodes, state: string): 
   })
 }
 
-export async function SnowflakeCortexAuthPlugin(_input: PluginInput): Promise<Hooks> {
+export async function SnowflakeCortexAuthPlugin(
+  _input: PluginInput,
+  options: SnowflakeCortexAuthPluginOptions = {},
+): Promise<Hooks> {
+  const timeoutMs = options.timeoutMs ?? AUTH_REQUEST_TIMEOUT_MS
   const prompts = [
     {
       type: "text" as const,
@@ -299,23 +328,21 @@ export async function SnowflakeCortexAuthPlugin(_input: PluginInput): Promise<Ho
         const oauth = auth as typeof auth & { refresh: string; access: string; expires: number; accountId?: string }
 
         if (oauth.accountId && oauth.refresh && oauth.expires && oauth.expires <= Date.now()) {
-          try {
-            const tokens = await refreshAccessToken(oauth.accountId, oauth.refresh)
+          const tokens = await refreshAccessToken(oauth.accountId, oauth.refresh, timeoutMs)
+          if (tokens) {
             const refreshedRefresh = tokens.refresh_token || oauth.refresh
             const refreshedExpires = Date.now() + (tokens.expires_in ?? 600) * 1000
-            await _input.client.auth
-              .set({
-                path: { id: "snowflake-cortex" },
-                body: {
-                  type: "oauth",
-                  access: tokens.access_token,
-                  refresh: refreshedRefresh,
-                  expires: refreshedExpires,
-                  ...(oauth.accountId && { accountId: oauth.accountId }),
-                },
-              })
-              .catch(() => {})
-          } catch {}
+            await _input.client.auth.set({
+              path: { id: "snowflake-cortex" },
+              body: {
+                type: "oauth",
+                access: tokens.access_token,
+                refresh: refreshedRefresh,
+                expires: refreshedExpires,
+                ...(oauth.accountId && { accountId: oauth.accountId }),
+              },
+            })
+          }
         }
 
         return {
@@ -336,22 +363,20 @@ export async function SnowflakeCortexAuthPlugin(_input: PluginInput): Promise<Ho
             const refresh = async () => {
               if (!refreshPromise) {
                 const refreshToken = currentOauth.refresh
-                refreshPromise = refreshAccessToken(accountId, refreshToken)
+                refreshPromise = refreshAccessToken(accountId, refreshToken, timeoutMs)
                   .then(async (tokens) => {
                     const refreshedRefresh = tokens.refresh_token || refreshToken
                     const refreshedExpires = Date.now() + (tokens.expires_in ?? 600) * 1000
-                    await _input.client.auth
-                      .set({
-                        path: { id: "snowflake-cortex" },
-                        body: {
-                          type: "oauth",
-                          access: tokens.access_token,
-                          refresh: refreshedRefresh,
-                          expires: refreshedExpires,
-                          ...(accountId && { accountId }),
-                        },
-                      })
-                      .catch(() => {})
+                    await _input.client.auth.set({
+                      path: { id: "snowflake-cortex" },
+                      body: {
+                        type: "oauth",
+                        access: tokens.access_token,
+                        refresh: refreshedRefresh,
+                        expires: refreshedExpires,
+                        ...(accountId && { accountId }),
+                      },
+                    })
                     return {
                       access: tokens.access_token,
                       refresh: refreshedRefresh,

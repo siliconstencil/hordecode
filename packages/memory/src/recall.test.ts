@@ -4,6 +4,7 @@ import { Effect, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { extractEntities } from "./entities"
@@ -26,7 +27,7 @@ function makeConfigLayer(overrides: Record<string, unknown> = {}) {
 async function withMemoryService<A>(fn: (memory: MemoryService.Interface, db: any) => Effect.Effect<A, any, any>, configOverrides: Record<string, unknown> = {}): Promise<A> {
   const dbLayer = Database.layerFromPath(":memory:") as Layer.Layer<Database.Service, never, never>
   const configLayer = makeConfigLayer(configOverrides)
-  const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(Layer.provide(dbLayer), Layer.provide(configLayer))
+  const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(Layer.provide(dbLayer), Layer.provide(configLayer), Layer.provide(memoryLockDeps))
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {
     const memory = yield* MemoryService

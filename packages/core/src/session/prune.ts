@@ -2,26 +2,52 @@ import * as Session from "./session"
 import type { SessionID } from "./schema"
 import { Provider } from "../provider/index"
 import { MessageV2 } from "./message-v2"
-import { Token, Log } from "../util"
+import { Log } from "../util"
 import { Config } from "../config/index"
-import { NotFoundError } from "@opencode-ai/core/storage"
 import { Effect, Layer, Context } from "effect"
-import { pressureLevel, usable } from "./overflow"
-import { isMedia } from "../util/media"
+import { usable } from "./overflow"
 import * as SessionCheckpoint from "./checkpoint"
-import { recordPrunedBytes } from "./prune-record"
+import { isMainRequestActive } from "./request-activity"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
-import type { SupervisorPromptOps } from "./supervisor-prompt-ops"
+import type { SupervisorPromptOps } from "./prompt"
+import { thresholdsCrossedPath } from "./checkpoint-paths"
+import fs from "fs/promises"
+import path from "path"
+
+// FORK_DELTA (k1persist): MiMo v0.1.11 prune.ts:176 keeps crossed thresholds
+// in process memory only, so every `horde run --continue` process re-fired the
+// highest crossed threshold on its first turn (measured: 45 writer runs in 44 turns). The crossed set is persisted per
+// session and seeded once per process. The seed is dropped when the session's
+// token level fell below the stored level (compaction or rebuild shrank the
+// context), so a shrunk context re-arms the ladder exactly as a reset does.
+export type PersistedCrossed = { level: number; thresholds: number[] }
+
+export async function readCrossed(sessionID: SessionID): Promise<PersistedCrossed | undefined> {
+  const text = await fs.readFile(thresholdsCrossedPath(sessionID), "utf8").catch(() => "")
+  if (!text.trim()) return undefined
+  try {
+    const v = JSON.parse(text)
+    if (typeof v?.level !== "number" || !Array.isArray(v?.thresholds)) return undefined
+    return { level: v.level, thresholds: v.thresholds.filter((t: unknown) => typeof t === "number") }
+  } catch {
+    return undefined
+  }
+}
+
+export async function writeCrossed(sessionID: SessionID, value: PersistedCrossed | undefined): Promise<void> {
+  const file = thresholdsCrossedPath(sessionID)
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await fs.writeFile(file, value ? JSON.stringify(value) + "\n" : "")
+}
+
+/** Seed for a new process: the stored crossed set, unless the context shrank since. */
+export function seedCrossed(stored: PersistedCrossed | undefined, currentTokens: number, thresholds: number[]): Set<number> {
+  if (!stored || currentTokens < stored.level) return new Set()
+  return new Set(stored.thresholds.filter((t) => thresholds.includes(t)))
+}
 
 const log = Log.create({ service: "session.prune" })
 
-const PRUNE_MINIMUM = 20_000
-const PRUNE_PROTECT = 40_000
-const PRUNE_PROTECTED_TOOLS = ["skill"]
-const SOFT_TRIM_THRESHOLD = 4096
-const SOFT_TRIM_KEEP_HEAD = 1536
-const SOFT_TRIM_KEEP_TAIL = 1536
-const DEFAULT_CACHE_TTL = 300_000
 const CHECKPOINT_RESERVED = 13_000
 
 export type TryStartCheckpointWriterResult = "started" | "queued" | "skipped"
@@ -35,12 +61,6 @@ export function defaultThresholdsFor(window: number): readonly string[] {
   return Array.from({ length: 18 }, (_, i) => `${(i + 1) * 5}%`)
 }
 
-function isCacheCold(model?: Provider.Model, lastAssistantTime?: number): boolean {
-  if (!model) return true
-  const ttl = model.cacheTTL ?? DEFAULT_CACHE_TTL
-  if (!lastAssistantTime) return true
-  return Date.now() - lastAssistantTime > ttl
-}
 
 export function parseThreshold(s: string, windowSize: number): number {
   const trimmed = s.trim()
@@ -104,13 +124,6 @@ export function maxAllowedFor(windowSize: number, reserved?: number): number {
 }
 
 export interface Interface {
-  readonly prune: (input: {
-    sessionID: SessionID
-    model: Provider.Model
-    tokens: MessageV2.Assistant["tokens"]
-    lastAssistantTime?: number
-    promptOps?: SupervisorPromptOps
-  }) => Effect.Effect<void>
   readonly fireCheckpoints: (input: {
     sessionID: SessionID
     model: Provider.Model
@@ -118,7 +131,6 @@ export interface Interface {
     promptOps: SupervisorPromptOps
     agentID?: string
   }) => Effect.Effect<void>
-  readonly maxThresholdCrossed: (sessionID: SessionID) => Effect.Effect<boolean>
   readonly resetThresholds: (sessionID: SessionID) => Effect.Effect<void>
 }
 
@@ -133,57 +145,7 @@ export const layer = Layer.effect(
     const supervisorReg = yield* SupervisorRegistryService.Service
 
     const crossed = new Map<SessionID, Set<number>>()
-    const maxCrossed = new Set<SessionID>()
     const finalRetryAt = new Map<SessionID, number>()
-
-    const stripNonEssential = Effect.fn("SessionPrune.stripNonEssential")(function* (input: {
-      sessionID: SessionID
-      model: Provider.Model
-      lastAssistantTime?: number
-    }) {
-      if (!isCacheCold(input.model, input.lastAssistantTime)) return
-
-      const msgs = yield* session
-        .messages({ sessionID: input.sessionID, agentID: "main" })
-        .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)))
-      if (!msgs) return
-
-      let turnCount = 0
-      let boundary = msgs.length
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].info.role === "user") turnCount++
-        if (turnCount > 3) {
-          boundary = i
-          break
-        }
-      }
-
-      let stripped = 0
-      for (let i = 0; i < boundary; i++) {
-        const msg = msgs[i]
-        for (const part of msg.parts) {
-          if (part.type === "file" && isMedia(part.mime)) {
-            yield* session.updatePart({
-              ...part,
-              url: "",
-              filename: `[stripped: ${part.filename ?? part.mime}]`,
-            })
-            stripped++
-          }
-          if (part.type === "reasoning" && msg.info.role === "assistant") {
-            yield* session.updatePart({
-              ...part,
-              text: "",
-            })
-            stripped++
-          }
-        }
-      }
-
-      if (stripped > 0) {
-        log.info("stripped non-essential content", { count: stripped })
-      }
-    })
 
     const fireCheckpoints = Effect.fn("SessionPrune.fireCheckpoints")(function* (input: {
       sessionID: SessionID
@@ -200,6 +162,11 @@ export const layer = Layer.effect(
       // open for main / unregistered / race so main and peers never silently
       // lose checkpoints.
       if (!(yield* supervisorReg.servesCheckpoint(input.sessionID, input.agentID))) {
+        return
+      }
+
+      if (isMainRequestActive(input.sessionID)) {
+        log.info("checkpoint trigger deferred - parent main request in flight", { sessionID: input.sessionID })
         return
       }
 
@@ -223,8 +190,14 @@ export const layer = Layer.effect(
           input.tokens.input + input.tokens.output + input.tokens.reasoning + input.tokens.cache.read + input.tokens.cache.write
         : 0
 
-      const already = crossed.get(input.sessionID) ?? new Set<number>()
       const maxThreshold = thresholds[thresholds.length - 1]
+      let already = crossed.get(input.sessionID)
+      if (!already) {
+        const stored = yield* Effect.promise(() => readCrossed(input.sessionID))
+        already = seedCrossed(stored, currentTokens, thresholds)
+        if (already.size > 0) log.info("checkpoint thresholds seeded from session", { sessionID: input.sessionID, thresholds: [...already] })
+      }
+      const before = already.size
       // The ladder's own spacing: the token growth the design already accepts
       // as worth one writer. Used below as the recovery gate's step so a retry
       // can never fire faster than a normal threshold would have.
@@ -253,7 +226,7 @@ export const layer = Layer.effect(
 
         const info = yield* session
           .get(input.sessionID)
-          .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)))
+          .pipe(Effect.catchTag("NotFoundError", () => Effect.succeed(undefined)))
         if (!info) continue
 
         const outcome = yield* Effect.scoped(
@@ -262,6 +235,7 @@ export const layer = Layer.effect(
             model: { providerID: input.model.providerID, modelID: input.model.id },
             promptOps: input.promptOps,
             level: currentTokens,
+            trigger: "threshold",
           }),
         ).pipe(Effect.catch(() => Effect.succeed<TryStartCheckpointWriterResult>("skipped")))
 
@@ -315,131 +289,26 @@ export const layer = Layer.effect(
         already.add(t)
         log.info("checkpoint triggered", { threshold: t, currentTokens })
 
-        if (t === maxThreshold) maxCrossed.add(input.sessionID)
       }
 
       crossed.set(input.sessionID, already)
-    })
-
-    const prune = Effect.fn("SessionPrune.prune")(function* (input: {
-      sessionID: SessionID
-      model: Provider.Model
-      tokens: MessageV2.Assistant["tokens"]
-      lastAssistantTime?: number
-      promptOps?: SupervisorPromptOps
-    }) {
-      const cfg = yield* config.get()
-      if (!cfg.compaction?.prune) return
-
-      if (!isCacheCold(input.model, input.lastAssistantTime)) return
-
-      const pressure = pressureLevel({ cfg, tokens: input.tokens, model: input.model })
-      if (pressure === 0) return
-      const level = pressure >= 2 ? 2 : 1
-      log.info("pruning", { level })
-
-      const msgs = yield* session
-        .messages({ sessionID: input.sessionID, agentID: "main" })
-        .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)))
-      if (!msgs) return
-
-      let total = 0
-      let pruned = 0
-      const toPrune: MessageV2.ToolPart[] = []
-      let turns = 0
-
-      loop: for (let msgIndex = msgs.length - 1; msgIndex >= 0; msgIndex--) {
-        const msg = msgs[msgIndex]
-        if (msg.info.role === "user") turns++
-        if (turns < 2) continue
-        if (msg.info.role === "assistant" && msg.info.summary) break loop
-        for (let partIndex = msg.parts.length - 1; partIndex >= 0; partIndex--) {
-          const part = msg.parts[partIndex]
-          if (part.type === "tool")
-            if (part.state.status === "completed") {
-              if (PRUNE_PROTECTED_TOOLS.includes(part.tool)) continue
-              if (part.state.time.compacted) break loop
-              const estimate = Token.estimate(part.state.output)
-              total += estimate
-              if (total > PRUNE_PROTECT) {
-                pruned += estimate
-                toPrune.push(part)
-              }
-            }
-        }
+      if (already.size !== before) {
+        const value = { level: currentTokens, thresholds: [...already] }
+        yield* Effect.promise(() => writeCrossed(input.sessionID, value).catch(() => {}))
       }
-
-      log.info("found", { pruned, total, level })
-
-      if (level === 1) {
-        let bytes = 0
-        let trimmed = 0
-        for (const part of toPrune) {
-          if (part.state.status === "completed") {
-            const output = part.state.output
-            if (output.length > SOFT_TRIM_THRESHOLD) {
-              bytes += recordPrunedBytes(part.state)
-              part.state.output =
-                output.slice(0, SOFT_TRIM_KEEP_HEAD) +
-                "\n\n[... trimmed — kept first and last 1.5K of " +
-                output.length +
-                " chars ...]\n\n" +
-                output.slice(-SOFT_TRIM_KEEP_TAIL)
-              yield* session.updatePart(part)
-              trimmed += 1
-            }
-          }
-        }
-        log.info("soft-trimmed", { sessionID: input.sessionID, parts: trimmed, bytes, tokens: pruned })
-      } else {
-        if (pruned > PRUNE_MINIMUM) {
-          let bytes = 0
-          let cleared = 0
-          for (const part of toPrune) {
-            if (part.state.status === "completed") {
-              bytes += recordPrunedBytes(part.state)
-              part.state.time.compacted = Date.now()
-              yield* session.updatePart(part)
-              cleared += 1
-            }
-          }
-          log.info("pruned", { sessionID: input.sessionID, parts: cleared, bytes, tokens: pruned })
-        }
-      }
-
-      if (level >= 2) {
-        yield* stripNonEssential({
-          sessionID: input.sessionID,
-          model: input.model,
-          lastAssistantTime: input.lastAssistantTime,
-        })
-      }
-    })
-
-    const maxThresholdCrossed = Effect.fn("SessionPrune.maxThresholdCrossed")(function* (sessionID: SessionID) {
-      return maxCrossed.has(sessionID)
     })
 
     const resetThresholds = Effect.fn("SessionPrune.resetThresholds")(function* (sessionID: SessionID) {
       crossed.delete(sessionID)
-      maxCrossed.delete(sessionID)
       // A rebuild re-arms the whole ladder, which supersedes any pending
       // recovery gate -- leaving it set would let the (now re-armable) final
       // threshold fire out of order.
       finalRetryAt.delete(sessionID)
+      yield* Effect.promise(() => writeCrossed(sessionID, undefined).catch(() => {}))
     })
 
-    return Service.of({ prune, fireCheckpoints, maxThresholdCrossed, resetThresholds } as Interface)
+    return Service.of({ fireCheckpoints, resetThresholds })
   }),
-)
-
-export const defaultLayer = Layer.suspend(() =>
-  layer.pipe(
-    Layer.provide(Session.defaultLayer),
-    Layer.provide(Config.defaultLayer),
-    Layer.provide(SessionCheckpoint.defaultLayer),
-    Layer.provide(SupervisorRegistryService.defaultLayer),
-  ),
 )
 
 export * as SessionPrune from "./prune"

@@ -6,7 +6,7 @@ import { useSDK } from "../context/sdk"
 import { useClipboard } from "../context/clipboard"
 import { useToast } from "../ui/toast"
 
-// XH slice 3: local view of the peer-db/1 channel. The server already applied
+// Local view of the peer-db/1 channel. The server already applied
 // this instance's peer.accept policy, so every row here is one this instance
 // may message; stale rows are shown but marked.
 export function DialogPeer() {

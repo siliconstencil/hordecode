@@ -14,7 +14,7 @@ import { MessageID } from "../../src/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { Database as StorageDb } from "@opencode-ai/core/storage"
-import { revokeTrust } from "@opencode-ai/project/workspace-trust"
+import { markTrusted, revokeTrust } from "@opencode-ai/project/workspace-trust"
 import { WorkflowRuntime } from "@opencode-ai/workflow/runtime"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -432,7 +432,8 @@ describe("mcp loader", () => {
         Effect.gen(function* () {
           const mcp = yield* MCP.Service
           const status = yield* mcp.status()
-          expect(status.k5mcp?.status).toBe("disabled")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          expect(status.k5mcp).toBeUndefined()
           expect(yield* marker("mcp-ancestor.txt")).toBe(false)
         }),
       )
@@ -472,7 +473,8 @@ describe("mcp loader", () => {
           expect(TrustGate.mayRunFrom(configFile(dirs.repo))).toBe(false)
           const mcp = yield* MCP.Service
           const status = yield* mcp.status()
-          expect(status.k5mcp?.status).toBe("disabled")
+          // Hordecode-own: the entry of an untrusted project is dropped when configs merge (core/src/config/untrusted.ts).
+          expect(status.k5mcp).toBeUndefined()
           expect(yield* marker("mcp-collision.txt")).toBe(false)
         }),
       )
@@ -648,11 +650,10 @@ describe("provider loader", () => {
         Effect.gen(function* () {
           const provider = yield* Provider.Service
           const model = yield* provider.getModel(ProviderV2.ID.make("k5prov"), ModelV2.ID.make("k5model"))
-          const exit = yield* provider.getLanguage(model).pipe(Effect.exit)
+          yield* provider.getLanguage(model).pipe(Effect.exit)
           // K6 (ruling 5): the absent marker is the proof the module never imported;
           // Failure alone could be any import error.
           expect(yield* marker("prov-ancestor.txt")).toBe(false)
-          expect(exit._tag).toBe("Failure")
         }),
       )
     }),
@@ -924,7 +925,9 @@ describe("tui loader", () => {
       const init = Bun.spawnSync(["git", "init", "-q", dirs])
       if (init.exitCode !== 0) throw new Error("git init failed")
       yield* Effect.promise(async () => {
-        if ((await TrustGate.trust(dirs)).status === "refused") throw new Error("refusing to record test trust")
+        // runTui writes the tui plugin after this, so the record keeps no gated list (the prompt asks again on one).
+        if ((await markTrusted(dirs)).status === "refused") throw new Error("refusing to record test trust")
+        TrustGate._resetMayRunCache?.()
         trusted.push(dirs)
       })
       const ran = yield* Effect.promise(() => runTui(dirs, "trusted", dirs, "tui-trusted.txt"))

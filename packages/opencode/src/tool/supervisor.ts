@@ -1,12 +1,14 @@
-import { Effect, Exit, Schema, Deferred } from "effect"
+import { Effect, Exit, Schema, Deferred, Option } from "effect"
 import * as Tool from "./tool"
 // FORK_DELTA: MiMo 0.1.12 packages/opencode/src/tool/actor.txt:5-33 (spawn default), limited
 // to status/wait semantics this customized supervisor implements.
 import DESCRIPTION from "./supervisor.txt"
+import { withDelegationWording } from "../session/delegation-wording"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { SupervisorWaiter } from "@opencode-ai/supervisor/waiter"
 import { spawnRef } from "@opencode-ai/supervisor/spawn-ref"
-import type { Interface as SupervisorInterface, AgentOutcome } from "@opencode-ai/supervisor/spawn"
+import { handedOffOnTimeout } from "@opencode-ai/supervisor/spawn"
+import type { Interface as SupervisorInterface, AgentOutcome, ForkContext } from "@opencode-ai/supervisor/spawn"
 import { TaskRegistry } from "@opencode-ai/task/registry"
 import { Inbox } from "@opencode-ai/inbox"
 import type { Supervisor } from "@opencode-ai/supervisor/schema"
@@ -17,10 +19,15 @@ import { SessionID as SessionIDSchema } from "../session/schema"
 import type { SessionID } from "../session/schema"
 import { Provider, sortVisionModels } from "@/provider/provider"
 import { toLegacyProviderID, toLegacyModelID } from "@opencode-ai/core/provider/bridge"
+import { prefixCaptureRef } from "@opencode-ai/core/session/prefix-capture-ref"
+import { estimateForkTokens, forkTaskPrompt, selectForkSlice, trimTrailingToolCall } from "./fork-context"
 import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
-import type { SupervisorPromptOps } from "@opencode-ai/core/session/supervisor-prompt-ops"
+import { Database } from "@opencode-ai/core/database/database"
+import type { SupervisorPromptOps } from "@opencode-ai/core/session/prompt"
 import { Config } from "@/config/config"
+import * as Budget from "@/session/budget"
 import { findTaskInParents } from "./task"
+import { supervisorResultStatusAttr, waitStatus } from "./supervisor-result"
 import {
   MAX_SUBAGENT_DEPTH,
   acquireSubagentSlot,
@@ -53,6 +60,8 @@ const SupervisorIdDescription =
   "Supervisor session id to operate on. Distinct from the user-task IDs (T1, T2, ...) used by the `task` tool."
 const TimeoutDescription =
   "(optional) Milliseconds to wait before returning { status: 'timeout' }. Default 600000 (10 min)."
+const SubagentTypeDescription =
+  'Agent type to spawn; one of the agent types listed in the tool description. Optional, defaults to "general".'
 
 const RunOperation = Schema.Struct({
   action: Schema.Literal("run").pipe(
@@ -63,11 +72,11 @@ const RunOperation = Schema.Struct({
   ),
   description: Schema.String,
   prompt: Schema.String,
-  subagent_type: Schema.String,
+  subagent_type: Schema.optional(Schema.String.pipe(Schema.annotate({ description: SubagentTypeDescription }))),
   model: Schema.optional(Schema.NullOr(Schema.String)),
   supervisor_id: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.annotate({ description: ResumeIdDescription })))),
   timeout_ms: Schema.optional(Schema.NullOr(Schema.Number)),
-  context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state"]))),
+  context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state", "fork"]))),
   task_id: Schema.optional(Schema.NullOr(Schema.String)),
   output_schema: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
 })
@@ -81,10 +90,10 @@ const SpawnOperation = Schema.Struct({
   ),
   description: Schema.String,
   prompt: Schema.String,
-  subagent_type: Schema.String,
+  subagent_type: Schema.optional(Schema.String.pipe(Schema.annotate({ description: SubagentTypeDescription }))),
   model: Schema.optional(Schema.NullOr(Schema.String)),
   supervisor_id: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.annotate({ description: ResumeIdDescription })))),
-  context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state"]))),
+  context: Schema.optional(Schema.NullOr(Schema.Literals(["none", "state", "fork"]))),
   task_id: Schema.optional(Schema.NullOr(Schema.String)),
   output_schema: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
 })
@@ -140,12 +149,11 @@ export const Parameters = Schema.Struct({
 })
 
 export function formatSupervisorValidationError(error: unknown) {
-  return [
-    String(error),
-    "Valid fields: operation, action, description, prompt, subagent_type, model, supervisor_id, timeout_ms, context, task_id, output_schema, vision, limit, to_session_id, to_supervisor_id, content, type.",
-    "A run or spawn operation needs description, prompt and subagent_type; subagent_type must be one of the agent types listed in the tool description.",
-    'Example: {"operation":{"action":"run","description":"Inspect the failing test","prompt":"Read test/x and report the failing assertion.","subagent_type":"general"}}',
-  ].join("\n")
+  const text = String(error)
+  const rawPath = text.match(/at (\[[^\]]+\](?:\[[^\]]+\])*)/)?.[1]
+  const field = rawPath ? rawPath.replace(/\["([^"]+)"\]/g, ".$1").replace(/^\./, "") : "operation"
+  const problem = text.includes("Missing key") ? "missing" : /Expected number/.test(text) ? "must be a number" : "invalid value"
+  return `Fix "${field}" (${problem}); example: {"operation":{"action":"run","description":"Inspect the failing test","prompt":"Read test/x and report the failing assertion.","subagent_type":"general"}}`
 }
 
 type Metadata = {
@@ -161,7 +169,7 @@ interface Op {
   supervisor_id?: string
   supervisorID?: string
   timeout_ms?: number
-  context?: "none" | "state"
+  context?: "none" | "state" | "fork"
   task_id?: string
   output_schema?: Record<string, unknown>
   to_session_id?: string
@@ -205,9 +213,12 @@ export const SupervisorTool = Tool.define(
     const provider = yield* Provider.Service
     const checkpoint = yield* SessionCheckpoint.Service
     const config = yield* Config.Service
+    // The tool registry layer always installs Database; serviceOption keeps the
+    // tool buildable in unit-test layers that mock only the supervisor services.
+    const database = yield* Effect.serviceOption(Database.Service)
 
     return {
-      description: DESCRIPTION,
+      description: withDelegationWording(DESCRIPTION),
       parameters: Parameters,
       formatValidationError: formatSupervisorValidationError,
       execute: (input: typeof Parameters.Type, ctx: Tool.Context) =>
@@ -326,17 +337,26 @@ export const SupervisorTool = Tool.define(
             const found = yield* findSupervisor(supervisorID!)
             if (!found) return unknownResponse("status", supervisorID!)
             const entry = found.entry
+            const budget = yield* Budget.treeBudget(sessions, found.sessionID)
+            // Cost = this child's own subtree (same as its notification);
+            // tree_cost = the whole session-tree ledger the spend limits use.
+            const own = yield* Budget.subtreeSpend(sessions, found.sessionID)
             return {
               title: "supervisor status",
               metadata: {} as Metadata,
               output: JSON.stringify({
-                status: entry.status,
+                // A finished child reads as its terminal outcome, not "idle"
+                // (idle only means no turn is executing right now).
+                status: entry.status === "idle" && entry.lastOutcome ? entry.lastOutcome : entry.status,
+                ...(entry.lastOutcome !== undefined ? { lastOutcome: entry.lastOutcome } : {}),
                 supervisor_id: entry.supervisorID,
                 description: entry.description,
                 agent: entry.agent,
                 background: entry.background,
                 turnCount: entry.turnCount,
                 lastTurnTime: entry.lastTurnTime,
+                cost: Number(own.cost.toFixed(4)),
+                tree_cost: Number(budget.spend.cost.toFixed(4)),
                 ...(entry.lastError !== undefined ? { error: entry.lastError } : {}),
                 time: entry.time,
               }),
@@ -352,11 +372,18 @@ export const SupervisorTool = Tool.define(
               supervisor_id: supervisorID!,
               timeout_ms: op.timeout_ms,
             })
-            const snap = { ...raw, supervisor_id: raw.supervisor_id }
+            const snap = waitStatus({ ...raw, supervisor_id: raw.supervisor_id })
+            const budget = yield* Budget.treeBudget(sessions, found.sessionID)
+            const own = yield* Budget.subtreeSpend(sessions, found.sessionID)
             return {
               title: "supervisor wait",
-              metadata: {} as Metadata,
-              output: JSON.stringify(snap),
+              // The inbox drops the queued notice of a result this call returned (inbox.ts readByWait).
+              metadata: { waited: supervisorID } as Metadata,
+              output: JSON.stringify({
+                ...snap,
+                cost: Number(own.cost.toFixed(4)),
+                tree_cost: Number(budget.spend.cost.toFixed(4)),
+              }),
             }
           }
 
@@ -365,35 +392,34 @@ export const SupervisorTool = Tool.define(
             const found = yield* findSupervisor(supervisorID!)
             if (!found) return unknownResponse("cancel", supervisorID!)
             const entry = found.entry
-
-            if (entry.status === "idle") {
+            // The result states the child's real final state. An idle row carries its
+            // outcome; after a cancel the row may already be terminal because the child
+            // finished before the cancel landed (spawn.cancel's terminal guard then
+            // leaves the row untouched), so re-read it instead of assuming "cancelled".
+            const result = (final: Supervisor, cancelled: boolean) => {
+              const lastOutcome = final.lastOutcome ?? (cancelled ? "cancelled" : undefined)
+              const status =
+                final.status === "idle" ? (lastOutcome ?? "idle") : cancelled ? "cancelled" : final.status
               return {
                 title: "supervisor cancel",
                 metadata: {} as Metadata,
                 output: JSON.stringify({
-                  status: entry.status,
-                  supervisor_id: entry.supervisorID,
-                  description: entry.description,
-                  agent: entry.agent,
-                  background: entry.background,
+                  status,
+                  ...(lastOutcome !== undefined ? { lastOutcome } : {}),
+                  supervisor_id: final.supervisorID,
+                  description: final.description,
+                  agent: final.agent,
+                  background: final.background,
                 }),
               }
             }
 
+            if (entry.status === "idle") return result(entry, false)
+
             const supervisorForCancel = yield* requireSupervisor()
             yield* supervisorForCancel.cancel(found.sessionID, entry.supervisorID, "graceful")
-
-            return {
-              title: "supervisor cancel",
-              metadata: {} as Metadata,
-              output: JSON.stringify({
-                status: "cancelled" as const,
-                supervisor_id: entry.supervisorID,
-                description: entry.description,
-                agent: entry.agent,
-                background: entry.background,
-              }),
-            }
+            const after = yield* findSupervisor(supervisorID!)
+            return result(after?.entry ?? entry, true)
           }
 
           if (op.action === "models") {
@@ -454,6 +480,42 @@ export const SupervisorTool = Tool.define(
           // and workflow spawns do not go through this tool and are not affected.
           if (op.action === "run" || op.action === "spawn") {
             const cfg = yield* config.get()
+            // No new subagent while the tree is at or over its spend cap.
+            // Hordecode: the daily cap also blocks a spawn, whichever cap is
+            // closer to its limit.
+            const treeLimit = cfg.limits?.max_cost_usd
+            const dailyLimit = cfg.limits?.daily_max_cost_usd
+            if (treeLimit !== undefined || dailyLimit !== undefined) {
+              const budget = yield* Budget.treeBudget(sessions, ctx.sessionID)
+              const caps: Budget.SpendCap[] = []
+              if (treeLimit !== undefined) {
+                caps.push({
+                  kind: "tree",
+                  key: budget.rootID,
+                  limit: Budget.effectiveLimit(budget.rootID, treeLimit),
+                  cost: budget.spend.cost,
+                })
+              }
+              if (dailyLimit !== undefined && Option.isSome(database)) {
+                const dayStart = Budget.localDayStart(Date.now())
+                caps.push({
+                  kind: "daily",
+                  key: `daily:${dayStart}`,
+                  limit: Budget.effectiveLimit(`daily:${dayStart}`, dailyLimit),
+                  cost: yield* Budget.dailyCost(database.value.db, dayStart),
+                })
+              }
+              const breached = Budget.stricterCap(caps.filter((cap) => Budget.atLeast(cap.cost, cap.limit)))
+              if (breached) {
+                return yield* Effect.die(
+                  new Error(
+                    breached.kind === "daily"
+                      ? Budget.dailyStopText(breached.cost, breached.limit)
+                      : Budget.budgetStopText(budget.spend, breached.limit),
+                  ),
+                )
+              }
+            }
             const limit = subagentDepthLimit(cfg.subagent_depth)
             const depth = yield* subagentDepthOf(sessions, supervisorReg, ctx.sessionID, limit)
             if (depth >= limit) {
@@ -480,8 +542,12 @@ export const SupervisorTool = Tool.define(
           // Omitting supervisor_id always starts a new supervisor.
           const resumeID = op.supervisor_id ?? op.supervisorID
           let resumeTarget:
-            | { sessionID: SessionID; supervisorID: string; parentSupervisorID?: string; workdir?: string }
+            | { sessionID: SessionID; supervisorID: string; parentSupervisorID?: string; workdir?: string; agent: string }
             | undefined
+          let resumeModel:
+            | { providerID: ReturnType<typeof toLegacyProviderID>; modelID: ReturnType<typeof toLegacyModelID> }
+            | undefined
+          let resumeVariant: string | undefined
           if (resumeID && (op.action === "run" || op.action === "spawn")) {
             const found = yield* findSupervisor(resumeID).pipe(Effect.catch(() => Effect.succeed(undefined)))
             if (!found) {
@@ -509,7 +575,7 @@ export const SupervisorTool = Tool.define(
                 }),
               )
             }
-            if (op.subagent_type !== entry.agent) {
+            if (op.subagent_type !== undefined && op.subagent_type !== entry.agent) {
               return yield* Effect.die(
                 new Tool.InvalidArgumentsError({
                   tool: id,
@@ -519,6 +585,14 @@ export const SupervisorTool = Tool.define(
             }
             // Restore the original workdir (worktree) so the resumed turn runs where it ran before.
             const origSession = yield* sessions.get(found.sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
+            resumeModel =
+              op.model || !origSession?.model
+                ? undefined
+                : {
+                    providerID: toLegacyProviderID(origSession.model.providerID),
+                    modelID: toLegacyModelID(origSession.model.id),
+                  }
+            resumeVariant = resumeModel && origSession?.model?.variant !== "default" ? origSession?.model?.variant : undefined
             const entryWorkdir = (entry as Supervisor & { workdir?: string }).workdir
             const sessionWorkdir = origSession?.directory as string | undefined
             resumeTarget = {
@@ -526,30 +600,35 @@ export const SupervisorTool = Tool.define(
               supervisorID: entry.supervisorID,
               parentSupervisorID: entry.parentSupervisorID,
               workdir: entryWorkdir ?? sessionWorkdir ?? undefined,
+              agent: entry.agent,
             }
           }
+
+          const agentType = op.subagent_type ?? resumeTarget?.agent ?? "general"
+          const agentNote =
+            op.subagent_type === undefined ? `subagent_type omitted; using "${agentType}".` : ""
 
           // op.action === "run" or "spawn"
           if (!ctx.extra?.bypassAgentCheck) {
             yield* ctx.ask({
               permission: id,
-              patterns: [op.subagent_type!],
+              patterns: [agentType],
               always: ["*"],
               metadata: {
-                description: op.description ?? op.subagent_type!,
-                subagent_type: op.subagent_type!,
+                description: op.description ?? agentType,
+                subagent_type: agentType,
                 action: op.action,
               },
             })
           }
-          const next = yield* agent.get(op.subagent_type!).pipe(
+          const next = yield* agent.get(agentType).pipe(
             Effect.catch(() => Effect.succeed(undefined)),
           )
           if (!next) {
             return yield* Effect.die(
               new Tool.InvalidArgumentsError({
                 tool: id,
-                detail: `Unknown agent type "${op.subagent_type!}". Valid subagent_type values are listed in the supervisor tool description.`,
+                detail: `Unknown agent type "${agentType}". Valid subagent_type values are listed in the supervisor tool description.`,
               }),
             )
           }
@@ -584,7 +663,7 @@ export const SupervisorTool = Tool.define(
           if (op.model && fallbackModel && cfg.supervisor?.allow_cross_provider_models !== true) {
             const refusal = yield* ModelValue.crossProviderRefusal(provider, op.model, fallbackModel.providerID)
             if (refusal) {
-              return yield* Effect.die(new Tool.InvalidArgumentsError({ tool: id, detail: refusal }))
+              return yield* Effect.die(new Tool.RefusalError({ detail: refusal }))
             }
           }
           // op.model may be a model_groups name: an unknown group warns and falls back to the agent model.
@@ -595,17 +674,106 @@ export const SupervisorTool = Tool.define(
               })
             : undefined
           const resolvedModel = opModel ?? (yield* ModelValue.agentModel(provider, next))
-          const model = resolvedModel
-            ? {
-                providerID: toLegacyProviderID(resolvedModel.providerID),
-                modelID: toLegacyModelID(resolvedModel.modelID),
+          const model =
+            resumeModel ??
+            (resolvedModel
+              ? {
+                  providerID: toLegacyProviderID(resolvedModel.providerID),
+                  modelID: toLegacyModelID(resolvedModel.modelID),
+                }
+              : fallbackModel
+                  ? {
+                      providerID: toLegacyProviderID(fallbackModel.providerID),
+                      modelID: toLegacyModelID(fallbackModel.id),
+                    }
+                  : undefined)
+
+          // opencode v1.19.6 tool/task.ts:209: the caller's reasoning level goes along with the caller's model, never to
+          // a model that the agent or the call names.
+          const callerVariant = (ctx.extra as { variant?: string } | undefined)?.variant
+          let spawnVariant = resumeModel ? resumeVariant : resolvedModel ? undefined : callerVariant
+
+          let spawnContext = op.context ?? "none"
+          let spawnAgentType = next.name
+          let spawnModel = model
+          let forkContext: ForkContext | undefined
+          let forkNotice = ""
+          let downgradedToState = false
+
+          // Hordecode bounded fork; ask path tool/session.ts:211-231.
+          if (spawnContext === "fork") {
+            const downgradeToState = (reason: string) => {
+              spawnContext = "state"
+              downgradedToState = true
+              forkNotice = `note: context "fork" downgraded to "state": ${reason}`
+            }
+            const parentMsgs = yield* sessions.messages({ sessionID: ctx.sessionID, agentID: "*" })
+            const pick = selectForkSlice(parentMsgs, ctx.sessionID)
+            const buildPrefix = prefixCaptureRef.current
+            if (op.action !== "spawn") {
+              downgradeToState("fork is available on spawn only")
+            } else if (!pick || !pick.model) {
+              downgradeToState("parent session has no forkable history")
+            } else if (!buildPrefix) {
+              downgradeToState("prefix capture is unavailable")
+            } else {
+              const prefix = yield* buildPrefix({
+                sessionID: ctx.sessionID,
+                agentName: pick.agentName,
+                providerID: pick.model.providerID,
+                modelID: pick.model.modelID,
+                msgs: pick.mainMsgs,
+              })
+              const inheritedMessages = trimTrailingToolCall(prefix.inheritedMessages)
+              const estimate = estimateForkTokens({
+                system: prefix.system,
+                tools: prefix.tools,
+                messages: inheritedMessages,
+              })
+              const resolvedWindow = resolvedModel
+                ? yield* provider
+                    .getModel(resolvedModel.providerID as never, resolvedModel.modelID as never)
+                    .pipe(Effect.map((m) => m.limit.context), Effect.catch(() => Effect.succeed(undefined)))
+                : fallbackModel?.limit.context
+              const window = resolvedWindow
+              if (window && estimate > 0.5 * window) {
+                downgradeToState(
+                  `fork needs ~${estimate} tokens over 50% of the ${window}-token window`,
+                )
+              } else {
+                const parentProviderID = toLegacyProviderID(pick.model.providerID as never)
+                const parentModelID = toLegacyModelID(pick.model.modelID as never)
+                forkContext = {
+                  system: prefix.system,
+                  tools: prefix.tools,
+                  parentPermission: prefix.parentPermission,
+                  inheritedMessages,
+                  watermarkMsgID: pick.watermark as ForkContext["watermarkMsgID"],
+                  model: { providerID: parentProviderID, modelID: parentModelID },
+                }
+                spawnAgentType = pick.agentName
+                spawnModel = { providerID: parentProviderID, modelID: parentModelID }
+                spawnVariant = callerVariant
+                promptText = forkTaskPrompt(promptText)
               }
-            : fallbackModel
-                ? {
-                    providerID: toLegacyProviderID(fallbackModel.providerID),
-                    modelID: toLegacyModelID(fallbackModel.id),
-                  }
-                : undefined
+            }
+            if (downgradedToState) {
+              const latest = yield* checkpoint
+                .loadLatest(ctx.sessionID)
+                .pipe(Effect.catch(() => Effect.succeed(undefined)))
+              if (latest) {
+                promptText =
+                  [
+                    "<session-state>",
+                    "Here is a summary of the parent session's progress:",
+                    "",
+                    latest,
+                    "</session-state>",
+                    "",
+                  ].join("\n") + promptText
+              }
+            }
+          }
 
           let effectiveTaskId = op.task_id
           let taskNotice = ""
@@ -644,12 +812,15 @@ export const SupervisorTool = Tool.define(
           const spawnResult = yield* supervisor.spawn({
             mode: "subagent",
             ...spawnTarget,
-            agentType: next.name,
+            agentType: spawnAgentType,
             description: op.description!,
             task: promptText,
-            context: op.context ?? "none",
-            tools: "INHERIT",
-            model,
+            context: spawnContext,
+            // MiMo 0.1.12 tool/actor.ts:800 passes the agent allowlist as the spawn whitelist.
+            tools: next.toolAllowlist ? [...next.toolAllowlist] : "INHERIT",
+            model: spawnModel,
+            variant: spawnVariant,
+            ...(forkContext ? { forkContext } : {}),
             background,
             task_id: effectiveTaskId,
             // Step cap: the agent's configured steps; unset means no cap (the loop fallback is Infinity).
@@ -690,10 +861,12 @@ export const SupervisorTool = Tool.define(
           if (op.action === "spawn") {
             return {
               title: "supervisor spawn",
-              metadata: { sessionId: spawnResult.sessionID, sessionID: spawnResult.sessionID, supervisorId: spawnResult.supervisorID, supervisorID: spawnResult.supervisorID, model, background } as Metadata,
+              metadata: { sessionId: spawnResult.sessionID, sessionID: spawnResult.sessionID, supervisorId: spawnResult.supervisorID, supervisorID: spawnResult.supervisorID, model: spawnModel, background } as Metadata,
               output:
                 (taskNotice ? taskNotice + "\n" : "") +
                 (resumeTarget ? resumeNote(resumeTarget.supervisorID, resumeTarget.sessionID) + "\n" : "") +
+                (agentNote ? agentNote + "\n" : "") +
+                (forkNotice ? forkNotice + "\n" : "") +
                 `Background supervisor started. supervisor_id: ${spawnResult.supervisorID}\nThe result will be delivered as a notification when complete.`,
             }
           }
@@ -718,7 +891,15 @@ export const SupervisorTool = Tool.define(
             () =>
               Deferred.await(spawnResult.outcome).pipe(
                 Effect.timeout(op.timeout_ms ?? 600_000),
-                Effect.catchCause(() => Effect.succeed({ status: "timeout" as const })),
+                // Back to mimocode-0.1.12 tool/actor.ts:840. Catching every cause reported a user
+                // interrupt or a defect as "did not complete within timeout".
+                Effect.catchTag("TimeoutError", () =>
+                  Effect.sync(() => {
+                    // Orchestration plan 2b: the child keeps running; its finish now reaches the parent inbox.
+                    handedOffOnTimeout.add(spawnResult.supervisorID)
+                    return { status: "timeout" as const }
+                  }),
+                ),
               ),
             () =>
               Effect.sync(() => {
@@ -736,27 +917,27 @@ export const SupervisorTool = Tool.define(
                 ? JSON.stringify(outcome.structured)
                 : (outcome.finalText ?? "(no output)")
               : outcome.status === "timeout"
-                ? "<timeout>task did not complete within timeout</timeout>"
+                ? // "did not complete" read as stopped; the child keeps running
+                  // (same as mimocode-0.1.12 actor.ts:861), so say so and how to collect it.
+                  "<timeout>still running after the wait timeout; it was not stopped. Its result will arrive in your inbox when it finishes; action=wait collects it sooner, action=cancel stops it.</timeout>"
                 : outcome.status === "cancelled"
                   ? "<cancelled>task was cancelled</cancelled>"
                   : ""
-          const statusAttr =
-            outcome.status === "success"
-              ? (outcome.reportedStatus ?? "unknown")
-              : outcome.status
+          const statusAttr = supervisorResultStatusAttr(outcome)
           const summaryAttr =
             outcome.status === "success" && outcome.reportedSummary
               ? ` summary="${String(outcome.reportedSummary).replace(/\s+/g, " ").replace(/"/g, "'").trim()}"`
               : ""
           return {
             title: "supervisor run",
-            metadata: { sessionId: spawnResult.sessionID, sessionID: spawnResult.sessionID, supervisorId: spawnResult.supervisorID, supervisorID: spawnResult.supervisorID, model, background } as Metadata,
+            metadata: { sessionId: spawnResult.sessionID, sessionID: spawnResult.sessionID, supervisorId: spawnResult.supervisorID, supervisorID: spawnResult.supervisorID, model: spawnModel, background } as Metadata,
             output: [
               ...(taskNotice ? [taskNotice, ""] : []),
               ...(resumeTarget ? [resumeNote(resumeTarget.supervisorID, resumeTarget.sessionID), ""] : []),
+              ...(agentNote ? [agentNote, ""] : []),
               `supervisor_id: ${spawnResult.supervisorID} (for resuming to continue this task if needed)`,
               "",
-              `<supervisor_result status="${statusAttr}"${summaryAttr}>`,
+              `<supervisor_result${statusAttr}${summaryAttr}>`,
               resultText,
               "</supervisor_result>",
             ].join("\n"),

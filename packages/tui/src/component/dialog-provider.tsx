@@ -15,6 +15,7 @@ import { isConsoleManagedProvider } from "../util/provider-origin"
 import { useConnected } from "./use-connected"
 import { useBindings } from "../keymap"
 import { useClipboard } from "../context/clipboard"
+import { providerFilterNotice } from "../util/provider-filter"
 
 const PROVIDER_PRIORITY: Record<string, number> = {
   opencode: 0,
@@ -23,6 +24,18 @@ const PROVIDER_PRIORITY: Record<string, number> = {
   "github-copilot": 3,
   anthropic: 4,
   google: 5,
+}
+
+function authErrorMessage(error: unknown, fallback: string) {
+  if (typeof error !== "object" || !error || !("data" in error)) return fallback
+  const data = error.data
+  if (typeof data !== "object" || !data || !("message" in data)) return fallback
+  const message = data.message
+  return typeof message === "string" && message ? message : fallback
+}
+
+function saveCredentialsNotice(message: string) {
+  return `Could not save credentials: ${message}. Sign-in may not persist; free disk or check permissions.`
 }
 
 const CUSTOM_PROVIDER_OPTION_VALUE = "__opencode_custom_provider__"
@@ -151,72 +164,70 @@ export function createDialogProviderOptions() {
                 label: "API key",
               },
             ]
-            let index: number | null = 0
-            if (methods.length > 1) {
-              index = await new Promise<number | null>((resolve) => {
-                dialog.replace(
-                  () => (
-                    <DialogSelect
-                      title="Select auth method"
-                      options={methods.map((x, index) => ({
-                        title: x.label,
-                        value: index,
-                      }))}
-                      onSelect={(option) => resolve(option.value)}
-                    />
-                  ),
-                  () => resolve(null),
-                )
-              })
-            }
-            if (index == null) return
-            const method = methods[index]
-            if (method.type === "oauth") {
-              let inputs: Record<string, string> | undefined
-              if (method.prompts?.length) {
-                const value = await PromptsMethod({
-                  dialog,
-                  prompts: method.prompts,
-                })
-                if (!value) return
-                inputs = value
-              }
+            // Hordecode-own: auth method and API key are pushed steps, so Esc goes back one step.
+            const chooseMethod = async (index: number) => {
+              const method = methods[index]
+              if (!method) return
+              if (method.type === "oauth") {
+                let inputs: Record<string, string> | undefined
+                if (method.prompts?.length) {
+                  const value = await PromptsMethod({
+                    dialog,
+                    prompts: method.prompts,
+                  })
+                  if (!value) return
+                  inputs = value
+                }
 
-              const result = await sdk.client.provider.oauth.authorize({
-                providerID,
-                method: index,
-                inputs,
-              })
-              if (result.error) {
-                toast.show({
-                  variant: "error",
-                  message: JSON.stringify(result.error),
+                const result = await sdk.client.provider.oauth.authorize({
+                  providerID,
+                  method: index,
+                  inputs,
                 })
-                dialog.clear()
-                return
+                if (result.error) {
+                  toast.show({
+                    variant: "error",
+                    message: JSON.stringify(result.error),
+                  })
+                  dialog.clear()
+                  return
+                }
+                if (result.data?.method === "code") {
+                  dialog.replace(() => (
+                    <CodeMethod providerID={providerID} title={method.label} index={index} authorization={result.data!} />
+                  ))
+                }
+                if (result.data?.method === "auto") {
+                  dialog.replace(() => (
+                    <AutoMethod providerID={providerID} title={method.label} index={index} authorization={result.data!} />
+                  ))
+                }
               }
-              if (result.data?.method === "code") {
-                dialog.replace(() => (
-                  <CodeMethod providerID={providerID} title={method.label} index={index} authorization={result.data!} />
-                ))
-              }
-              if (result.data?.method === "auto") {
-                dialog.replace(() => (
-                  <AutoMethod providerID={providerID} title={method.label} index={index} authorization={result.data!} />
+              if (method.type === "api") {
+                let metadata: Record<string, string> | undefined
+                if (method.prompts?.length) {
+                  const value = await PromptsMethod({ dialog, prompts: method.prompts })
+                  if (!value) return
+                  metadata = value
+                }
+                return dialog.push(() => (
+                  <ApiMethod providerID={providerID} title={method.label} metadata={metadata} />
                 ))
               }
             }
-            if (method.type === "api") {
-              let metadata: Record<string, string> | undefined
-              if (method.prompts?.length) {
-                const value = await PromptsMethod({ dialog, prompts: method.prompts })
-                if (!value) return
-                metadata = value
-              }
-              return dialog.replace(() => (
-                <ApiMethod providerID={providerID} title={method.label} metadata={metadata} />
+            if (methods.length > 1) {
+              return dialog.push(() => (
+                <DialogSelect
+                  title="Select auth method"
+                  options={methods.map((x, index) => ({
+                    title: x.label,
+                    value: index,
+                  }))}
+                  onSelect={(option) => void chooseMethod(option.value)}
+                />
               ))
             }
+            return chooseMethod(0)
           },
         }
       }),
@@ -271,15 +282,24 @@ function AutoMethod(props: AutoMethodProps) {
       toast.show({
         variant: "error",
         message:
-          "name" in result.error && result.error.name === "ProviderAuthOauthCallbackFailed"
-            ? "OAuth authorization failed. Try /connect again."
-            : JSON.stringify(result.error),
+          "name" in result.error && result.error.name === "ProviderAuthStorageFailed"
+            ? saveCredentialsNotice(authErrorMessage(result.error, "unknown error"))
+            : "name" in result.error && result.error.name === "ProviderAuthOauthCallbackFailed"
+              ? ("data" in result.error && typeof result.error.data === "object" && result.error.data && "message" in result.error.data && typeof result.error.data.message === "string" && result.error.data.message) ||
+                "OAuth authorization failed. Try /connect again."
+              : JSON.stringify(result.error),
       })
       dialog.clear()
       return
     }
     await sdk.client.instance.dispose()
     await sync.bootstrap()
+    const notice = providerFilterNotice(sync.data.config, props.providerID)
+    if (notice) {
+      toast.show({ variant: "info", message: notice })
+      dialog.clear()
+      return
+    }
     dialog.replace(() => <DialogModel providerID={props.providerID} />)
   })
 
@@ -294,7 +314,7 @@ function AutoMethod(props: AutoMethodProps) {
         </text>
       </box>
       <box gap={1}>
-        <Link href={props.authorization.url} fg={theme.primary} />
+        <Link href={props.authorization.url} fg={theme.primaryText} />
         <text fg={theme.textMuted}>{props.authorization.instructions}</text>
       </box>
       <text fg={theme.textMuted}>Waiting for authorization…</text>
@@ -316,7 +336,8 @@ function CodeMethod(props: CodeMethodProps) {
   const sdk = useSDK()
   const sync = useSync()
   const dialog = useDialog()
-  const [error, setError] = createSignal(false)
+  const toast = useToast()
+  const [error, setError] = createSignal<string | null>(null)
 
   return (
     <DialogPrompt
@@ -331,17 +352,27 @@ function CodeMethod(props: CodeMethodProps) {
         if (!error) {
           await sdk.client.instance.dispose()
           await sync.bootstrap()
+          const notice = providerFilterNotice(sync.data.config, props.providerID)
+          if (notice) {
+            toast.show({ variant: "info", message: notice })
+            dialog.clear()
+            return
+          }
           dialog.replace(() => <DialogModel providerID={props.providerID} />)
           return
         }
-        setError(true)
+        setError(
+          "name" in error && error.name === "ProviderAuthStorageFailed"
+            ? saveCredentialsNotice(authErrorMessage(error, "unknown error"))
+            : authErrorMessage(error, "Invalid code"),
+        )
       }}
       description={() => (
         <box gap={1}>
           <text fg={theme.textMuted}>{props.authorization.instructions}</text>
-          <Link href={props.authorization.url} fg={theme.primary} />
+          <Link href={props.authorization.url} fg={theme.primaryText} />
           <Show when={error()}>
-            <text fg={theme.error}>Invalid code</text>
+            <text fg={theme.error}>{error()}</text>
           </Show>
         </box>
       )}
@@ -364,7 +395,7 @@ function ApiMethod(props: ApiMethodProps) {
 
   return (
     <DialogPrompt
-      title={props.title}
+      title={`${sync.data.provider_next.all.find((item) => item.id === props.providerID)?.name ?? props.providerID}: ${props.title}`}
       placeholder="API key"
       description={() =>
         ({
@@ -375,7 +406,7 @@ function ApiMethod(props: ApiMethodProps) {
                 key.
               </text>
               <text fg={theme.text}>
-                Go to <span style={{ fg: theme.primary }}>https://opencode.ai/console/account#api-keys</span> to get a key
+                Go to <span style={{ fg: theme.primaryText }}>https://opencode.ai/console/account#api-keys</span> to get a key
               </text>
             </box>
           ),
@@ -386,7 +417,7 @@ function ApiMethod(props: ApiMethodProps) {
                 with generous usage limits.
               </text>
               <text fg={theme.text}>
-                Go to <span style={{ fg: theme.primary }}>https://opencode.ai/go</span> and enable OpenCode Go
+                Go to <span style={{ fg: theme.primaryText }}>https://opencode.ai/go</span> and enable OpenCode Go
               </text>
             </box>
           ),
@@ -394,7 +425,7 @@ function ApiMethod(props: ApiMethodProps) {
       }
       onConfirm={async (value) => {
         if (!value) return
-        await sdk.client.auth.set({
+        const result = await sdk.client.auth.set({
           providerID: props.providerID,
           auth: {
             type: "api",
@@ -402,8 +433,21 @@ function ApiMethod(props: ApiMethodProps) {
             ...(props.metadata ? { metadata: props.metadata } : {}),
           },
         })
+        if (result.error) {
+          toast.show({
+            variant: "error",
+            message: saveCredentialsNotice(authErrorMessage(result.error, "unknown error")),
+          })
+          return
+        }
         await sdk.client.instance.dispose()
         await sync.bootstrap()
+        const notice = providerFilterNotice(sync.data.config, props.providerID)
+        if (notice) {
+          toast.show({ variant: "info", message: notice })
+          dialog.clear()
+          return
+        }
         if (props.custom && !sync.data.provider_next.all.some((provider) => provider.id === props.providerID)) {
           toast.show({
             variant: "info",

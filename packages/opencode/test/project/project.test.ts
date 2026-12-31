@@ -15,6 +15,7 @@ import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { ProjectV2 } from "@opencode-ai/core/project"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { testEffect } from "../lib/effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -145,6 +146,25 @@ describe("Project.fromDirectory", () => {
       const tmp = yield* tmpdirScoped()
       const result = yield* project.fromDirectory(tmp)
       expect(result.project.id).toBe(ProjectV2.ID.global)
+    }),
+  )
+
+  it.live("HORDECODE_DISABLE_GIT treats the directory as global without vcs", () =>
+    Effect.gen(function* () {
+      const project = yield* Project.Service
+      const tmp = yield* tmpdirScoped({ git: true })
+      const original = Flag.HORDECODE_DISABLE_GIT
+      Flag.HORDECODE_DISABLE_GIT = true
+      try {
+        const result = yield* project.fromDirectory(tmp)
+
+        expect(result.project.id).toBe(ProjectV2.ID.global)
+        expect(result.project.vcs).toBeUndefined()
+        expect(result.project.worktree).toBe(tmp)
+        expect(result.sandbox).toBe(tmp)
+      } finally {
+        Flag.HORDECODE_DISABLE_GIT = original
+      }
     }),
   )
 

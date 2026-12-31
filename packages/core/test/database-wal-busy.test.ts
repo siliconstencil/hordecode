@@ -7,7 +7,7 @@ import { layer as sqliteLayer } from "#sqlite"
 import { Database } from "@opencode-ai/core/database/database"
 import { tmpdir } from "./fixture/tmpdir"
 
-// MRACE: a concurrent first start holds the write lock while the file is still
+// A concurrent first start holds the write lock while the file is still
 // in DELETE journal mode. The journal mode switch then blocks for seconds and
 // fails, so the effect path must not repeat it: the native connection layer
 // already switches the file with fail-fast semantics.

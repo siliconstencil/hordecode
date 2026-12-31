@@ -1,6 +1,7 @@
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
 import { HordecodeLogo } from "../component/logo"
+import { HomeBackground } from "../component/background-image" // Home background from kv background_image (MiMo 0.1.12 home.tsx:37-39,88-96).
 import { StarryBackground } from "../component/starry-background"
 import { useVisualMode } from "../context/visual"
 import { useSync } from "../context/sync"
@@ -28,6 +29,8 @@ export function Home() {
   const route = useRouteData("home")
   const promptRef = usePromptRef()
   const [ref, setRef] = createSignal<PromptRef | undefined>()
+  // Default starfield stays hidden only while a background image is active (MiMo 0.1.12 home.tsx:37-39,88-96).
+  const [backgroundReady, setBackgroundReady] = createSignal(false)
   const args = useArgs()
   const local = useLocal()
   const editor = useEditorContext()
@@ -72,8 +75,13 @@ export function Home() {
 
   return (
     <>
-      <StarryBackground animated={visual.motion} />
+      {/* default starfield renders only when no background image is active (MiMo 0.1.12 home.tsx:37-39,88-96). */}
+      <Show when={!backgroundReady()}>
+        <StarryBackground animated={visual.motion} />
+      </Show>
       <HomeSessionDestinationProvider>
+        {/* background layer paints behind home content (MiMo 0.1.12 home.tsx:37-39,88-96). */}
+        <HomeBackground showFallback={false} onReady={setBackgroundReady} animated={visual.motion} />
       <box flexGrow={1} alignItems="center" paddingLeft={2} paddingRight={2} zIndex={1}>
         <box flexGrow={1} minHeight={0} />
         <box height={4} minHeight={0} flexShrink={1} />

@@ -15,6 +15,8 @@ export function DialogStatus() {
   const { theme } = useTheme()
   const dialog = useDialog()
 
+  // Surface the event-stream connection state (opencode 1.19.6 packages/tui/src/component/dialog-status.tsx:12-25).
+  const connection = createMemo(() => sdk.connection)
   const enabledFormatters = createMemo(() => sync.data.formatter.filter((f) => f.enabled))
 
   // Hordecode: OpenTelemetry targets come from the server, not this process's env (horde attach).
@@ -66,6 +68,25 @@ export function DialogStatus() {
           esc
         </text>
       </box>
+      <box flexDirection="row" gap={1}>
+        <text fg={theme.textMuted}>Event stream</text>
+        <text
+          fg={
+            connection() === "connected"
+              ? theme.success
+              : connection() === "disconnected"
+                ? theme.error
+                : theme.warning
+          }
+        >
+          <Switch>
+            <Match when={connection() === "connected"}>Connected</Match>
+            <Match when={connection() === "connecting"}>Connecting</Match>
+            <Match when={connection() === "reconnecting"}>Reconnecting</Match>
+            <Match when={connection() === "disconnected"}>Disconnected</Match>
+          </Switch>
+        </text>
+      </box>
       <Show when={Object.keys(sync.data.mcp).length > 0} fallback={<text fg={theme.text}>No MCP Servers</text>}>
         <box>
           <text fg={theme.text}>{Object.keys(sync.data.mcp).length} MCP Servers</text>
@@ -79,6 +100,7 @@ export function DialogStatus() {
                       {
                         connected: theme.success,
                         failed: theme.error,
+                        pending: theme.warning,
                         disabled: theme.textMuted,
                         needs_auth: theme.warning,
                         needs_client_registration: theme.error,
@@ -94,6 +116,7 @@ export function DialogStatus() {
                     <Switch fallback={item.status}>
                       <Match when={item.status === "connected"}>Connected</Match>
                       <Match when={item.status === "failed" && item}>{(val) => val().error}</Match>
+                      <Match when={item.status === "pending"}>Connecting</Match>
                       <Match when={item.status === "disabled"}>Disabled in configuration</Match>
                       <Match when={(item.status as string) === "needs_auth"}>
                         Needs authentication (run: hordecode mcp auth {key})

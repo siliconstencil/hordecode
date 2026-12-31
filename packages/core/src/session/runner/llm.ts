@@ -202,8 +202,13 @@ const layer = Layer.effect(
       const context = entries.map((entry) => entry.message)
       const maxSteps = steps ?? agent.info?.steps ?? Infinity
       const isLastStep = currentStep >= maxSteps
-      const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions)
-      const promptCacheKey = /^ses_[0-9a-f]{64}$/.test(session.id) ? session.id.slice(4) : session.id
+      // Follows opencode 2.5.0 session/runner/llm.ts:322-326: keep the tool definitions on
+      // the final step so the provider's cached prefix still matches; toolChoice none blocks calls.
+      const toolMaterialization = yield* tools.materialize(agent.info?.permissions)
+      // Follows opencode 2.5.0 session/affinity.ts:6-8: child sessions
+      // share the parent's prompt cache key.
+      const cacheSessionID = session.parentID ?? session.id
+      const promptCacheKey = /^ses_[0-9a-f]{64}$/.test(cacheSessionID) ? cacheSessionID.slice(4) : cacheSessionID
       const request = LLM.request({
         model,
         http: {
@@ -252,7 +257,8 @@ const layer = Layer.effect(
             }
             yield* publish(event)
             if (event.type !== "tool-call" || event.providerExecuted) return
-            if (!toolMaterialization) {
+            // Definitions stay on the final step so the cached prefix matches, but no call runs there.
+            if (!toolMaterialization || isLastStep) {
               yield* withPublication(publisher.failUnsettledTools("Tools are disabled after the maximum agent steps"))
               return
             }

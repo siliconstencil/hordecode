@@ -6,6 +6,8 @@ import { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH, parseRedirectUri } from "./oa
 const OAUTH_CALLBACK_HOST = "127.0.0.1"
 
 // Current callback server configuration (may differ from defaults if custom redirectUri is used)
+const PORT_WAIT_MS = 3_000
+
 let currentPort = OAUTH_CALLBACK_PORT
 let currentPath = OAUTH_CALLBACK_PATH
 
@@ -113,9 +115,15 @@ export async function ensureRunning(redirectUri?: string): Promise<void> {
 
   if (server) return
 
-  const running = await isPortInUse(port)
-  if (running) {
-    return
+  // Another process there would get this sign-in's answer; opencode 1.19.6 went on and the user waited five minutes for
+  // nothing. A second Hordecode may just be finishing its own sign-in.
+  const end = Date.now() + PORT_WAIT_MS
+  while (await isPortInUse(port)) {
+    if (Date.now() >= end)
+      throw new Error(
+        `Port ${port} for the sign-in answer is in use, probably by a sign-in in another Hordecode window. Finish that one and try again, or set "oauth": { "callbackPort": <free port> } for this server.`,
+      )
+    await new Promise((resolve) => setTimeout(resolve, 250))
   }
 
   currentPort = port
@@ -126,7 +134,10 @@ export async function ensureRunning(redirectUri?: string): Promise<void> {
     server!.listen(currentPort, OAUTH_CALLBACK_HOST, () => {
       resolve()
     })
-    server!.on("error", reject)
+    server!.on("error", (error) => {
+      server = undefined
+      reject(error)
+    })
   })
 }
 

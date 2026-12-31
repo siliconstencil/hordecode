@@ -340,7 +340,7 @@ describe("PermissionV2", () => {
   )
 })
 
-describe("PermissionSaved directory keying (SX2-A)", () => {
+describe("PermissionSaved directory keying", () => {
   it.effect("scopes a non-git grant to the exact directory", () =>
     Effect.gen(function* () {
       yield* setup()

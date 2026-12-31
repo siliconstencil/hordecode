@@ -37,10 +37,11 @@ Required. Every finding must reference a source row. `research:tdd` checks this.
 ## Rules
 
 1. **ONE-SHOT**: write the full report in a single pass. No section-by-section parallel writing.
-2. **Citation required**: no claim without a source reference.
-3. **UNCORROBORATED preserved**: flagged claims from VERIFY phase carry through.
-4. **Evidence policy**: legacy databank not citable; academic/official preferred.
-5. **ASCII-only**: no emoji, no non-Latin characters in system artifacts.
+2. **Citation required**: no claim without a source reference. Every `[n]` marker must resolve through the Sources list to a Gate A evidence record whose quote supports the final sentence; numerals in the sentence must occur in that quote.
+3. **Unverified references**: a source whose URL was unreachable at Gate A, or any claim without PASS support, must be rendered with `[UNVERIFIED]` next to its marker (`[n] [UNVERIFIED]`) and listed as unverified in the citation table. Never present it as verified.
+4. **UNCORROBORATED preserved**: flagged claims from VERIFY phase carry through.
+5. **Evidence policy**: legacy databank not citable; academic/official preferred.
+6. **ASCII-only**: no emoji, no non-Latin characters in system artifacts.
 
 ## Output
 
@@ -50,6 +51,7 @@ Write `findings/<run-id>/report.md`; that file is the final report and the only 
 
 - Citation table present: PASS
 - Every finding has at least 1 source: PASS
+- Live Gate B (`research-cite.sh`): every `[n]` resolves to a verified evidence record, every final sentence is supported by the cited quote, unverified references are labeled `[UNVERIFIED]`; recall and precision are recorded in `cite-audit.md`
 - Exit code: 0 (pass) or 1 (fail)
 
 Mechanical gate (run it; the checks above are not self-enforcing): write

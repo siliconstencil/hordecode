@@ -1,4 +1,7 @@
 import { describe, expect } from "bun:test"
+import fs from "fs/promises"
+import path from "path"
+import { memoryPath, projectMemoryKey } from "@opencode-ai/core/session/checkpoint-paths"
 import { Project } from "@/project/project"
 import { Database } from "@opencode-ai/core/database/database"
 import { eq } from "drizzle-orm"
@@ -75,6 +78,12 @@ describe("migrateFromGlobal", () => {
       const id = legacySessionID()
       yield* seed({ id, dir: tmp, project: ProjectV2.ID.global })
 
+      // What was remembered while the folder had no commit yet (the key is made from the path)
+      const before = path.dirname(memoryPath(projectMemoryKey({ projectID: ProjectV2.ID.global, directory: tmp })))
+      yield* Effect.promise(() => fs.mkdir(path.join(before, "rule"), { recursive: true }))
+      yield* Effect.promise(() => fs.writeFile(path.join(before, "MEMORY.md"), "early decision"))
+      yield* Effect.promise(() => fs.writeFile(path.join(before, "rule/add-1.md"), "early rule"))
+
       // 3. Make a commit so the project gets a real ID
       yield* Effect.promise(() => $`git commit --allow-empty -m "root"`.cwd(tmp).quiet())
 
@@ -87,6 +96,11 @@ describe("migrateFromGlobal", () => {
       )
       expect(row).toBeDefined()
       expect(row!.project_id).toBe(real.id)
+
+      // 5. So should the memory
+      const after = path.dirname(memoryPath(real.id))
+      expect(yield* Effect.promise(() => Bun.file(path.join(after, "MEMORY.md")).text())).toBe("early decision")
+      expect(yield* Effect.promise(() => Bun.file(path.join(after, "rule/add-1.md")).text())).toBe("early rule")
     }),
   )
 

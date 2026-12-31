@@ -1,3 +1,4 @@
+import { DiskFull } from "@opencode-ai/core/util/disk-full"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { errorFormat } from "@/util/error"
 import { isRecord } from "@/util/record"
@@ -44,10 +45,13 @@ export function FormatError(input: unknown): string | undefined {
     return stringField(input, "message") ?? ""
   }
 
+  const full = DiskFull.message(input)
+  if (full) return full
+
   // MCPFailed: { name: string }
   if (NamedError.hasName(input, "MCPFailed")) {
     const data = isRecord(input) && isRecord(input.data) ? stringField(input.data, "name") : undefined
-    return `MCP server "${data}" failed. Note, opencode does not support MCP authentication yet.`
+    return `MCP server "${data}" failed. Run \`hordecode mcp list\` to see its state.`
   }
 
   // AccountServiceError, AccountTransportError: TaggedErrorClass
@@ -58,14 +62,21 @@ export function FormatError(input: unknown): string | undefined {
   // ProviderModelNotFoundError: { providerID: string, modelID: string, suggestions?: string[] }
   const providerModelNotFound = configData(input, "ProviderModelNotFoundError")
   if (providerModelNotFound) {
+    const filteredBy = stringField(providerModelNotFound, "filteredBy")
+    if (filteredBy)
+      return `Model ${stringField(providerModelNotFound, "providerID")}/${stringField(providerModelNotFound, "modelID")} is not available. ${filteredBy}`
+    if (providerModelNotFound.needsCredentials === true) {
+      const providerID = stringField(providerModelNotFound, "providerID")
+      return `Model ${providerID}/${stringField(providerModelNotFound, "modelID")} needs credentials. Run /connect ${providerID}.`
+    }
     const suggestions = Array.isArray(providerModelNotFound.suggestions)
       ? providerModelNotFound.suggestions.filter((x) => typeof x === "string")
       : []
     return [
       `Model not found: ${stringField(providerModelNotFound, "providerID")}/${stringField(providerModelNotFound, "modelID")}`,
       ...(suggestions.length ? ["Did you mean: " + suggestions.join(", ")] : []),
-      `Try: \`opencode models\` to list available models`,
-      `Or check your config (opencode.json) provider/model names`,
+      `Try: \`hordecode models\` to list available models`,
+      `Or check your config (hordecode.json) provider/model names`,
     ].join("\n")
   }
 
@@ -108,7 +119,7 @@ export function FormatError(input: unknown): string | undefined {
     return [
       `Failed to load remote config${remote ? ` from ${remote}` : ""}: the server returned a login page instead of JSON.`,
       `Authentication is missing or has expired (the endpoint is likely behind an SSO or identity-aware proxy).`,
-      ...(url ? [`Run \`opencode auth login ${url}\` to re-authenticate.`] : []),
+      ...(url ? [`Run \`hordecode auth login ${url}\` to re-authenticate.`] : []),
     ].join("\n")
   }
 

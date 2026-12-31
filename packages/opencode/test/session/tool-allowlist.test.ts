@@ -123,7 +123,7 @@ async function resolveAs(
 }
 
 describe("checkpoint-writer tool contract at execution", () => {
-  const contract = ["read", "write", "edit", "glob", "grep", "task"]
+  const contract = ["read", "write", "edit", "apply_patch", "glob", "grep", "task"]
 
   it("refuses bash, multiedit and supervisor with a model-visible error", async () => {
     const calls: string[] = []
@@ -136,7 +136,7 @@ describe("checkpoint-writer tool contract at execution", () => {
     }
   })
 
-  it("still executes read, write, edit, glob, grep and task", async () => {
+  it("still executes read, write, edit, apply_patch, glob, grep and task", async () => {
     const calls: string[] = []
     const { run } = await resolveAs("checkpoint-writer", contract, undefined, calls)
     for (const tool of contract) {

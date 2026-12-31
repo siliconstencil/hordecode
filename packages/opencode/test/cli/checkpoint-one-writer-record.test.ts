@@ -217,8 +217,10 @@ describe("checkpoint one writer record", () => {
           "the writer never left the writers map",
         )
 
-        // A advanced the watermark, so B needs a newer delta to cover.
-        yield* Effect.sync(() => appendAssistantMessage(sessionID))
+        // A advanced the watermark, so B needs new work before the recent tail that the boundary keeps out.
+        yield* Effect.sync(() => {
+          for (let i = 0; i < 3; i++) appendAssistantMessage(sessionID, "new work ".repeat(6_000))
+        })
         expect(yield* svc.tryStartCheckpointWriter({ sessionID, model, promptOps: promptOps as never })).toBe("started")
         expect(spawnedAt(1)).toBeDefined()
         expect((yield* Fiber.join(waiter)).outcome).toBe("success")
@@ -257,7 +259,7 @@ describe("checkpoint one writer record", () => {
   })
 
   it("9. an interrupt between the spawn return and the handoff keeps the live writer's record", async () => {
-    // J open decision [7], reports/0.1.6/j-cleanup-batch.md: an interrupt that
+    // An interrupt that
     // lands after `supervisor.spawn` returns but before `handedOff = true`
     // must not reach the refusal finalizer -- the writer is live and billed,
     // and its settle watcher has to exist or the record settles as "failure"

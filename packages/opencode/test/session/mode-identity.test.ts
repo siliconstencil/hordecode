@@ -109,15 +109,16 @@ function makeCtx(): InstanceContext {
 }
 
 describe("applyHarnessInjection", () => {
+  const store = { updatePart: <T extends object>(part: T) => Effect.succeed(part) } as never
   test("injects research prompt for research agent, not harness prompt", async () => {
     const msgs: MessageV2.WithParts[] = [makeV2UserMsg("research")]
     const agent = makeAgent({ name: "research", skillPipeline: "research" })
     const ctx = makeCtx()
 
-    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, {} as any, ctx))
+    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, {} as any, ctx, store))
 
     expect(msgs).toHaveLength(1)
-    const firstPart = msgs[0].parts[0]
+    const firstPart = msgs[0].parts.at(-1)!
     expect(firstPart.type).toBe("text")
     if (firstPart.type !== "text") throw new Error("expected text part")
 
@@ -125,6 +126,9 @@ describe("applyHarnessInjection", () => {
     // Research-specific content must be present
     expect(text).toContain("Research Pipeline Sequence")
     expect(text).toContain("research:ask")
+    expect(text).toContain(
+      "Research pipeline: ask -> scope -> plan -> gather -> verify -> filter -> synthesize -> decide -> eval (research:* skills); write all outputs under findings/<run-id>/ in the project root.",
+    )
     // Harness-specific content must NOT be present
     expect(text).not.toContain("Pipeline Stage Sequence")
     expect(text).not.toContain("harness:plan")
@@ -136,7 +140,7 @@ describe("applyHarnessInjection", () => {
     const agent = makeAgent({ name: "build" })
     const ctx = makeCtx()
 
-    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, {} as any, ctx))
+    await Effect.runPromise(applyHarnessInjection(msgs, agent as any, {} as any, ctx, store))
 
     expect(msgs).toHaveLength(1)
     expect(msgs[0].parts).toHaveLength(1)
@@ -174,7 +178,7 @@ describe("SessionReminders.apply", () => {
         description: "Research mode for deep analysis",
         skillPipeline: "research",
       })
-      const session = { id: SESSION_ID } as any
+      const session = { id: SESSION_ID, time: { created: 0, updated: 0 } } as any
 
       const result = yield* SessionReminders.apply({ messages, agent, session })
 
@@ -205,7 +209,7 @@ describe("SessionReminders.apply", () => {
         description: "Research mode for deep analysis",
         skillPipeline: "research",
       })
-      const session = { id: SESSION_ID } as any
+      const session = { id: SESSION_ID, time: { created: 0, updated: 0 } } as any
 
       const result = yield* SessionReminders.apply({ messages, agent, session })
 
@@ -231,7 +235,7 @@ describe("SessionReminders.apply", () => {
         description: "Harness mode for planning and execution",
         skillPipeline: "harness",
       })
-      const session = { id: SESSION_ID } as any
+      const session = { id: SESSION_ID, time: { created: 0, updated: 0 } } as any
 
       const result = yield* SessionReminders.apply({ messages, agent, session })
 

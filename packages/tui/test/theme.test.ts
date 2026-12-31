@@ -4,6 +4,7 @@ import path from "node:path"
 import type { TerminalColors } from "@opentui/core"
 import { DEFAULT_THEMES, addTheme, allThemes, hasTheme, resolveTheme, terminalMode } from "../src/theme"
 import { discoverThemes } from "../src/context/theme"
+import { agentColor } from "../src/context/local"
 import { tmpdir } from "./fixture/fixture"
 
 test("addTheme writes into module theme store", () => {
@@ -79,3 +80,101 @@ test("custom theme precedence follows directory order", async () => {
 
   await expect(discoverThemes([global, project])).resolves.toEqual({ custom: { source: "project" } })
 })
+
+function lum(c: { r: number; g: number; b: number }) {
+  const f = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+function ratio(a: { r: number; g: number; b: number }, b: { r: number; g: number; b: number }) {
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p)
+  return (x + 0.05) / (y + 0.05)
+}
+
+for (const mode of ["dark", "light"] as const) {
+  test(`hordecode ${mode}: text and agent colours reach 4.5:1 on the background`, () => {
+    const t = resolveTheme(DEFAULT_THEMES.hordecode, mode)
+    for (const key of [
+      "primaryText",
+      "advisor",
+      "agentBuild",
+      "agentPlan",
+      "agentResearch",
+      "agentMax",
+      "info",
+      "success",
+      "warning",
+      "error",
+      "text",
+      "textMuted",
+      "markdownHeading",
+      "syntaxKeyword",
+    ] as const) {
+      expect([key, ratio(t[key]!, t.background) >= 4.5]).toEqual([key, true])
+    }
+  })
+  test(`hordecode ${mode}: syntaxFunction and syntaxVariable are distinct and reach 4.5:1`, () => {
+    const t = resolveTheme(DEFAULT_THEMES.hordecode, mode)
+    expect([t.syntaxFunction.r, t.syntaxFunction.g, t.syntaxFunction.b]).not.toEqual([
+      t.syntaxVariable.r,
+      t.syntaxVariable.g,
+      t.syntaxVariable.b,
+    ])
+    expect(["syntaxFunction", ratio(t.syntaxFunction, t.background) >= 4.5]).toEqual(["syntaxFunction", true])
+    expect(["syntaxVariable", ratio(t.syntaxVariable, t.background) >= 4.5]).toEqual(["syntaxVariable", true])
+  })
+}
+
+test("primaryText and advisor fall back to primary and accent for other themes", () => {
+  const t = resolveTheme(DEFAULT_THEMES.dracula, "dark")
+  expect(t.primaryText).toEqual(t.primary)
+  expect(t.advisor).toEqual(t.accent)
+  expect(t.agentBuild).toBeUndefined()
+  expect(t.agentPlan).toBeUndefined()
+  expect(t.agentResearch).toBeUndefined()
+  expect(t.agentMax).toBeUndefined()
+})
+
+const roleAgents = [
+  { name: "build", color: "agentBuild" },
+  { name: "explore" },
+  { name: "general" },
+  { name: "harness", color: "primary" },
+  { name: "max", color: "agentMax" },
+  { name: "plan", color: "agentPlan" },
+  { name: "research", color: "agentResearch" },
+]
+
+const roleAgentsWithoutMax = roleAgents.filter((agent) => agent.name !== "max")
+
+for (const [themeName, json] of Object.entries(DEFAULT_THEMES)) {
+  if (themeName === "hordecode") continue
+  for (const mode of ["dark", "light"] as const) {
+    test(`${themeName} ${mode}: agent role colours keep the 1.19.6 selection`, () => {
+      const t = resolveTheme(json, mode)
+      expect({
+        build: agentColor(t, roleAgents, "build"),
+        plan: agentColor(t, roleAgents, "plan"),
+        research: agentColor(t, roleAgents, "research"),
+        max: agentColor(t, roleAgents, "max"),
+        harness: agentColor(t, roleAgents, "harness"),
+      }).toEqual({
+        build: t.secondary,
+        plan: t.error,
+        research: t.accent,
+        max: t.primary,
+        harness: t.primary,
+      })
+      expect({
+        build: agentColor(t, roleAgentsWithoutMax, "build"),
+        plan: agentColor(t, roleAgentsWithoutMax, "plan"),
+        research: agentColor(t, roleAgentsWithoutMax, "research"),
+        harness: agentColor(t, roleAgentsWithoutMax, "harness"),
+      }).toEqual({
+        build: t.secondary,
+        plan: t.primary,
+        research: t.accent,
+        harness: t.primary,
+      })
+    })
+  }
+}

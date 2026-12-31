@@ -322,7 +322,7 @@ const fuzzyReplace = (content: string, oldString: string, newString: string, rep
     for (const search of replacer(content, oldString)) {
       const index = content.indexOf(search)
       if (index === -1) continue
-      if (replaceAll) return content.replaceAll(search, newString)
+      if (replaceAll) return content.replaceAll(search, () => newString)
       const lastIndex = content.lastIndexOf(search)
       if (index !== lastIndex) continue
       return content.substring(0, index) + newString + content.substring(index + search.length)
@@ -438,8 +438,8 @@ const layer = Layer.effectDiscard(
 
                 const replaced =
                   input.replaceAll === true
-                    ? source.text.replaceAll(matchedString, newString)
-                    : source.text.replace(matchedString, newString)
+                    ? source.text.replaceAll(matchedString, () => newString)
+                    : source.text.replace(matchedString, () => newString)
                 const counts = diffLines(source.text, replaced).reduce(
                   (result, item) => ({
                     additions: result.additions + (item.added ? (item.count ?? 0) : 0),

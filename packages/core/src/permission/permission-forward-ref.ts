@@ -16,6 +16,8 @@ type Decision = "allow" | "deny"
 type PendingRec = {
   childSessionID: string
   parentSessionID: string
+  permission?: string
+  patterns?: readonly string[]
   resolve: (decision: Decision) => void
 }
 
@@ -47,6 +49,13 @@ export const forwardRef = {
     if (!set) return false
     return set.has(childSessionID) || set.has("*")
   },
+  // Hordecode: grants are standing permissions too, so /approvals lists and withdraws them.
+  grantTargets(): string[] {
+    return [...new Set([...grants.values()].flatMap((set) => [...set]))]
+  },
+  revokeGrant(target: string) {
+    for (const set of grants.values()) set.delete(target)
+  },
   clearGrantsForParent(parentSessionID: string) {
     grants.delete(parentSessionID)
   },
@@ -70,6 +79,10 @@ export const forwardRef = {
   getParentGrants(parentSessionID: string): ParentGrantSnapshot | undefined {
     return parentGrants.get(parentSessionID)
   },
+  // A withdrawn "Allow always" must also leave the snapshots, or background children keep it until the parent asks again.
+  revokeApproved(match: (rule: Rule) => boolean) {
+    for (const snapshot of parentGrants.values()) snapshot.approved = snapshot.approved.filter((rule) => !match(rule))
+  },
   clearParentGrants(parentSessionID: string) {
     parentGrants.delete(parentSessionID)
   },
@@ -88,9 +101,10 @@ export const forwardRef = {
   // Resolve the child's current pending forwarded ask (allow/deny) via the bound
   // resolver, then drop the record. Returns true if there was one to resolve.
   // Idempotent: a second call (or after a direct user reply cleared it) no-ops.
-  resolve(childSessionID: string, decision: Decision): boolean {
+  // With a request id only that request is answered: the child may have moved on to another question meanwhile.
+  resolve(childSessionID: string, decision: Decision, requestID?: string): boolean {
     const found = this.findPendingByChild(childSessionID)
-    if (!found) return false
+    if (!found || (requestID !== undefined && found.requestID !== requestID)) return false
     found.rec.resolve(decision)
     pending.delete(found.requestID)
     return true

@@ -3,7 +3,7 @@ import { spawn } from "child_process"
 import fs from "fs/promises"
 import path from "path"
 import os from "os"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Fiber } from "effect"
 import { testEffect } from "../lib/effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -358,6 +358,35 @@ describe("util.effect-flock", () => {
   )
 
   it.live(
+    "honors a per-call bounded wait",
+    () =>
+      Effect.promise(async () => {
+        const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "eflock-timeout-"))
+        const dir = path.join(tmp, "locks")
+        const ready = path.join(tmp, "ready")
+        const proc = spawnWorker({ key: "eflock:timeout", dir, ready, holdMs: 120_000 })
+
+        try {
+          await waitForFile(ready, 5_000)
+          const started = Date.now()
+          const exit = await Effect.runPromise(
+            Effect.gen(function* () {
+              const flock = yield* EffectFlock.Service
+              return yield* flock.withLock(Effect.void, "eflock:timeout", dir, 100).pipe(Effect.exit)
+            }).pipe(Effect.provide(testLayer)),
+          )
+          expect(Exit.isFailure(exit)).toBe(true)
+          expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "").toContain("LockTimeoutError")
+          expect(Date.now() - started).toBeLessThan(3_000)
+        } finally {
+          await stopWorker(proc).catch(() => {})
+          await fs.rm(tmp, { recursive: true, force: true })
+        }
+      }),
+    30_000,
+  )
+
+  it.live(
     "recovers after a crashed lock owner",
     () =>
       Effect.promise(async () => {
@@ -388,5 +417,52 @@ describe("util.effect-flock", () => {
         }
       }),
     30_000,
+  )
+})
+
+// Hordecode-own; extends the file-tool memory lock to shell.
+describe("EffectFlock shared/exclusive", () => {
+  const it = testEffect(AppNodeBuilder.build(LayerNode.group([EffectFlock.node])))
+  const dirFor = () => fs.mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "rwflock-"))
+
+  it.live("shared holders overlap", () =>
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const dir = yield* Effect.promise(dirFor)
+      const hold = flock.withSharedLock(Effect.sleep("500 millis"), "k", dir, 5000)
+      const t0 = Date.now()
+      yield* Effect.all([hold, hold, hold], { concurrency: "unbounded" })
+      expect(Date.now() - t0).toBeLessThan(1200)
+    }),
+  )
+
+  it.live("exclusive waits for shared and shared waits for exclusive", () =>
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const dir = yield* Effect.promise(dirFor)
+      const log: string[] = []
+      const shared = (n: string, ms: number) =>
+        flock.withSharedLock(Effect.sync(() => log.push(n + "+")).pipe(Effect.andThen(Effect.sleep(`${ms} millis`)), Effect.andThen(Effect.sync(() => log.push(n + "-")))), "k", dir, 5000)
+      const excl = flock.withExclusiveLock(Effect.sync(() => log.push("X+")).pipe(Effect.andThen(Effect.sleep("300 millis")), Effect.andThen(Effect.sync(() => log.push("X-")))), "k", dir, 5000)
+      const a = yield* Effect.forkChild(shared("A", 600))
+      yield* Effect.sleep("100 millis")
+      const x = yield* Effect.forkChild(excl)
+      yield* Effect.sleep("100 millis")
+      const b = yield* Effect.forkChild(shared("B", 50))
+      yield* Effect.all([Fiber.await(a), Fiber.await(x), Fiber.await(b)])
+      expect(log).toEqual(["A+", "A-", "X+", "X-", "B+", "B-"])
+    }),
+  )
+
+  it.live("exclusive times out while a shared holder lives", () =>
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const dir = yield* Effect.promise(dirFor)
+      const a = yield* Effect.forkChild(flock.withSharedLock(Effect.sleep("1500 millis"), "k", dir, 5000))
+      yield* Effect.sleep("150 millis")
+      const exit = yield* Effect.exit(flock.withExclusiveLock(Effect.void, "k", dir, 400))
+      expect(Exit.isFailure(exit)).toBe(true)
+      yield* Fiber.await(a)
+    }),
   )
 })

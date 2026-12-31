@@ -19,10 +19,36 @@ const McpResult = Schema.Struct({
 
 const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(McpResult))
 
+// Hordecode: a JSON-RPC error body (HTTP 200 with `error` instead of `result`, e.g. the
+// search server's rate limit) is surfaced with the server's message instead of a
+// schema decode failure ("Missing key at result"), which hid the cause and made agents
+// retry the same call. Departs from opencode v1.19.6 tool/mcp-websearch.ts:20-28.
+const McpError = Schema.Struct({
+  error: Schema.Struct({
+    code: Schema.optional(Schema.Number),
+    message: Schema.String,
+  }),
+})
+const decodeError = Schema.decodeUnknownOption(Schema.fromJsonString(McpError))
+
+export class WebSearchServerError extends Error {
+  override readonly name = "WebSearchServerError"
+}
+
 const parsePayload = (payload: string) =>
   Effect.gen(function* () {
     const trimmed = payload.trim()
     if (!trimmed.startsWith("{")) return undefined
+    const rpcError = decodeError(trimmed)
+    if (rpcError._tag === "Some") {
+      const { code, message } = rpcError.value.error
+      return yield* Effect.fail(
+        new WebSearchServerError(
+          `web search server error${code === undefined ? "" : ` ${code}`}: ${message}. ` +
+            "Do not repeat the same search immediately; wait, change the query, or fetch known sources directly.",
+        ),
+      )
+    }
     const data = yield* decode(trimmed)
     return data.result.content.find((item) => item.text)?.text
   })

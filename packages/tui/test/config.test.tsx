@@ -33,6 +33,7 @@ test("validates config constraints", () => {
       scroll_speed: 0.001,
       diff_style: "stacked",
       cursor: { blinking: false },
+      recap: { enabled: false },
       plugin: ["example-plugin"],
     }),
   ).toMatchObject({
@@ -40,6 +41,7 @@ test("validates config constraints", () => {
     attention: { volume: 1 },
     diff_style: "stacked",
     cursor: { blinking: false },
+    recap: { enabled: false },
   })
   expect(() => decodeInfo({ leader_timeout: 0 })).toThrow()
   expect(() => decodeInfo({ attention: { volume: 1.1 } })).toThrow()
@@ -61,6 +63,7 @@ test("resolves host-neutral defaults", () => {
     sounds: {},
   })
   expect(config.leader_timeout).toBe(LeaderTimeoutDefault)
+  expect(config.recap).toEqual({ enabled: true })
   expect(config.mouse).toBe(true)
   expect(config.keybinds.has("terminal.suspend")).toBe(true)
   expect(config.keybinds.has("session.list")).toBe(true)
@@ -72,6 +75,7 @@ test("resolves overrides without mutating input", () => {
     theme: "custom",
     mouse: false,
     leader_timeout: 750,
+    recap: { enabled: false },
     attention: {
       enabled: true,
       notifications: false,
@@ -89,6 +93,7 @@ test("resolves overrides without mutating input", () => {
     theme: "custom",
     mouse: false,
     leader_timeout: 750,
+    recap: { enabled: false },
     attention: input.attention,
     cursor: { style: "block", blinking: false },
   })
@@ -155,4 +160,24 @@ test("restores diff_open and session_move as rebindable commands", () => {
   })
   expect(config.keybinds.get("diff.open")).toMatchObject([{ key: "ctrl+j" }])
   expect(config.keybinds.get("session.move")).toMatchObject([{ key: "ctrl+o" }])
+})
+
+test("prompt suggestion accept defaults to right and is rebindable or disableable", () => {
+  const definitions = Definitions as Record<string, { default: unknown }>
+  const commands = CommandMap as Record<string, string>
+  expect(definitions.prompt_suggestion_accept.default).toBe("right")
+  expect(commands.prompt_suggestion_accept).toBe("prompt.suggestion.accept")
+
+  const defaults = resolve({}, { terminalSuspend: true })
+  expect(defaults.keybinds.get("prompt.suggestion.accept")).toMatchObject([{ key: "right" }])
+
+  const custom = resolve({ keybinds: { prompt_suggestion_accept: "ctrl+n" } } as never, {
+    terminalSuspend: true,
+  })
+  expect(custom.keybinds.get("prompt.suggestion.accept")).toMatchObject([{ key: "ctrl+n" }])
+
+  const disabled = resolve({ keybinds: { prompt_suggestion_accept: "none" } } as never, {
+    terminalSuspend: true,
+  })
+  expect(disabled.keybinds.has("prompt.suggestion.accept")).toBe(false)
 })

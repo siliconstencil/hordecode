@@ -140,8 +140,8 @@ export const Definitions = {
   messages_line_down: keybind("ctrl+alt+e", "Scroll messages down by one line"),
   messages_half_page_up: keybind("ctrl+alt+u", "Scroll messages up by half page"),
   messages_half_page_down: keybind("ctrl+alt+d", "Scroll messages down by half page"),
-  messages_first: keybind("ctrl+g,home", "Navigate to first message"),
-  messages_last: keybind("ctrl+alt+g,end", "Navigate to last message"),
+  messages_first: keybind("ctrl+home,ctrl+g,home", "Navigate to first message"),
+  messages_last: keybind("ctrl+end,ctrl+alt+g,end", "Navigate to last message"),
   messages_next: keybind("none", "Navigate to next message"),
   messages_previous: keybind("none", "Navigate to previous message"),
   messages_last_user: keybind("none", "Navigate to last user message"),
@@ -166,6 +166,8 @@ export const Definitions = {
   input_newline: keybind("shift+return,ctrl+return,alt+return,ctrl+j", "Insert newline in input"),
   input_move_left: keybind("left,ctrl+b", "Move cursor left in input"),
   input_move_right: keybind("right,ctrl+f", "Move cursor right in input"),
+  // Right arrow accept binding for prompt suggestions; opencode 1.19.6 and MiMo 0.1.18 bind right only to cursor move/child cycle.
+  prompt_suggestion_accept: keybind("right", "Accept suggested prompt"),
   input_move_up: keybind("up", "Move cursor up in input"),
   input_move_down: keybind("down", "Move cursor down in input"),
   input_select_left: keybind("shift+left", "Select left in input"),
@@ -302,7 +304,7 @@ export const CommandMap = {
   session_fork: "session.fork",
   session_rename: "session.rename",
   session_delete: "session.delete",
-  // FORK_DELTA (UW-3): sharing is not a TUI command. Keep the Definitions entries
+  // FORK_DELTA: sharing is not a TUI command. Keep the Definitions entries
   // so upstream config files with keybind.session_share still parse, but map no
   // command: the default is "none" and nothing listens for session.share.
   session_interrupt: "session.interrupt",
@@ -371,6 +373,8 @@ export const CommandMap = {
   input_newline: "input.newline",
   input_move_left: "input.move.left",
   input_move_right: "input.move.right",
+  // Command id for the prompt suggestion accept binding.
+  prompt_suggestion_accept: "prompt.suggestion.accept",
   input_move_up: "input.move.up",
   input_move_down: "input.move.down",
   input_select_left: "input.select.left",
@@ -441,7 +445,7 @@ export type BindingLookupView = {
   omit(name: string, commands: readonly string[]): Binding<Renderable, KeyEvent>[]
 }
 
-// FORK_DELTA (UW-3): session sharing was removed from the product. The config
+// FORK_DELTA: session sharing was removed from the product. The config
 // keys stay in Definitions so upstream configs parse, but no key ever binds.
 const RETIRED_BINDINGS = new Set(["session_share", "session_unshare"])
 

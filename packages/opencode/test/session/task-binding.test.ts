@@ -17,7 +17,7 @@ import type { Tool } from "@/tool/tool"
 
 const { AppLayer } = await import("@/effect/app-runtime")
 const { memoMap } = await import("@opencode-ai/core/effect/memo-map")
-const { Session } = await import("@opencode-ai/core/session")
+const { Session } = await import("@/session/session")
 const { TaskRegistry } = await import("@opencode-ai/task/registry")
 const { InstanceRef, WorkspaceRef } = await import("@/effect/instance-ref")
 const { ProjectID } = await import("@opencode-ai/project/schema")
@@ -237,7 +237,7 @@ describe("task binding chain", () => {
     expect(outcome).toEqual({ ok: true, status: "done" })
   })
 
-  // Contract change: 2026-12-06 coordinator audit, item 1 -- a bare operation from a
+  // A bare operation from a
   // child session resolves to the root board of its tree. The child can therefore
   // close a root task it can see; ownership still records who created it.
   it("an unbound child resolves to the root board and can close a root task", async () => {

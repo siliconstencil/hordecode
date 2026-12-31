@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
@@ -264,5 +264,17 @@ describe("installation", () => {
         expect(curlUpgradeCalls).toContain(INSTALL_SCRIPT)
       }),
     )
+  })
+})
+
+describe("releaseSource", () => {
+  test("a binary under node_modules reads the npm registry", () => {
+    expect(Installation.releaseSource("/usr/lib/node_modules/hordecode-linux-x64/bin/hordecode")).toBe("npm")
+    expect(Installation.releaseSource("C:\\Users\\a\\AppData\\npm\\node_modules\\hordecode\\bin\\horde.exe")).toBe("npm")
+  })
+
+  test("any other binary reads the GitHub release", () => {
+    expect(Installation.releaseSource("/home/a/.hordecode/bin/hordecode")).toBe("curl")
+    expect(Installation.releaseSource("/opt/node_modules_backup/horde")).toBe("curl")
   })
 })

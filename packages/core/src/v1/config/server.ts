@@ -12,6 +12,11 @@ export const Server = Schema.Struct({
   mdnsDomain: Schema.optional(Schema.String).annotate({
     description: "Custom domain name for mDNS service (default: hordecode.local)",
   }),
+  // Fork delta: Host allowlist extension for request-guard.ts; no upstream counterpart.
+  hosts: Schema.optional(Schema.mutable(Schema.Array(Schema.String))).annotate({
+    description:
+      "Extra Host header names the server accepts while bound to a loopback address, for a reverse proxy or tunnel. Exact names, port ignored. Read from the global config only.",
+  }),
   cors: Schema.optional(Schema.mutable(Schema.Array(Schema.String))).annotate({
     description: "Additional domains to allow for CORS",
   }),

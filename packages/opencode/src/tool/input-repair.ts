@@ -4,6 +4,26 @@
 // tool parameter boundary; the reference's container, placeholder and extra-key repairs are not ported.
 const MAX_DEPTH = 6
 
+// SUP-ARGS NUMSTR: models send a plain integer as a string ("600000") for the supervisor
+// operation's numeric fields. repairScalarStrings cannot reach them because the operation is
+// a union, so this targeted pass runs for the supervisor tool only. A plain integer string is
+// converted; anything else is left untouched so the normal decode still reports it.
+const SUPERVISOR_NUMBER_FIELDS = ["timeout_ms", "limit"] as const
+
+export function repairSupervisorNumbers(value: unknown): unknown {
+  if (!isRecord(value) || !isRecord(value.operation)) return value
+  let repaired: Record<string, unknown> | undefined
+  for (const field of SUPERVISOR_NUMBER_FIELDS) {
+    const current = value.operation[field]
+    if (typeof current !== "string" || !/^-?\d+$/.test(current)) continue
+    const parsed = Number(current)
+    if (!Number.isSafeInteger(parsed)) continue
+    repaired ??= { ...value.operation }
+    repaired[field] = parsed
+  }
+  return repaired === undefined ? value : { ...value, operation: repaired }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }

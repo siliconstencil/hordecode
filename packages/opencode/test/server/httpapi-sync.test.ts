@@ -15,6 +15,7 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { EventSequenceTable, EventTable } from "@opencode-ai/core/event/sql"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Database } from "@opencode-ai/core/database/database"
+import { archivePath, archiveRows, openArchive } from "@opencode-ai/core/database/archive"
 import { symlinkSync } from "node:fs"
 import path from "node:path"
 import { resetDatabase } from "../fixture/db"
@@ -444,6 +445,129 @@ describe("sync HttpApi", () => {
         expect(response.status).toBe(400)
         expect(yield* storedRows(first)).toBe(0)
         expect(yield* storedRows(second)).toBe(0)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "returns archived history for a session whose live events were pruned",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const headers = { "x-opencode-directory": tmp.directory, "content-type": "application/json" }
+        const anchor = yield* Session.use.create({ title: "archive-anchor" })
+        const { db } = yield* Database.Service
+        const now = Date.now()
+        const archived = SessionID.make(`ses_archived_${now}`)
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: archived,
+            project_id: anchor.projectID,
+            parent_id: null,
+            slug: `archived-${now}`,
+            directory: tmp.directory,
+            title: "archived",
+            version: "test",
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+        const file = Database.path()
+        if (file !== ":memory:") {
+          const archive = openArchive(archivePath(file))
+          archiveRows(
+            archive,
+            [
+              {
+                id: `evt_archived_0_${now}`,
+                aggregate_id: archived,
+                seq: 0,
+                type: "session.created",
+                data: JSON.stringify({ sessionID: archived }),
+              },
+              {
+                id: `evt_archived_1_${now}`,
+                aggregate_id: archived,
+                seq: 1,
+                type: "session.updated.1",
+                data: JSON.stringify({ sessionID: archived }),
+              },
+            ],
+            now,
+          )
+          archive.close()
+        }
+
+        const read = (body: unknown) =>
+          Effect.gen(function* () {
+            const response = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+            })
+            expect(response.status).toBe(200)
+            return (yield* response.json) as Array<{ aggregate_id: string; seq: number; data: unknown }>
+          })
+
+        const all = yield* read({})
+        expect(all.filter((row) => row.aggregate_id === archived).map((row) => row.seq)).toEqual([0, 1])
+        const narrowed = yield* read({ [archived]: 0 })
+        expect(narrowed.filter((row) => row.aggregate_id === archived).map((row) => row.seq)).toEqual([1])
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  itAuth.instance(
+    "accepts later contiguous replay batches",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const headers = {
+          "x-opencode-directory": tmp.directory,
+          "content-type": "application/json",
+          authorization,
+        }
+        const session = yield* Session.use.create({ title: "later-replay-batches" })
+        yield* Session.use.setTitle({ sessionID: session.id, title: "later-replay-updated" })
+        const history = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({}),
+        })
+        expect(history.status).toBe(200)
+        const rows = (yield* history.json) as Array<{
+          id: string
+          aggregate_id: string
+          seq: number
+          type: string
+          data: Record<string, unknown>
+        }>
+        const sessionRows = rows.filter((row) => row.aggregate_id === session.id)
+        expect(sessionRows.length).toBeGreaterThan(0)
+        const last = sessionRows.reduce((a, b) => (a.seq > b.seq ? a : b))
+        const seq = last.seq + 1
+        const before = yield* storedRows(session.id)
+        const response = yield* requestInDirectory(SyncPaths.replay, tmp.directory, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            directory: tmp.directory,
+            events: [
+              {
+                id: EventV2.ID.make(`evt_chunk_${session.id}_${seq}`),
+                aggregateID: session.id,
+                seq,
+                type: last.type,
+                data: last.data,
+              },
+            ],
+          }),
+        })
+
+        const responseBody = yield* response.text
+        expect(response.status, responseBody).toBe(200)
+        expect(yield* storedRows(session.id)).toBe(before + 1)
       }),
     { git: true, config: { formatter: false, lsp: false } },
   )

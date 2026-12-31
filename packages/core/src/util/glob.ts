@@ -20,12 +20,14 @@ export namespace Glob {
     }
   }
 
+  // Sorted: the walk order of glob changes between calls, and the order decides which of two same-named skills, agents or
+  // tools wins and how the lists in the prompt are ordered (upstream 1.19.6 util/glob.ts returns the walk order).
   export async function scan(pattern: string, options: Options = {}): Promise<string[]> {
-    return glob(pattern, toGlobOptions(options)) as Promise<string[]>
+    return ((await glob(pattern, toGlobOptions(options))) as string[]).sort()
   }
 
   export function scanSync(pattern: string, options: Options = {}): string[] {
-    return globSync(pattern, toGlobOptions(options)) as string[]
+    return (globSync(pattern, toGlobOptions(options)) as string[]).sort()
   }
 
   export function match(pattern: string, filepath: string): boolean {

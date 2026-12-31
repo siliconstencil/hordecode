@@ -10,7 +10,8 @@ import { Global } from "@opencode-ai/core/global"
 import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
 import { Supervisor } from "@opencode-ai/supervisor/spawn"
 import { TaskRegistry } from "@opencode-ai/task/registry"
-import { SupervisorNode, SupervisorRegistryNode, TaskRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode, TaskRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -97,10 +98,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -140,8 +139,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in task-binding tests"),
       authenticate: () => Effect.die("unexpected MCP auth in task-binding tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in task-binding tests"),

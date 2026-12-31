@@ -49,7 +49,7 @@ describe("session.list", () => {
           provideInstance(path.join(test.directory, "packages", "app")),
         )
 
-        // SX1: an omitted directory means the instance directory, not the whole project.
+        // An omitted directory means the instance directory, not the whole project.
         const ids = (yield* SessionNs.use.list()).map((session) => session.id)
         expect(ids).toContain(root.id)
         expect(ids).not.toContain(parent.id)
@@ -163,7 +163,7 @@ describe("session.list", () => {
           provideInstance(path.join(test.directory, "packages", "app")),
         )
 
-        // SX1: path equality, never the upstream `path LIKE 'P/%'` prefix widening.
+        // Path equality, never the upstream `path LIKE 'P/%'` prefix widening.
         const pathIDs = (yield* SessionNs.Service.use((session) =>
           session.list({
             directory: path.join(test.directory, "packages", "app"),

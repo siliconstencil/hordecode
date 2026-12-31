@@ -22,7 +22,8 @@ export type FileDiff = typeof FileDiff.Type
 
 const prune = "7.days"
 const limit = 2 * 1024 * 1024
-const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
+// Hordecode R6: fsmonitor off on every snapshot git call; departs from opencode snapshot/index.ts:25.
+const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true", "-c", "core.fsmonitor=false"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
 interface GitResult {

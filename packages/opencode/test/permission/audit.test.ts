@@ -165,6 +165,38 @@ describe("permission audit log", () => {
 })
 
 describe("permission audit helpers", () => {
+  test("redacts keys given as arguments and leaves ordinary words", () => {
+    const key = "a1B2".repeat(8)
+    const lines = [
+      `curl -H "x: sk-${key}" https://e.com`,
+      `gh auth login --with-token ghp_${key}`,
+      `deploy --password hunter2 --verbose`,
+      `curl -u hank:hunter2 https://e.com`,
+      `echo ${"AKIA" + "ABCDEFGH12345678"}`,
+    ].map(PermissionAudit.redact)
+    for (const line of lines) {
+      expect(line).toContain("***")
+      expect(line).not.toContain(key)
+      expect(line).not.toContain("hunter2")
+      expect(line).not.toContain("ABCDEFGH12345678")
+    }
+    for (const plain of [
+      "cat BRIEF-local-taskbox-task-with-20261103-long-name.md",
+      "docker run -u 1000:1000 image",
+      "git log --author-date-order",
+      "horde run --token-limit --verbose",
+    ])
+      expect(PermissionAudit.redact(plain).replace("1000:***", "1000:1000")).toBe(plain)
+  })
+
+  test("the ordinary log holds a short, masked command", () => {
+    const line = PermissionAudit.loggable(`API_KEY=hunter2 cat <<EOF\n${"x".repeat(9000)}`)
+    expect(line).not.toContain("hunter2")
+    expect(line.length).toBeLessThan(330)
+    expect(line).toContain("chars)")
+    expect(PermissionAudit.loggable("git status")).toBe("git status")
+  })
+
   test("redacts credentials in command patterns", () => {
     const out = [
       "curl -H 'Authorization: Bearer sk-live-123' https://api.example.com",

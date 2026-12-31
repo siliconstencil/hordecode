@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "fs"
 import path from "path"
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import { Cause, Effect, Exit, Option } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -38,6 +39,20 @@ export function redact(text: string) {
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]*)?@/gi, "$1***@")
     .replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, "$1 ***")
     .replace(new RegExp(`(\\b[\\w-]*${SECRET}[\\w-]*)(\\s*[=:]\\s*)("[^"]*"|'[^']*'|[^\\s"']+)`, "gi"), "$1$2***")
+    .replace(new RegExp(`(\\s--?[\\w-]*${SECRET}[\\w-]*\\s+)("[^"]*"|'[^']*'|[^\\s"'-][^\\s"']*)`, "gi"), "$1***")
+    .replace(/(\s(?:-u|--user)[\s=]*["']?[^\s:"'@/]+:)[^\s"']+/g, "$1***")
+    // Keys that name themselves: OpenAI/Anthropic, GitHub, Slack, AWS, npm, Google. "task-..." and the like do not match.
+    .replace(
+      /(?<![\w-])(sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|npm_|AIza)(?=[\w-]*\d)[\w-]{16,}/g,
+      "$1***",
+    )
+}
+
+const LOG_CHARS = 300
+/** A command or path as the ordinary log may hold it: no credentials, and not a whole heredoc. */
+export function loggable(text: string) {
+  const line = redact(text.length > 4000 ? text.slice(0, 4000) : text)
+  return line.length > LOG_CHARS ? `${line.slice(0, LOG_CHARS)}... (${text.length} chars)` : line
 }
 
 function rotate(target: string) {
@@ -121,7 +136,10 @@ export function write(entry: Record<string, unknown>) {
     last.set(target, hash(text))
     const first = rotated || !head ? oldest(target, text) : head.first
     writeHead(target, { first, last: hash(text) })
-  } catch {}
+  } catch (error) {
+    // The decision itself stands, but a record that is missing must be known.
+    reportLoadProblem(`The permission audit log could not be written: ${reason(error)}`)
+  }
 }
 
 export type Broken = { file: string; line: number; reason: string }
@@ -224,11 +242,13 @@ function outcome(exit: Exit.Exit<void, PermissionV1.Error>) {
 }
 
 export const ask =
-  <R>(inner: (input: PermissionV1.AskInput) => Effect.Effect<void, PermissionV1.Error, R>) =>
-  (request: PermissionV1.AskInput) => {
+  <R>(
+    inner: (input: PermissionV1.AskInput, abortSignal?: AbortSignal, onShown?: () => void) => Effect.Effect<void, PermissionV1.Error, R>,
+  ) =>
+  (request: PermissionV1.AskInput, abortSignal?: AbortSignal, onShown?: () => void) => {
     // The id is fixed here so a decision line and its reply line share one requestID.
     const input = { ...request, id: request.id ?? PermissionV1.ID.ascending() }
-    return inner(input).pipe(
+    return inner(input, abortSignal, onShown).pipe(
       Effect.onExit((exit) =>
         Effect.sync(() => {
           // A deny-only probe that no deny rule answers decides nothing, so it is not logged.

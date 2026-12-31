@@ -1,3 +1,4 @@
+import { withoutCredentials } from "@opencode-ai/core/util/credential-env"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Schema } from "effect"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -90,8 +91,8 @@ const layer = Layer.effect(
                 .run(
                   ChildProcess.make(replaced[0]!, replaced.slice(1), {
                     cwd: dir,
-                    env: item.environment,
-                    extendEnv: true,
+                    env: { ...withoutCredentials(process.env), ...item.environment },
+                    extendEnv: false,
                     stdin: "ignore",
                     stdout: "ignore",
                     stderr: "ignore",

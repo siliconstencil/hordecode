@@ -36,11 +36,13 @@ import { memoMap } from "@opencode-ai/core/effect/memo-map"
 import { pollWithTimeout } from "./effect"
 import type { Interface as SupervisorInterface, AgentOutcome } from "@opencode-ai/supervisor/spawn"
 import type { Interface as SessionCheckpointInterface } from "@opencode-ai/core/session/checkpoint"
+import type { Interface as SessionStatusInterface } from "@/session/status"
 import type { Interface as DatabaseServiceInterface } from "@opencode-ai/core/database/database"
 
 const { SessionCheckpoint } = await import("@opencode-ai/core/session/checkpoint")
 const { Database: DatabaseService } = await import("@opencode-ai/core/database/database")
 const { AppLayer } = await import("@/effect/app-runtime")
+const { SessionStatus } = await import("@/session/status")
 const { SessionTable, MessageTable, PartTable } = await import("@opencode-ai/core/session/sql")
 const { ProjectTable } = await import("@opencode-ai/core/project/sql")
 const { mkdtempTmp } = await import("../fixture/fixture")
@@ -48,6 +50,7 @@ const { mkdtempTmp } = await import("../fixture/fixture")
 // Per-test mutable state for the controllable supervisor stub. Pushed to
 // from spawn, drained in afterEach.
 const spawned: Deferred.Deferred<AgentOutcome>[] = []
+export const cancelledWriters: Array<{ sessionID: SessionID; supervisorID: string; mode: string }> = []
 let lastSpawnTask: string | undefined
 let freshCheckpointWrite = false
 export const getLastSpawnTask = () => lastSpawnTask
@@ -99,7 +102,10 @@ const stubSupervisor: SupervisorInterface = {
       }
       return result
     }),
-  cancel: () => Effect.void,
+  cancel: (sessionID: SessionID, supervisorID: string, mode: string) =>
+    Effect.sync(() => {
+      cancelledWriters.push({ sessionID, supervisorID, mode })
+    }),
   getForkContext: () => Effect.succeed(undefined),
 } as unknown as SupervisorInterface
 
@@ -151,26 +157,33 @@ export const resetCheckpointHarness = () => {
     Effect.runPromise(Deferred.succeed(d, { status: "cancelled" } as AgentOutcome)).catch(() => {})
   }
   spawned.length = 0
+  cancelledWriters.length = 0
   lastSpawnTask = undefined
 }
 
 // Seed the parent session + one user message + one part so tryStartCheckpointWriter
 // has a non-empty delta. Returns the IDs the test needs.
-export const seedParent = (): { sessionID: SessionID; seedMsgID: MessageID } => {
+export const seedParent = (
+  scope: { projectID?: ProjectID; directory?: string; title?: string; parentID?: SessionID; agent?: string } = {},
+): { sessionID: SessionID; seedMsgID: MessageID } => {
+  const projectID = scope.projectID ?? ProjectID.global
+  const directory = scope.directory ?? proofDir
   const sessionID = SessionID.make(`ses_p814_${Date.now()}_${spawned.length}_${Math.random().toString(36).slice(2, 8)}`)
   const seedMsgID = MessageID.make(`${sessionID}-msg-1`)
   Database.use((db) => {
     db.insert(ProjectTable)
-      .values({ id: ProjectID.global, worktree: AbsolutePath.make(proofDir), sandboxes: [] })
+      .values({ id: projectID, worktree: AbsolutePath.make(directory), sandboxes: [] })
       .onConflictDoNothing()
       .run()
     db.insert(SessionTable)
       .values({
         id: sessionID,
-        project_id: ProjectID.global,
+        project_id: projectID,
         slug: "p814-seed",
-        directory: proofDir,
-        title: "p814-seed-parent",
+        directory,
+        title: scope.title ?? "p814-seed-parent",
+        parent_id: scope.parentID,
+        agent: scope.agent,
         version: "test",
         time_created: Date.now(),
         time_updated: Date.now(),
@@ -234,9 +247,41 @@ export const seedSessionOnly = (): SessionID => {
   return sessionID
 }
 
+export const appendUserMessage = (sessionID: SessionID): MessageID => {
+  const messageID = MessageID.make(`${sessionID}-umsg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  Database.use((db) => {
+    db.insert(MessageTable)
+      .values({
+        id: messageID,
+        session_id: sessionID,
+        agent_id: "main",
+        time_created: Date.now(),
+        time_updated: Date.now(),
+        data: {
+          role: "user",
+          time: { created: Date.now() },
+          agent: "build",
+          model: { providerID: "test", modelID: "test-model" },
+        } as never,
+      })
+      .run()
+    db.insert(PartTable)
+      .values({
+        id: PartID.make(`${messageID}-p1`),
+        message_id: messageID,
+        session_id: sessionID,
+        time_created: Date.now(),
+        time_updated: Date.now(),
+        data: { type: "text", text: "follow up" } as never,
+      })
+      .run()
+  })
+  return messageID
+}
+
 // Append one assistant text message so a queued writer sees a strictly newer
 // delta than the writer that was running when it was queued.
-export const appendAssistantMessage = (sessionID: SessionID): MessageID => {
+export const appendAssistantMessage = (sessionID: SessionID, text = "new work"): MessageID => {
   const messageID = MessageID.make(`${sessionID}-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   Database.use((db) => {
     db.insert(MessageTable)
@@ -251,6 +296,7 @@ export const appendAssistantMessage = (sessionID: SessionID): MessageID => {
           time: { created: Date.now() },
           agent: "build",
           model: { providerID: "test", modelID: "test-model" },
+          finish: "stop",
         } as never,
       })
       .run()
@@ -261,9 +307,62 @@ export const appendAssistantMessage = (sessionID: SessionID): MessageID => {
         session_id: sessionID,
         time_created: Date.now(),
         time_updated: Date.now(),
-        data: { type: "text", text: "new work" } as never,
+        data: { type: "text", text } as never,
       })
       .run()
+  })
+  return messageID
+}
+
+// Append one assistant message carrying `count` completed tool parts: the idle
+// trigger fires only when the delta since the watermark has >= 2 tool calls.
+export const appendAssistantToolMessage = (sessionID: SessionID, count = 2): MessageID => {
+  const messageID = MessageID.make(`${sessionID}-tmsg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  const now = Date.now()
+  const parentID = Database.use((d) =>
+    d.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.session_id, sessionID)).all(),
+  ).at(-1)?.id
+  Database.use((db) => {
+    db.insert(MessageTable)
+      .values({
+        id: messageID,
+        session_id: sessionID,
+        agent_id: "main",
+        time_created: now,
+        time_updated: now,
+        data: {
+          role: "assistant",
+          time: { created: now, completed: now },
+          parentID,
+          agent: "build",
+          mode: "build",
+          modelID: "test-model",
+          providerID: "test",
+          path: { cwd: process.cwd(), root: process.cwd() },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          finish: "tool-calls",
+          model: { providerID: "test", modelID: "test-model" },
+        } as never,
+      })
+      .run()
+    for (let i = 0; i < count; i++) {
+      db.insert(PartTable)
+        .values({
+          id: PartID.make(`${messageID}-t${i}`),
+          message_id: messageID,
+          session_id: sessionID,
+          time_created: now,
+          time_updated: now,
+          data: {
+            type: "tool",
+            tool: "glob",
+            callID: `${messageID}-call-${i}`,
+            state: { status: "completed", input: { pattern: "*" }, output: "ok", title: "read", metadata: {}, time: { start: now, end: now } },
+          } as never,
+        })
+        .run()
+    }
   })
   return messageID
 }
@@ -300,6 +399,19 @@ export const childSessionIDs = (parentID: SessionID): SessionID[] =>
       .all(),
   ).map((row) => row.id as SessionID)
 
+// The trigger reason persisted on the newest checkpoint-writer child session.
+export const readWriterTrigger = (parentID: SessionID): string | undefined => {
+  const rows = Database.use((d) =>
+    d
+      .select({ title: SessionTable.title, metadata: SessionTable.metadata })
+      .from(SessionTable)
+      .where(eq(SessionTable.parent_id, parentID))
+      .all(),
+  )
+  const writer = rows.find((row) => row.title?.startsWith("checkpoint-writer:"))
+  return (writer?.metadata as { checkpointTrigger?: string } | null)?.checkpointTrigger
+}
+
 // Build a ManagedRuntime with AppLayer + the harness InstanceRef/WorkspaceRef
 // and run a body that yields SessionCheckpoint.Service. Disposes the runtime
 // after the body settles (success, failure, or defect).
@@ -325,6 +437,37 @@ export const runWithCheckpointAndDatabase = <A, E>(
         const svc = yield* SessionCheckpoint.Service
         const database = yield* DatabaseService.Service
         return yield* body(svc, database)
+      }).pipe(
+        Effect.provideService(InstanceRef, {
+          directory: proofDir,
+          worktree: proofDir,
+          project: {
+            id: ProjectID.global,
+            worktree: proofDir,
+            time: { created: Date.now(), updated: Date.now() },
+            sandboxes: [],
+          },
+        }),
+        Effect.provideService(WorkspaceRef, undefined),
+      ),
+    )
+    .finally(() => rt.dispose())
+}
+
+// Same runtime as runWithCheckpoint, plus the live opencode SessionStatus
+// service so a test can publish idle exactly as the product does.
+export const runWithCheckpointAndStatus = <A, E>(
+  body: (svc: SessionCheckpointInterface, status: SessionStatusInterface) => Effect.Effect<A, E, never>,
+): Promise<A> => {
+  const rt = ManagedRuntime.make(AppLayer, { memoMap })
+  return rt
+    .runPromise(
+      Effect.gen(function* () {
+        spawnRef.current = stubSupervisor
+        prefixCaptureRef.current = stubPrefixCapture
+        const svc = yield* SessionCheckpoint.Service
+        const status = yield* SessionStatus.Service
+        return yield* body(svc, status)
       }).pipe(
         Effect.provideService(InstanceRef, {
           directory: proofDir,

@@ -43,7 +43,7 @@ const expectDefaultAgentError = Effect.fn("AgentTest.expectDefaultAgentError")(f
   if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain(message)
 })
 
-// DST1: fixtures written under the isolated test home; cleared after every test
+// Fixtures written under the isolated test home; cleared after every test
 // so they never leak into the other skill-discovery suites.
 const dst1GlobalFixtures = [
   path.join(Global.Path.home, ".agents", "skills", "dst1-inventory-fixture"),
@@ -89,12 +89,78 @@ it.instance(
   { config: { experimental: { maxMode: {} } } },
 )
 
+// MiMo 0.1.12 agent/agent.ts:310,326,342,400-411,439-450.
+const MIMO_DREAM_DISTILL_ALLOWLIST = [
+  "read",
+  "write",
+  "edit",
+  "apply_patch",
+  "view_image",
+  "glob",
+  "grep",
+  "memory",
+  "bash",
+  "exec",
+]
+
+it.instance("hidden agents carry the MiMo toolAllowlist ceilings", () =>
+  Effect.gen(function* () {
+    const agents = yield* load((svc) => svc.list())
+    const byName = (name: string) => agents.find((agent) => agent.name === name)
+    expect(byName("title")?.toolAllowlist).toEqual([])
+    expect(byName("summary")?.toolAllowlist).toEqual([])
+    expect(byName("compaction")?.toolAllowlist).toEqual([])
+    expect(byName("dream")?.toolAllowlist).toEqual(MIMO_DREAM_DISTILL_ALLOWLIST)
+    expect(byName("distill")?.toolAllowlist).toEqual(MIMO_DREAM_DISTILL_ALLOWLIST)
+    expect(byName("checkpoint-writer")?.toolAllowlist).toBeUndefined()
+  }),
+)
+
+it.instance(
+  "user permission cannot widen hidden agent toolAllowlist ceilings",
+  () =>
+    Effect.gen(function* () {
+      const agents = yield* load((svc) => svc.list())
+      const byName = (name: string) => agents.find((agent) => agent.name === name)
+      expect(byName("title")?.toolAllowlist).toEqual([])
+      expect(byName("summary")?.toolAllowlist).toEqual([])
+      expect(byName("compaction")?.toolAllowlist).toEqual([])
+      expect(byName("dream")?.toolAllowlist).toEqual(MIMO_DREAM_DISTILL_ALLOWLIST)
+      expect(byName("distill")?.toolAllowlist).toEqual(MIMO_DREAM_DISTILL_ALLOWLIST)
+    }),
+  {
+    config: {
+      permission: { "*": "allow" },
+      agent: {
+        title: { permission: { "*": "allow" } },
+        summary: { permission: { "*": "allow" } },
+        compaction: { permission: { "*": "allow" } },
+        dream: { permission: { "*": "allow" } },
+        distill: { permission: { "*": "allow" } },
+      },
+    },
+  },
+)
+
+// MiMo 0.1.12 agent/agent.ts:153-172 registers max only with experimental.maxMode and
+// orchestrator only behind the experimental flag; opencode 1.19.6 has neither agent.
+it.instance("keeps max and orchestrator unregistered by default", () =>
+  Effect.gen(function* () {
+    const agents = yield* load((svc) => svc.list())
+    const names = agents.map((agent) => agent.name)
+    expect(names).not.toContain("max")
+    expect(names).not.toContain("orchestrator")
+  }),
+)
+
 it.instance("general agent loads the ported MiMo prompt", () =>
   Effect.gen(function* () {
     const general = yield* load((svc) => svc.get("general"))
     expect(general?.prompt).toContain("full-capability general-purpose subagent for Hordecode")
-    expect(general?.prompt).toContain("Use the `skill_search` tool when present")
-    expect(general?.prompt).toContain(".hordecode/skill(s)/**")
+    expect(general?.prompt).toContain("You inherit the tool surface available from the parent runtime.")
+    expect(general?.prompt).toContain(
+      "You may delegate genuinely independent, bounded subtasks when that improves throughput",
+    )
     expect(general?.prompt).not.toContain("MiMoCode")
   }),
 )
@@ -103,8 +169,18 @@ it.instance("explore agent loads the ported MiMo prompt", () =>
   Effect.gen(function* () {
     const explore = yield* load((svc) => svc.get("explore"))
     expect(explore?.prompt).toContain("file search specialist working for a parent agent")
-    expect(explore?.prompt).toContain("Separate confirmed evidence from inference.")
-    expect(explore?.prompt).toContain("Prefer 1-3 tool calls per step.")
+    expect(explore?.prompt).toContain("Your strengths:")
+    expect(explore?.prompt).toContain("Guidelines:")
+    expect(explore?.prompt).toContain("Complete the delegated search request efficiently")
+  }),
+)
+
+it.instance("compaction agent loads the anchored MiMo prompt", () =>
+  Effect.gen(function* () {
+    const compaction = yield* load((svc) => svc.get("compaction"))
+    expect(compaction?.prompt).toContain("You are an anchored context summarization assistant for coding sessions.")
+    expect(compaction?.prompt).toContain("If the prompt includes a <prior-summary> block")
+    expect(compaction?.prompt).toContain("Do not answer the conversation itself.")
   }),
 )
 
@@ -136,6 +212,20 @@ it.instance("pipeline skills are only available to their own agent", () =>
     expect(skill(harness, "research:scope")).toBe("deny")
     expect(skill(research, "research:scope")).toBe("allow")
     expect(skill(research, "harness:plan")).toBe("deny")
+  }),
+)
+
+it.instance("native pipeline agents take their colour from the theme, not a fixed hex", () =>
+  Effect.gen(function* () {
+    // The working spinner uses the agent colour; theme keys keep it in the
+    // active theme's tones (hordecode theme: brand reds) instead of MiMo's lavender/blue hex.
+    const harness = yield* load((svc) => svc.get("harness"))
+    const research = yield* load((svc) => svc.get("research"))
+    expect(harness?.color).toBe("primary")
+    expect(research?.color).toBe("agentResearch")
+    // Role colours use optional theme keys defined only by the hordecode theme.
+    expect((yield* load((svc) => svc.get("build")))?.color).toBe("agentBuild")
+    expect((yield* load((svc) => svc.get("plan")))?.color).toBe("agentPlan")
   }),
 )
 
@@ -188,6 +278,7 @@ it.instance("explore agent denies edit and write", () =>
     expect(evalPerm(explore, "edit")).toBe("deny")
     expect(evalPerm(explore, "write")).toBe("deny")
     expect(evalPerm(explore, "todowrite")).toBe("deny")
+    expect(evalPerm(explore, "memory")).toBe("allow")
   }),
 )
 
@@ -249,9 +340,10 @@ it.instance("dream and distill use the code-owned tool set", () =>
       for (const tool of DREAM_DISTILL_TOOLS) {
         expect(evalPerm(agent, tool)).toBe("allow")
       }
-      expect(DREAM_DISTILL_TOOLS).not.toContain("bash")
-      expect(evalPerm(agent, "bash")).toBe("deny")
-      expect(agent!.prompt).not.toMatch(/bash|sqlite/i)
+      // MiMo 0.1.12 agent/agent.ts:384-392 allows bash for the SQLite trajectory.
+      expect(DREAM_DISTILL_TOOLS).toContain("bash")
+      expect(evalPerm(agent, "bash")).toBe("allow")
+      expect(agent!.prompt).toMatch(/sqlite/i)
       expect(evalPerm(agent, "task")).toBe("deny")
       expect(evalPerm(agent, "webfetch")).toBe("deny")
       expect(evalPerm(agent, "todowrite")).toBe("deny")
@@ -301,14 +393,14 @@ it.instance("distill inventories the global asset load dirs with grep/glob and d
     expect(evalPerm(distill, "read")).toBe("allow")
     expect(distill!.prompt).toMatch(/frontmatter/i)
     expect(distill!.prompt).toMatch(/never read a whole/i)
-    // Unrelated external dirs and bash stay closed.
+    // Unrelated external dirs stay closed for the file tools; bash is allowed (MiMo 0.1.12).
     expect(Permission.evaluate("external_directory", "/some/other/path", distill!.permission).action).toBe("deny")
-    expect(evalPerm(distill, "bash")).toBe("deny")
+    expect(evalPerm(distill, "bash")).toBe("allow")
 
     const dream = yield* load((svc) => svc.get("dream"))
     expect(Permission.evaluate("external_directory", agentSkill, dream!.permission).action).toBe("deny")
     expect(Permission.evaluate("external_directory", claudeCommand, dream!.permission).action).toBe("deny")
-    expect(evalPerm(dream, "bash")).toBe("deny")
+    expect(evalPerm(dream, "bash")).toBe("allow")
   }),
 )
 
@@ -974,4 +1066,17 @@ it.instance(
       },
     },
   },
+)
+
+// MiMo 0.1.12 agent/agent.ts:482 and config/agent.ts:59-85. The key must not fall
+// into `options` (and from there into provider request options), and the allowlist must exist.
+it.instance(
+  "agent tool_allowlist config sets toolAllowlist and stays out of options",
+  () =>
+    Effect.gen(function* () {
+      const build = yield* load((svc) => svc.get("build"))
+      expect(build?.toolAllowlist).toEqual(["read", "grep"])
+      expect(build?.options.tool_allowlist).toBeUndefined()
+    }),
+  { config: { agent: { build: { tool_allowlist: ["read", "grep"] } } } },
 )

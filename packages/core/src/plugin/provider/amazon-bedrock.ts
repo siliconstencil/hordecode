@@ -1,3 +1,4 @@
+import { hideFromChildren } from "@opencode-ai/core/util/credential-env"
 import { Effect } from "effect"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { define } from "../internal"
@@ -95,7 +96,10 @@ export const AmazonBedrockPlugin = define({
         const bearerToken =
           process.env.AWS_BEARER_TOKEN_BEDROCK ??
           (typeof options.bearerToken === "string" ? options.bearerToken : undefined)
-        if (bearerToken && !process.env.AWS_BEARER_TOKEN_BEDROCK) process.env.AWS_BEARER_TOKEN_BEDROCK = bearerToken
+        if (bearerToken && !process.env.AWS_BEARER_TOKEN_BEDROCK) {
+          process.env.AWS_BEARER_TOKEN_BEDROCK = bearerToken
+          hideFromChildren("AWS_BEARER_TOKEN_BEDROCK")
+        }
         const containerCreds = Boolean(
           process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
         )

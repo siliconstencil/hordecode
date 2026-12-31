@@ -85,6 +85,7 @@ const tui: TuiPlugin = async (api) => {
     notify(api, sessionID, sessionErrorMessage(event.properties.error), "error")
   })
 
+  // try_best and supervisor stuck attention notices (MiMo 0.1.12 packages/opencode/src/cli/cmd/tui/app.tsx:1293-1295; supervisor.stuck is Hordecode).
   api.event.on("session.try_best.detected", (event) => {
     const { sessionID, reason } = event.properties
     const label =
@@ -99,16 +100,6 @@ const tui: TuiPlugin = async (api) => {
     const mins = Math.max(1, Math.floor(stuckDuration / 60_000))
     const msg = `Supervisor "${description}" (${supervisorID}) stuck -- no activity for ${mins}m`
     notify(api, sessionID, msg, "error")
-    api.ui.toast({ message: msg, variant: "warning", duration: 8000 })
-  })
-
-  api.event.on("tui.toast.show", (event) => {
-    api.ui.toast({
-      title: event.properties.title,
-      message: event.properties.message,
-      variant: event.properties.variant,
-      duration: event.properties.duration,
-    })
   })
 }
 

@@ -46,6 +46,34 @@ export function isDuplicateEntry(previous: PromptInfo | undefined, next: PromptI
   return JSON.stringify(previous) === JSON.stringify(next)
 }
 
+type HistoryMessagePart = {
+  type: string
+  text?: string
+  synthetic?: boolean
+  ignored?: boolean
+}
+
+export function sessionPromptHistory(messages: readonly { role: string; parts: readonly HistoryMessagePart[] }[]) {
+  return messages.flatMap((message): PromptInfo[] => {
+    if (message.role !== "user") return []
+    const texts = message.parts.flatMap((part) => {
+      if (part.type !== "text" || part.synthetic || part.ignored) return []
+      if (!part.text || part.text.trim() === "") return []
+      return [part.text]
+    })
+    if (texts.length === 0) return []
+    return [{ input: texts.join("\n"), parts: [] }]
+  })
+}
+
+export function mergeSessionHistory(sessionEntries: readonly PromptInfo[], history: readonly PromptInfo[]) {
+  const sessionKeys = new Set(sessionEntries.map((item) => JSON.stringify({ input: item.input, parts: item.parts })))
+  return [
+    ...history.filter((item) => !sessionKeys.has(JSON.stringify({ input: item.input, parts: item.parts }))),
+    ...sessionEntries,
+  ]
+}
+
 export const { use: usePromptHistory, provider: PromptHistoryProvider } = createSimpleContext({
   name: "PromptHistory",
   init: () => {
@@ -66,21 +94,22 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
     })
 
     return {
-      move(direction: 1 | -1, input: string) {
-        if (!store.history.length) return undefined
-        const current = store.history.at(store.index)
+      move(direction: 1 | -1, input: string, sessionEntries: readonly PromptInfo[] = []) {
+        const entries = mergeSessionHistory(sessionEntries, store.history)
+        if (!entries.length) return undefined
+        const current = entries.at(store.index)
         if (!current) return undefined
         if (current.input !== input && input.length) return
         setStore(
           produce((draft) => {
             const next = store.index + direction
-            if (Math.abs(next) > store.history.length) return
+            if (Math.abs(next) > entries.length) return
             if (next > 0) return
             draft.index = next
           }),
         )
         if (store.index === 0) return { input: "", parts: [] }
-        return store.history.at(store.index)
+        return entries.at(store.index)
       },
       append(item: PromptInfo) {
         const entry = structuredClone(unwrap(item))

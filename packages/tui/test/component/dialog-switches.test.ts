@@ -13,6 +13,7 @@ describe("dialog switches", () => {
         sandbox: false,
         hashline: false,
         embedding: false,
+        rerank: true,
       }),
     ).toEqual({
       experimental: {
@@ -26,7 +27,7 @@ describe("dialog switches", () => {
           hashline: false,
         },
       },
-      memory: { embedding: false },
+      memory: { embedding: false, rerank: true },
     })
   })
 
@@ -41,6 +42,7 @@ describe("dialog switches", () => {
         sandbox: true,
         hashline: true,
         embedding: true,
+        rerank: false,
       }),
     ).toEqual({
       experimental: {
@@ -54,7 +56,7 @@ describe("dialog switches", () => {
           hashline: true,
         },
       },
-      memory: { embedding: true },
+      memory: { embedding: true, rerank: false },
     })
   })
 })

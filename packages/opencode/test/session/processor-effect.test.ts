@@ -1,11 +1,13 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { jsonSchema, tool } from "ai"
+import { SessionToolChoice } from "../../src/session/tool-choice"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -190,6 +192,7 @@ const it = testEffect(env)
 const providerErrorLLM = Layer.succeed(
   LLM.Service,
   LLM.Service.of({
+    buildSystemArray: () => Effect.succeed([]),
     stream: () =>
       Stream.make(
         LLMEvent.stepStart({ index: 0 }),
@@ -210,9 +213,67 @@ const providerErrorLLM = Layer.succeed(
 const providerErrorEnv = AppNodeBuilder.build(root, [...replacements, [LLM.node, providerErrorLLM]])
 const itProviderError = testEffect(providerErrorEnv)
 
+// Hordecode: a permission ask that timed out unanswered fails the tool call with PermissionV1.TimeoutError's message.
+const askTimeoutLLM = Layer.succeed(
+  LLM.Service,
+  LLM.Service.of({
+    buildSystemArray: () => Effect.succeed([]),
+    stream: () =>
+      Stream.make(
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.toolInputStart({ id: "call-1", name: "bash" }),
+        LLMEvent.toolInputEnd({ id: "call-1", name: "bash" }),
+        LLMEvent.toolCall({ id: "call-1", name: "bash", input: {}, providerExecuted: true }),
+        LLMEvent.toolResult({
+          id: "call-1",
+          name: "bash",
+          result: { type: "error", value: "Permission request timed out after 300s, command not run." },
+          providerExecuted: true,
+        }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        LLMEvent.finish({ reason: "stop" }),
+      ),
+  }),
+)
+const itAskTimeout = testEffect(AppNodeBuilder.build(root, [...replacements, [LLM.node, askTimeoutLLM]]))
+
+// Hordecode: one Reject answers two waiting calls.
+const rejectedLLM = Layer.succeed(
+  LLM.Service,
+  LLM.Service.of({
+    buildSystemArray: () => Effect.succeed([]),
+    stream: () =>
+      Stream.make(
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.toolInputStart({ id: "call-1", name: "bash" }),
+        LLMEvent.toolInputEnd({ id: "call-1", name: "bash" }),
+        LLMEvent.toolCall({ id: "call-1", name: "bash", input: {}, providerExecuted: true }),
+        LLMEvent.toolResult({
+          id: "call-1",
+          name: "bash",
+          result: { type: "error", value: new PermissionV1.RejectedError() },
+          providerExecuted: true,
+        }),
+        LLMEvent.toolInputStart({ id: "call-2", name: "bash" }),
+        LLMEvent.toolInputEnd({ id: "call-2", name: "bash" }),
+        LLMEvent.toolCall({ id: "call-2", name: "bash", input: {}, providerExecuted: true }),
+        LLMEvent.toolResult({
+          id: "call-2",
+          name: "bash",
+          result: { type: "error", value: new PermissionV1.RejectedError() },
+          providerExecuted: true,
+        }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        LLMEvent.finish({ reason: "stop" }),
+      ),
+  }),
+)
+const itRejected = testEffect(AppNodeBuilder.build(root, [...replacements, [LLM.node, rejectedLLM]]))
+
 const fragmentFailureLLM = Layer.succeed(
   LLM.Service,
   LLM.Service.of({
+    buildSystemArray: () => Effect.succeed([]),
     stream: () =>
       Stream.make(
         LLMEvent.stepStart({ index: 0 }),
@@ -233,6 +294,35 @@ const boot = Effect.fn("test.boot")(function* () {
   const provider = yield* Provider.Service
   return { processors, session, provider }
 })
+
+const runStep = Effect.fn("test.runStep")(function* (input: {
+  sessionID: SessionID
+  parent: SessionV1.User
+  handle: SessionProcessor.Handle
+  model: Provider.Model
+  content: string
+}) {
+  return yield* input.handle.process({
+    user: {
+      id: input.parent.id,
+      sessionID: input.sessionID,
+      role: "user",
+      time: input.parent.time,
+      agent: input.parent.agent,
+      model: { providerID: ref.providerID, modelID: ref.modelID },
+    } satisfies SessionV1.User,
+    sessionID: input.sessionID,
+    model: input.model,
+    agent: agent(),
+    system: [],
+    messages: [{ role: "user", content: input.content }],
+    tools: {},
+  })
+})
+
+const errorData = (handle: SessionProcessor.Handle) =>
+  (handle.message.error as { name?: string; data?: { message?: string; metadata?: Record<string, string> } } | undefined)
+    ?.data
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -558,6 +648,51 @@ it.live("session.processor effect tests do not retry unknown json errors", () =>
   ),
 )
 
+it.live("a refused forced tool choice is sent once more without it, and not forced again", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        yield* Effect.addFinalizer(() => Effect.sync(SessionToolChoice.forget))
+        const { processors, session, provider } = yield* boot()
+        yield* llm.error(400, {
+          error: { message: "[invalid_request_error] `tool_choice: required` is not supported by this endpoint." },
+        })
+        yield* llm.text("first")
+        yield* llm.text("second")
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        for (let turn = 0; turn < 2; turn++) {
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "json")
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+          yield* handle.process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies SessionV1.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "json" }],
+            tools: { answer: tool({ inputSchema: jsonSchema({ type: "object" }) }) },
+            toolChoice: "required",
+          })
+          expect(handle.message.error).toBeUndefined()
+        }
+        const sent = (yield* llm.inputs).map((body) => body.tool_choice)
+        expect(sent).toHaveLength(3)
+        expect(sent[0]).toBe("required")
+        expect(sent.slice(1)).not.toContain("required")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
 it.live("session.processor effect tests retry recognized structured json errors", () =>
   provideTmpdirServer(
     ({ dir, llm }) =>
@@ -647,6 +782,129 @@ it.live("session.processor effect tests retry OpenAI-compatible midstream server
         expect(yield* llm.calls).toBe(2)
         expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
         expect(handle.message.error).toBeUndefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+// MiMo 0.1.12 packages/opencode/src/session/processor.ts:820-832 (step-part rollback on stream error).
+// Fork deviation: no-replay keeps the streamed output and signals a bounded continuation instead of retrying the same step.
+it.live("session.processor effect tests retain partial text and signal recovery on a midstream error", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.push(
+          raw({
+            chunks: [
+              {
+                id: "chatcmpl-partial",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { role: "assistant" } }],
+              },
+              {
+                id: "chatcmpl-partial",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }],
+              },
+              { error: { type: "server_error", code: "server_error", message: "boom" } },
+            ],
+          }),
+        )
+        yield* llm.text("after")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "partial step then error")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "partial step then error" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("recover")
+        expect(yield* llm.calls).toBe(1)
+        expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(false)
+        expect(parts.some((part) => part.type === "text" && part.text === "partial")).toBe(true)
+        expect(handle.message.error).toBeUndefined()
+        expect(handle.recoveryError).toBeDefined()
+        expect(
+          (handle.recoveryError as { data?: { metadata?: { retryStop?: string } } } | undefined)?.data?.metadata
+            ?.retryStop,
+        ).toBe("no_replay")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+// MiMo 0.1.12 packages/opencode/src/session/processor.ts:404-407,805,854 (text n-gram cut).
+it.live("session.processor effect tests cut a stream that repeats an n-gram", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const repeated = Array.from({ length: 25 }, () => "alpha beta gamma delta").join(" ")
+        yield* llm.push(
+          raw({
+            chunks: [
+              {
+                id: "chatcmpl-ngram",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { role: "assistant", content: repeated }, finish_reason: "stop" }],
+              },
+            ],
+          }),
+        )
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "ngram cut")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "ngram cut" }],
+          tools: {},
+        })
+
+        expect(value).toBe("text-repeat")
       }),
     { config: (url) => providerCfg(url) },
   ),
@@ -758,6 +1016,299 @@ it.live("session.processor effect tests publish retry status updates", () =>
         expect(value).toBe("continue")
         expect(yield* llm.calls).toBe(2)
         expect(states).toStrictEqual([1])
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover retries a short Retry-After 429 and records attempt max", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+
+        yield* llm.error(429, { type: "error", error: { message: "Too Many Requests" } }, { "retry-after-ms": "0" })
+        yield* llm.text("after")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "retry short")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const retries: { attempt: number; max?: number }[] = []
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== SessionStatus.Event.Status.type) return Effect.void
+          const data = evt.data as typeof SessionStatus.Event.Status.data.Type
+          if (data.sessionID === chat.id && data.status.type === "retry")
+            retries.push({ attempt: data.status.attempt, max: data.status.max })
+          return Effect.void
+        })
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "retry short" })
+        yield* off
+
+        expect(value).toBe("continue")
+        expect(yield* llm.calls).toBe(2)
+        expect(retries).toStrictEqual([{ attempt: 1, max: 8 }])
+        expect(handle.message.error).toBeUndefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover: an answered step gives the turn its wait budget back", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+        const limited = { type: "error", error: { message: "Too Many Requests" } }
+        yield* llm.error(429, limited, { "retry-after-ms": "1500" })
+        yield* llm.text("first step")
+        // Together with the first wait this passes the five minutes of the budget.
+        yield* llm.error(429, limited, { "retry-after-ms": "299000" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "long turn")
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const waiting = yield* Deferred.make<"waits">()
+        let retries = 0
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== SessionStatus.Event.Status.type) return Effect.void
+          const data = evt.data as typeof SessionStatus.Event.Status.data.Type
+          if (data.sessionID !== chat.id || data.status.type !== "retry" || ++retries < 2) return Effect.void
+          return Effect.asVoid(Deferred.succeed(waiting, "waits"))
+        })
+        const step = Effect.gen(function* () {
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+          return yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "long turn" })
+        })
+        expect(yield* step).toBe("continue")
+        const second = yield* step.pipe(Effect.forkScoped)
+        expect(yield* Effect.race(Deferred.await(waiting), Fiber.join(second))).toBe("waits")
+        yield* Fiber.interrupt(second)
+        yield* off
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover stops a Retry-After beyond the wall with the reset time", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+
+        yield* llm.error(
+          429,
+          { type: "error", error: { message: "The inference service is overloaded" } },
+          { "retry-after": "600" },
+        )
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "retry wall")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const retries: number[] = []
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== SessionStatus.Event.Status.type) return Effect.void
+          const data = evt.data as typeof SessionStatus.Event.Status.data.Type
+          if (data.sessionID === chat.id && data.status.type === "retry") retries.push(data.status.attempt)
+          return Effect.void
+        })
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "retry wall" })
+        yield* off
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(retries).toStrictEqual([])
+        expect(errorData(handle)?.message).toMatch(/It will reset in 10 minutes/)
+        expect(errorData(handle)?.metadata?.retryClass).toBe("capacity")
+        expect(errorData(handle)?.metadata?.retryStop).toBe("wall")
+        expect(errorData(handle)?.metadata?.resetAt).toBeDefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover caps 503 and 529 bursts at 3 attempts", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.error(503, { error: "overloaded" }, { "retry-after-ms": "0" })
+        yield* llm.error(529, { error: "overloaded" }, { "retry-after-ms": "0" })
+        yield* llm.error(503, { error: "overloaded" }, { "retry-after-ms": "0" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "capacity burst")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "capacity burst" })
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(3)
+        expect(errorData(handle)?.metadata?.retryClass).toBe("capacity")
+        expect(errorData(handle)?.metadata?.retryStop).toBe("cap")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover stops a 402 quota with reset text and no retry", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.error(
+          402,
+          { error: { code: "insufficient_quota", message: "Out of credits" } },
+          { "retry-after": "900" },
+        )
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "quota")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "quota" })
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(errorData(handle)?.message).toContain("It will reset in 15 minutes")
+        expect(errorData(handle)?.metadata?.retryClass).toBe("quota")
+        expect(errorData(handle)?.metadata?.resetAt).toBeDefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover stops a Go limit with upsell action and unknown reset", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.error(429, {
+          type: "error",
+          error: { type: "GoUsageLimitError", message: "Subscription quota exceeded" },
+          metadata: { workspace: "wrk_test", limitName: "5 hour" },
+        })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "go limit")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "go limit" })
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(errorData(handle)?.message).toMatch(/reset time is unknown/i)
+        expect(errorData(handle)?.metadata?.retryClass).toBe("quota")
+        expect(JSON.parse(errorData(handle)?.metadata?.action ?? "{}").reason).toBe("account_rate_limit")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover keeps streamed text and signals recovery on a stream reset", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.push(
+          raw({
+            chunks: [
+              {
+                id: "chatcmpl-partial",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { role: "assistant" } }],
+              },
+              {
+                id: "chatcmpl-partial",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }],
+              },
+            ],
+            reset: true,
+          }),
+        )
+        yield* llm.text("after")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "reset after text")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "reset after text" })
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("recover")
+        expect(yield* llm.calls).toBe(1)
+        expect(
+          (handle.recoveryError as { data?: { metadata?: { retryStop?: string } } } | undefined)?.data?.metadata
+            ?.retryStop,
+        ).toBe("no_replay")
+        expect(handle.message.error).toBeUndefined()
+        expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(false)
+        expect(parts.some((part) => part.type === "text" && part.text === "partial")).toBe(true)
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor failover subagent quota returns class and reset without retry notice", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+
+        yield* llm.error(
+          402,
+          { error: { code: "insufficient_quota", message: "Out of credits" } },
+          { "retry-after": "120" },
+        )
+
+        const root = yield* session.create({})
+        const chat = yield* session.create({ parentID: root.id })
+        const parent = yield* user(chat.id, "subagent quota")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        msg.agentID = "explore"
+        yield* session.updateMessage(msg)
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const retries: number[] = []
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== SessionStatus.Event.Status.type) return Effect.void
+          const data = evt.data as typeof SessionStatus.Event.Status.data.Type
+          if (data.sessionID === chat.id && data.status.type === "retry") retries.push(data.status.attempt)
+          return Effect.void
+        })
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* runStep({ sessionID: chat.id, parent, handle, model: mdl, content: "subagent quota" })
+        yield* off
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(retries).toStrictEqual([])
+        expect(errorData(handle)?.metadata?.retryClass).toBe("quota")
+        expect(errorData(handle)?.metadata?.resetAt).toBeDefined()
+        expect(errorData(handle)?.message).toContain("It will reset in 2 minutes")
       }),
     { config: (url) => providerCfg(url) },
   ),
@@ -1166,6 +1717,84 @@ itFragmentFailure.live("session.processor effect tests retain partial legacy par
         expect(seen).toContain(MessageV2.Event.PartUpdated.type)
         expect(seen).toContain(Session.Event.Error.type)
         expect(seen.filter((type) => type.startsWith("session.next."))).toEqual([])
+      }),
+    { config: cfg },
+  ),
+)
+
+itAskTimeout.live("session.processor writes one info note for a permission ask that timed out", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "run it")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "run it" }],
+          tools: {},
+        })
+        const parts = yield* MessageV2.parts(msg.id)
+        const notes = parts.filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.permissionTimeout !== undefined,
+        )
+        expect(notes.length).toBe(1)
+        expect(notes[0]!.text).toBe("permission: Permission for bash timed out after 5 min; the command was not run.")
+        expect(notes[0]!.synthetic).toBe(true)
+        expect(notes[0]!.ignored).toBe(true)
+      }),
+    { config: cfg },
+  ),
+)
+
+itRejected.live("session.processor writes one info note when one Reject answers two calls", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "run it")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "run it" }],
+          tools: {},
+        })
+        const parts = yield* MessageV2.parts(msg.id)
+        const notes = parts.filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.permissionRejected !== undefined,
+        )
+        expect(notes.length).toBe(1)
+        expect(notes[0]!.text).toBe("permission: bash was rejected, so the turn stopped. Send a message to go on.")
+        expect(notes[0]!.synthetic).toBe(true)
+        expect(notes[0]!.ignored).toBe(true)
       }),
     { config: cfg },
   ),

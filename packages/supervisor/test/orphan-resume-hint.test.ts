@@ -49,6 +49,18 @@ function seedDb() {
       "tokens_cache_write" integer NOT NULL DEFAULT 0, "revert" text, "permission" text, "agent" text,
       "model" text, "time_created" integer, "time_updated" integer, "time_compacting" integer,
       "time_archived" integer, "last_checkpoint_message_id" text)`)
+    db.run(`CREATE TABLE IF NOT EXISTS "peer_instance" (
+      "id" text PRIMARY KEY NOT NULL, "pid" integer NOT NULL, "directory" text NOT NULL,
+      "protocol" text NOT NULL, "version" text NOT NULL, "started_at" integer NOT NULL,
+      "heartbeat_at" integer NOT NULL, "state" text NOT NULL)`)
+    // Liveness comes from the heartbeat table: the live owner has a fresh row and a real pid;
+    // the dead owner has a fresh row too, but its pid is gone (a SIGKILLed process).
+    const deadPid = Bun.spawnSync(["true"]).pid
+    for (const [id, pid] of [["orphan-test-live-instance", process.pid], ["orphan-test-dead-instance", deadPid]] as const)
+      db.run(
+        `INSERT OR REPLACE INTO peer_instance (id,pid,directory,protocol,version,started_at,heartbeat_at,state)
+         VALUES ('${id}', ${pid}, '/work', 'none', 'test', ${Date.now()}, ${Date.now()}, 'active')`,
+      )
     db.insert(ProjectTable)
       .values({ id: PROJECT, worktree: DIR, vcs: "git", sandboxes: [], time_created: Date.now(), time_updated: Date.now() } as any)
       .onConflictDoNothing()
@@ -79,10 +91,11 @@ function seedDb() {
         row({ session_id: SUB_SESSION, supervisor_id: "explore-1", mode: "subagent", parent_supervisor_id: "main", agent: "explore", instance_id: "" }),
         // Legacy peer row: orphaned, resumed by send.
         row({ session_id: PEER_SESSION, supervisor_id: PEER_SESSION, mode: "peer", parent_supervisor_id: "main", agent: "build", lifecycle: "persistent", instance_id: "" }),
-        // Owned by a dead instance (stale time_updated): orphaned through the dead-instance path.
-        row({ session_id: DEAD_SESSION, supervisor_id: "general-1", mode: "subagent", parent_supervisor_id: "main", agent: "general", instance_id: "orphan-test-dead-instance" }),
-        // Owned by a live instance (recent time_updated): left running.
-        row({ session_id: LIVE_SESSION, supervisor_id: "explore-2", mode: "subagent", parent_supervisor_id: "main", agent: "explore", instance_id: "orphan-test-live-instance", time_updated: Date.now() }),
+        // Owned by a dead instance whose row another process just updated (the old
+        // MAX(time_updated) test held it alive): orphaned through the dead-instance path.
+        row({ session_id: DEAD_SESSION, supervisor_id: "general-1", mode: "subagent", parent_supervisor_id: "main", agent: "general", instance_id: "orphan-test-dead-instance", time_updated: Date.now() }),
+        // Owned by a live instance, row not updated for an hour: left running (heartbeat decides).
+        row({ session_id: LIVE_SESSION, supervisor_id: "explore-2", mode: "subagent", parent_supervisor_id: "main", agent: "explore", instance_id: "orphan-test-live-instance:layer-1" }),
       ] as any)
       .onConflictDoNothing()
       .run()
@@ -133,6 +146,8 @@ describe("orphan recovery resume hint", () => {
       expect(live.last_error).toBeNull()
     } finally {
       await runtime.dispose()
+      // Later files in this DB model live owners without heartbeat rows; leave no table behind.
+      Database.use((db: any) => db.run(`DROP TABLE IF EXISTS "peer_instance"`))
     }
   }, 20_000)
 

@@ -1,12 +1,21 @@
-import { Context, Effect, Layer, Option } from "effect"
+import { Cause, Context, Effect, Layer, Option } from "effect"
 import { sql } from "drizzle-orm"
 import path from "path"
+import fsSync from "fs"
 import os from "os"
-import * as fs from "fs/promises"
 import { createHash, randomUUID } from "crypto"
 import { Global } from "@opencode-ai/core/global"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import {
+  MEMORY_LOCK_TIMEOUT_MS,
+  memoryLockKey,
+  memoryRootLockKey,
+  memoryLockMessage,
+} from "@opencode-ai/core/tool/memory-path-guard"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseMigration } from "@opencode-ai/core/database/migration"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { Config } from "@opencode-ai/core/config/index"
 import { Log } from "@opencode-ai/core/util"
 import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
@@ -15,8 +24,9 @@ import { forgetMemory, type ForgetResult } from "./forget"
 import { reconcileMemory, recordGcTombstones } from "./reconcile"
 import { WRITE_SCOPES, assertInsideRoot, assertSegment } from "./paths"
 import { buildFtsQuery } from "./fts-query"
-import { adaptiveFtsWeight, distanceGate, fuseRrf, fuseRrfWeighted, mmrSelect, sigmoid, timeDecay, typeBoost, RRF_K } from "./rrf"
-import { Service as EmbeddingService, type Interface as EmbeddingInterface } from "./embedding/service"
+import { adaptiveFtsWeight, contentTokens, distanceGate, fuseRrf, fuseRrfWeighted, isLowConfidence, lexicalCoverage, mmrSelect, sigmoid, timeDecay, typeBoost, RRF_K } from "./rrf"
+import { RERANK_MODEL, reranker, type Lock } from "./embedding/reranker"
+import { activeEmbeddingModel, Service as EmbeddingService, type Interface as EmbeddingInterface } from "./embedding/service"
 import { Service as VectorStoreService, type Interface as VectorStoreInterface } from "./embedding/vector-store"
 import { isMemoryWriteEnabled, type MemoryWriteConfig } from "./write-gate"
 import { selectRetentionVictims } from "./retention"
@@ -35,7 +45,11 @@ type SearchRow = {
   last_indexed_at: number
 }
 
-type MemorySearchResult = {
+/** Bodies up to this many characters (about 300 tokens) are returned whole by search. Covers 97% of the
+ *  field's free, concept, learning, lesson and rule records; decision and checkpoint records are often longer. */
+export const SHORT_BODY_CHARS = 1200
+
+export type MemorySearchResult = {
   id: number
   path: string
   snippet: string
@@ -43,6 +57,31 @@ type MemorySearchResult = {
   scope: string
   scope_id: string
   type: string
+  /** When the row was last (re)indexed, i.e. when its file last changed. Optional for older callers. */
+  last_indexed_at?: number
+}
+
+export type MemorySearchInput = {
+  query: string
+  scope?: string
+  scope_id?: string
+  defaultProjectId?: string
+  defaultSessionProject?: { projectID: string; directory: string }
+  type?: string
+  limit?: number
+  reconcileOnSearch?: boolean
+  scoreFloor?: number
+  distanceThreshold?: number
+  includeEntities?: boolean
+}
+
+export type MemorySearchMode = "bm25" | "hybrid"
+
+export type MemorySearchOutcome = {
+  mode: MemorySearchMode
+  hits: Array<MemorySearchResult>
+  /** Hordecode-own soft flag: the hits are weak matches (low best cosine and little lexical overlap). Never removes a hit. */
+  lowConfidence?: boolean
 }
 
 export type MemoryStatus = {
@@ -54,13 +93,36 @@ export type MemoryStatus = {
   warnings: string[]
   embedding: import("./embedding/service").EmbeddingState
   embeddingModel: string | null
+  rerank: import("./embedding/reranker").RerankState
+  rerankModel: string | null
+  // Why semantic search is weak or keyword search degraded was invisible.
+  embeddingPending: number
+  ftsRebuilding: boolean
+  // Fields that say exactly what they measure.
+  statusVersion: 2
+  /** Rows with no vector (missing) and rows whose vector is outdated (stale); embeddingPending is their sum. */
+  embeddingBacklog: { missing: number; stale: number }
+  /** Newest index time of any row (when a file last changed); lastReconcileAt is the same value, kept for callers. */
+  lastIndexedAt: number | null
+  /** Rows the agent has recalled at least once vs never (recall record starts with 0.1.9). */
+  recall: { recalled: number; never: number }
 }
 
 export function computeStatus(
-  rows: Array<{ scope: string; type: string; last_indexed_at: number; embedding: Buffer | null }>,
+  rows: Array<{
+    scope: string
+    type: string
+    last_indexed_at: number
+    embedding: Buffer | null
+    embedding_stale?: number
+    hit_count?: number
+  }>,
   now: number,
   embeddingState: import("./embedding/service").EmbeddingState = "unavailable",
   embeddingModel: string | null = null,
+  rerankState: import("./embedding/reranker").RerankState = "disabled",
+  ftsRebuilding = false,
+  missingFiles = 0,
 ): MemoryStatus {
   const byScope: Record<string, number> = {}
   const byType: Record<string, number> = {}
@@ -80,17 +142,40 @@ export function computeStatus(
     else if (age > WARN_MS) warn++
   }
   const warnings: string[] = []
-  if (stale > 0) warnings.push(`${stale} stale file(s) (>72h since index)`)
-  if (warn > 0) warnings.push(`${warn} warn file(s) (>48h since index)`)
+  // Hordecode-own: reconcile skips unchanged files, so a row's index time only says
+  // when the file last changed; per-row age counted 3535 of 3610 healthy rows as "stale" and read as damage. health.warn
+  // and health.stale keep the per-row ages for callers; the warning fires only when no indexing happened recently.
+  if (lastReconcileAt !== null && now - lastReconcileAt > STALE_MS)
+    warnings.push(`nothing indexed for ${Math.floor((now - lastReconcileAt) / 3_600_000)}h; memory may not see recent changes`)
+  let staleVectors = 0
+  let recalled = 0
+  for (const r of rows) {
+    if (r.embedding && r.embedding_stale) staleVectors++
+    if ((r.hit_count ?? 0) > 0) recalled++
+  }
+  const missingVectors = rows.length - vectorCount
+  const embeddingPending = missingVectors + staleVectors
+  if (missingFiles > 0) warnings.push(`${missingFiles} indexed file(s) no longer exist on disk; the next reconcile removes them`)
+  if (embeddingState === "ready" && embeddingPending > 0)
+    warnings.push(`${embeddingPending} of ${rows.length} file(s) wait for a vector (${missingVectors} missing, ${staleVectors} outdated); semantic search covers the rest until backfill catches up`)
+  if (ftsRebuilding) warnings.push("keyword index is rebuilding after damage; search answers from vectors or a plain scan meanwhile")
   return {
     fileCounts: { total: rows.length, byScope, byType },
-    health: { warn, stale, missing: 0 },
+    health: { warn, stale, missing: missingFiles },
     vectorCount,
     lastReconcileAt,
     checkpointPointer: null,
     warnings,
     embedding: embeddingState,
     embeddingModel,
+    rerank: rerankState,
+    rerankModel: rerankState === "disabled" ? null : RERANK_MODEL,
+    embeddingPending,
+    ftsRebuilding,
+    statusVersion: 2,
+    embeddingBacklog: { missing: missingVectors, stale: staleVectors },
+    lastIndexedAt: lastReconcileAt,
+    recall: { recalled, never: rows.length - recalled },
   }
 }
 
@@ -116,40 +201,23 @@ export type MemoryDumpResult = {
 export interface Interface {
   readonly root: () => Effect.Effect<string>
   readonly reconcile: () => Effect.Effect<{ indexed: number; pruned: number }>
-  readonly search: (input: {
-    query: string
-    scope?: string
-    scope_id?: string
-    defaultProjectId?: string
-    type?: string
-    limit?: number
-    reconcileOnSearch?: boolean
-    scoreFloor?: number
-    distanceThreshold?: number
-    includeEntities?: boolean
-  }) => Effect.Effect<
+  readonly search: (input: MemorySearchInput) => Effect.Effect<
     Array<MemorySearchResult>
   >
-  readonly recall: (input: {
-    query: string
-    scope?: string
-    scope_id?: string
-    defaultProjectId?: string
-    type?: string
-    limit?: number
-    reconcileOnSearch?: boolean
-    scoreFloor?: number
-    distanceThreshold?: number
-    includeEntities?: boolean
-  }) => Effect.Effect<
+  readonly searchWithMode: (input: MemorySearchInput) => Effect.Effect<MemorySearchOutcome>
+  readonly recall: (input: MemorySearchInput) => Effect.Effect<
     Array<MemorySearchResult>
   >
   readonly status: () => Effect.Effect<MemoryStatus>
+  /** Starts the rerank model download and load in the background when memory.rerank is on. */
+  readonly warmRerank: () => Effect.Effect<void>
   readonly dump: (input?: {
     limit?: number
     offset?: number
     scope?: string
     scope_id?: string
+    defaultProjectId?: string
+    defaultSessionProject?: { projectID: string; directory: string }
     type?: string
   }) => Effect.Effect<MemoryDumpResult>
   readonly gc: () => Effect.Effect<{
@@ -189,114 +257,230 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Memory") {}
 
-const initFtsUnlocked = Effect.gen(function* () {
-  const { db } = yield* Database.Service
-  // A DB opened from a schema snapshot predating the body_idx migration (the
-  // checkpoint harness mounts the app without running every migration) would
-  // otherwise take every insert down with "no such column: body_idx".
-  const columns = yield* db
-    .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts')`)
-    .pipe(Effect.orDie)
-  if (!columns.some((column) => column.name === "body_idx")) {
-    yield* db
-      .run(`ALTER TABLE \`memory_fts\` ADD \`body_idx\` text DEFAULT '' NOT NULL;`)
-      .pipe(Effect.orDie)
-  }
-  // An FTS index created before the CJK column cannot be altered in place:
-  // DROP/CREATE is the only path (the rebuild below repopulates it).
-  // pragma_table_info on an external-content FTS table reports the content
-  // table's columns, so read the CREATE statement instead.
-  const index = yield* db
-    .get<{ sql: string }>(sql`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts_idx'`)
-    .pipe(Effect.orDie)
-  if (index?.sql && !index.sql.includes("body_idx")) {
-    yield* db.run(`DROP TABLE \`memory_fts_idx\``).pipe(Effect.orDie)
-  }
-  yield* db
-    .run(
-      `
-    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_idx USING fts5(
-      body_idx,
-      content='memory_fts',
-      content_rowid='id',
-      tokenize='unicode61 remove_diacritics 1'
-    )
-  `,
-    )
-    .pipe(Effect.orDie)
-  // The triggers index body_idx as stored, as MiMo v0.1.18
-  // migration/20261102000000_memory_cjk_unigram/migration.sql:12-20 does. A fallback to
-  // body for body_idx = '' (the earlier fork form) disagrees with 'rebuild', which reads
-  // the stored column: an index rebuilt over '' rows then got a 'delete' of body tokens
-  // it never held, and every backfill UPDATE failed with SQLITE_CORRUPT_VTAB.
-  yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_ai`).pipe(Effect.orDie)
-  yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_ad`).pipe(Effect.orDie)
-  yield* db.run(`DROP TRIGGER IF EXISTS memory_fts_au`).pipe(Effect.orDie)
-  yield* db
-    .run(
-      `
-    CREATE TRIGGER IF NOT EXISTS memory_fts_ai AFTER INSERT ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
-    END
-  `,
-    )
-    .pipe(Effect.orDie)
-  yield* db
-    .run(
-      `
-    CREATE TRIGGER IF NOT EXISTS memory_fts_ad AFTER DELETE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
-    END
-  `,
-    )
-    .pipe(Effect.orDie)
-  yield* db
-    .run(
-      `
-    CREATE TRIGGER IF NOT EXISTS memory_fts_au AFTER UPDATE ON memory_fts BEGIN
-      INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
-      INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
-    END
-  `,
-    )
-    .pipe(Effect.orDie)
+// Upstream opencode v1.19.6 has no memory FTS readiness version; the latch
+// lives in memory_fts_state and triggers reset it whenever body_idx becomes empty.
+export const MEMORY_FTS_VERSION = 2
 
-  // Idempotent, resumable backfill of the search column for rows written before
-  // CJK segmentation existed; a row with body_idx = '' is unsearchable until the next
-  // service init fills it (MiMo memory/migration.ts backfills the same way).
-  const pending = yield* db
-    .all<{ id: number; body: string }>(sql`SELECT id, body FROM memory_fts WHERE body_idx = ''`)
-    .pipe(Effect.orDie)
-  // Bring the index in line with the stored column before the backfill UPDATEs: an
-  // index written by the old fallback triggers holds body tokens for '' rows, and the
-  // 'delete' in memory_fts_au must match what the index holds.
-  if (pending.length > 0) {
-    yield* db.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
-  }
-  for (let i = 0; i < pending.length; i += 500) {
-    const chunk = pending.slice(i, i + 500)
+type FtsReadiness =
+  | { kind: "ready"; backfillDone: boolean }
+  | { kind: "stale" }
+  | { kind: "mismatch"; rows: number; indexed: number }
+  | { kind: "unreadable"; error: string }
+
+function inspectFts(reader: Pick<Database.Interface["db"], "all" | "get">): Effect.Effect<FtsReadiness, never> {
+  return Effect.gen(function* () {
+    const objects = yield* reader
+      .all<{ type: string; name: string; sql: string | null }>(
+        sql`SELECT type, name, sql FROM sqlite_master
+          WHERE name IN (
+            'memory_fts_state', 'memory_fts_idx', 'memory_fts_idx_docsize', 'memory_fts_backfill_idx',
+            'memory_fts_ai', 'memory_fts_ad', 'memory_fts_au'
+          )`,
+      )
+      .pipe(Effect.orDie)
+    const triggerCurrent = (name: string, tokens: string[]) => {
+      const object = objects.find((item) => item.type === "trigger" && item.name === name)
+      const statement = object?.sql
+      if (!statement || statement.includes("CASE")) return false
+      return tokens.every((token) => statement.includes(token))
+    }
+    const state = objects.find((item) => item.type === "table" && item.name === "memory_fts_state")
+    const index = objects.find((item) => item.type === "table" && item.name === "memory_fts_idx")
+    const docsize = objects.find((item) => item.type === "table" && item.name === "memory_fts_idx_docsize")
+    const backfill = objects.find((item) => item.type === "index" && item.name === "memory_fts_backfill_idx")
+    if (
+      !state ||
+      index?.sql?.includes("body_idx") !== true ||
+      !docsize ||
+      !backfill ||
+      !triggerCurrent("memory_fts_ai", ["new.body_idx", "memory_fts_state"]) ||
+      !triggerCurrent("memory_fts_ad", ["old.body_idx"]) ||
+      !triggerCurrent("memory_fts_au", ["old.body_idx", "new.body_idx", "memory_fts_state"])
+    )
+      return { kind: "stale" } as const
+
+    const stateRow = yield* reader
+      .get<{ version: number; backfill_done: number }>(
+        sql`SELECT version, backfill_done FROM memory_fts_state WHERE id = 1`,
+      )
+      .pipe(Effect.catch(() => Effect.succeed(undefined)))
+    if (!stateRow || Number(stateRow.version) !== MEMORY_FTS_VERSION) return { kind: "stale" } as const
+
+    const counts = yield* reader
+      .get<{ rows: number; indexed: number }>(
+        sql`SELECT (SELECT count(*) FROM memory_fts) AS rows, (SELECT count(*) FROM memory_fts_idx_docsize) AS indexed`,
+      )
+      .pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catch((error) => Effect.succeed({ ok: false as const, error: String(error) })),
+      )
+    if (!counts.ok) return { kind: "unreadable", error: counts.error } as const
+    if (!counts.value) return { kind: "unreadable", error: "count query returned no row" } as const
+    const rows = Number(counts.value.rows)
+    const indexed = Number(counts.value.indexed)
+    if (rows !== indexed) return { kind: "mismatch", rows, indexed } as const
+    return { kind: "ready", backfillDone: Number(stateRow.backfill_done) === 1 } as const
+  })
+}
+
+function rebuildFts(force = false) {
+  // One immediate transaction keeps the drop/create/rebuild invisible to other
+  // processes; the database proxy retries the whole transaction on lock errors.
+  return Effect.gen(function* () {
+    const { db } = yield* Database.Service
     yield* db
       .transaction((tx) =>
         Effect.gen(function* () {
-          for (const row of chunk) {
-            yield* tx.run(
-              sql`UPDATE memory_fts SET body_idx = ${buildSearchIndexText(row.body)} WHERE id = ${row.id}`,
+          yield* tx
+            .run(
+              `CREATE TABLE IF NOT EXISTS memory_fts_state (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, backfill_done INTEGER NOT NULL DEFAULT 0)`,
             )
+            .pipe(Effect.orDie)
+          const stateColumns = yield* tx
+            .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts_state')`)
+            .pipe(Effect.orDie)
+          if (!stateColumns.some((column) => column.name === "backfill_done")) {
+            yield* tx
+              .run(`ALTER TABLE memory_fts_state ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0`)
+              .pipe(Effect.orDie)
           }
+          // A DB opened from a schema snapshot predating body_idx (the checkpoint
+          // harness mounts the app without running every migration) would otherwise
+          // fail every insert with "no such column: body_idx".
+          const columns = yield* tx
+            .all<{ name: string }>(sql`SELECT name FROM pragma_table_info('memory_fts')`)
+            .pipe(Effect.orDie)
+          if (!columns.some((column) => column.name === "body_idx")) {
+            yield* tx
+              .run(`ALTER TABLE \`memory_fts\` ADD \`body_idx\` text DEFAULT '' NOT NULL;`)
+              .pipe(Effect.orDie)
+          }
+          // Same self-heal for the per-vector model tag (migration 20261228070000).
+          if (!columns.some((column) => column.name === "embedding_model")) {
+            yield* tx.run(`ALTER TABLE \`memory_fts\` ADD \`embedding_model\` text;`).pipe(Effect.orDie)
+          }
+          if (!columns.some((column) => column.name === "hit_count")) {
+            yield* tx.run(`ALTER TABLE \`memory_fts\` ADD \`hit_count\` integer DEFAULT 0 NOT NULL;`).pipe(Effect.orDie)
+          }
+          if (!columns.some((column) => column.name === "last_hit_at")) {
+            yield* tx.run(`ALTER TABLE \`memory_fts\` ADD \`last_hit_at\` integer;`).pipe(Effect.orDie)
+          }
+          const readiness = yield* inspectFts(tx)
+          if (readiness.kind === "ready" && !force) return
+          yield* tx.run(`DROP TRIGGER IF EXISTS memory_fts_ai`).pipe(Effect.orDie)
+          yield* tx.run(`DROP TRIGGER IF EXISTS memory_fts_ad`).pipe(Effect.orDie)
+          yield* tx.run(`DROP TRIGGER IF EXISTS memory_fts_au`).pipe(Effect.orDie)
+          yield* tx.run(`DROP TABLE IF EXISTS memory_fts_idx`).pipe(Effect.orDie)
+          yield* tx
+            .run(
+              `CREATE VIRTUAL TABLE memory_fts_idx USING fts5(
+                body_idx,
+                content='memory_fts',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 1'
+              )`,
+            )
+            .pipe(Effect.orDie)
+          yield* tx.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
+          // Triggers index body_idx as stored; a body fallback disagrees with
+          // 'rebuild', which reads the stored column, and breaks later backfills
+          // with SQLITE_CORRUPT_VTAB.
+          yield* tx
+            .run(
+              `CREATE TRIGGER memory_fts_ai AFTER INSERT ON memory_fts BEGIN
+                INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
+                UPDATE memory_fts_state SET backfill_done = 0 WHERE id = 1 AND new.body_idx = '';
+              END`,
+            )
+            .pipe(Effect.orDie)
+          yield* tx
+            .run(
+              `CREATE TRIGGER memory_fts_ad AFTER DELETE ON memory_fts BEGIN
+                INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
+              END`,
+            )
+            .pipe(Effect.orDie)
+          yield* tx
+            .run(
+              `CREATE TRIGGER memory_fts_au AFTER UPDATE ON memory_fts BEGIN
+                INSERT INTO memory_fts_idx(memory_fts_idx, rowid, body_idx) VALUES('delete', old.id, old.body_idx);
+                INSERT INTO memory_fts_idx(rowid, body_idx) VALUES (new.id, new.body_idx);
+                UPDATE memory_fts_state SET backfill_done = 0 WHERE id = 1 AND new.body_idx = '';
+              END`,
+            )
+            .pipe(Effect.orDie)
+          yield* tx
+            .run(`CREATE INDEX IF NOT EXISTS memory_fts_backfill_idx ON memory_fts(id) WHERE body_idx = ''`)
+            .pipe(Effect.orDie)
+          yield* tx
+            .run(
+              sql`INSERT INTO memory_fts_state (id, version, backfill_done) VALUES (1, ${MEMORY_FTS_VERSION}, 0)
+                ON CONFLICT(id) DO UPDATE SET version = excluded.version, backfill_done = 0`,
+            )
+            .pipe(Effect.orDie)
         }),
+        { label: "memory.fts.rebuild" },
       )
       .pipe(Effect.orDie)
-  }
-  yield* db.run(`INSERT INTO memory_fts_idx(memory_fts_idx) VALUES('rebuild')`).pipe(Effect.orDie)
-})
+  })
+}
 
-// FTS1: serialize the FTS bootstrap with DatabaseMigration.apply across
-// processes. A concurrent start used to fail the rebuild with SQLiteError
-// "vtable constructor failed: memory_fts_idx" (1/300 starts in MRACE) because
-// this DDL/rebuild ran outside the migration Flock.
+function backfillFts() {
+  return Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    // The NOT NULL '' sentinel plus partial index keeps body_idx
+    // non-nullable for FTS5 (a nullable column would need a migration); SQL trim()
+    // does not strip tabs/newlines, so the JS filter drops whitespace-only rows.
+    const pending = (
+      yield* db
+        .all<{ id: number; body: string }>(
+          sql`SELECT id, body FROM memory_fts WHERE body_idx = '' AND trim(body) <> ''`,
+        )
+        .pipe(Effect.orDie)
+    ).flatMap((row) => {
+      const bodyIdx = buildSearchIndexText(row.body)
+      return bodyIdx === "" ? [] : [{ id: row.id, bodyIdx }]
+    })
+    for (let i = 0; i < pending.length; i += 500) {
+      const chunk = pending.slice(i, i + 500)
+      yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            for (const row of chunk) {
+              yield* tx
+                .run(
+                  sql`UPDATE memory_fts SET body_idx = ${row.bodyIdx}
+                    WHERE id = ${row.id} AND body_idx = ''`,
+                )
+                .pipe(Effect.orDie)
+            }
+          }),
+          { label: "memory.fts.backfill" },
+        )
+        .pipe(Effect.orDie)
+    }
+    yield* db
+      .run(sql`UPDATE memory_fts_state SET backfill_done = 1 WHERE id = 1`)
+      .pipe(Effect.orDie)
+  })
+}
+
 const initFts = Effect.gen(function* () {
   const { db } = yield* Database.Service
-  yield* DatabaseMigration.withFileLock(db, initFtsUnlocked).pipe(Effect.orDie)
+  const readiness = yield* inspectFts(db)
+  if (readiness.kind === "ready") {
+    if (!readiness.backfillDone) yield* backfillFts()
+    return
+  }
+  if (readiness.kind === "mismatch")
+    log.warn("memory FTS index count mismatch; rebuilding", { rows: readiness.rows, indexed: readiness.indexed })
+  if (readiness.kind === "unreadable")
+    log.warn("memory FTS index unreadable; rebuilding", { error: readiness.error })
+  // The slow path only shares the migration file lock with schema
+  // migrations; upstream opencode v1.19.6 has no memory FTS state or file lock.
+  // The ready fast path stays lock-free.
+  yield* DatabaseMigration.withFileLock(db as never, rebuildFts()).pipe(Effect.orDie)
+  yield* backfillFts()
 })
 
 const ensureEpisodicTable = Effect.gen(function* () {
@@ -334,6 +518,12 @@ const ensureEntitiesTable = Effect.gen(function* () {
     .pipe(Effect.orDie)
   yield* db.run(`CREATE INDEX IF NOT EXISTS memory_entities_entity_idx ON memory_entities(entity)`).pipe(Effect.orDie)
   yield* db.run(`CREATE INDEX IF NOT EXISTS memory_entities_memory_id_idx ON memory_entities(memory_id)`).pipe(Effect.orDie)
+  // Hordecode-own: one-time cleanup of rows the old extractor wrote (sentence fragments, duplicate pairs).
+  // Both statements are no-ops once clean; the index makes the duplicate scan cheap.
+  yield* db.run(`DELETE FROM memory_entities WHERE length(entity) > 60`).pipe(Effect.orDie)
+  yield* db
+    .run(`DELETE FROM memory_entities WHERE id NOT IN (SELECT min(id) FROM memory_entities GROUP BY memory_id, entity)`)
+    .pipe(Effect.orDie)
 })
 
 function syncEntitiesForMemory(db: Database.Interface["db"], memoryId: number, body: string): Effect.Effect<void> {
@@ -343,18 +533,42 @@ function syncEntitiesForMemory(db: Database.Interface["db"], memoryId: number, b
     yield* db.run(sql`DELETE FROM memory_entities WHERE memory_id = ${memoryId}`).pipe(Effect.orDie)
     for (const e of ents) {
       const lower = e.toLowerCase()
-      yield* db.run(sql`INSERT INTO memory_entities (entity, memory_id) VALUES (${lower}, ${memoryId})`).pipe(Effect.orDie)
+      yield* db.run(sql`INSERT INTO memory_entities (entity, memory_id) SELECT ${lower}, ${memoryId} WHERE NOT EXISTS (SELECT 1 FROM memory_entities WHERE memory_id = ${memoryId} AND entity = ${lower})`).pipe(Effect.orDie)
     }
   })
 }
 
 // cached ADF weight per query+totalDocs snapshot
+// Hordecode-own: MiMo 0.1.12 has no FTS corruption handling. SQLite reports a damaged
+// FTS5 b-tree page only when a query reads it, so the boot-time count check cannot see it.
+const FTS_CORRUPT = /database disk image is malformed|SQLITE_CORRUPT|fts5: corruption/i
+
+function isFtsCorrupt(cause: Cause.Cause<unknown>): boolean {
+  if (FTS_CORRUPT.test(Cause.pretty(cause))) return true
+  // Query errors wrap the SQLite error in a nested Cause that pretty() does not expand.
+  let node: unknown = Cause.squash(cause)
+  for (let depth = 0; depth < 8 && node !== null && node !== undefined; depth++) {
+    if (typeof node === "object" && "reasons" in node) {
+      if (FTS_CORRUPT.test(Cause.pretty(node as Cause.Cause<unknown>))) return true
+      node = Cause.squash(node as Cause.Cause<unknown>)
+      continue
+    }
+    if (FTS_CORRUPT.test(String((node as { message?: unknown }).message ?? node))) return true
+    node = (node as { cause?: unknown }).cause
+  }
+  return false
+}
+
 const adfCache = new Map<string, number>()
 function clearAdfCache() {
   adfCache.clear()
 }
 
-export const layer: Layer.Layer<Service, never, Database.Service | Config.Service> = Layer.effect(
+export const layer: Layer.Layer<
+  Service,
+  never,
+  Database.Service | Config.Service | FSUtil.Service | EffectFlock.Service
+> = Layer.effect(
   Service,
   Effect.gen(function* () {
     yield* initFts
@@ -362,6 +576,11 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
     yield* ensureEntitiesTable
     const database = yield* Database.Service
     const config = yield* Config.Service
+    const fsUtil = yield* FSUtil.Service
+    const flock = yield* EffectFlock.Service
+    const layerScope = yield* Effect.scope
+    let ftsCorruptLogged = false
+    let ftsRebuildScheduled = false
     const initEmbedOpt = yield* Effect.serviceOption(EmbeddingService)
     const initVecOpt = yield* Effect.serviceOption(VectorStoreService)
 
@@ -378,7 +597,27 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         vecOpt: on ? (initVecOpt as Option.Option<VectorStoreInterface>) : Option.none(),
       }
     })
+    // One download of the rerank model across processes (memory.rerank).
+    const rerankLock: Lock = (body) =>
+      Effect.runPromise(flock.withLock(Effect.promise(body), "memory-rerank-model", undefined, 10 * 60 * 1000))
+    const warmRerank = Effect.fn("Memory.warmRerank")(function* () {
+      const cfg = yield* config.get()
+      if (cfg.memory?.rerank === true) reranker.warm(rerankLock)
+    })
     const root = Global.Path.memory
+    const writeMemoryFile = (target: string, content: string): Effect.Effect<void, Error> =>
+      // Hordecode-own; extends the file-tool memory lock to shell: shared root lock, then the file key.
+      flock
+        .withSharedLock(
+          flock.withLock(fsUtil.writeWithDirs(target, content), memoryLockKey(target), undefined, MEMORY_LOCK_TIMEOUT_MS),
+          memoryRootLockKey(),
+          undefined,
+          MEMORY_LOCK_TIMEOUT_MS,
+        )
+        .pipe(
+        Effect.catchTag("LockTimeoutError", (e) => Effect.fail(new Error(memoryLockMessage("memory", target, e)))),
+        Effect.catchTag("LockCompromisedError", (e) => Effect.fail(new Error(memoryLockMessage("memory", target, e)))),
+      )
     const ccBase = path.join(os.homedir(), ".claude", "projects")
 
     const ccRoot = Effect.fn("Memory.ccRoot")(function* () {
@@ -400,18 +639,88 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       return yield* reconcileMemory({ hordecode: root, cc }, database.db, deps as never)
     })
 
-    const search = Effect.fn("Memory.search")(function* (input: {
-      query: string
+    const scopeConditions = (input: {
       scope?: string
       scope_id?: string
       defaultProjectId?: string
-      type?: string
-      limit?: number
-      reconcileOnSearch?: boolean
-      scoreFloor?: number
-      distanceThreshold?: number
-      includeEntities?: boolean
-    }) {
+      defaultSessionProject?: { projectID: string; directory: string }
+    }) => {
+      const conditions: ReturnType<typeof sql>[] = []
+      // A session-scoped row carries a session id, so its project is the session
+      // row's (project_id, directory). Non-git projects share project_id
+      // "global", and the directory is part of their project memory key. The
+      // requested directory is resolved, and a trailing slash on either side is
+      // ignored, without scanning or rewriting session rows.
+      const sessionProject = input.defaultSessionProject
+        ? sql`EXISTS (
+            SELECT 1 FROM ${SessionTable}
+            WHERE ${SessionTable.id} = ${MemoryFtsTable.scope_id}
+              AND ${SessionTable.project_id} = ${input.defaultSessionProject.projectID}
+              AND (
+                ${input.defaultSessionProject.projectID} <> 'global'
+                OR rtrim(${SessionTable.directory}, '/') = rtrim(${path.resolve(input.defaultSessionProject.directory)}, '/')
+              )
+          )`
+        : undefined
+      // No explicit scope: default to the current project plus global memory, so an
+      // unscoped read cannot return another project's rows.
+      // Episodic without a scope_id keeps legacy non-session ids (free-text or
+      // empty thread ids) visible; a session id must belong to the current project
+      const scopeFilter = input.scope
+        ? input.scope === "projects" && !input.scope_id && input.defaultProjectId
+          ? sql`(${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId})`
+          : input.scope === "sessions" && !input.scope_id && sessionProject
+            ? sql`(${MemoryFtsTable.scope} = 'sessions' AND ${sessionProject})`
+            : input.scope === "episodic" && !input.scope_id && sessionProject
+              ? sql`(${MemoryFtsTable.scope} = 'episodic' AND (${sessionProject} OR NOT EXISTS (
+                  SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${MemoryFtsTable.scope_id}
+                )))`
+              : sql`${MemoryFtsTable.scope} = ${input.scope}`
+        : !input.scope_id && input.defaultProjectId
+          ? sql`(${MemoryFtsTable.scope} = 'global' OR (${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId}))`
+          : undefined
+      if (scopeFilter) conditions.push(scopeFilter)
+      if (input.scope_id) conditions.push(sql`${MemoryFtsTable.scope_id} = ${input.scope_id}`)
+      return conditions
+    }
+
+    // Hordecode-own: log once and rebuild the FTS index in the background (same rebuild as boot,
+    // forced) so the search that hit the damage can still answer from the vector lane or a plain scan.
+    const noteFtsCorrupt = Effect.fn("Memory.noteFtsCorrupt")(function* () {
+      if (!ftsCorruptLogged) {
+        ftsCorruptLogged = true
+        log.warn("memory FTS index is malformed; answering from the vector lane or a plain scan and rebuilding")
+      }
+      if (ftsRebuildScheduled) return
+      ftsRebuildScheduled = true
+      yield* DatabaseMigration.withFileLock(database.db as never, rebuildFts(true))
+        .pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.andThen(() => backfillFts().pipe(Effect.provideService(Database.Service, database))),
+          Effect.andThen(() =>
+            Effect.sync(() => {
+              ftsRebuildScheduled = false
+              ftsCorruptLogged = false
+              log.info("memory FTS index rebuilt")
+            }),
+          ),
+          Effect.catchCause((cause) => Effect.sync(() => log.warn("memory FTS rebuild failed", { cause: Cause.pretty(cause) }))),
+          Effect.forkIn(layerScope),
+        )
+    })
+
+    // Hordecode-own: run an FTS-touching step; on a malformed index return the fallback instead of dying.
+    const guardFtsCorrupt = <A, E, R>(effect: Effect.Effect<A, E, R>, fallback: A) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          isFtsCorrupt(cause) ? noteFtsCorrupt().pipe(Effect.as(fallback)) : Effect.failCause(cause),
+        ),
+      )
+
+    // MiMo 0.1.12 packages/opencode/src/memory/service.ts:52 has one
+    // search path. Hordecode runs either BM25 base or hybrid RRF; this reports
+    // the lane that actually ranked the hits so the tool label cannot drift.
+    const searchWithMode = Effect.fn("Memory.searchWithMode")(function* (input: MemorySearchInput) {
       const cfg = yield* config.get()
       const { embedOpt, vecOpt } = yield* embedDeps()
       const embedding = Option.isSome(embedOpt) ? embedOpt.value : null
@@ -419,31 +728,21 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       if ((input.reconcileOnSearch ?? cfg.checkpoint?.memory_reconcile_on_search ?? true) && isMemoryWriteEnabled(cfg as MemoryWriteConfig)) {
         const cc = yield* ccRoot()
         const deps = embedding && vectorStore ? { embedding, vectorStore } : undefined
-        yield* reconcileMemory({ hordecode: root, cc }, database.db, deps as never)
+        yield* guardFtsCorrupt(reconcileMemory({ hordecode: root, cc }, database.db, deps as never), undefined as never)
       }
 
       const limit = input.limit ?? 10
       const ftsQuery = buildFtsQuery(input.query)
       if (!ftsQuery) {
         log.info("search", { mode: "bm25", vectorLane: vectorStore ? vectorStore.size() : 0, vectorHits: 0 })
-        return [] as Array<MemorySearchResult>
+        return { mode: "bm25", hits: [] } as MemorySearchOutcome
       }
 
       const floorRatio = input.scoreFloor ?? cfg.checkpoint?.memory_search_score_floor ?? 0.15
       const distanceThreshold = input.distanceThreshold ?? 0.35
       const includeEntities = input.includeEntities ?? true
-      const conditions: ReturnType<typeof sql>[] = []
-      // No explicit scope: default to the current project plus global memory, so an
-      // unscoped search cannot return another project's rows (AG1 scope fix, 0.1.7).
-      const scopeFilter = input.scope
-        ? input.scope === "projects" && !input.scope_id && input.defaultProjectId
-          ? sql`(${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId})`
-          : sql`${MemoryFtsTable.scope} = ${input.scope}`
-        : !input.scope_id && input.defaultProjectId
-          ? sql`(${MemoryFtsTable.scope} = 'global' OR (${MemoryFtsTable.scope} = 'projects' AND ${MemoryFtsTable.scope_id} = ${input.defaultProjectId}))`
-          : undefined
-      if (scopeFilter) conditions.push(scopeFilter)
-      if (input.scope_id) conditions.push(sql`${MemoryFtsTable.scope_id} = ${input.scope_id}`)
+      const scopeConditionsForInput = scopeConditions(input)
+      const conditions: ReturnType<typeof sql>[] = [...scopeConditionsForInput]
       if (input.type) conditions.push(sql`${MemoryFtsTable.type} = ${input.type}`)
 
       const whereClause = conditions.length > 0 ? sql`AND ${sql.join(conditions, sql` AND `)}` : sql``
@@ -451,9 +750,11 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       const fetchLimit = Math.min(limit * 5, 50)
 
       // include body for context expansion
-      const rows = yield* database.db.all<SearchRow & { body: string }>(sql`
+      let ftsDegraded = false
+      let rows: Array<SearchRow & { body: string }> = yield* guardFtsCorrupt(
+        database.db.all<SearchRow & { body: string }>(sql`
         SELECT memory_fts.id, memory_fts.path, memory_fts.scope, memory_fts.scope_id, memory_fts.type, memory_fts.last_indexed_at, memory_fts.body,
-               snippet(memory_fts_idx, 0, '<<', '>>', '...', 32) AS snippet,
+               snippet(memory_fts_idx, 0, '', '', '...', 32) AS snippet,
                bm25(memory_fts_idx) AS score
         FROM memory_fts_idx
         JOIN memory_fts ON memory_fts.id = memory_fts_idx.rowid
@@ -461,7 +762,14 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         ${whereClause}
         ORDER BY score
         LIMIT ${fetchLimit}
-      `).pipe(Effect.orDie)
+      `).pipe(Effect.orDie),
+        null as never,
+      ).pipe(
+        Effect.map((r) => {
+          if (r === null) ftsDegraded = true
+          return (r ?? []) as Array<SearchRow & { body: string }>
+        }),
+      )
 
       const ftsRanks = new Map<string, number>()
       for (let i = 0; i < rows.length; i++) ftsRanks.set(String(rows[i]!.id), i)
@@ -474,7 +782,20 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         if (available) {
           queryVec = yield* embedding.embed(input.query).pipe(Effect.orDie)
           if (queryVec && queryVec.length > 0) {
-            const hits = vectorStore.search(queryVec, fetchLimit)
+            // Hordecode-own: pick up vectors other processes wrote since the last search (one pragma read when idle).
+            yield* vectorStore.refresh()
+            // Hordecode-own: the store holds every scope, so taking the global top
+            // fetchLimit and filtering afterwards let other projects crowd this scope's matches out. Restrict
+            // the scan to in-scope ids up front (one id-only query; the search() allow set already exists).
+            const allow =
+              conditions.length > 0
+                ? new Set(
+                    (yield* database.db
+                      .all<{ id: number }>(sql`SELECT id FROM memory_fts WHERE ${sql.join(conditions, sql` AND `)}`)
+                      .pipe(Effect.orDie)).map((r) => String(r.id)),
+                  )
+                : undefined
+            const hits = vectorStore.search(queryVec, fetchLimit, allow)
             const hitIds = hits.map((h) => Number(h.id)).filter((id) => Number.isInteger(id))
             const staleIds = new Set<number>()
             if (hitIds.length > 0) {
@@ -497,8 +818,29 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         }
       }
 
+      if (ftsDegraded && vecRanks.size === 0) {
+        // Hordecode-own: no vector hits either, so a plain LIKE scan on the stored body keeps the call useful.
+        const words = [...new Set((input.query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length > 1))].slice(0, 8)
+        if (words.length > 0) {
+          const likes = words.map((w) => sql`(memory_fts.body LIKE ${"%" + w + "%"})`)
+          rows = yield* database.db
+            .all<SearchRow & { body: string }>(sql`
+              SELECT memory_fts.id, memory_fts.path, memory_fts.scope, memory_fts.scope_id, memory_fts.type, memory_fts.last_indexed_at, memory_fts.body,
+                     substr(memory_fts.body, 1, 200) AS snippet,
+                     -(${sql.join(likes, sql` + `)}) AS score
+              FROM memory_fts
+              WHERE (${sql.join(likes, sql` OR `)})
+              ${whereClause}
+              ORDER BY score, memory_fts.last_indexed_at DESC
+              LIMIT ${fetchLimit}
+            `)
+            .pipe(Effect.orDie)
+        }
+      }
+
+      const mode: MemorySearchMode = vecRanks.size > 0 ? "hybrid" : "bm25"
       log.info("search", {
-        mode: vecRanks.size > 0 ? "hybrid" : "bm25",
+        mode,
         vectorLane: vectorStore ? vectorStore.size() : 0,
         vectorHits: vecRanks.size,
       })
@@ -533,8 +875,9 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           if (qEnts.length > 0) {
             const uniqQ = [...new Set(qEnts)].slice(0, 20)
             const entRows = yield* database.db
+              // Hordecode-own: distinct entities per memory, so duplicated rows cannot reach the boost cap.
               .all<{ memory_id: number }>(
-                sql`SELECT memory_id FROM memory_entities WHERE entity IN (${sql.join(
+                sql`SELECT DISTINCT memory_id, entity FROM memory_entities WHERE entity IN (${sql.join(
                   uniqQ.map((e) => sql`${e}`),
                   sql`, `,
                 )})`,
@@ -577,8 +920,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
               sql.join(
                 [
                   sql`${MemoryFtsTable.id} IN (${sql.join(missingIds.map((n) => sql`${n}`), sql`, `)})`,
-                  ...(scopeFilter ? [scopeFilter] : []),
-                  ...(input.scope_id ? [sql`${MemoryFtsTable.scope_id} = ${input.scope_id}`] : []),
+                  ...scopeConditionsForInput,
                   ...(input.type ? [sql`${MemoryFtsTable.type} = ${input.type}`] : []),
                 ],
                 sql` AND `,
@@ -611,7 +953,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           .filter((x): x is NonNullable<typeof x> => x !== null)
       }
 
-      if (candidates.length === 0) return [] as Array<MemorySearchResult>
+      if (candidates.length === 0) return { mode, hits: [] } as MemorySearchOutcome
 
       // Distance gate: abstain/deprioritize if vector distance indicates irrelevance
       if (vecScores.size > 0 && queryVec) {
@@ -622,7 +964,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           // best is too distant => gate whole result set to empty (abstention)
           // but keep at least BM25-only fallback if FTS strong? We choose to return empty to signal no relevant memory
           // To avoid always empty when threshold strict, only gate if also FTS top score weak? For now strict gate
-          return [] as Array<MemorySearchResult>
+          return { mode, hits: [] } as MemorySearchOutcome
         }
         // per-item gate: drop items with cosine below threshold when we have per-item scores
         const beforeLen = candidates.length
@@ -632,21 +974,20 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           return !distanceGate(cos, distanceThreshold)
         })
         // if filtering removed everything, abstain
-        if (filtered.length === 0 && beforeLen > 0) return [] as Array<MemorySearchResult>
+        if (filtered.length === 0 && beforeLen > 0) return { mode, hits: [] } as MemorySearchOutcome
         if (filtered.length > 0) candidates = filtered
       }
 
       // Score floor
       const sortedByScore = [...candidates].sort((a, b) => b.score - a.score)
-      if (sortedByScore.length === 0) return [] as Array<MemorySearchResult>
+      if (sortedByScore.length === 0) return { mode, hits: [] } as MemorySearchOutcome
       const topScore = sortedByScore[0]!.score
       let floored = sortedByScore.filter((r, i) => i === 0 || r.score >= topScore * floorRatio)
       if (floored.length === 0) floored = sortedByScore.slice(0, 1)
 
       // MMR diversity O(k) where k<=20
       const mmrInput = floored.map((c) => ({ id: c.id, score: c.score, body: c.body }))
-      const mmrOrderedIds = new Set(mmrSelect(mmrInput, 0.5, Math.min(limit, 20)).map((x) => x.id))
-      // reorder floored by MMR selection order; items not in MMR set go last
+      // Hordecode-own: one MMR pass; reorder floored by its selection order, items not selected go last.
       const mmrOrder = mmrSelect(mmrInput, 0.5, Math.min(floored.length, 20))
       const orderMap = new Map<string, number>()
       mmrOrder.forEach((x, idx) => orderMap.set(x.id, idx))
@@ -657,17 +998,62 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         return b.score - a.score
       })
 
-      const sliced = floored.slice(0, limit)
+      // Hordecode-own, opt-in (memory.rerank): cross-encoder rerank of the top hits; fails open.
+      const ordered =
+        cfg.memory?.rerank === true
+          ? yield* Effect.promise(() => reranker.rerank(input.query, floored, rerankLock))
+          : floored
+      const sliced = ordered.slice(0, limit)
 
       // Context +/-1 expansion
       const expanded = sliced.map((r) => {
-        const exp = expandContext(r.body, r.snippet)
+        // Hordecode: a short body is returned whole, so the agent needs no follow-up read of the path. Longer
+        // bodies keep the excerpt (MiMo 0.1.12 memory/service.ts search returns the FTS snippet for every hit).
+        if (r.body && r.body.length <= SHORT_BODY_CHARS)
+          return { id: Number(r.id), path: r.path, snippet: r.body, score: r.score, scope: r.scope, scope_id: r.scope_id, type: r.type, last_indexed_at: r.last_indexed_at }
+        const exp = expandContext(r.body, r.snippet, input.query)
         // if expansion longer, use it; else keep snippet
         const snippet = exp.length > r.snippet.length ? exp : r.snippet
-        return { id: Number(r.id), path: r.path, snippet, score: r.score, scope: r.scope, scope_id: r.scope_id, type: r.type }
+        return { id: Number(r.id), path: r.path, snippet, score: r.score, scope: r.scope, scope_id: r.scope_id, type: r.type, last_indexed_at: r.last_indexed_at }
       })
 
-      return expanded
+      // Hordecode-own soft flag: weak vector match and weak lexical overlap together; hits stay as ranked.
+      let lowConfidence = false
+      if (vectorStore && queryVec && queryVec.length > 0 && !ftsDegraded) {
+        const coverage = lexicalCoverage(contentTokens(input.query), rows.slice(0, 5).map((r) => r.body ?? ""))
+        // Hordecode-own: the best cosine is taken over the searched scope and type only, like the hits. The
+        // vector cache spans every project (MiMo 0.1.12 has no vector lane), so a global top-K would let other
+        // scopes' notes decide the flag. Scanned only when the lexical overlap is already weak.
+        if (isLowConfidence(-1, coverage)) {
+          const inScope = yield* database.db
+            .all<{ id: number }>(
+              sql`SELECT memory_fts.id FROM memory_fts WHERE ${sql.join(
+                [sql`${MemoryFtsTable.embedding_stale} = 0`, ...conditions],
+                sql` AND `,
+              )}`,
+            )
+            .pipe(Effect.orDie)
+          const best = vectorStore.search(queryVec, 1, new Set(inScope.map((r) => String(r.id))))[0]
+          if (best) lowConfidence = isLowConfidence(best.score, coverage)
+        }
+      }
+
+      // Hordecode-own (usage-aware retention): record which rows were returned, so retention can protect used data.
+      const hitIds = expanded.map((h) => h.id).filter((id) => Number.isInteger(id))
+      if (hitIds.length > 0)
+        yield* database.db
+          .run(
+            sql`UPDATE memory_fts SET hit_count = hit_count + 1, last_hit_at = ${Date.now()} WHERE id IN (${sql.join(
+              hitIds.map((id) => sql`${id}`),
+              sql`, `,
+            )})`,
+          )
+          .pipe(Effect.ignore)
+      return (lowConfidence ? { mode, hits: expanded, lowConfidence } : { mode, hits: expanded }) as MemorySearchOutcome
+    })
+
+    const search = Effect.fn("Memory.search")(function* (input: MemorySearchInput) {
+      return (yield* searchWithMode(input)).hits
     })
 
     const status = Effect.fn("Memory.status")(function* () {
@@ -678,10 +1064,16 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           type: MemoryFtsTable.type,
           last_indexed_at: MemoryFtsTable.last_indexed_at,
           embedding: MemoryFtsTable.embedding,
+          embedding_stale: MemoryFtsTable.embedding_stale,
+          hit_count: MemoryFtsTable.hit_count,
+          path: MemoryFtsTable.path,
         })
         .from(MemoryFtsTable)
         .all()
         .pipe(Effect.orDie)
+      // health.missing was a constant 0; count indexed files that are gone from disk (one stat per row, ~10 ms per
+      // 3,600 rows, status is on demand only).
+      const missingFiles = rows.filter((r) => path.isAbsolute(r.path) && !fsSync.existsSync(r.path)).length
       // Resolve the embedding state for the status surface:
       //   * `memory.embedding: false` (default) => "disabled" -- we never
       //     even pulled the EmbeddingService into the AppLayer, and search
@@ -699,10 +1091,13 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         embeddingState = "unavailable"
       }
       return computeStatus(
-        rows as Array<{ scope: string; type: string; last_indexed_at: number; embedding: Buffer | null }>,
+        rows,
         Date.now(),
         embeddingState,
         embeddingModel,
+        cfg.memory?.rerank === true ? reranker.state() : "disabled",
+        ftsRebuildScheduled,
+        missingFiles,
       )
     })
 
@@ -711,13 +1106,13 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       offset?: number
       scope?: string
       scope_id?: string
+      defaultProjectId?: string
+      defaultSessionProject?: { projectID: string; directory: string }
       type?: string
     } = {}) {
       const limit = Math.min(Math.max(input.limit ?? 50, 1), 200)
       const offset = Math.max(input.offset ?? 0, 0)
-      const conditions: ReturnType<typeof sql>[] = []
-      if (input.scope) conditions.push(sql`scope = ${input.scope}`)
-      if (input.scope_id) conditions.push(sql`scope_id = ${input.scope_id}`)
+      const conditions: ReturnType<typeof sql>[] = [...scopeConditions(input)]
       if (input.type) conditions.push(sql`type = ${input.type}`)
       const whereClause = conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``
       const countRows = yield* database.db.all<{ total: number }>(sql`SELECT COUNT(*) as total FROM memory_fts ${whereClause}`).pipe(Effect.orDie)
@@ -756,8 +1151,8 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         })
       // Retention: collapse near-duplicate progress.md before exact-fingerprint gc
       const progressRows = yield* database.db
-        .all<{ id: number; path: string; body: string; last_indexed_at: number }>(
-          sql`SELECT id, path, body, last_indexed_at FROM memory_fts WHERE path LIKE '%progress.md%'`,
+        .all<{ id: number; path: string; body: string; last_indexed_at: number; hit_count: number; last_hit_at: number | null }>(
+          sql`SELECT id, path, body, last_indexed_at, hit_count, last_hit_at FROM memory_fts WHERE path LIKE '%progress.md%'`,
         )
         .pipe(Effect.orDie)
       const retentionIds = selectRetentionVictims(progressRows)
@@ -887,10 +1282,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         },
         catch: (e) => e as Error,
       })
-      yield* Effect.tryPromise({
-        try: () => fs.mkdir(path.dirname(uniquePath), { recursive: true }).then(() => fs.writeFile(uniquePath, input.body, "utf-8")),
-        catch: (e) => e as unknown,
-      }).pipe(Effect.orDie)
+      yield* writeMemoryFile(uniquePath, input.body)
       // Optional embedding (follow reconcile pattern: spawn async via available check, non-blocking on failure)
       let embeddingBlob: Buffer | null = null
       let vector: Float32Array | null = null
@@ -920,6 +1312,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
           fingerprint,
           last_indexed_at: now,
           embedding: embeddingBlob as Buffer | null,
+          embedding_model: embeddingBlob ? activeEmbeddingModel : null,
         })
         .run()
         .pipe(Effect.orDie)
@@ -968,13 +1361,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       // got silently deleted on the next search. Read the row's existing stored path and overwrite it.
       if (input.body !== undefined && existing?.path) {
         yield* Effect.try({ try: () => assertInsideRoot(root, existing.path as string), catch: (e) => e as Error })
-        yield* Effect.tryPromise({
-          try: () =>
-            fs.mkdir(path.dirname(existing.path as string), { recursive: true }).then(() =>
-              fs.writeFile(existing.path as string, input.body as string, "utf-8"),
-            ),
-          catch: (e) => e as unknown,
-        }).pipe(Effect.orDie)
+        yield* writeMemoryFile(existing.path as string, input.body as string)
       }
       const now = Date.now()
       // Optional re-embed if body changes
@@ -998,13 +1385,13 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
       }
       if (input.body !== undefined && input.type !== undefined) {
         if (vector && embeddingBlob) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, type = ${input.type}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0, embedding_model = ${activeEmbeddingModel} WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
           yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, type = ${input.type}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
       } else if (input.body !== undefined) {
         if (vector && embeddingBlob) {
-          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0 WHERE id = ${input.id}`).pipe(Effect.orDie)
+          yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, last_indexed_at = ${now}, embedding = ${embeddingBlob as Buffer}, embedding_stale = 0, embedding_model = ${activeEmbeddingModel} WHERE id = ${input.id}`).pipe(Effect.orDie)
         } else {
           yield* database.db.run(sql`UPDATE memory_fts SET body = ${input.body}, body_idx = ${buildSearchIndexText(input.body)}, last_indexed_at = ${now}, embedding_stale = CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END WHERE id = ${input.id}`).pipe(Effect.orDie)
         }
@@ -1105,10 +1492,7 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
         catch: (e) => e as Error,
       }).pipe(Effect.orDie)
       const fingerprint = `episodic-${id}-${now}`
-      yield* Effect.tryPromise({
-        try: () => fs.mkdir(path.dirname(episodicPath), { recursive: true }).then(() => fs.writeFile(episodicPath, body, "utf-8")),
-        catch: (e) => e as unknown,
-      }).pipe(Effect.orDie)
+      yield* writeMemoryFile(episodicPath, body)
 
       yield* database.db
         .insert(MemoryFtsTable)
@@ -1141,6 +1525,6 @@ export const layer: Layer.Layer<Service, never, Database.Service | Config.Servic
 
     const recall = search
 
-    return Service.of({ root: rootEff, reconcile, search, recall, status, dump, gc, add, update, forget, saveSession })
+    return Service.of({ root: rootEff, reconcile, search, searchWithMode, recall, status, warmRerank, dump, gc, add, update, forget, saveSession })
   }),
 )

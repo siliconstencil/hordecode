@@ -1,17 +1,17 @@
 <p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="packages/console/app/src/asset/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="packages/console/app/src/asset/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src="packages/console/app/src/asset/logo-ornate-light.svg" alt="OpenCode logo">
-    </picture>
-  </a>
+  <a href="https://hordecode.com"><img src="assets/logo.svg" alt="Hordecode" width="96" height="96"></a>
 </p>
-<p align="center">ওপেন সোর্স এআই কোডিং এজেন্ট।</p>
+<h1 align="center">Hordecode</h1>
+<p align="center">একবারের কথোপকথনে শেষ হয় না, এমন কাজের জন্য AI কোডিং এজেন্ট।</p>
 <p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/opencode-ai"><img alt="npm" src="https://img.shields.io/npm/v/opencode-ai?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/publish.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/publish.yml?style=flat-square&branch=dev" /></a>
+  <a href="https://hordecode.com">ওয়েবসাইট</a> |
+  <a href="https://hordecode.com/docs/">ডকুমেন্টেশন</a> |
+  <a href="CHANGELOG.md">পরিবর্তনের তালিকা</a>
+</p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/hordecode"><img alt="npm" src="https://img.shields.io/npm/v/hordecode?style=flat-square" /></a>
+  <a href="https://github.com/siliconstencil/hordecode/actions/workflows/fork-typecheck.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/siliconstencil/hordecode/fork-typecheck.yml?style=flat-square&branch=main" /></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
 </p>
 
 <p align="center">
@@ -39,91 +39,184 @@
   <a href="README.vi.md">Tiếng Việt</a>
 </p>
 
-[![OpenCode Terminal UI](packages/web/src/assets/lander/screenshot.png)](https://opencode.ai)
+<p align="center">এটি একটি অনুবাদ; ইংরেজি <a href="README.md">README</a>-ই নির্ভরযোগ্য মূল সংস্করণ।</p>
 
----
+<p align="center"><img src="assets/screenshot.png" alt="git push করার আগে Hordecode অনুমতি চাইছে"></p>
 
-### ইনস্টলেশন (Installation)
+## Hordecode কী?
 
-```bash
-# YOLO
-curl -fsSL https://opencode.ai/install | bash
+Hordecode হলো AI কোডিং এজেন্টের জন্য একটি ওপেন সোর্স প্ল্যাটফর্ম, যা আপনার টার্মিনালে চলে। আপনি সাধারণ কথায় যা চান তা বলুন। এটি আপনার প্রজেক্ট পড়ে, ফাইল বদলায়, কমান্ড ও টেস্ট চালায়, এবং প্রতিটি ধাপ আপনাকে দেখায়।
 
-# Package managers
-npm i -g opencode-ai@latest        # or bun/pnpm/yarn
-scoop install opencode             # Windows
-choco install opencode             # Windows
-brew install anomalyco/tap/opencode # macOS and Linux (recommended, always up to date)
-brew install opencode              # macOS and Linux (official brew formula, updated less)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-bin               # Arch Linux (Latest from AUR)
-mise use -g opencode               # Any OS
-nix run nixpkgs#opencode           # or github:anomalyco/opencode for latest dev branch
-```
+Hordecode এমন কাজের জন্য তৈরি যা একটি অনুরোধের সীমা ছাড়িয়ে যায়: যে কাজ কয়েক দিন লাগে, যে সিদ্ধান্ত ভুলে গেলে চলবে না, যে অংশগুলো পাশাপাশি চলতে পারে, এবং যে কাজগুলোর জন্য আপনার সম্মতি দরকার। একটি ভাষা মডেল প্রতিটি সেশন শূন্য থেকে শুরু করে। Hordecode হলো মডেলের চারপাশের সেই অংশ, যা মনে রাখে, পরিকল্পনা করে, দায়িত্ব ভাগ করে, যাচাই করে এবং প্রশ্ন করে।
 
-> [!TIP]
-> ইনস্টল করার আগে ০.১.x এর চেয়ে পুরোনো ভার্সনগুলো মুছে ফেলুন।
+নামটাই এর কাজের ধরন বলে দেয়: একসাথে কাজ করা এজেন্টদের একটি দল (horde), আর তাদের সবাইকে সামলে রাখার জন্য একজন সুপারভাইজার।
 
-### ডেস্কটপ অ্যাপ (BETA)
+| আপনার যা দরকার | Hordecode আপনাকে যা দেয় |
+| --- | --- |
+| কয়েক দিন ধরে চলা কাজ | চেকপয়েন্ট, কনটেক্সট পূর্ণ হলে পুনর্গঠন, থেমে যাওয়া বা ক্র্যাশের পরে পুনরুদ্ধার |
+| আপনার প্রজেক্ট চেনে এমন এজেন্ট | প্রজেক্ট মেমরি, আগের সব সেশনে খোঁজ, `/dream` এবং `/distill` |
+| একসাথে অনেক কাজ | সাবএজেন্ট, নিজের git worktree-এ আলাদা চাইল্ড সেশন, সবার লাইভ দৃশ্য |
+| নির্দিষ্ট মানে সম্পন্ন কাজ | Harness এবং research পাইপলাইন, ওয়ার্কফ্লো, `/goal`, `/contract` |
+| বারবার হওয়া কাজ | নির্ধারিত কাজ এবং লুপ |
+| নিয়ন্ত্রণ | অনুমতির প্রশ্ন, প্রজেক্ট বিশ্বাসযোগ্যতা, আপনার উত্তরের রেকর্ড |
+| জানা খরচ | খরচের সীমা, লাইভ খরচ, প্রোভাইডার ব্যবহারের মিটার |
+| আপনার নিজস্ব টুল | ২০০টির বেশি প্রোভাইডার, লোকাল মডেল, MCP সার্ভার, প্লাগইন, স্কিল |
 
-OpenCode ডেস্কটপ অ্যাপ্লিকেশন হিসেবেও উপলব্ধ। সরাসরি [রিলিজ পেজ](https://github.com/anomalyco/opencode/releases) অথবা [opencode.ai/download](https://opencode.ai/download) থেকে ডাউনলোড করুন।
+যে কাজ একাধিক সেশন বা একাধিক এজেন্ট জুড়ে চলে, আর তার মাঝের ছোট পরিবর্তন—দুটোর জন্যই এটি ব্যবহার করুন।
 
-| প্ল্যাটফর্ম           | ডাউনলোড                            |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-windows-x64.exe` |
-| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+## ইনস্টল
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
-# Windows (Scoop)
-scoop bucket add extras; scoop install extras/opencode-desktop
+# macOS, Linux, Windows
+npm install -g hordecode
+
+# macOS, Linux
+curl -fsSL https://hordecode.com/install | bash
 ```
 
-#### ইনস্টলেশন ডিরেক্টরি (Installation Directory)
-
-ইনস্টল স্ক্রিপ্টটি ইনস্টলেশন পাতের জন্য নিম্নলিখিত অগ্রাধিকার ক্রম মেনে চলে:
-
-1. `$OPENCODE_INSTALL_DIR` - কাস্টম ইনস্টলেশন ডিরেক্টরি
-2. `$XDG_BIN_DIR` - XDG বেস ডিরেক্টরি স্পেসিফিকেশন সমর্থিত পাথ
-3. `$HOME/bin` - সাধারণ ব্যবহারকারী বাইনারি ডিরেক্টরি (যদি বিদ্যমান থাকে বা তৈরি করা যায়)
-4. `$HOME/.opencode/bin` - ডিফল্ট ফলব্যাক
+তারপর আপনার প্রজেক্ট ফোল্ডার খুলে চালু করুন:
 
 ```bash
-# উদাহরণ
-OPENCODE_INSTALL_DIR=/usr/local/bin curl -fsSL https://opencode.ai/install | bash
-XDG_BIN_DIR=$HOME/.local/bin curl -fsSL https://opencode.ai/install | bash
+cd my-project
+horde
 ```
 
-### এজেন্টস (Agents)
+প্রথমবার চালু করার সময় `/connect` লিখুন এবং একটি প্রোভাইডার বেছে নিন: একটি API কী, ChatGPT Plus/Pro, GitHub Copilot, একটি OpenCode প্ল্যান, অথবা একটি লোকাল মডেল। ক্যাটালগে ২০০টির বেশি প্রোভাইডার আছে। Hordecode বিনামূল্যে; আপনি শুধু আপনার বেছে নেওয়া মডেল প্রোভাইডারকে অর্থ দেন।
 
-OpenCode এ দুটি বিল্ট-ইন এজেন্ট রয়েছে যা আপনি `Tab` কি(key) দিয়ে পরিবর্তন করতে পারবেন।
+## এটি কী করতে পারে
 
-- **build** - ডিফল্ট, ডেভেলপমেন্টের কাজের জন্য সম্পূর্ণ অ্যাক্সেসযুক্ত এজেন্ট
-- **plan** - বিশ্লেষণ এবং কোড এক্সপ্লোরেশনের জন্য রিড-ওনলি এজেন্ট
-  - ডিফল্টভাবে ফাইল এডিট করতে দেয় না
-  - ব্যাশ কমান্ড চালানোর আগে অনুমতি চায়
-  - অপরিচিত কোডবেস এক্সপ্লোর করা বা পরিবর্তনের পরিকল্পনা করার জন্য আদর্শ
+### দীর্ঘমেয়াদি কাজ
 
-এছাড়াও জটিল অনুসন্ধান এবং মাল্টিস্টেপ টাস্কের জন্য একটি **general** সাবএজেন্ট অন্তর্ভুক্ত রয়েছে।
-এটি অভ্যন্তরীণভাবে ব্যবহৃত হয় এবং মেসেজে `@general` লিখে ব্যবহার করা যেতে পারে।
+- **চেকপয়েন্ট।** কাজ করার সময় Hordecode সেশনের অবস্থা সংরক্ষণ করে: লক্ষ্য, সিদ্ধান্ত, নিয়ম, ফাইল এবং পরের ধাপ।
+- **পুনর্গঠন।** কনটেক্সট পূর্ণ হলে সেশন চেকপয়েন্ট থেকে আবার চলতে থাকে। আপনি চাইলে `/rebuild` দিয়ে এটি করতে পারেন।
+- **পুনরুদ্ধার।** ক্র্যাশের পরে সেশন আবার খুলে চালিয়ে যান; `/recover` একটি থামা টার্ন চালিয়ে দেয়। উত্তরের মাঝপথে সংযোগ কেটে গেলেও উত্তর সেখান থেকেই আবার চলতে থাকে।
+- **লক্ষ্য এবং চুক্তি।** `/goal` এজেন্টকে কাজ করাতে থাকে যতক্ষণ না কোনো বিচারক মডেল বলে যে লক্ষ্য পূরণ হয়েছে। `/contract` কেবল তখনই কাজ গ্রহণ করে যখন আপনার দেওয়া চেক কমান্ডগুলো পাস করে।
+- **ফিরে আসার সারাংশ।** কিছু সময় পর ফিরে এলে একটি ছোট নোট আপনাকে জানিয়ে দেয় এখন পরিস্থিতি কোথায় আছে।
 
-এজেন্টদের সম্পর্কে আরও জানুন: [docs](https://opencode.ai/docs/agents)।
+আরও জানুন: [long-work continuity](docs/FEATURE-REFERENCE.md#2-long-work-continuity)।
 
-### ডকুমেন্টেশন (Documentation)
+### মেমরি
 
-কিভাবে OpenCode কনফিগার করবেন সে সম্পর্কে আরও তথ্যের জন্য, [**আমাদের ডকস দেখুন**](https://opencode.ai/docs)।
+- **প্রজেক্ট মেমরি।** আপনি বলুন "মনে রাখো যে ..." এবং পরে আরেকটি সেশন সেটি জানবে। সবচেয়ে গুরুত্বপূর্ণ নিয়ম ও সিদ্ধান্ত সেশন শুরু হওয়ার সময় লোড হয়।
+- **শব্দ ও অর্থ দিয়ে খোঁজ।** শব্দ দিয়ে খোঁজ সঙ্গে সঙ্গে কাজ করে। অর্থ দিয়ে খোঁজ এবং দ্বিতীয় ধাপের র‍্যাঙ্কিং আপনার নিজের কম্পিউটারে চলে; চাইলে আপনি এগুলো চালু করতে পারেন।
+- **সম্পূর্ণ ইতিহাস।** এজেন্ট আগের সেশনগুলোর সঠিক wording, কমান্ড এবং ফলাফল খুঁজে বের করতে পারে।
+- **উন্নত হওয়া মেমরি।** `/dream` ছড়ানো নোটগুলো একত্র করে। `/distill` আপনি বারবার যে কাজ করেন তা স্কিল, এজেন্ট বা কমান্ডে রূপ দেয়।
 
-### অবদান (Contributing)
+মেমরি আপনার কম্পিউটারে সাধারণ Markdown ফাইল হিসেবে সংরক্ষিত থাকে। কোনো এন্ট্রি মুছতে সবসময় আপনার সম্মতি লাগে।
 
-আপনি যদি OpenCode এ অবদান রাখতে চান, অনুগ্রহ করে একটি পুল রিকোয়েস্ট সাবমিট করার আগে আমাদের [কন্ট্রিবিউটিং ডকস](./CONTRIBUTING.md) পড়ে নিন।
+আরও জানুন: [memory and recall](docs/FEATURE-REFERENCE.md#1-memory-and-recall)।
 
-### OpenCode এর উপর বিল্ডিং (Building on OpenCode)
+### এজেন্টদের দল
 
-আপনি যদি এমন প্রজেক্টে কাজ করেন যা OpenCode এর সাথে সম্পর্কিত এবং প্রজেক্টের নামের অংশ হিসেবে "opencode" ব্যবহার করেন, উদাহরণস্বরূপ "opencode-dashboard" বা "opencode-mobile", তবে দয়া করে আপনার README তে একটি নোট যোগ করে স্পষ্ট করুন যে এই প্রজেক্টটি OpenCode দল দ্বারা তৈরি হয়নি এবং আমাদের সাথে এর কোনো সরাসরি সম্পর্ক নেই।
+- **সাবএজেন্ট।** মূল এজেন্ট গবেষণা, রিভিউ বা বাস্তবায়ন সাবএজেন্টদের দেয় এবং নিজেও কাজ চালিয়ে যায়। ডিফল্টভাবে একসাথে সর্বোচ্চ ৮টি চলতে পারে, এবং একটি সাবএজেন্টেরও নিজের সহকারী থাকতে পারে।
+- **প্রতি এজেন্টে যেকোনো মডেল।** একটি শক্তিশালী মডেল পরিকল্পনা করতে পারে, আর সস্তা বা লোকাল মডেল সহজ অংশগুলো সামলাতে পারে।
+- **চাইল্ড সেশন।** আলাদা কাজগুলো পূর্ণ সেশন হিসেবে চলে, চাইলে প্রতিটি নিজের git worktree-এ, এবং আপনি সম্মতি দিলে সেগুলো মার্জ হয়।
+- **লাইভ দৃশ্য।** সাইডবারে প্রতিটি এজেন্ট, সে কী করছে এবং কতক্ষণ ধরে চলছে তা দেখায়। ক্লিক করলে তার সেশন খুলবে।
+- **বার্তা।** এজেন্ট ও সেশন একে অপরকে বার্তা পাঠাতে পারে। একই কম্পিউটারের Hordecode উইন্ডোগুলোও চাইলে এটি করতে পারে, যদি আপনি চালু করেন।
+- **শেয়ার করা টাস্ক বোর্ড।** কাজ বন্ধ না হওয়া পর্যন্ত সব এজেন্টের কাছে দৃশ্যমান থাকে।
+- **পরামর্শদাতা।** দ্বিতীয় একটি মডেল ঝুঁকিপূর্ণ কাজ দেখে ছোট নোট যোগ করতে পারে। `/advisor` দিয়ে এটি চালু করুন।
 
----
+আরও জানুন: [agents and delegation](docs/FEATURE-REFERENCE.md#3-agents-and-delegation)।
 
-**আমাদের কমিউনিটিতে যুক্ত হোন** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+### পাইপলাইন ও স্বয়ংক্রিয়করণ
+
+- **Harness।** সতর্কভাবে তৈরির জন্য ১৬টি স্কিলসহ একটি মোড: brainstorm, plan, আগে টেস্ট, debug, review, verify এবং আরও অনেক কিছু।
+- **Research।** প্রশ্ন থেকে লিখিত সিদ্ধান্ত পর্যন্ত নয়টি ধাপের একটি মোড। `/deep-research` কয়েকটি এজেন্টকে খোঁজে পাঠায় এবং একটি রিপোর্ট লেখে।
+- **ওয়ার্কফ্লো।** স্ক্রিপ্ট যা অনেক এজেন্টকে নির্দিষ্ট ক্রমে, সমান্তরালে বা একটির পর একটি চালায়। চারটি বিল্ট-ইন আছে, এবং আপনি নিজেরটিও লিখতে পারেন। থেমে যাওয়া ওয়ার্কফ্লো আবার চালু করা যায়।
+- **নির্ধারিত কাজ।** "প্রতি কর্মদিবসে সকাল ৯টায় বিল্ড পরীক্ষা করো।" Hordecode খোলা থাকলে কাজগুলো চলে, এবং একবার মিস হলে পরে সেটি পূরণ করা হয়। এর ভেতরের shell কমান্ডের জন্য আপনার অনুমতি লাগে।
+- **স্কিল।** PDF ফাইল ও বৈজ্ঞানিক গবেষণাপত্রের মতো কাজের জন্য ২৩টি স্কিল অন্তর্ভুক্ত আছে। একটি Markdown ফাইল দিয়েই নিজের স্কিল যোগ করুন।
+
+আরও জানুন: [pipelines and automation](docs/FEATURE-REFERENCE.md#4-pipelines-and-automation), [skills](docs/FEATURE-REFERENCE.md#5-skills)।
+
+### নিয়ন্ত্রণ ও নিরাপত্তা
+
+- **ঝুঁকিপূর্ণ কাজের আগে প্রশ্ন।** ফাইল মুছা, সিস্টেম বদলানো, এবং `git push` বা `npm publish`-এর মতো কমান্ড দিয়ে প্রকাশ করা—স্বয়ংক্রিয় মোডেও প্রতিবার জিজ্ঞেস করা হয়।
+- **তিনটি স্তর।** `careful` প্রতিটি পরিবর্তনের আগে জিজ্ঞেস করে, `normal` আপনার নিয়ম মানে, `auto` নিজে কাজ করে কিন্তু উপরের কাজগুলোর জন্য তবুও জিজ্ঞেস করে।
+- **প্রজেক্ট বিশ্বাসযোগ্যতা।** আপনি যে প্রজেক্টকে বিশ্বাস করেন না, সেটি নিজের কোড চালাতে, আপনার নিয়ম শিথিল করতে, বা আপনার কী অন্য ঠিকানায় পাঠাতে পারবে না।
+- **একটি রেকর্ড।** `/approvals` কী জিজ্ঞেস করা হয়েছিল এবং আপনি কী উত্তর দিয়েছেন তা দেখায়, এবং কোনো অনুমতি ফিরিয়েও নিতে পারে।
+- **নিরাপদ সম্পাদনা।** এজেন্টকে ফাইল বদলানোর আগে সেটি পড়তেই হবে, এবং অন্য কেউ ফাইল বদলালে সেটিও সে দেখতে পায়।
+- **প্রয়োজনে আরও সুরক্ষা।** Linux-এর জন্য একটি experimental shell স্যান্ডবক্স এবং টেম্পার-ধরা পড়ার মতো permission log চালু করা যেতে পারে।
+
+আরও জানুন: [advisor and guards](docs/FEATURE-REFERENCE.md#8-guardrails-and-safety), [permissions, trust and approvals](docs/FEATURE-REFERENCE.md#85-permissions-trust-and-approvals)।
+
+### খরচ
+
+- **লাইভ খরচ।** সাইডবারে খরচ, টোকেন এবং কনটেক্সট দেখায়, সব সাবএজেন্টসহ।
+- **খরচের সীমা।** সব সাবএজেন্টসহ একটি সেশনের জন্য, অথবা এক দিনের জন্য সীমা নির্ধারণ করুন। সীমায় পৌঁছালে খোলা সেশন আপনাকে জিজ্ঞেস করবে এবং ব্যাকগ্রাউন্ড কাজ থেমে যাবে।
+- **ব্যবহার মিটার।** যে সাবস্ক্রিপশনগুলো এটি জানায়, সেগুলোর ক্ষেত্রে আপনার কতটা কোটা বাকি এবং কখন রিসেট হবে তা দেখতে পারবেন।
+
+আরও জানুন: [budget and usage](docs/FEATURE-REFERENCE.md#6-budget-usage-and-notices)।
+
+### আপনার ডেটা
+
+- **সবকিছু লোকাল।** সেশন এবং মেমরি আপনার কম্পিউটারের একটি ডাটাবেস ও ফাইলে থাকে।
+- **গুছিয়ে রাখা।** পুরোনো সেশন যাচাইকৃত ব্যাকআপসহ সংকুচিত মাসিক আর্কাইভে চলে যায়, এবং দরকার হলে আবার খোলা যায়। `db.cold_after_days` দিয়ে কত দিন পরে হবে তা নির্ধারণ করুন।
+- **আপনার সেশন আনুন।** `horde session import-claude`, `import-codex` এবং `import-opencode` দিয়ে আগের Claude Code, Codex এবং opencode সেশন আমদানি করুন।
+
+আরও জানুন: [storage and archives](docs/FEATURE-REFERENCE.md#10-storage-and-operations)।
+
+## প্রথম ধাপ
+
+এগুলো সাধারণ বার্তার মতো লিখুন:
+
+| এটি বলুন | যা হবে |
+| --- | --- |
+| "এই প্রজেক্টটা আমাকে বুঝিয়ে দাও।" | এটি কোড পড়ে ব্যাখ্যা করবে। |
+| "মনে রেখো, এই প্রজেক্টে Bun ব্যবহার হয়।" | পরের সেশন এটি জানবে। |
+| "খোলা পরিবর্তনগুলো ব্যাকগ্রাউন্ডে রিভিউ করো।" | একটি সাবএজেন্ট নিজের সেশনে কাজ করে রিপোর্ট করবে। |
+| "প্রতি কর্মদিবসে ৯টায় বিল্ড দেখো।" | একটি নির্ধারিত কাজ তৈরি হবে; Hordecode খোলা থাকলে এটি চলবে। |
+
+কমান্ড `/` দিয়ে শুরু হয়। সব কমান্ড এবং সংক্ষিপ্ত বিবরণ দেখতে `/` লিখুন। শুরুতে যেগুলো জানা দরকার:
+
+| কাজ | কমান্ড |
+| --- | --- |
+| দীর্ঘমেয়াদি কাজ | `/goal`, `/contract`, `/rebuild`, `/recover` |
+| এজেন্ট ও ব্যাকগ্রাউন্ড কাজ | `/btw`, `/workflows`, `/loops`, `/peers`, `/advisor` |
+| গবেষণা ও রিভিউ | `/deep-research`, `/review`, `/diff` |
+| মেমরি | `/dream`, `/distill` |
+| নিয়ন্ত্রণ | `/approvals`, `/usage`, `/undo`, `/connect`, `/models` |
+
+প্রতিটি কী করে: [Guide](docs/GUIDE.md#commands)।
+
+## মোড
+
+`Tab` চাপলে মোড বদলাবে।
+
+- **build**: ডিফল্ট, সরাসরি পরিবর্তনের জন্য।
+- **plan**: আপনার কোড না বদলে দেখে এবং পরিকল্পনা করে।
+- **harness**: নির্দিষ্ট ধাপে কাজ করে: পরিকল্পনা, আগে টেস্ট, বাস্তবায়ন, রিভিউ, যাচাই।
+- **research**: যেসব প্রশ্নের জন্য সূত্র, প্রমাণ এবং সিদ্ধান্ত দরকার।
+
+দুটি experimental মোড কনফিগে চালু না করা পর্যন্ত বন্ধ থাকে; দেখুন [feature reference](docs/FEATURE-REFERENCE.md#31-modes-tab-switches):
+
+- **max**: প্রতিটি ধাপে কয়েকটি প্রার্থী উত্তর তৈরি হয়, একজন বিচারক একটি বেছে নেয় এবং শুধু সেটিই চলে। এতে বেশি মডেল কল লাগে, তাই খরচ বেশি হয়।
+- **orchestrator**: সব কাজ চাইল্ড সেশনকে দেয় এবং সেগুলো সমন্বয় করে, একাধিক প্রজেক্ট জুড়েও।
+
+## নিরাপত্তা ও গোপনীয়তা
+
+- Hordecode ফাইল মুছতে, কিছু প্রকাশ করতে বা আপনার সিস্টেম বদলাতে আগে জিজ্ঞেস করে, এবং আপনি যে প্রজেক্টকে বিশ্বাস করেননি তা নিয়ম শিথিল করতে পারে না।
+- সেশন ও মেমরি আপনার কম্পিউটারে সংরক্ষিত থাকে। উত্তর দিতে মডেলের যা দরকার, তা আপনার বেছে নেওয়া প্রোভাইডারের কাছে পাঠানো হয়।
+- কোনো প্রোডাক্ট টেলিমেট্রি নেই। [প্রতিটি নেটওয়ার্ক সংযোগ](docs/NETWORK.md) তালিকাভুক্ত, কীভাবে বন্ধ করবেন সেটিসহ।
+- অনুমতির প্রশ্ন মানে sandbox নয়। সম্পূর্ণ বিচ্ছিন্নতার জন্য কন্টেইনার বা ভার্চুয়াল মেশিন ব্যবহার করুন; দেখুন [SECURITY.md](SECURITY.md)।
+
+> [!WARNING]
+> Hordecode সক্রিয়ভাবে উন্নয়নাধীন (0.1.x)। আপগ্রেডের আগে আপনার ডেটা ফোল্ডারের ব্যাকআপ নিন; `horde debug paths` দেখাবে এটি কোথায় আছে (`data`)।
+
+## আরও জানুন
+
+- [ডকুমেন্টেশন](https://hordecode.com/docs/)
+- [গাইড](docs/GUIDE.md): সবকিছু কীভাবে কাজ করে, ব্যবহারের উদাহরণ, সব টুল, আমাদের পরিমাপ
+- [কনফিগারেশন](docs/CONFIGURATION.md) এবং [ফিচার রেফারেন্স](docs/FEATURE-REFERENCE.md)
+- [সমস্যা সমাধান](https://hordecode.com/docs/troubleshooting/)
+- [জানা সীমাবদ্ধতা](CHANGELOG.md#known-limitations) এবং [নিরাপত্তা নীতি](SECURITY.md)
+- [অবদান](CONTRIBUTING.md) এবং [রোডম্যাপ](ROADMAP.md)
+
+## উৎস ও লাইসেন্স
+
+Hordecode [Silicon Stencil](https://siliconstencil.com) তৈরি ও রক্ষণাবেক্ষণ করে [MIT license](LICENSE)-এর অধীনে।
+এটি [opencode](https://github.com/anomalyco/opencode) থেকে শুরু হয়েছিল; এর সুপারভাইজার ও harness
+[MiMo Code](https://github.com/XiaomiMiMo/MiMo-Code)-এর নকশার উপর ভিত্তি করে তৈরি। আজ এটি স্বাধীনভাবে উন্নয়ন করা হচ্ছে এবং কোনো প্রকল্পের সঙ্গেই এর সংশ্লিষ্টতা বা অনুমোদন নেই। বিদ্যমান opencode কনফিগ ফাইল, প্লাগইন এবং MCP সার্ভার আগের মতোই কাজ করবে।
+
+MiMo Code MIT license-এর অধীনে প্রকাশিত, সাথে Xiaomi-এর [Use Restrictions](USE_RESTRICTIONS.md) প্রযোজ্য, যা MiMo Code এবং এর ডেরিভেটিভগুলোর ওপর প্রযোজ্য; সেই ফাইলটি অপরিবর্তিত রাখা হয়েছে।
+
+<!-- translated from README.md 6b581d71e468 -->

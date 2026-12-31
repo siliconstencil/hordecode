@@ -15,9 +15,21 @@ export const MemoryFtsTable = sqliteTable(
     last_indexed_at: integer().notNull(),
     embedding: blob({ mode: "buffer" }),
     embedding_stale: integer().notNull().default(0),
+    embedding_model: text(),
+    // Hordecode-own: recall record; retention never removes recently used rows.
+    hit_count: integer().notNull().default(0),
+    last_hit_at: integer(),
   },
   (table) => [
     index("memory_fts_scope_idx").on(table.scope, table.scope_id),
     index("memory_fts_type_idx").on(table.type),
   ],
 )
+
+// Upstream opencode v1.19.6 has no memory FTS state table; the
+// fork's initFts() state tracks the FTS schema version and backfill latch.
+export const MemoryFtsStateTable = sqliteTable("memory_fts_state", {
+  id: integer().primaryKey(),
+  version: integer().notNull(),
+  backfill_done: integer().notNull().default(0),
+})

@@ -50,6 +50,7 @@ function createHarness(
   const replies: PermissionReplyParams[] = []
   const requests: RequestPermissionRequest[] = []
   const updates: SessionUpdateParams[] = []
+  const backing = new Map<string, { parentID?: string; directory: string }>()
   const session = makeSessionService()
   const sdk = {
     permission: {
@@ -60,6 +61,10 @@ function createHarness(
     },
     session: {
       message: () => Promise.resolve({ data: undefined }),
+      get: (params: { sessionID: string }) => {
+        const info = backing.get(params.sessionID)
+        return Promise.resolve({ data: info ? { id: params.sessionID, ...info } : undefined })
+      },
     },
   } as unknown as OpencodeClient
   const connection = {
@@ -74,7 +79,7 @@ function createHarness(
   } satisfies Pick<AgentSideConnection, "requestPermission" | "sessionUpdate">
   const subscription = new ACPEvent.Subscription({ sdk, connection, session })
 
-  return { connection, replies, requests, sdk, session, subscription, updates }
+  return { backing, connection, replies, requests, sdk, session, subscription, updates }
 }
 
 async function createSession(session: ACPSession.Interface, sessionId: string, cwd = "/workspace") {
@@ -96,6 +101,51 @@ async function createKnownTextPart(
       role: "assistant",
     }),
   )
+}
+
+function sessionCreated(id: string, opts: { parentID?: string; directory?: string } = {}) {
+  return {
+    id: `evt_created_${id}`,
+    type: "session.created",
+    properties: {
+      sessionID: id,
+      info: {
+        id,
+        parentID: opts.parentID,
+        directory: opts.directory ?? "/workspace",
+      },
+    },
+  } as unknown as Event
+}
+
+function sessionUpdated(id: string, opts: { parentID?: string; directory?: string } = {}) {
+  return {
+    id: `evt_updated_${id}`,
+    type: "session.updated",
+    properties: {
+      sessionID: id,
+      info: {
+        id,
+        parentID: opts.parentID,
+        directory: opts.directory ?? "/workspace",
+      },
+    },
+  } as unknown as Event
+}
+
+function sessionDeleted(id: string, opts: { parentID?: string; directory?: string } = {}) {
+  return {
+    id: `evt_deleted_${id}`,
+    type: "session.deleted",
+    properties: {
+      sessionID: id,
+      info: {
+        id,
+        parentID: opts.parentID,
+        directory: opts.directory ?? "/workspace",
+      },
+    },
+  } as unknown as Event
 }
 
 function permissionAsked(
@@ -416,5 +466,94 @@ describe("acp permissions", () => {
       ["perm_1", "once"],
       ["perm_2", "always"],
     ])
+  })
+
+  it("forwards a grandchild permission ask to the ACP root session", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+    harness.backing.set("ses_child", { parentID: "ses_root", directory: "/workspace" })
+    harness.backing.set("ses_grand", { parentID: "ses_child", directory: "/workspace" })
+
+    harness.subscription.handle(
+      permissionAsked("ses_grand", "perm_grand", { tool: { messageID: "msg_1", callID: "call_1" } }),
+    )
+
+    await pollUntil(() => harness.replies.length === 1, "grandchild permission was never replied")
+
+    expect(harness.requests[0]?.sessionId).toBe("ses_root")
+    expect(harness.replies).toEqual([{ requestID: "perm_grand", reply: "once", directory: "/workspace" }])
+  })
+
+  it("replies in the child session directory so the pending ask is resolved", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+    harness.backing.set("ses_child", { parentID: "ses_root", directory: "/workspace/sub" })
+
+    harness.subscription.handle(permissionAsked("ses_child", "perm_child"))
+
+    await pollUntil(() => harness.replies.length === 1, "child permission was never replied")
+
+    expect(harness.requests[0]?.sessionId).toBe("ses_root")
+    expect(harness.replies).toEqual([{ requestID: "perm_child", reply: "once", directory: "/workspace/sub" }])
+  })
+
+  it("does not cache unrelated session.created events", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+    for (const id of ["ses_a", "ses_b", "ses_c"]) {
+      harness.subscription.handle(sessionCreated(id, { parentID: "ses_root" }))
+    }
+
+    harness.subscription.handle(permissionAsked("ses_a", "perm_a"))
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(harness.requests).toHaveLength(0)
+    expect(harness.replies).toHaveLength(0)
+  })
+
+  it("removes a cached session on session.deleted", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+    harness.backing.set("ses_child", { parentID: "ses_root", directory: "/workspace/sub" })
+
+    harness.subscription.handle(permissionAsked("ses_child", "perm_first"))
+    await pollUntil(() => harness.replies.length === 1, "first child permission was never replied")
+
+    harness.backing.delete("ses_child")
+    harness.subscription.handle(sessionDeleted("ses_child", { parentID: "ses_root", directory: "/workspace/sub" }))
+    harness.subscription.handle(permissionAsked("ses_child", "perm_second"))
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(harness.requests).toHaveLength(1)
+    expect(harness.replies).toHaveLength(1)
+  })
+
+  it("updates a cached session directory on session.updated", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+    harness.backing.set("ses_child", { parentID: "ses_root", directory: "/workspace/sub" })
+
+    harness.subscription.handle(permissionAsked("ses_child", "perm_first"))
+    await pollUntil(() => harness.replies.length === 1, "first child permission was never replied")
+
+    harness.subscription.handle(sessionUpdated("ses_child", { parentID: "ses_root", directory: "/workspace/moved" }))
+    harness.subscription.handle(permissionAsked("ses_child", "perm_second"))
+    await pollUntil(() => harness.replies.length === 2, "second child permission was never replied")
+
+    expect(harness.replies[1]).toEqual({ requestID: "perm_second", reply: "once", directory: "/workspace/moved" })
+  })
+
+  it("does not forward an unrelated session's ask", async () => {
+    const harness = createHarness()
+    await createSession(harness.session, "ses_root")
+
+    harness.subscription.handle(permissionAsked("ses_other", "perm_other"))
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(harness.requests).toHaveLength(0)
+    expect(harness.replies).toHaveLength(0)
   })
 })

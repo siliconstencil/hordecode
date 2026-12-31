@@ -48,6 +48,15 @@ describe("compaction max_context + overflow", () => {
     expect(Overflow.isOverflow({ cfg, tokens: small, model })).toBe(false)
   })
 
+  test("Overflow.contextWindow lowers the output reserve via outputTokenMax", () => {
+    const model = { id: "m", providerID: "p", limit: { context: 200_000, input: 0, output: 64_000 } } as any
+    const cfg = { compaction: { reserved: 20_000 } } as any
+    const base = Overflow.contextWindow({ cfg, model })
+    expect(base.usable).toBe(160_000)
+    const narrowed = Overflow.contextWindow({ cfg, model, outputTokenMax: 8_000 })
+    expect(narrowed.usable).toBe(172_000)
+  })
+
   test("Overflow.contextPressureLevel exists and respects additionalTokens", () => {
     const model = { id: "m", providerID: "p", limit: { context: 100_000, input: 0 } } as any
     const cfg = { compaction: {} } as any

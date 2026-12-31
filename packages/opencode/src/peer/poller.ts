@@ -1,6 +1,9 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@/config/config"
+// Peer poll notices.
+import { Notice } from "@opencode-ai/core/notice"
+import { NoticeNode } from "@/effect/notice-node"
 import { PeerIdentity } from "./identity"
 import { PeerMessage } from "./message"
 import { isInterrupted } from "@opencode-ai/inbox/interrupt-latch"
@@ -8,16 +11,21 @@ import { sessionPromptRef } from "@opencode-ai/inbox/inbox-ref"
 import { sql } from "drizzle-orm"
 import { Context, Effect, Layer } from "effect"
 
-// XH slice 2 wake contract (OD2): one PRAGMA data_version read every 100 ms.
+// Wake contract: one PRAGMA data_version read every 100 ms.
 // A change means some other connection committed; only then do we look for
 // queued rows. A reader that cannot answer the pragma falls back to a 250 ms
 // table signature at the same cadence as the disabled-state idle probe.
 export const POLL_MS = 100
 export const FALLBACK_MS = 250
-// XH slice 3: held first-contact rows are released by sweep, and claim-stale
+export const DISABLED_CHECK_MS = 30_000
+// Held first-contact rows are released by sweep, and claim-stale
 // rows are requeued there. Once a minute is enough for a five-minute hold and
 // keeps the idle path at one small transaction per 600 probes.
 export const SWEEP_EVERY = Math.round(60_000 / POLL_MS)
+// A locked DB otherwise logs "peer poll failed" on every probe (~10/s). Warn
+// once per window and back off to 1 s until a probe succeeds again.
+export const WARN_INTERVAL_MS = 30_000
+export const FAIL_BACKOFF_MS = 1_000
 
 export interface Stats {
   probes: number
@@ -48,9 +56,15 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/PeerPoller") {}
 
 let started = false
+let disabledCheckMs = DISABLED_CHECK_MS
 
 export function resetStartedForTest() {
   started = false
+  disabledCheckMs = DISABLED_CHECK_MS
+}
+
+export function setDisabledCheckMsForTest(ms: number) {
+  disabledCheckMs = ms
 }
 
 export const layer = Layer.effect(
@@ -59,6 +73,17 @@ export const layer = Layer.effect(
     const { db } = yield* Database.Service
     const config = yield* Config.Service
     const messages = yield* PeerMessage.Service
+    // Gate peer poll notices on config.notices.
+    const notice = yield* Notice.Service
+    const noticesEnabled = Effect.map(config.get(), (info) => info.notices !== false).pipe(
+      Effect.catchCause(() => Effect.succeed(true)),
+    )
+    const notePollFailure = noticesEnabled.pipe(
+      Effect.flatMap((enabled) => notice.note("peer:poll", { enabled, message: "Peer poll failed; retrying" })),
+    )
+    const notePollRecovered = noticesEnabled.pipe(
+      Effect.flatMap((enabled) => notice.recovered("peer:poll", { enabled, message: "Peer poll recovered" })),
+    )
     const counters: Stats = {
       probes: 0,
       drains: 0,
@@ -111,13 +136,17 @@ export const layer = Layer.effect(
       Effect.catchCause(() => Effect.succeed(false)),
     )
 
-    const probe = Effect.fn("PeerPoller.probe")(function* () {
+    const probeOnce = Effect.fn("PeerPoller.probe")(function* () {
       counters.probes += 1
       if (counters.probes % SWEEP_EVERY === 0) {
         counters.sweeps += 1
-        yield* messages.sweep().pipe(
-          Effect.catchCause((cause) => Effect.logWarning("peer sweep failed", { cause })),
+        const swept = yield* messages.sweep().pipe(
+          Effect.catchCause((cause) => Effect.as(Effect.logWarning("peer sweep failed", { cause }), undefined)),
         )
+        // Hordecode-own: data_version never moves for this connection's own writes, so rows the sweep made
+        // deliverable are drained on this probe. MiMo 0.1.12 inbox.ts:175-181 send wakes the reader itself after its
+        // own write; opencode 1.19.6 has no peer lane.
+        if (swept && swept.requeued > 0) lastKey = null
       }
       const read = yield* readVersion.pipe(
         Effect.map((value) => ({ ok: true as const, key: String(value) })),
@@ -133,16 +162,38 @@ export const layer = Layer.effect(
       const delivered = yield* drainAll
       return { changed: true, delivered, version, fallback: counters.fallback }
     })
+    // Note probe failure and recovery.
+    const noticeFailure = notePollFailure.pipe(Effect.ignore)
+    const probe = () =>
+      probeOnce().pipe(
+        Effect.tap(() => notePollRecovered.pipe(Effect.ignore)),
+        Effect.catchCause((cause) => noticeFailure.pipe(Effect.andThen(Effect.die(cause)))),
+      )
+    let lastWarnAt = 0
     const loop = Effect.gen(function* () {
+      let backoff = POLL_MS
       while (true) {
         const on = yield* enabled
         if (!on) {
-          yield* Effect.sleep(FALLBACK_MS)
+          yield* Effect.sleep(disabledCheckMs)
           continue
         }
-        yield* Effect.sleep(POLL_MS)
+        yield* Effect.sleep(backoff)
         yield* probe().pipe(
-          Effect.catchCause((cause) => Effect.logWarning("peer poll failed", { cause })),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              backoff = POLL_MS
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.gen(function* () {
+              backoff = Math.max(POLL_MS, FAIL_BACKOFF_MS)
+              const now = Date.now()
+              if (now - lastWarnAt < WARN_INTERVAL_MS) return
+              lastWarnAt = now
+              yield* Effect.logWarning("peer poll failed", { cause })
+            }),
+          ),
         )
       }
     })
@@ -161,6 +212,7 @@ export const layer = Layer.effect(
   }),
 )
 
-export const node = LayerNode.make({ service: Service, layer, deps: [Database.node, Config.node, PeerMessage.node] })
+// NoticeNode supplies the Notice service.
+export const node = LayerNode.make({ service: Service, layer, deps: [Database.node, Config.node, PeerMessage.node, NoticeNode] })
 
 export * as PeerPoller from "./poller"

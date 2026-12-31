@@ -39,8 +39,12 @@ Example: `2026-07-31-db-metadata-taxonomy-01`
 1. Create directory at run start
 2. Populate during pipeline phases
 3. Final state: all artifacts present, gates passed
-4. Promotion: report.md -> `research/architecture/<DIR>-<TOPIC>-<TYPE>.md`
+4. Promotion (only on user request): report.md -> `research/<topic>/<report-name>.md`
 5. Archive: findings/<run-id>/ retained for audit trail (append-only)
+
+Single output root: every new run writes only under `findings/<run-id>/` in the project
+root. Legacy outputs in `docs/<pipeline>/reports` remain readable but are never written by a
+new run.
 
 ## Anti-Patterns
 

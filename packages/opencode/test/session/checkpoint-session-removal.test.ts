@@ -1,4 +1,4 @@
-// J open decision [1], reports/0.1.6/j-cleanup-batch.md: a removed session
+// A removed session
 // must not leave its settlement record (lastSettlements) behind, and a writer
 // still in flight must not re-add one when it settles.
 //
@@ -101,7 +101,7 @@ describe("checkpoint settlement cleanup on session removal", () => {
           const d = lastSpawned()
           expect(d).toBeDefined()
           settle(d!, { status: "success" } as AgentOutcome)
-          // Wait for the settle watcher to leave the writers map: the G3-D7
+          // Wait for the settle watcher to leave the writers map: the
           // record is what must survive a normal wait and die with the session.
           yield* pollWithTimeout(
             svc.isWriterRunning(sessionID).pipe(Effect.map((running) => (running ? undefined : true))),

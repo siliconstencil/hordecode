@@ -1,5 +1,7 @@
+import { LayerNode } from "../effect/layer-node"
 import { Context, Effect, Layer } from "effect"
-import { InstanceState } from "@opencode-ai/core/effect"
+import { serviceUse } from "../effect/service-use"
+import { InstanceState } from "../effect/instance-state"
 
 type State = Record<string, string | undefined>
 
@@ -8,9 +10,13 @@ export interface Interface {
   readonly all: () => Effect.Effect<State>
   readonly set: (key: string, value: string) => Effect.Effect<void>
   readonly remove: (key: string) => Effect.Effect<void>
+  /** Visible through this service only, never in process.env, so spawned processes do not inherit it. */
+  readonly setPrivate: (key: string, value: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Env") {}
+
+export const use = serviceUse(Service)
 
 export const layer = Layer.effect(
   Service,
@@ -22,15 +28,25 @@ export const layer = Layer.effect(
     const set = Effect.fn("Env.set")(function* (key: string, value: string) {
       const env = yield* InstanceState.get(state)
       env[key] = value
+      process.env[key] = value
     })
     const remove = Effect.fn("Env.remove")(function* (key: string) {
       const env = yield* InstanceState.get(state)
       delete env[key]
+      delete process.env[key]
     })
 
-    return Service.of({ get, all, set, remove })
+    // opencode 1.19.6 packages/opencode/src/config/config.ts:333,373: credentials stay in a private map.
+    const setPrivate = Effect.fn("Env.setPrivate")(function* (key: string, value: string) {
+      const env = yield* InstanceState.get(state)
+      env[key] = value
+    })
+
+    return Service.of({ get, all, set, remove, setPrivate })
   }),
 )
+
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [] })
 
 export const defaultLayer = layer
 

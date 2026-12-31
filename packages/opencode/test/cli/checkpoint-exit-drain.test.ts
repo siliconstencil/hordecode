@@ -39,7 +39,12 @@ import {
   afterEach,
   beforeAll,
 } from "../lib/checkpoint-harness"
-import { drainCheckpointWriters, CHECKPOINT_DRAIN_TIMEOUT_MS } from "../../src/cli/checkpoint-drain"
+import {
+  drainCheckpointWriters,
+  CHECKPOINT_DRAIN_TIMEOUT_MS,
+  TUI_WORKER_DRAIN_TIMEOUT_MS,
+  TUI_WORKER_SHUTDOWN_TIMEOUT_MS,
+} from "../../src/cli/checkpoint-drain"
 import {
   installCheckpointDrainSignalHandlers,
   CHECKPOINT_DRAIN_SIGNAL_TIMEOUT_MS,
@@ -108,9 +113,8 @@ describe("checkpoint exit drain", () => {
   it("bounds the exit drain by the writer's own timeout", () => {
     // The drain must outlast the writer it waits for: the writer's own
     // timeout is the only bound that cannot kill a writer that was about to
-    // settle. Provenance: the 0.1.6 lab measured 10/10 discarded paid writer
-    // runs dying exactly at the old 60 s bound
-    // (build-worktrees/tmp/g2b-step1-findings.md).
+    // settle. Measured: 10/10 discarded paid writer
+    // runs dying exactly at the old 60 s bound.
     expect(CHECKPOINT_WRITER_TIMEOUT_MS).toBe(600_000)
     expect(CHECKPOINT_DRAIN_TIMEOUT_MS).toBe(CHECKPOINT_WRITER_TIMEOUT_MS)
   })
@@ -136,6 +140,13 @@ describe("checkpoint exit drain", () => {
     // The core's own default bound is the writer's timeout too: the core must
     // not impose a bound shorter than the writer it waits for.
     expect(coreSource).toMatch(/input\?\.timeoutMs \?\? CHECKPOINT_WRITER_TIMEOUT_MS/)
+    const workerSource = readFileSync(new URL("../../src/cli/tui/worker.ts", import.meta.url).pathname, "utf8")
+    const tuiSource = readFileSync(new URL("../../src/cli/cmd/tui.ts", import.meta.url).pathname, "utf8")
+    expect(TUI_WORKER_DRAIN_TIMEOUT_MS).toBe(1_000)
+    expect(TUI_WORKER_SHUTDOWN_TIMEOUT_MS).toBe(5_000)
+    expect(TUI_WORKER_DRAIN_TIMEOUT_MS).toBeLessThan(TUI_WORKER_SHUTDOWN_TIMEOUT_MS)
+    expect(workerSource).toContain("timeoutMs: TUI_WORKER_DRAIN_TIMEOUT_MS")
+    expect(tuiSource).toContain('withTimeout(client.call("shutdown", undefined), TUI_WORKER_SHUTDOWN_TIMEOUT_MS)')
   })
 
   it("the one-shot run path drains the writers before the instance is disposed", () => {
@@ -159,6 +170,20 @@ describe("checkpoint exit drain", () => {
     // Not vacuous: the same predicate rejects the reversed order.
     expect(ordering("armShutdownWatchdog())) drainCheckpointWriters()", "drainCheckpointWriters()", "armShutdownWatchdog()))")).toBe(
       false,
+    )
+  })
+
+  it("the TUI worker kills tracked shell process groups and bounds disposal below the parent wait", () => {
+    const source = readFileSync(new URL("../../src/cli/tui/worker.ts", import.meta.url).pathname, "utf8")
+    const drain = source.indexOf("drainCheckpointWriters({")
+    const kill = source.indexOf("CrossSpawnSpawner.killTrackedProcessGroups()")
+    const dispose = source.indexOf("InstanceRuntime.disposeAllInstances()")
+    expect(drain > -1 && drain < kill && kill < dispose).toBe(true)
+    const match = source.match(/TUI_WORKER_DISPOSE_TIMEOUT_MS = ([\d_]+)/)
+    expect(match).not.toBeNull()
+    const disposeTimeout = Number(match?.[1].replaceAll("_", ""))
+    expect(disposeTimeout).toBeLessThanOrEqual(
+      TUI_WORKER_SHUTDOWN_TIMEOUT_MS - TUI_WORKER_DRAIN_TIMEOUT_MS - 250,
     )
   })
 

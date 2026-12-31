@@ -7,7 +7,7 @@ import { parsePath, parseCcPath, parseCcFrontmatterType, type MemoryLocator } fr
 import { Database } from "@opencode-ai/core/database/database"
 import { Log } from "@opencode-ai/core/util"
 import { buildSearchIndexText } from "@opencode-ai/core/util/search-text"
-import type { Interface as EmbeddingInterface } from "./embedding/service"
+import { activeEmbeddingModel, type Interface as EmbeddingInterface } from "./embedding/service"
 import type { Interface as VectorStoreInterface } from "./embedding/vector-store"
 import { extractEntities } from "./entities"
 
@@ -127,6 +127,32 @@ const nextBatch = (db: DrizzleDb, first: QueueKind, limit: number): Effect.Effec
     return { rows: [] as BackfillRow[], next: first }
   })
 
+// Hordecode-own: once per process and model, vectors written by another model (or before the model was
+// recorded) are marked stale; the vector lane drops them at once and the backfill queues re-embed them.
+let retaggedFor: string | null = null
+const retagOtherModels = (db: DrizzleDb, deps: ReadyDeps) =>
+  Effect.gen(function* () {
+    const model = activeEmbeddingModel
+    if (!model || retaggedFor === model) return
+    retaggedFor = model
+    const marked = yield* db
+      .all<{ n: number }>(
+        sql`SELECT count(*) AS n FROM memory_fts WHERE embedding IS NOT NULL AND embedding_stale = 0 AND (embedding_model IS NULL OR embedding_model <> ${model})`,
+      )
+      .pipe(Effect.orDie)
+    if (!marked[0]?.n) return
+    yield* db
+      .run(
+        sql`UPDATE memory_fts SET embedding_stale = 1 WHERE embedding IS NOT NULL AND embedding_stale = 0 AND (embedding_model IS NULL OR embedding_model <> ${model})`,
+      )
+      .pipe(Effect.orDie)
+    yield* deps.vectorStore.refresh()
+    // 3545 re-tagged rows drained 64 per search pass; hand them to the detached continuation (its own caps)
+    // so semantic search is whole again within minutes after an upgrade or model change.
+    log.info("vectors of another model marked for re-embedding", { rows: marked[0].n, model })
+    scheduleBackfillContinuation(db, deps, WARM_HANDOFF_DELAY_MS)
+  })
+
 const embedRows = (db: DrizzleDb, deps: ReadyDeps, rows: BackfillRow[]) =>
   Effect.gen(function* () {
     const vecs = (yield* deps.embedding
@@ -139,7 +165,7 @@ const embedRows = (db: DrizzleDb, deps: ReadyDeps, rows: BackfillRow[]) =>
       const blob = Buffer.from(vec.buffer as ArrayBuffer, vec.byteOffset, vec.byteLength)
       yield* db
         .update(MemoryFtsTable)
-        .set({ embedding: blob as Buffer | null, embedding_stale: 0 })
+        .set({ embedding: blob as Buffer | null, embedding_stale: 0, embedding_model: activeEmbeddingModel })
         .where(eq(MemoryFtsTable.id, rows[i]!.id))
         .run()
         .pipe(Effect.orDie)
@@ -164,6 +190,7 @@ const drainContinuation = (db: DrizzleDb, deps: ReadyDeps) =>
       if (Date.now() - waitStarted >= CONTINUATION_WAIT_CAP_MS) return 0
       yield* Effect.sleep(Duration.millis(CONTINUATION_POLL_MS))
     }
+    yield* retagOtherModels(db, deps)
     const started = Date.now()
     let embedded = 0
     let prefer: QueueKind = "stale"
@@ -180,10 +207,12 @@ const drainContinuation = (db: DrizzleDb, deps: ReadyDeps) =>
     return embedded
   })
 
-const scheduleBackfillContinuation = (db: DrizzleDb, deps: ReadyDeps) => {
+// A warm-pass handoff starts after WARM_HANDOFF_DELAY_MS so it never competes with the search that scheduled it.
+export const WARM_HANDOFF_DELAY_MS = 2_000
+const scheduleBackfillContinuation = (db: DrizzleDb, deps: ReadyDeps, delayMs = 0) => {
   if (continuationFiber && continuationFiber.pollUnsafe() === undefined) return
   continuationFiber = Effect.runFork(
-    drainContinuation(db, deps).pipe(
+    Effect.sleep(Duration.millis(delayMs)).pipe(Effect.andThen(drainContinuation(db, deps))).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt
@@ -233,6 +262,7 @@ export function backfillEmbeddings(db: DrizzleDb, deps: ReconcileDeps): Effect.E
       }
       return 0
     }
+    yield* retagOtherModels(db, ready)
     const started = Date.now()
     let embedded = 0
     let prefer: QueueKind = "stale"
@@ -246,6 +276,9 @@ export function backfillEmbeddings(db: DrizzleDb, deps: ReconcileDeps): Effect.E
       if (progressed === 0) break
       embedded += progressed
     }
+    // A warm pass covers at most BACKFILL_MAX_PER_PASS rows, so a large backlog (upgrade, model change,
+    // bulk import) waited for dozens of searches. Leftover work goes to the detached continuation (one per process).
+    if (embedded > 0 && (yield* hasBacklog(db))) scheduleBackfillContinuation(db, ready, WARM_HANDOFF_DELAY_MS)
     return embedded
   })
 }
@@ -396,6 +429,7 @@ export function reconcileMemory(
           last_indexed_at: Date.now(),
           embedding: blob as Buffer | null,
           embedding_stale: 0,
+          embedding_model: blob ? activeEmbeddingModel : null,
         })
         .onConflictDoUpdate({
           target: MemoryFtsTable.path,
@@ -416,7 +450,7 @@ export function reconcileMemory(
             fingerprint: p.fingerprint,
             last_indexed_at: Date.now(),
             ...(vec
-              ? { embedding: blob as Buffer, embedding_stale: 0 }
+              ? { embedding: blob as Buffer, embedding_stale: 0, embedding_model: activeEmbeddingModel }
               : {
                   // Keep the previous blob: a provider that is not ready no longer destroys the vector.
                   // The row is marked stale so the vector lane skips it until a later pass re-embeds it.
@@ -450,7 +484,7 @@ export function reconcileMemory(
           yield* db.run(sql`DELETE FROM memory_entities WHERE memory_id = ${row2.id}`).pipe(Effect.orDie)
           for (const e of ents) {
             const lower = e.toLowerCase()
-            yield* db.run(sql`INSERT INTO memory_entities (entity, memory_id) VALUES (${lower}, ${row2.id})`).pipe(Effect.orDie)
+            yield* db.run(sql`INSERT INTO memory_entities (entity, memory_id) SELECT ${lower}, ${row2.id} WHERE NOT EXISTS (SELECT 1 FROM memory_entities WHERE memory_id = ${row2.id} AND entity = ${lower})`).pipe(Effect.orDie)
           }
         }
       } catch {

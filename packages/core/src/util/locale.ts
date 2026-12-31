@@ -7,6 +7,14 @@ export function time(input: number): string {
   return date.toLocaleTimeString(undefined, { timeStyle: "short" })
 }
 
+/** Local time plus the IANA timezone name, e.g. "1:23 PM" and "America/Los_Angeles" with a middle dot between. */
+export function timeOfDay(input: number): string {
+  const date = new Date(input)
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const tzLabel = tz === "UTC" ? "UTC" : tz.split("/").pop()?.replace(/_/g, " ") ?? tz
+  return `${time(input)} · ${tzLabel}`
+}
+
 export function datetime(input: number): string {
   const date = new Date(input)
   const localTime = time(input)
@@ -53,14 +61,19 @@ export function duration(input: number) {
     const minutes = Math.floor((input % 3600000) / 60000)
     return `${hours}h ${minutes}m`
   }
-  const hours = Math.floor(input / 3600000)
-  const days = Math.floor((input % 3600000) / 86400000)
+  const days = Math.floor(input / 86400000)
+  const hours = Math.floor((input % 86400000) / 3600000)
   return `${days}d ${hours}h`
 }
 
 export function truncate(str: string, len: number): string {
   if (str.length <= len) return str
   return str.slice(0, len - 1) + "…"
+}
+
+export function truncateLeft(str: string, len: number): string {
+  if (str.length <= len) return str
+  return "…" + str.slice(-(len - 1))
 }
 
 export function truncateMiddle(str: string, maxLength: number = 35): string {
@@ -77,3 +90,5 @@ export function pluralize(count: number, singular: string, plural: string): stri
   const template = count === 1 ? singular : plural
   return template.replace("{}", count.toString())
 }
+
+export * as Locale from "./locale"

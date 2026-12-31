@@ -5,6 +5,8 @@ import { Path as GlobalPath } from "@opencode-ai/global"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Log } from "@opencode-ai/core/util"
+import { markVersionUsed, pruneStaleVersions } from "../prune"
+import { bundleMode } from "../bundle-mode"
 import { loadResearchBundle } from "./bundle.macro" with { type: "macro" }
 import { loadResearchBundle as loadResearchBundleDev } from "./bundle.macro"
 
@@ -64,7 +66,7 @@ const restoreResearchBundle = Effect.fn("Skill.restoreResearchBundle")(function*
             if (mtime && markerTime !== undefined && mtime.getTime() <= markerTime) return
             const current = yield* fsys.readFileString(file).pipe(Effect.orElseSucceed(() => undefined))
             if (current === content) return
-            yield* fsys.writeWithDirs(file, content)
+            yield* fsys.writeWithDirs(file, content, bundleMode(content))
             log.warn("restored installed skill from bundle", { file })
           }),
         { concurrency: 16, discard: true },
@@ -90,6 +92,7 @@ export const extractResearchBundle = Effect.fn("Skill.extractResearchBundle")(fu
       yield* restoreResearchBundle(fsys, researchRoot, info && Option.getOrUndefined(info.mtime)?.getTime())
       if (key) verified.add(key)
     }
+    yield* Effect.promise(() => markVersionUsed(researchRoot))
     return researchRoot
   }
 
@@ -98,12 +101,14 @@ export const extractResearchBundle = Effect.fn("Skill.extractResearchBundle")(fu
     ([skillName, files]) =>
       Effect.forEach(
         Object.entries(files),
-        ([relPath, content]) => fsys.writeWithDirs(path.join(researchRoot, "skills", skillName, relPath), content),
+        ([relPath, content]) => fsys.writeWithDirs(path.join(researchRoot, "skills", skillName, relPath), content, bundleMode(content)),
         { concurrency: 16, discard: true },
       ),
     { concurrency: 4, discard: true },
   )
   yield* fsys.writeWithDirs(marker, InstallationVersion)
   log.info("extracted research skills", { researchRoot })
+  yield* Effect.promise(() => markVersionUsed(researchRoot))
+  yield* Effect.promise(() => pruneStaleVersions(path.dirname(researchRoot), InstallationVersion))
   return researchRoot
 })

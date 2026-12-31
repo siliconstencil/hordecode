@@ -349,7 +349,9 @@ describe("Worktree", () => {
               shim,
               [
                 "#!/bin/sh",
-                `if [ "$1" = "worktree" ] && [ "$2" = "add" ]; then`,
+                // R6: internal git calls lead with `-c core.fsmonitor=false`; look past -c pairs.
+                `a="$1"; b="$2"; if [ "$a" = "-c" ]; then a="$3"; b="$4"; fi`,
+                `if [ "$a" = "worktree" ] && [ "$b" = "add" ]; then`,
                 `  echo "ADD START $(date +%s%N)" >> "${log}"`,
                 "  sleep 0.4",
                 `  "${realGit}" "$@"`,

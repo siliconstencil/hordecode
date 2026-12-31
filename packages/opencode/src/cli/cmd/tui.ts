@@ -6,6 +6,9 @@ import { fileURLToPath } from "url"
 import { UI } from "@/cli/ui"
 import { errorMessage } from "@opencode-ai/tui/util/error"
 import { withTimeout } from "@/util/timeout"
+// Worker shutdown and overall exit bounds (opencode 2.2.5 packages/cli/src/shutdown-deadline.ts).
+import { TUI_WORKER_SHUTDOWN_TIMEOUT_MS } from "../checkpoint-drain"
+import { armShutdownDeadline } from "../run-shutdown"
 import { withNetworkOptions, resolveNetworkOptionsNoConfig, hasArg } from "@/cli/network"
 import { Filesystem } from "@/util/filesystem"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
@@ -14,7 +17,8 @@ import { writeHeapSnapshot } from "v8"
 import { ServerAuth } from "@/server/auth"
 import { validateSession } from "../tui/validate-session"
 import { win32InstallCtrlCGuard } from "@opencode-ai/tui/terminal-win32"
-import { checkTrust, type TrustLevel } from "@opencode-ai/project/workspace-trust"
+import { listGatedSync, listTrusted, checkTrust } from "@opencode-ai/project/workspace-trust"
+import { gatedItems, unchangedSinceTrust } from "@opencode-ai/core/config/gated"
 import { TrustGate } from "@/project/trust-gate"
 import { Global } from "@opencode-ai/core/global"
 
@@ -82,14 +86,8 @@ export function resolveThreadDirectory(project?: string, envPWD = process.env.PW
 // keeps UX/ordering identical to the upstream TUI thread flow without adding
 // new i18n keys or wiring a CLI i18n helper.
 const TRUST_PROMPT_TEXT = {
-  title: "Accessing workspace:",
-  safetyCheck:
-    "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.",
-  capabilities: "Hordecode will be able to read, edit, and execute files here.",
   pluginWarn:
     "If malicious plugins exist in this directory, they can execute arbitrary code, read, modify, or exfiltrate your files.",
-  optionYes: "Yes, I trust this folder",
-  optionNo: "No, exit",
   dangerousTitleHome: "WARNING: You are about to open your HOME DIRECTORY.",
   dangerousTitleRoot: "WARNING: You are about to open the FILESYSTEM ROOT.",
   dangerousBodyHome:
@@ -106,58 +104,32 @@ export type WorkspaceTrustPromptResult = boolean
 
 export async function promptWorkspaceTrust(
   directory: string,
-  level: Exclude<TrustLevel, "trusted">,
 ): Promise<WorkspaceTrustPromptResult> {
   const prompts = await import("@clack/prompts")
   const { EOL } = await import("os")
 
-  if (level === "dangerous") {
-    const isRoot = path.parse(directory).root === directory
-    const title = isRoot ? TRUST_PROMPT_TEXT.dangerousTitleRoot : TRUST_PROMPT_TEXT.dangerousTitleHome
-    const body = isRoot ? TRUST_PROMPT_TEXT.dangerousBodyRoot : TRUST_PROMPT_TEXT.dangerousBodyHome
-    const advice = isRoot ? TRUST_PROMPT_TEXT.dangerousAdviceRoot : TRUST_PROMPT_TEXT.dangerousAdviceHome
-    prompts.log.warning(
-      [
-        UI.Style.TEXT_WARNING_BOLD + title + UI.Style.TEXT_NORMAL,
-        "",
-        directory,
-        "",
-        body,
-        "",
-        UI.Style.TEXT_DANGER + TRUST_PROMPT_TEXT.pluginWarn + UI.Style.TEXT_NORMAL,
-        "",
-        advice,
-      ].join(EOL),
-    )
-    const result = await prompts.select({
-      message: "",
-      options: [
-        { label: TRUST_PROMPT_TEXT.dangerousOptionNo, value: false },
-        { label: TRUST_PROMPT_TEXT.dangerousOptionYes, value: true },
-      ],
-    })
-    if (prompts.isCancel(result)) return false
-    return result
-  }
-
-  prompts.log.info(
+  const isRoot = path.parse(directory).root === directory
+  const title = isRoot ? TRUST_PROMPT_TEXT.dangerousTitleRoot : TRUST_PROMPT_TEXT.dangerousTitleHome
+  const body = isRoot ? TRUST_PROMPT_TEXT.dangerousBodyRoot : TRUST_PROMPT_TEXT.dangerousBodyHome
+  const advice = isRoot ? TRUST_PROMPT_TEXT.dangerousAdviceRoot : TRUST_PROMPT_TEXT.dangerousAdviceHome
+  prompts.log.warning(
     [
-      UI.Style.TEXT_HIGHLIGHT_BOLD + TRUST_PROMPT_TEXT.title + UI.Style.TEXT_NORMAL,
+      UI.Style.TEXT_WARNING_BOLD + title + UI.Style.TEXT_NORMAL,
       "",
       directory,
       "",
-      TRUST_PROMPT_TEXT.safetyCheck,
-      "",
-      TRUST_PROMPT_TEXT.capabilities,
+      body,
       "",
       UI.Style.TEXT_DANGER + TRUST_PROMPT_TEXT.pluginWarn + UI.Style.TEXT_NORMAL,
+      "",
+      advice,
     ].join(EOL),
   )
   const result = await prompts.select({
     message: "",
     options: [
-      { label: TRUST_PROMPT_TEXT.optionYes, value: true },
-      { label: TRUST_PROMPT_TEXT.optionNo, value: false },
+      { label: TRUST_PROMPT_TEXT.dangerousOptionNo, value: false },
+      { label: TRUST_PROMPT_TEXT.dangerousOptionYes, value: true },
     ],
   })
   if (prompts.isCancel(result)) return false
@@ -174,18 +146,72 @@ export async function acceptWorkspaceTrust(directory: string): Promise<boolean> 
   return false
 }
 
+// Hordecode-own: the prompt for an ordinary project appears only when its files ask for something that trust would
+// grant, lists those keys, and keeps the project restricted unless the user picks otherwise. opencode 1.19.6 has no
+// project trust. The home and root warnings above are unchanged.
+// A re-prompt after a change names the changed keys first: the user already saw the others.
+export async function promptGatedTrust(
+  root: string,
+  keys: readonly string[],
+  changed: readonly string[] = [],
+): Promise<boolean> {
+  const prompts = await import("@clack/prompts")
+  const { EOL } = await import("os")
+  prompts.log.info(
+    [
+      UI.Style.TEXT_HIGHLIGHT_BOLD + "Trust this project?" + UI.Style.TEXT_NORMAL,
+      "",
+      root,
+      "",
+      ...gatedTrustLines(keys, changed),
+      "",
+      "Restricted, these are ignored and your own settings apply.",
+      "Trust only if you wrote them or know who did. Change later with: horde trust / horde untrust",
+    ].join(EOL),
+  )
+  const result = await prompts.select({
+    message: "",
+    initialValue: false,
+    options: [
+      { label: "Keep restricted", value: false },
+      { label: "Trust this project", value: true },
+    ],
+  })
+  return !prompts.isCancel(result) && result
+}
+
+export function gatedTrustLines(keys: readonly string[], changed: readonly string[]): string[] {
+  const fresh = new Set(changed)
+  const rest = keys.filter((key) => !fresh.has(key))
+  if (fresh.size === 0) return ["Its files set things that can run code or send your data elsewhere:", ...keys.map((key) => "  " + key)]
+  return [
+    "Changed or added since you trusted it (these can run code or send your data elsewhere):",
+    ...changed.map((key) => "  " + key),
+    ...(rest.length ? ["", "Already trusted, unchanged:", ...rest.map((key) => "  " + key)] : []),
+  ]
+}
+
+/** False means: do not start. A project that is not trusted starts restricted. */
 export async function ensureWorkspaceTrusted(
   directory: string,
   skipPrompt: boolean,
+  ask: (root: string, keys: readonly string[], changed: readonly string[]) => Promise<boolean> = promptGatedTrust,
 ): Promise<boolean> {
   if (skipPrompt) return true
   const level = await checkTrust(directory)
-  if (level === "trusted") return true
-  const accepted = await promptWorkspaceTrust(directory, level)
-  if (!accepted) return false
-  // K4: a dangerous (home/root) acceptance is not written; an untrusted one must
-  // write a record or the prompt's "yes" would not reach the boot gate.
-  if (level === "untrusted") return acceptWorkspaceTrust(directory)
+  if (level === "dangerous") return promptWorkspaceTrust(directory)
+  const root = TrustGate.resolveWorktree(directory)
+  const items = gatedItems(root)
+  if (level === "trusted" && unchangedSinceTrust(root)) {
+    // A record from before the list was kept gets one now, so later additions are asked about.
+    if (!listGatedSync()[root] && (await listTrusted()).includes(root)) await TrustGate.trust(root)
+    return true
+  }
+  if (items.length === 0) return true
+  const recorded = level === "trusted" ? listGatedSync()[root] : undefined
+  const known = new Set(recorded ?? [])
+  const changed = recorded ? items.filter((item) => !known.has(item.fingerprint)).map((item) => item.key) : []
+  if (await ask(root, items.map((item) => item.key), changed)) await acceptWorkspaceTrust(root)
   return true
 }
 
@@ -379,11 +405,16 @@ export const TuiThreadCommand = cmd({
       process.on("SIGUSR2", reload)
 
       let stopped = false
+      // The worker carries the whole server; when it ends on its own, every waiting request would wait for good.
+      worker.addEventListener("close", () => {
+        if (!stopped) client.close(new Error("The background part of Hordecode ended. Restart Hordecode; the session is saved."))
+      })
       const stop = async () => {
         if (stopped) return
         stopped = true
         process.off("SIGUSR2", reload)
-        await withTimeout(client.call("shutdown", undefined), 5000).catch(() => {})
+        // Share the worker shutdown bound with the worker-side drain constants.
+        await withTimeout(client.call("shutdown", undefined), TUI_WORKER_SHUTDOWN_TIMEOUT_MS).catch(() => {})
         worker.terminate()
       }
 
@@ -397,11 +428,14 @@ export const TuiThreadCommand = cmd({
       const network = resolveNetworkOptionsNoConfig(args)
       const external = hasArg("--port") || hasArg("--hostname") || network.mdns === true
 
-      const headers = external ? ServerAuth.headers() : undefined
+      // Fork delta: credentials come back from the worker's listener (generated
+      // when none is set); upstream 1.19.6 tui.ts reads ServerAuth.headers() before listening.
+      const listener = external ? await client.call("server", network) : undefined
+      const headers = listener ? ServerAuth.headers(listener.auth) : undefined
 
-      const transport = external
+      const transport = listener
         ? {
-            url: (await client.call("server", network)).url,
+            url: listener.url,
             fetch: undefined,
             events: undefined,
             headers,
@@ -447,6 +481,9 @@ export const TuiThreadCommand = cmd({
             },
             config,
             pluginHost: createLegacyTuiPluginHost(),
+            // Deadline starts when the renderer is destroyed and covers
+            // plugin teardown, the worker stop and any step after them.
+            onExit: () => armShutdownDeadline(),
             directory: cwd,
             fetch: transport.fetch,
             headers: transport.headers,

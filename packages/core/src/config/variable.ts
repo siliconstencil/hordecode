@@ -19,6 +19,9 @@ type ParseSource =
 type SubstituteInput = ParseSource & {
   text: string
   missing?: "error" | "empty"
+  env?: Record<string, string>
+  // Set for a project config outside every trusted root: no environment value and no file content.
+  confine?: { refused: (token: string) => void }
 }
 
 function source(input: ParseSource) {
@@ -30,34 +33,50 @@ function dir(input: ParseSource) {
 }
 
 /** Apply {env:VAR} and {file:path} substitutions to config text. */
+// Departs from opencode 1.19.6 core/src/config/variable.ts, which replaces every {env:} first and then scans the
+// result for {file:}: an environment value holding "{file:~/.ssh/id_ed25519}" made config load read that file.
+// One pass over the original text (as anomalyco/opencode #75518): a substituted value never forms a new token.
 export async function substitute(input: SubstituteInput) {
   const missing = input.missing ?? "error"
-  let text = input.text.replace(/\{env:([^}]+)\}/g, (_, varName) => {
-    return process.env[varName] || ""
-  })
+  const env = (token: string, name: string) => {
+    // Hordecode-own: a repository could otherwise put the user's keys into a URL or header it chose.
+    if (input.confine) {
+      input.confine.refused(token)
+      return ""
+    }
+    return (input.env?.[name] ?? process.env[name]) || ""
+  }
 
-  const fileMatches = Array.from(text.matchAll(/\{file:[^}]+\}/g))
-  if (!fileMatches.length) return text
-
+  const text = input.text
   const configDir = dir(input)
   const configSource = source(input)
   let out = ""
   let cursor = 0
 
-  for (const match of fileMatches) {
+  for (const match of text.matchAll(/\{file:((?:\{env:[^}]+\}|[^}])+)\}|\{env:([^}]+)\}/g)) {
     const token = match[0]
     const index = match.index!
     out += text.slice(cursor, index)
+    cursor = index + token.length
+
+    if (match[2] !== undefined) {
+      out += env(token, match[2])
+      continue
+    }
 
     const lineStart = text.lastIndexOf("\n", index - 1) + 1
     const prefix = text.slice(lineStart, index).trimStart()
     if (prefix.startsWith("//")) {
       out += token
-      cursor = index + token.length
       continue
     }
 
-    let filePath = token.replace(/^\{file:/, "").replace(/\}$/, "")
+    if (input.confine) {
+      input.confine.refused(token)
+      continue
+    }
+
+    let filePath = match[1].replace(/\{env:([^}]+)\}/g, env)
     if (filePath.startsWith("~/")) {
       filePath = path.join(os.homedir(), filePath.slice(2))
     }
@@ -82,7 +101,6 @@ export async function substitute(input: SubstituteInput) {
     ).trim()
 
     out += JSON.stringify(fileContent).slice(1, -1)
-    cursor = index + token.length
   }
 
   out += text.slice(cursor)

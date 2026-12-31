@@ -3,7 +3,8 @@ import { defineConfig } from "drizzle-kit"
 export default defineConfig({
   dialect: "sqlite",
   schema: [
-    "./src/account/account.sql.ts",
+    // Point at the live account schema instead of the dead duplicate.
+    "./src/account/sql.ts",
     "./src/data-migration.sql.ts",
     "./src/database/schema.sql.ts",
     "./src/database/runtime-schema-version.sql.ts",

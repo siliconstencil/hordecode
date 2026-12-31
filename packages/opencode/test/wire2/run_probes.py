@@ -25,7 +25,7 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wire2lib import (  # noqa: E402
     BIN, EVIDENCE, LOGS, MCP, PY, ROOT, Serve, Mock, all_text, cli, compose_home, db_path,
-    db_ro, db_rw, evidence, main_bodies, project, run_cli, session_id_from_serve,
+    db_ro, db_rw, evidence, free_ports, main_bodies, project, run_cli, session_id_from_serve,
     send_prompt, system_text, tool_by_name, tool_names, wait_until,
 )
 
@@ -73,7 +73,8 @@ def count_table(home, table):
 
 def probe_memory_migration():
     row = "Project memory legacy-file migration (memory.md -> MEMORY.md)"
-    label, port = "mig3", 19603
+    label = "mig3"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     key = "dir-" + hashlib.sha256(proj.encode()).hexdigest()[:12]
@@ -104,7 +105,8 @@ def probe_memory_migration():
 
 def probe_history_backfill():
     row = "History backfill"
-    label, port = "hist19", 19619
+    label = "hist19"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -119,7 +121,7 @@ def probe_history_backfill():
     con.execute("DELETE FROM history_index_migration")
     con.commit()
     con.close()
-    srv = Serve(label + "b", home, proj, port + 1)
+    srv = Serve(label + "b", home, proj, serve_port)
     try:
         after = wait_until(lambda: count_table(home, "history_fts"), timeout=40)
     finally:
@@ -136,11 +138,12 @@ def probe_history_backfill():
 
 def probe_history_index_migration():
     row = "History index migration (resumable CJK body_idx rebuild)"
-    label, port = "hist20", 19620
+    label = "hist20"
+    port, serve_seed, serve_fill, serve_b, serve_done = free_ports(5)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv0 = Serve(label + "seed", home, proj, port + 2)
+    srv0 = Serve(label + "seed", home, proj, serve_seed)
     try:
         sid = session_id_from_serve(srv0, proj)
         send_prompt(srv0, sid, proj, "npm打包脚本2")
@@ -149,7 +152,7 @@ def probe_history_index_migration():
         srv0.stop()
     # A second boot runs the history backfill; the writer does not persist a
     # prompt on its own in this scratch setup.
-    srv1 = Serve(label + "fill", home, proj, port + 3)
+    srv1 = Serve(label + "fill", home, proj, serve_fill)
     try:
         wait_until(lambda: count_table(home, "history_fts"), timeout=30)
     finally:
@@ -165,7 +168,7 @@ def probe_history_index_migration():
     forced = con.execute("SELECT body, body_idx FROM history_fts WHERE body LIKE '%打包%' LIMIT 1").fetchone()
     con.close()
     seed_rc = 0
-    srv = Serve(label + "b", home, proj, port + 1)
+    srv = Serve(label + "b", home, proj, serve_b)
     try:
         def repaired():
             try:
@@ -181,7 +184,7 @@ def probe_history_index_migration():
         state = wait_until(repaired, timeout=40)
     finally:
         srv.stop()
-    srv2 = Serve(label + "done", home, proj, port + 4)
+    srv2 = Serve(label + "done", home, proj, serve_done)
     try:
         def phase_done():
             try:
@@ -211,11 +214,12 @@ def probe_history_index_migration():
 
 def probe_checkpoint_retry():
     row = "Checkpoint validator retry and splitover plugin"
-    label, port = "ck13", 19613
+    label = "ck13"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port, context=128000)
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         d = os.path.join(home, "data", "memory", "sessions", sid)
@@ -246,13 +250,111 @@ def probe_checkpoint_retry():
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/plugin/checkpoint-splitover.ts:13 hook not producing a retry", fix="register the preStop hook and propagate output.continue", mimo_ref="MiMo v0.1.16 plugin/checkpoint-splitover.ts:15-50")
 
 
+def text_of_message(message):
+    content = message.get("content")
+    if isinstance(content, list):
+        return " ".join(str(i.get("text", "")) for i in content if isinstance(i, dict))
+    return content if isinstance(content, str) else ""
+
+
+def probe_mem_read_budget():
+    row = "Project memory read stays within the rebuild budget on line boundaries"
+    label = "mem1"
+    port, serve_port = free_ports(2)
+    home = compose_home(label, port, extra={"checkpoint": {"push_caps": {"memory": 500}}})
+    proj = project(label)
+    key = "dir-" + hashlib.sha256(proj.encode()).hexdigest()[:12]
+    d = os.path.join(home, "data", "memory", "projects", key)
+    os.makedirs(d, exist_ok=True)
+    memory_file = os.path.join(d, "MEMORY.md")
+    lines = ["BRD1-PROBE-START " + "p" * 56]
+    lines += ["BRD1 line %04d %s" % (i, "x" * 60) for i in range(4000)]
+    lines.append("BRD1-PROBE-END")
+    with open(memory_file, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    mock = Mock(label, port, "text")
+    srv = Serve(label, home, proj, serve_port)
+    checkpoint_seen = False
+    rebuild_status = None
+    boundary = None
+    try:
+        sid = session_id_from_serve(srv, proj)
+        send_prompt(srv, sid, proj, "hello memory budget probe")
+        time.sleep(3)
+        try:
+            data = srv.get("/session/%s/message?directory=%s" % (sid, urllib.parse.quote(proj)))
+            messages = data if isinstance(data, list) else []
+            boundary = messages[-1]["info"]["id"] if messages else None
+        except Exception as exc:
+            evidence("mem_read_messages_error", {"error": str(exc)})
+        checkpoint_file = os.path.join(home, "data", "memory", "sessions", sid, "checkpoint.md")
+        os.makedirs(os.path.dirname(checkpoint_file), exist_ok=True)
+        with open(checkpoint_file, "w", encoding="utf-8") as fh:
+            fh.write("# Checkpoint\n\nTopic: BRD1 budget probe\n\n## Execution context\nprobe seed\n")
+        checkpoint_seen = True
+        db = os.path.join(home, "data", "hordecode.db")
+        with sqlite3.connect(db, timeout=30) as conn:
+            conn.execute("UPDATE session SET last_checkpoint_message_id = ? WHERE id = ?", (boundary, sid))
+        try:
+            rebuild_status = srv.post("/session/%s/command?directory=%s" % (sid, urllib.parse.quote(proj)), {"command": "rebuild", "arguments": ""}, timeout=180)
+        except Exception as exc:
+            evidence("mem_read_rebuild_error", {"error": str(exc)})
+        time.sleep(8)
+        send_prompt(srv, sid, proj, "after rebuild")
+        time.sleep(8)
+    finally:
+        srv.stop()
+        mock.stop()
+    block = None
+    hint_seen_text = False
+    for body in mock.bodies():
+        for message in body.get("messages", []):
+            text = text_of_message(message)
+            start = text.find("BRD1-PROBE-START")
+            if start < 0:
+                continue
+            hint_seen_text = "\u26a0" in text[start:] and 'Read("' in text[start:]
+            end = text.find("\u26a0", start)
+            block = text[start:end if end > start else len(text)]
+    complete = 0
+    partial = 0
+    if block is not None:
+        for line in block.split("\n"):
+            if not line.startswith("BRD1 line"):
+                continue
+            matched = re.match(r"^BRD1 line \d{4} x{60}$", line)
+            if matched:
+                complete += 1
+            else:
+                partial += 1
+    hint_seen = block is not None and hint_seen_text
+    ev = evidence("mem_read_budget", {
+        "project": proj, "project_key": key, "session": sid, "boundary": boundary,
+        "checkpoint_seen": checkpoint_seen,
+        "rebuild_status": rebuild_status,
+        "rebuild_ok": isinstance(rebuild_status, dict),
+        "source_lines": len(lines), "source_bytes": os.path.getsize(memory_file),
+        "block_bytes": len(block) if block is not None else None,
+        "complete_lines": complete, "partial_lines": partial,
+        "start_seen": block is not None,
+        "end_seen": block is not None and "BRD1-PROBE-END" in block,
+        "hint_seen": hint_seen,
+        "dump": os.path.join(LOGS, label, "dump.jsonl"),
+    })
+    bounded = block is not None and len(block) <= 2020
+    if bounded and partial == 0 and complete > 0 and "BRD1-PROBE-END" not in block and hint_seen:
+        return rec(row, "LIVE", ev, note="the rebuild request carried a line-bounded memory prefix inside the 500-token probe budget with the truncation hint")
+    return rec(row, "DEAD", ev, root_cause="packages/core/src/session/budgeted-read.ts:readBudgetedSectionAware returned the whole file or cut mid-line", fix="return a line-bounded prefix plus the truncation hint when the budget is exceeded")
+
+
 def probe_empty_step_bound():
     row = "Checkpoint-writer empty-step bound (CHECKPOINT_COMPLETE)"
-    label, port = "ck15", 19615
+    label = "ck15"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port, context=128000)
     proj = project(label)
     mock = Mock(label, port, "writer_empty")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "hello empty writer")
@@ -281,10 +383,11 @@ def probe_empty_step_bound():
 
 def probe_upkeep():
     row = "Database upkeep scheduler"
-    label, port = "upk27", 19627
+    label = "upk27"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port, extra={"db": {"upkeep": True, "idle_minutes": 0, "min_size_mb": 0}})
     proj = project(label)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     started = time.time()
     found = None
     try:
@@ -317,7 +420,8 @@ def probe_upkeep():
 
 def probe_read_state():
     row = "Read-state read-before-edit gate"
-    label, port = "state22", 19622
+    label = "state22"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "edit_unread")
@@ -339,7 +443,8 @@ def probe_read_state():
 
 def probe_external_directory():
     row = "External-directory permission guard"
-    label, port = "ext23", 19623
+    label = "ext23"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     outside = os.path.join(ROOT, "projects", "ext23_outside.txt")
@@ -347,7 +452,7 @@ def probe_external_directory():
     with open(outside, "w", encoding="utf-8") as fh:
         fh.write("OUTSIDE-MARKER\n")
     mock = Mock(label, port, "outside_read", path=outside)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     pending = None
     try:
         sid = session_id_from_serve(srv, proj)
@@ -383,7 +488,8 @@ def probe_external_directory():
 
 def probe_session_cwd():
     row = "Session cwd map with caller fallback"
-    label, port = "cwd24", 19624
+    label = "cwd24"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label, files={"a.txt": "root-marker\n", "sub/b.txt": "subdir-marker\n"})
     mock = Mock(label, port, "changedir", dir="sub", file="b.txt")
@@ -403,11 +509,12 @@ def probe_session_cwd():
 
 def probe_session_scope():
     row = "Session exact-directory scope and isolation"
-    label, port = "scope25", 19625
+    label = "scope25"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj_a = project(label + "a")
     proj_b = project(label + "b")
-    srv = Serve(label, home, proj_a, port + 1)
+    srv = Serve(label, home, proj_a, serve_port)
     try:
         sid = session_id_from_serve(srv, proj_a)
         a = srv.get_status("/session/%s?directory=%s" % (sid, urllib.parse.quote(proj_a)))
@@ -428,7 +535,8 @@ def probe_session_scope():
 
 def probe_applyable_diff():
     row = "applyable file-tool diffs (B7)"
-    label, port = "diff30", 19630
+    label = "diff30"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "edit_read")
@@ -463,7 +571,7 @@ def probe_applyable_diff():
         with open(diff_path, "w", encoding="utf-8") as fh:
             fh.write(clean if clean.endswith("\n") else clean + "\n")
         with open(os.path.join(proj, "a.txt"), "w", encoding="utf-8") as fh:
-            fh.write("alpha rc12 e2e\n")
+            fh.write("alpha wire e2e\n")
         proc = subprocess.run(["patch", "-p0", "-i", diff_path], cwd=proj, capture_output=True, text=True, timeout=30)
         patch_rc = proc.returncode
         applied = open(os.path.join(proj, "a.txt"), encoding="utf-8").read()
@@ -471,14 +579,15 @@ def probe_applyable_diff():
         "rc": rc, "diff_found": bool(diff), "diff": diff, "patch_rc": patch_rc,
         "applied_a_txt": applied,
     })
-    if diff and patch_rc == 0 and applied == "beta rc12 e2e\n":
+    if diff and patch_rc == 0 and applied == "beta wire e2e\n":
         return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.17 tool/edit.ts:95,108,123,142", note="the live edit request's published diff applied cleanly to the before-content")
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/tool/edit.ts:113 diff trimmed or missing", fix="publish the untrimmed createTwoFilesPatch diff", mimo_ref="MiMo v0.1.17 tool/edit.ts:95,108,123,142")
 
 
 def probe_apply_patch_gate():
     row = "apply_patch tool and GPT model gate"
-    label, port = "gpt34", 19634
+    label = "gpt34"
+    port = free_ports(1)[0]
     home = compose_home(label, port, model="mock/gpt-5.1")
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -503,7 +612,8 @@ def probe_apply_patch_gate():
 
 def probe_bash_gpt():
     row = "bash.gpt selector (A5)"
-    label, port = "gpt38", 19638
+    label = "gpt38"
+    port = free_ports(1)[0]
     home = compose_home(label, port, model="mock/gpt-5.1")
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -527,7 +637,8 @@ def probe_bash_gpt():
 
 def probe_lsp_tool():
     row = "lsp tool description with experimental gate"
-    label, port = "lsp35", 19635
+    label = "lsp35"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -548,7 +659,8 @@ def probe_lsp_tool():
 
 def probe_hashline_tool():
     row = "hashline read/edit tools"
-    label, port = "hash36", 19636
+    label = "hash36"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -574,11 +686,12 @@ def probe_hashline_tool():
 
 def probe_agents_general_explore():
     row = "agent definitions general and explore"
-    label, port = "ag45", 19645
+    label = "ag45"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "supervisor_general_explore")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "delegate to general then explore")
@@ -612,13 +725,14 @@ def _skill_md(root, name, body, disable=False):
 
 def probe_tl1_reminders():
     row = "TL1 reminder texts for skills and active plan"
-    label, port = "rem47", 19647
+    label = "rem47"
+    port, serve_port = free_ports(2)
     skills = os.path.join(ROOT, "skills47")
     _skill_md(skills, "probeprobe", "PROBE-SKILL-BODY-MARKER")
     home = compose_home(label, port, extra={"skills": {"paths": [skills]}})
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "please use /probeprobe to help")
@@ -645,7 +759,8 @@ def probe_tl1_reminders():
 
 def probe_degenerate_retry():
     row = "degenerate step retry"
-    label, port = "deg50", 19650
+    label = "deg50"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "degenerate_empty")
@@ -666,7 +781,8 @@ def probe_degenerate_retry():
 
 def probe_model_value():
     row = "provider model-value resolution"
-    label, port = "mv60", 19660
+    label = "mv60"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     cfgpath = os.path.join(home, "config", "hordecode.json")
@@ -696,7 +812,8 @@ def probe_model_value():
 
 def probe_skill_refresh():
     row = "skill dynamic refresh (B2)"
-    label, port = "sk62", 19662
+    label = "sk62"
+    port, serve_port = free_ports(2)
     skills = os.path.join(ROOT, "skills62")
     os.makedirs(skills, exist_ok=True)
     for existing in os.listdir(skills):
@@ -704,7 +821,7 @@ def probe_skill_refresh():
     home = compose_home(label, port, extra={"skills": {"paths": [skills]}})
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "first turn")
@@ -727,7 +844,8 @@ def probe_skill_refresh():
 
 def probe_skill_reachability():
     row = "skill model reachability (disable_model_invocation)"
-    label, port = "sk74", 19674
+    label = "sk74"
+    port = free_ports(1)[0]
     skills = os.path.join(ROOT, "skills74")
     _skill_md(skills, "pubprobe", "PUBLIC-SKILL-BODY")
     _skill_md(skills, "hidprobe", "HIDDEN-SKILL-BODY", disable=True)
@@ -739,9 +857,9 @@ def probe_skill_reachability():
     finally:
         mock.stop()
     bodies = main_bodies(mock.bodies())
-    sys_text = system_text(bodies[0]) if bodies else ""
-    catalog_public = "pubprobe" in sys_text
-    catalog_hidden = "hidprobe" in sys_text
+    catalog_text = all_text(bodies[0]) if bodies else ""
+    catalog_public = "pubprobe" in catalog_text
+    catalog_hidden = "hidprobe" in catalog_text
     raw = mock.raw()
     search_no_match = "no_match" in raw and "HIDDEN-SKILL-BODY" not in raw
     ev = evidence("row74_skill_reachability", {
@@ -751,16 +869,17 @@ def probe_skill_reachability():
     })
     if catalog_public and not catalog_hidden and search_no_match:
         return rec(row, "LIVE", ev, mimo_ref="MiMo v0.1.16 skill/index.ts:44-52", note="the hidden skill was absent from the live model catalog and skill_search while the public skill was listed")
-    return rec(row, "DEAD", ev, root_cause="packages/opencode/src/session/system.ts:274 modelInvocable not filtering disable_model_invocation", fix="filter modelInvocable by disable_model_invocation", mimo_ref="MiMo v0.1.16 skill/index.ts:44-52")
+    return rec(row, "DEAD", ev, root_cause="modelInvocable did not filter disable_model_invocation from the model-visible catalog (system prompt or user-turn reminder)", fix="filter modelInvocable by disable_model_invocation", mimo_ref="MiMo v0.1.16 skill/index.ts:44-52")
 
 
 def probe_harness_docs():
     row = "harness (compose) docs-dir injection"
-    label, port = "har75", 19675
+    label = "har75"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port, extra={"harness": {"docs": "wire2docs"}})
     proj = project(label)
     mock = Mock(label, port, "workflow_harness")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "run the harness workflow")
@@ -783,8 +902,9 @@ def probe_harness_docs():
 def probe_mcp_modes():
     row = "MCP tool-search modes never/auto/auto:N"
     out = {}
-    for label, env, port in (("mcpauto", {"HORDECODE_MCP_TOOL_SEARCH": "auto"}, 19655),
-                             ("mcpauto0", {"HORDECODE_MCP_TOOL_SEARCH": "auto:0"}, 19656)):
+    for label, env in (("mcpauto", {"HORDECODE_MCP_TOOL_SEARCH": "auto"}),
+                       ("mcpauto0", {"HORDECODE_MCP_TOOL_SEARCH": "auto:0"})):
+        port = free_ports(1)[0]
         home = compose_home(label, port, extra={"mcp": {"e2e": {"type": "local", "command": [PY, MCP]}}})
         proj = project(label)
         mock = Mock(label, port, "mcp")
@@ -814,7 +934,8 @@ def probe_mcp_modes():
 
 def probe_mcp_failure():
     row = "MCP stdio failure observation (B11)"
-    label, port = "mcpfail", 19657
+    label = "mcpfail"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     script = os.path.join(proj, "fail_mcp.py")
@@ -825,7 +946,7 @@ def probe_mcp_failure():
     data["mcp"] = {"bad": {"type": "local", "command": [PY, script]}}
     with open(cfg, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     status = None
     try:
         def failed():
@@ -850,11 +971,12 @@ def probe_mcp_failure():
 
 def probe_btw():
     row = "TUI /btw side question"
-    label, port = "btw76", 19676
+    label = "btw76"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "hello")
@@ -887,10 +1009,11 @@ def probe_btw():
 
 def probe_skip_all():
     row = "permission skipAll route and TUI mirror"
-    label, port = "skip79", 19679
+    label = "skip79"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     q = "?directory=" + urllib.parse.quote(proj)
     try:
         first = srv.get("/permission/skip-all" + q)
@@ -909,11 +1032,12 @@ def probe_skip_all():
 
 def probe_stats_export():
     row = "CLI stats and export session reporting"
-    label, port = "stat80", 19680
+    label = "stat80"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     try:
         sid = session_id_from_serve(srv, proj)
         send_prompt(srv, sid, proj, "hello stats")
@@ -952,12 +1076,13 @@ def probe_stats_export():
 
 def probe_session_admission():
     row = "CLI session admission"
-    label, port = "adm82", 19682
+    label = "adm82"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj_a = project(label + "a")
     proj_b = project(label + "b")
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj_a, port + 1)
+    srv = Serve(label, home, proj_a, serve_port)
     try:
         sid = session_id_from_serve(srv, proj_a)
         send_prompt(srv, sid, proj_a, "hello admission")
@@ -980,7 +1105,8 @@ def probe_session_admission():
 
 def probe_mcp_cli():
     row = "CLI mcp add/list/auth"
-    label, port = "mcpcli", 19683
+    label = "mcpcli"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     add_rc = cli(label + "-add", home, proj, ["mcp", "add", "wireprobe", "--", "/bin/echo", "hi"])
@@ -1030,10 +1156,10 @@ _REGISTRY_VERSION = "0.1.7-rc13"
 
 def probe_installation():
     row = "CLI installation detection and upgrade"
-    label, port = "inst84", 19684
+    label = "inst84"
+    port, reg_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
-    reg_port = port + 5
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", reg_port), _Registry)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -1079,11 +1205,12 @@ def probe_installation():
 def probe_permission_routing():
     row = "permission ask routing from supervisor row"
     out = {}
-    for kind, label, port in (("run", "permrun", 19658), ("spawn", "permspawn", 19659)):
+    for kind, label in (("run", "permrun"), ("spawn", "permspawn")):
+        port, serve_port = free_ports(2)
         home = compose_home(label, port, extra={"permission": {"bash": "ask"}})
         proj = project(label)
         mock = Mock(label, port, "supervisor_permission_" + kind)
-        srv = Serve(label, home, proj, port + 1)
+        srv = Serve(label, home, proj, serve_port)
         pending = []
         main_sid = None
         try:
@@ -1126,11 +1253,12 @@ def probe_permission_routing():
 
 def probe_task_owner():
     row = "task registry, gate and owner binding"
-    label, port = "task71", 19671
+    label = "task71"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "task_owner")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = None
     try:
         sid = session_id_from_serve(srv, proj)
@@ -1156,11 +1284,12 @@ def probe_task_owner():
 
 def probe_inbox_drain():
     row = "inbox drain seed and refs"
-    label, port = "inbox72", 19672
+    label = "inbox72"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = None
     try:
         sid = session_id_from_serve(srv, proj)
@@ -1246,11 +1375,12 @@ def _part_with(home, sid, needle):
         con.close()
 
 
-def _spawn_slow_child(label, port, mode="supwait", child_delay=25):
+def _spawn_slow_child(label, mode="supwait", child_delay=25):
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, mode, child_delay=child_delay)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = session_id_from_serve(srv, proj)
     send_prompt(srv, sid, proj, "spawn a slow background helper")
     child = wait_until(lambda: _running_child(home, sid), timeout=45)
@@ -1259,8 +1389,8 @@ def _spawn_slow_child(label, port, mode="supwait", child_delay=25):
 
 def probe_g1_checkpoint_active_supervisors():
     row = "G1 checkpoint Active Supervisors lists a running background child"
-    label, port = "g1subwait", 19701
-    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    label = "g1subwait"
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label)
     part_text = None
     rebuilt = None
     try:
@@ -1307,8 +1437,8 @@ def probe_g1_checkpoint_active_supervisors():
 
 def probe_g2_no_auto_wait_reminder():
     row = "G2 no automatic subagent-wait reminder part (auto-wait removed)"
-    label, port = "g2autowait", 19703
-    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    label = "g2autowait"
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label)
     marker_parts = None
     try:
         send_prompt(srv, sid, proj, "second turn while the helper runs")
@@ -1339,7 +1469,8 @@ def probe_g2_no_auto_wait_reminder():
 
 def probe_g3_supervisor_spawn_default():
     row = "G3 supervisor tool description keeps spawn as the default"
-    label, port = "g3supmap", 19705
+    label = "g3supmap"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "text")
@@ -1365,8 +1496,8 @@ def probe_g3_supervisor_spawn_default():
 
 def probe_g4_parent_cancel_child():
     row = "G4 cancelling a parent cancels its running child subagent row"
-    label, port = "g4supcancel", 19706
-    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    label = "g4supcancel"
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label)
     abort = None
     cancelled = None
     try:
@@ -1391,8 +1522,8 @@ def probe_g4_parent_cancel_child():
 
 def probe_g5_supervisor_route_child():
     row = "G5 parent supervisor route returns the child row"
-    label, port = "g5suproute", 19708
-    home, proj, mock, srv, sid, child = _spawn_slow_child(label, port)
+    label = "g5suproute"
+    home, proj, mock, srv, sid, child = _spawn_slow_child(label)
     rows = []
     matched = None
     try:
@@ -1427,11 +1558,12 @@ def _task_row(home):
 
 def probe_g6_child_task_root_board():
     row = "G6 a child's bare task create lands on the root session board"
-    label, port = "g6taskbox", 19710
+    label = "g6taskbox"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "taskbox")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = session_id_from_serve(srv, proj)
     task_row = None
     try:
@@ -1455,7 +1587,8 @@ def probe_g6_child_task_root_board():
 
 def probe_g7_workflow_validation():
     row = "G7 workflow rejects an operation-irrelevant key"
-    label, port = "g7harnessmap", 19712
+    label = "g7harnessmap"
+    port = free_ports(1)[0]
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "workflow_validate")
@@ -1478,10 +1611,11 @@ def probe_g7_workflow_validation():
 def probe_g8_harness_skills_gate():
     row = "G8 HORDECODE_DISABLE_HARNESS_SKILLS=1 skips harness skill extraction"
     out = {}
-    for label, port, env in (
-        ("g8harnessdefault", 19714, None),
-        ("g8harnessoff", 19716, {"HORDECODE_DISABLE_HARNESS_SKILLS": "1"}),
+    for label, env in (
+        ("g8harnessdefault", None),
+        ("g8harnessoff", {"HORDECODE_DISABLE_HARNESS_SKILLS": "1"}),
     ):
+        port = free_ports(1)[0]
         home = compose_home(label, port)
         proj = project(label)
         mock = Mock(label, port, "text")
@@ -1505,12 +1639,13 @@ def probe_g8_harness_skills_gate():
 
 def probe_g9_history_live_index():
     row = "G9 live history indexing in one running process (HISTLIVE)"
-    label, port = "g9histlive", 19718
+    label = "g9histlive"
+    port, serve_port = free_ports(2)
     marker = "G9HIST" + hashlib.sha256(("%f" % time.time()).encode()).hexdigest()[:12].upper()
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "history_search", query=marker)
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     part_row = idx_row = None
     part_at = index_at = prompt_at = None
     hit = None
@@ -1605,11 +1740,12 @@ def _child_session_id(home, parent_sid):
 
 def probe_g10_child_cwd_inherit():
     row = "G10 a spawned child inherits the parent's changed directory"
-    label, port = "g10cwdchild", 19720
+    label = "g10cwdchild"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label, files={"a.txt": "root-marker\n", "sub/b.txt": "subdir-marker\n"})
     mock = Mock(label, port, "cwdchild")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = session_id_from_serve(srv, proj)
     child_sid = None
     try:
@@ -1634,11 +1770,12 @@ def probe_g10_child_cwd_inherit():
 
 def probe_g11_tree_always_reply():
     row = "G11 a parent always reply resolves a pending child ask in the same tree"
-    label, port = "g11treereply", 19722
+    label = "g11treereply"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port, extra={"permission": {"bash": "ask"}})
     proj = project(label)
     mock = Mock(label, port, "supervisor_permission_run")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = session_id_from_serve(srv, proj)
     child_ask = None
     left_before = []
@@ -1694,11 +1831,12 @@ def probe_g11_tree_always_reply():
 
 def probe_g12_child_task_route_root():
     row = "G12 GET /session/<child>/task returns the root session board"
-    label, port = "g12taskroute", 19724
+    label = "g12taskroute"
+    port, serve_port = free_ports(2)
     home = compose_home(label, port)
     proj = project(label)
     mock = Mock(label, port, "taskbox")
-    srv = Serve(label, home, proj, port + 1)
+    srv = Serve(label, home, proj, serve_port)
     sid = session_id_from_serve(srv, proj)
     task_row = None
     child_sid = None
@@ -1726,11 +1864,15 @@ def probe_g12_child_task_route_root():
     return rec(row, "DEAD", ev, root_cause="packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts task handler did not resolve the root session", fix="resolve rootSessionOf before reg.list")
 
 
+from probes_session_tree import EXTRA_PROBES  # noqa: E402
+from probes_fork_context import probe_subfork1  # noqa: E402
+
 PROBES = {
     "memory_migration": probe_memory_migration,
     "history_backfill": probe_history_backfill,
     "history_index_migration": probe_history_index_migration,
     "checkpoint_retry": probe_checkpoint_retry,
+    "mem_read_budget": probe_mem_read_budget,
     "empty_step_bound": probe_empty_step_bound,
     "upkeep": probe_upkeep,
     "read_state": probe_read_state,
@@ -1774,6 +1916,45 @@ PROBES = {
     "g12_child_task_route_root": probe_g12_child_task_route_root,
 }
 
+PROBES.update(EXTRA_PROBES)
+PROBES["subfork1"] = probe_subfork1
+from probes_wake import WAKE_PROBES  # noqa: E402
+
+PROBES.update(WAKE_PROBES)
+from probes_runtime_fixes import RUNTIME_FIXES_PROBES  # noqa: E402
+
+PROBES.update(RUNTIME_FIXES_PROBES)
+from probes_spend_limit import SPEND_PROBES  # noqa: E402
+
+PROBES.update(SPEND_PROBES)
+from probes_mode_block import MODE_BLOCK_PROBES  # noqa: E402
+
+PROBES.update(MODE_BLOCK_PROBES)
+from probes_tool_results import TOOL_RESULT_PROBES  # noqa: E402
+
+PROBES.update(TOOL_RESULT_PROBES)
+from probes_skill_catalog import SKILL_CATALOG_PROBES  # noqa: E402
+
+PROBES.update(SKILL_CATALOG_PROBES)
+from probes_streamerr import STREAMERR_PROBES  # noqa: E402
+
+PROBES.update(STREAMERR_PROBES)
+from probes_compaction import COMPACTION_PROBES  # noqa: E402
+
+PROBES.update(COMPACTION_PROBES)
+
+from probes_supervisor_results import SUPERVISOR_RESULT_PROBES  # noqa: E402
+
+PROBES.update(SUPERVISOR_RESULT_PROBES)
+
+from probes_supervisor_args import SUPERVISOR_ARGS_PROBES  # noqa: E402
+
+PROBES.update(SUPERVISOR_ARGS_PROBES)
+
+from probes_config_skills import CONFIG_SKILL_PROBES  # noqa: E402
+
+PROBES.update(CONFIG_SKILL_PROBES)
+
 
 def bootstrap_scratch():
     """Install the committed mocks into the scratch root, then run."""
@@ -1798,7 +1979,7 @@ def main():
         except Exception as exc:
             import traceback
             traceback.print_exc()
-            out[name] = {"wire1_row": name, "verdict": "ERROR", "error": str(exc)}
+            out[name] = {"wire1_row": name, "verdict": "ERROR", "cause": getattr(exc, "cause", "harness_error"), "error": str(exc)}
     path = os.path.join(EVIDENCE, "results_%s.json" % (which if which != "all" else "all"))
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=2, default=str)

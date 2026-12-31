@@ -47,6 +47,79 @@ describe("WebSearchTool provider selection", () => {
   })
 })
 
+describe("WebSearchTool env pairing", () => {
+  const parallelKeys = [
+    "HORDECODE_ENABLE_PARALLEL",
+    "OPENCODE_ENABLE_PARALLEL",
+    "HORDECODE_EXPERIMENTAL_PARALLEL",
+    "OPENCODE_EXPERIMENTAL_PARALLEL",
+  ]
+  const exaKeys = [
+    "HORDECODE_EXPERIMENTAL",
+    "OPENCODE_EXPERIMENTAL",
+    "HORDECODE_ENABLE_EXA",
+    "OPENCODE_ENABLE_EXA",
+    "HORDECODE_EXPERIMENTAL_EXA",
+    "OPENCODE_EXPERIMENTAL_EXA",
+  ]
+
+  async function readConfig(keys: string[], env: Record<string, string>) {
+    const previous: Record<string, string | undefined> = {}
+    for (const key of keys) {
+      previous[key] = process.env[key]
+      if (key in env) process.env[key] = env[key]
+      else delete process.env[key]
+    }
+    try {
+      return await Effect.runPromise(
+        Effect.gen(function* () {
+          return yield* WebSearchTool.ConfigService
+        }).pipe(Effect.provide(WebSearchTool.defaultConfigLayer)),
+      )
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key]
+        else process.env[key] = previous[key]
+      }
+    }
+  }
+
+  const enableParallel = async (env: Record<string, string>) => (await readConfig(parallelKeys, env)).enableParallel
+  const enableExa = async (env: Record<string, string>) => (await readConfig(exaKeys, env)).enableExa
+
+  test("HORDECODE_EXPERIMENTAL_PARALLEL enables Parallel websearch and vetoes OPENCODE_", async () => {
+    expect(await enableParallel({ HORDECODE_EXPERIMENTAL_PARALLEL: "true" })).toBe(true)
+    expect(await enableParallel({ OPENCODE_EXPERIMENTAL_PARALLEL: "true" })).toBe(true)
+    expect(
+      await enableParallel({ HORDECODE_EXPERIMENTAL_PARALLEL: "false", OPENCODE_EXPERIMENTAL_PARALLEL: "true" }),
+    ).toBe(false)
+  })
+
+  test("HORDECODE_ENABLE_PARALLEL vetoes OPENCODE_ENABLE_PARALLEL", async () => {
+    expect(await enableParallel({ HORDECODE_ENABLE_PARALLEL: "false", OPENCODE_ENABLE_PARALLEL: "true" })).toBe(false)
+  })
+
+  test("HORDECODE_ENABLE_EXA enables Exa and vetoes OPENCODE_ENABLE_EXA", async () => {
+    expect(await enableExa({ HORDECODE_ENABLE_EXA: "true" })).toBe(true)
+    expect(await enableExa({ OPENCODE_ENABLE_EXA: "true" })).toBe(true)
+    expect(await enableExa({ HORDECODE_ENABLE_EXA: "false", OPENCODE_ENABLE_EXA: "true" })).toBe(false)
+  })
+
+  test("HORDECODE_EXPERIMENTAL pairs with OPENCODE_EXPERIMENTAL for Exa", async () => {
+    expect(await enableExa({ HORDECODE_EXPERIMENTAL: "true" })).toBe(true)
+    expect(await enableExa({ OPENCODE_EXPERIMENTAL: "true" })).toBe(true)
+    expect(await enableExa({ HORDECODE_EXPERIMENTAL: "false", OPENCODE_EXPERIMENTAL: "true" })).toBe(false)
+  })
+
+  test("HORDECODE_EXPERIMENTAL_EXA enables Exa and vetoes OPENCODE_EXPERIMENTAL_EXA", async () => {
+    expect(await enableExa({ HORDECODE_EXPERIMENTAL_EXA: "true" })).toBe(true)
+    expect(await enableExa({ OPENCODE_EXPERIMENTAL_EXA: "true" })).toBe(true)
+    expect(
+      await enableExa({ HORDECODE_EXPERIMENTAL_EXA: "false", OPENCODE_EXPERIMENTAL_EXA: "true" }),
+    ).toBe(false)
+  })
+})
+
 describe("WebSearchTool MCP response parser", () => {
   test("parses plain JSON-RPC responses", async () => {
     expect(await Effect.runPromise(WebSearchTool.parseResponse(payload("search results")))).toBe("search results")

@@ -4,6 +4,9 @@ import path from "path"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { Database as Storage, eq } from "@opencode-ai/core/storage"
+import { SessionTable, TodoTable } from "@opencode-ai/core/session/session.sql"
+import { checkpointPath } from "@opencode-ai/core/session/checkpoint-paths"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { APICallError } from "ai"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, Schema } from "effect"
@@ -349,6 +352,7 @@ function llm() {
     llmLayer: Layer.succeed(
       LLM.Service,
       LLM.Service.of({
+        buildSystemArray: () => Effect.succeed([]),
         stream: (input) => {
           const item = queue.shift() ?? Stream.empty
           const stream = typeof item === "function" ? item(input) : item
@@ -1173,6 +1177,115 @@ describe("session.compaction.prune", () => {
     expect(microcompact[0]).toContain("parts=1")
     expect(microcompact[0]).toContain(`bytes=${output.length}`)
   })
+
+  it.live(
+    "prunes only the addressed agent slice",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const compact = yield* SessionCompaction.Service
+          const ssn = yield* SessionNs.Service
+          const info = yield* ssn.create({})
+
+          const turn = Effect.fn("test.pruneSlice")(function* (agentID: string) {
+            const a = yield* ssn.updateMessage({
+              id: MessageID.ascending(),
+              role: "user",
+              sessionID: info.id,
+              agent: "build",
+              agentID,
+              model: ref,
+              time: { created: Date.now() },
+            })
+            yield* ssn.updatePart({
+              id: PartID.ascending(),
+              messageID: a.id,
+              sessionID: info.id,
+              type: "text",
+              text: "first",
+            })
+            const b: SessionV1.Assistant = {
+              id: MessageID.ascending(),
+              role: "assistant",
+              sessionID: info.id,
+              mode: "build",
+              agent: "build",
+              agentID,
+              path: { cwd: dir, root: dir },
+              cost: 0,
+              tokens: { output: 0, input: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID: ref.modelID,
+              providerID: ref.providerID,
+              parentID: a.id,
+              time: { created: Date.now() },
+              finish: "end_turn",
+            }
+            yield* ssn.updateMessage(b)
+            yield* ssn.updatePart({
+              id: PartID.ascending(),
+              messageID: b.id,
+              sessionID: info.id,
+              type: "tool",
+              callID: crypto.randomUUID(),
+              tool: "bash",
+              state: {
+                status: "completed",
+                input: {},
+                output: "x".repeat(200_000),
+                title: "done",
+                metadata: {},
+                time: { start: Date.now(), end: Date.now() },
+              },
+            })
+            for (const text of ["second", "third"]) {
+              const msg = yield* ssn.updateMessage({
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID: info.id,
+                agent: "build",
+                agentID,
+                model: ref,
+                time: { created: Date.now() },
+              })
+              yield* ssn.updatePart({
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID: info.id,
+                type: "text",
+                text,
+              })
+            }
+            return b.id
+          })
+
+          const mainAssistantID = yield* turn("main")
+          const supervisorAssistantID = yield* turn("general-1")
+          const compactedAt = (all: SessionV1.WithParts[], id: MessageID) => {
+            const part = all.find((msg) => msg.info.id === id)?.parts.find((item) => item.type === "tool")
+            if (!part || part.type !== "tool" || part.state.status !== "completed") {
+              throw new Error("expected completed tool part")
+            }
+            return part.state.time.compacted
+          }
+
+          yield* compact.prune({ sessionID: info.id, agentID: "general-1" })
+          const all = yield* ssn.messages({ sessionID: info.id, agentID: "*" })
+          expect(compactedAt(all, supervisorAssistantID)).toBeNumber()
+          expect(compactedAt(all, mainAssistantID)).toBeUndefined()
+
+          yield* compact.prune({ sessionID: info.id })
+          const afterMain = yield* ssn.messages({ sessionID: info.id, agentID: "*" })
+          expect(compactedAt(afterMain, mainAssistantID)).toBeNumber()
+          expect(compactedAt(afterMain, supervisorAssistantID)).toBeNumber()
+        }),
+
+      {
+        config: {
+          compaction: { prune: true },
+        },
+      },
+    ),
+  )
 })
 
 describe("session.compaction.process", () => {
@@ -1464,6 +1577,82 @@ describe("session.compaction.process", () => {
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
     },
     { git: true },
+  )
+
+  // The token-threshold sites compact with auto and no overflow flag.
+  itCompaction.instance(
+    "names the configured threshold when compaction.max_context is in effect",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const msg = yield* createUserMessage(session.id, "hello")
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+      const result = yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: true })
+      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+      expect(result).toBe("continue")
+      const part = last?.parts[0]
+      expect(part?.type === "text" ? part.text : "").toContain("configured context threshold")
+      expect(part?.type === "text" ? part.text : "").not.toContain("provider's size limit")
+    }).pipe(withCompaction({ config: cfg({ max_context: 60_000 }) })),
+  )
+
+  itCompaction.instance(
+    "keeps the plain continue text when no max_context is configured",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const msg = yield* createUserMessage(session.id, "hello")
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+      yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: true })
+      const part = (yield* ssn.messages({ sessionID: session.id })).at(-1)?.parts[0]
+      expect(part?.type === "text" ? part.text : "").toBe(
+        "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
+      )
+    }).pipe(withCompaction({ config: cfg({}) })),
+  )
+
+  itCompaction.instance(
+    "an overflow replay of an earlier synthetic follow-up gets this compaction's text",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "root")
+      const prior = yield* ssn.updateMessage({
+        id: MessageID.ascending(),
+        role: "user",
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        time: { created: Date.now() },
+      })
+      yield* ssn.updatePart({
+        id: PartID.ascending(),
+        messageID: prior.id,
+        sessionID: session.id,
+        type: "text",
+        synthetic: true,
+        metadata: { compaction_continue: true },
+        text: "STALE follow-up from an earlier compaction",
+        time: { start: 1, end: 1 },
+      })
+      const msg = yield* createUserMessage(session.id, "current")
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+      const result = yield* SessionCompaction.use.process({
+        parentID: msg.id,
+        messages: msgs,
+        sessionID: session.id,
+        auto: true,
+        overflow: true,
+      })
+      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+      expect(result).toBe("continue")
+      const part = last?.parts.find((item) => item.type === "text")
+      if (part?.type !== "text") throw new Error("expected a replayed follow-up")
+      expect(part.metadata?.compaction_continue).toBe(true)
+      expect(part.text).not.toContain("STALE")
+      expect(part.text).toContain("Continue if you have next steps")
+      expect(part.time?.start ?? 0).toBeGreaterThan(1)
+    }).pipe(withCompaction({ config: cfg({ max_context: 60_000 }) })),
   )
 
   itCompaction.instance(
@@ -1889,6 +2078,115 @@ describe("session.compaction.process", () => {
         expect(captured).toContain("summary of the conversation before the <conversation> above")
         expect(captured).toContain("## Important Details")
         expect(captured).toContain("## Work State")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "uses the session checkpoint.md as prior state once a writer has written it",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(
+        reply("summary with checkpoint", (input) => {
+          captured = JSON.stringify(input.messages)
+        }),
+      )
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const first = yield* createUserMessage(session.id, "older context")
+        yield* createUserMessage(session.id, "keep this turn")
+        yield* createCompactionMarker(session.id)
+        const file = checkpointPath(session.id)
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(file), { recursive: true })
+          await fs.writeFile(file, "## Decisions\nD1: integer cents CKPTMARK\n")
+        })
+        Storage.use((db) =>
+          db
+            .update(SessionTable)
+            .set({ last_checkpoint_message_id: first.id })
+            .where(eq(SessionTable.id, session.id))
+            .run(),
+        )
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        const parent = msgs.at(-1)?.info.id
+        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        expect(captured).toContain("<prior-summary>")
+        expect(captured).toContain("Session checkpoint (checkpoint.md")
+        expect(captured).toContain("CKPTMARK")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "names the finished todos to the summary and leaves open ones to the conversation",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(
+        reply("summary", (input) => {
+          captured = JSON.stringify(input.messages)
+        }),
+      )
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        yield* createUserMessage(session.id, "older context")
+        yield* createUserMessage(session.id, "keep this turn")
+        yield* createCompactionMarker(session.id)
+        Storage.use((db) =>
+          db
+            .insert(TodoTable)
+            .values([
+              { session_id: session.id, position: 0, priority: "high", status: "completed", content: "DONEITEM" },
+              { session_id: session.id, position: 1, priority: "high", status: "in_progress", content: "OPENITEM" },
+            ])
+            .run(),
+        )
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({
+          parentID: msgs.at(-1)!.info.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
+        expect(captured).toContain("- [completed] DONEITEM")
+        expect(captured).not.toContain("OPENITEM")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "ignores a checkpoint.md that no writer has written (no watermark)",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(
+        reply("summary without checkpoint", (input) => {
+          captured = JSON.stringify(input.messages)
+        }),
+      )
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        yield* createUserMessage(session.id, "older context")
+        yield* createUserMessage(session.id, "keep this turn")
+        yield* createCompactionMarker(session.id)
+        const file = checkpointPath(session.id)
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(file), { recursive: true })
+          await fs.writeFile(file, "template TEMPLATEMARK\n")
+        })
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        const parent = msgs.at(-1)?.info.id
+        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        expect(captured).not.toContain("TEMPLATEMARK")
+        expect(captured).not.toContain("<prior-summary>")
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },

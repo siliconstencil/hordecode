@@ -101,6 +101,27 @@ Use this skill.
     }),
   )
 
+  it.instance("a skill written after the first lookup is found in the same turn", () =>
+    Effect.gen(function* () {
+      const dir = (yield* TestInstance).directory
+      const registry = yield* ToolRegistry.Service
+      const agent = { name: "build", mode: "primary" as const, permission: [], options: {} }
+      const tool = (yield* registry.tools({ providerID: "opencode" as any, modelID: "gpt-5" as any, agent })).find(
+        (tool) => tool.id === SkillTool.id,
+      )
+      if (!tool) throw new Error("Skill tool not found")
+      const ctx: Tool.Context = { ...baseCtx, ask: () => Effect.void }
+      expect(Exit.isFailure(yield* tool.execute({ name: "late-skill" }, ctx).pipe(Effect.exit))).toBe(true)
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(dir, ".opencode", "skill", "late-skill", "SKILL.md"),
+          "---\nname: late-skill\ndescription: Written late.\n---\nLate body.\n",
+        ),
+      )
+      expect((yield* tool.execute({ name: "late-skill" }, ctx)).output).toContain("Late body.")
+    }),
+  )
+
   it.instance("execute preserves not found message", () =>
     Effect.gen(function* () {
       const dir = (yield* TestInstance).directory

@@ -132,7 +132,15 @@ function mcp(info: typeof ConfigV1.Info.Type) {
   )
   const timeout = info.experimental?.mcp_timeout
   if (!timeout && !Object.keys(servers).length) return undefined
-  return { timeout: timeout === undefined ? undefined : { request: timeout }, servers }
+  // Upstream opencode 2.5.0 packages/core/src/config/normalize.ts:273-284 maps legacy
+  // mcp_timeout to catalog and execution; startup and idle stay unbounded by this legacy setting.
+  return { timeout: timeout === undefined ? undefined : { catalog: timeout, execution: timeout }, servers }
+}
+
+// Upstream opencode 2.5.0 packages/core/src/v1/config/migrate.ts:87-89 maps a bare V1 timeout to
+// startup/catalog/execution; Hordecode V1 bare numbers mean idle (packages/core/src/v1/config/mcp.ts:44-48).
+function migrateMcpTimeout(timeout: ConfigMCPV1.Timeout) {
+  return typeof timeout === "number" ? { idle: timeout } : timeout
 }
 
 function migrateMcp(info: ConfigMCPV1.Info) {
@@ -144,7 +152,7 @@ function migrateMcp(info: ConfigMCPV1.Info) {
       cwd: info.cwd,
       environment: info.environment,
       disabled,
-      timeout: info.timeout === undefined ? undefined : { request: info.timeout },
+      timeout: info.timeout === undefined ? undefined : migrateMcpTimeout(info.timeout),
     }
   return {
     type: info.type,
@@ -158,7 +166,7 @@ function migrateMcp(info: ConfigMCPV1.Info) {
       redirect_uri: info.oauth.redirectUri,
     },
     disabled,
-    timeout: info.timeout === undefined ? undefined : { request: info.timeout },
+    timeout: info.timeout === undefined ? undefined : migrateMcpTimeout(info.timeout),
   }
 }
 

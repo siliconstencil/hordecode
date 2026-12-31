@@ -50,6 +50,49 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`archive_catalog\` (
+          \`id\` text PRIMARY KEY,
+          \`kind\` text DEFAULT 'cold-session' NOT NULL,
+          \`session_id\` text UNIQUE,
+          \`file\` text NOT NULL,
+          \`sealed\` integer DEFAULT 0 NOT NULL,
+          \`state\` text NOT NULL,
+          \`part_rows\` integer DEFAULT 0 NOT NULL,
+          \`part_bytes\` integer DEFAULT 0 NOT NULL,
+          \`history_rows\` integer DEFAULT 0 NOT NULL,
+          \`hash\` text,
+          \`session_time_updated\` integer DEFAULT 0 NOT NULL,
+          \`project_id\` text,
+          \`directory\` text,
+          \`parent_id\` text,
+          \`title\` text DEFAULT '' NOT NULL,
+          \`topics\` text DEFAULT '' NOT NULL,
+          \`time_from\` integer,
+          \`time_to\` integer,
+          \`moved_at\` integer,
+          \`restored_at\` integer
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`archive_part\` (
+          \`part_id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`db_upkeep_log\` (
+          \`id\` integer PRIMARY KEY AUTOINCREMENT,
+          \`at\` integer NOT NULL,
+          \`kind\` text NOT NULL,
+          \`status\` text NOT NULL,
+          \`rows\` integer DEFAULT 0 NOT NULL,
+          \`bytes\` integer DEFAULT 0 NOT NULL,
+          \`duration_ms\` integer DEFAULT 0 NOT NULL,
+          \`max_batch_ms\` integer DEFAULT 0 NOT NULL,
+          \`detail\` text
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE IF NOT EXISTS \`db_upkeep\` (
           \`id\` integer PRIMARY KEY,
           \`owner\` text NOT NULL,
@@ -66,7 +109,8 @@ export default {
           \`cursor_time\` integer,
           \`cursor_id\` text,
           \`last_estimated_rows\` integer,
-          \`last_rows_remaining\` integer
+          \`last_rows_remaining\` integer,
+          \`last_full_pass_at\` integer
         );
       `)
       yield* tx.run(`
@@ -194,6 +238,23 @@ export default {
           \`time_updated\` integer NOT NULL,
           CONSTRAINT \`todo_pk\` PRIMARY KEY(\`session_id\`, \`position\`),
           CONSTRAINT \`fk_todo_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`permission_ledger\` (
+          \`id\` text PRIMARY KEY,
+          \`time\` integer NOT NULL,
+          \`asked_at\` integer,
+          \`kind\` text NOT NULL,
+          \`session_id\` text,
+          \`root_id\` text,
+          \`message_id\` text,
+          \`directory\` text NOT NULL,
+          \`permission\` text NOT NULL,
+          \`patterns\` text NOT NULL,
+          \`answer\` text NOT NULL,
+          \`decided_by\` text NOT NULL,
+          \`note\` text
         );
       `)
       yield* tx.run(`
@@ -410,6 +471,19 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`peer_ask\` (
+          \`id\` text PRIMARY KEY,
+          \`exchange_id\` text NOT NULL,
+          \`from_instance_id\` text NOT NULL,
+          \`permission\` text NOT NULL,
+          \`patterns\` text NOT NULL,
+          \`metadata\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`claimed_by\` text,
+          \`created_at\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE IF NOT EXISTS \`peer_audit\` (
           \`id\` text PRIMARY KEY,
           \`at\` integer NOT NULL,
@@ -418,6 +492,34 @@ export default {
           \`action\` text NOT NULL,
           \`directory\` text,
           \`reason\` text
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`peer_exchange\` (
+          \`id\` text PRIMARY KEY,
+          \`rev\` integer DEFAULT 0 NOT NULL,
+          \`lane\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`from_session_id\` text,
+          \`from_name\` text,
+          \`from_instance_id\` text NOT NULL,
+          \`from_directory\` text NOT NULL,
+          \`to_session_id\` text NOT NULL,
+          \`to_name\` text,
+          \`to_directory\` text NOT NULL,
+          \`child_session_id\` text,
+          \`ref_id\` text,
+          \`part_id\` text,
+          \`preview\` text,
+          \`text_hash\` text NOT NULL,
+          \`text_length\` integer NOT NULL,
+          \`reply_length\` integer,
+          \`tools\` text,
+          \`result\` text,
+          \`cost\` real,
+          \`cancel_requested\` integer DEFAULT 0 NOT NULL,
+          \`created_at\` integer NOT NULL,
+          \`finished_at\` integer
         );
       `)
       yield* tx.run(`
@@ -445,6 +547,7 @@ export default {
           \`sender_directory\` text NOT NULL,
           \`sender_session_id\` text,
           \`sender_name\` text,
+          \`sender_key\` text,
           \`body\` text NOT NULL,
           \`state\` text NOT NULL,
           \`claim_id\` text,
@@ -453,6 +556,21 @@ export default {
           \`expires_at\` integer NOT NULL,
           \`hop\` integer DEFAULT 0 NOT NULL,
           \`created_at\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`peer_session\` (
+          \`session_id\` text PRIMARY KEY,
+          \`instance_id\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`at\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE IF NOT EXISTS \`memory_fts_state\` (
+          \`id\` integer PRIMARY KEY,
+          \`version\` integer NOT NULL,
+          \`backfill_done\` integer DEFAULT 0 NOT NULL
         );
       `)
       yield* tx.run(`
@@ -467,9 +585,14 @@ export default {
           \`fingerprint\` text NOT NULL,
           \`last_indexed_at\` integer NOT NULL,
           \`embedding\` blob,
-          \`embedding_stale\` integer DEFAULT 0 NOT NULL
+          \`embedding_stale\` integer DEFAULT 0 NOT NULL,
+          \`embedding_model\` text,
+          \`hit_count\` integer DEFAULT 0 NOT NULL,
+          \`last_hit_at\` integer
         );
       `)
+      yield* tx.run(`CREATE INDEX IF NOT EXISTS \`archive_catalog_state_idx\` ON \`archive_catalog\` (\`state\`);`)
+      yield* tx.run(`CREATE INDEX IF NOT EXISTS \`archive_part_session_idx\` ON \`archive_part\` (\`session_id\`);`)
       yield* tx.run(
         `CREATE INDEX IF NOT EXISTS \`history_fts_session_idx\` ON \`history_fts\` (\`session_id\`,\`time_created\`);`,
       )
@@ -483,6 +606,7 @@ export default {
       yield* tx.run(
         `CREATE INDEX IF NOT EXISTS \`message_session_agent_idx\` ON \`message\` (\`session_id\`,\`agent_id\`,\`id\`);`,
       )
+      yield* tx.run(`CREATE INDEX IF NOT EXISTS \`message_time_created_idx\` ON \`message\` (\`time_created\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`part_message_id_id_idx\` ON \`part\` (\`message_id\`,\`id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`part_session_idx\` ON \`part\` (\`session_id\`);`)
       yield* tx.run(
@@ -514,6 +638,10 @@ export default {
         `CREATE INDEX IF NOT EXISTS \`session_time_updated_id_idx\` ON \`session\` (\`time_updated\`,\`id\`);`,
       )
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`todo_session_idx\` ON \`todo\` (\`session_id\`);`)
+      yield* tx.run(`CREATE INDEX IF NOT EXISTS \`permission_ledger_time_idx\` ON \`permission_ledger\` (\`time\`);`)
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`permission_ledger_root_idx\` ON \`permission_ledger\` (\`root_id\`,\`time\`);`,
+      )
       yield* tx.run(
         `CREATE UNIQUE INDEX IF NOT EXISTS \`permission_saved_project_action_resource_idx\` ON \`permission_saved\` (\`project_id\`,\`action\`,\`resource\`) WHERE "permission_saved"."directory" IS NULL;`,
       )
@@ -546,9 +674,19 @@ export default {
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`inbox_created_idx\` ON \`inbox\` (\`created_at\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`workflow_run_session_idx\` ON \`workflow_run\` (\`session_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`workflow_run_status_idx\` ON \`workflow_run\` (\`status\`);`)
+      yield* tx.run(`CREATE INDEX IF NOT EXISTS \`peer_ask_exchange_idx\` ON \`peer_ask\` (\`exchange_id\`,\`state\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`peer_audit_at_idx\` ON \`peer_audit\` (\`at\`);`)
       yield* tx.run(
         `CREATE INDEX IF NOT EXISTS \`peer_audit_instance_idx\` ON \`peer_audit\` (\`instance_id\`,\`at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_exchange_directory_idx\` ON \`peer_exchange\` (\`to_directory\`,\`created_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_exchange_to_idx\` ON \`peer_exchange\` (\`to_session_id\`,\`state\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_exchange_child_idx\` ON \`peer_exchange\` (\`child_session_id\`);`,
       )
       yield* tx.run(
         `CREATE INDEX IF NOT EXISTS \`peer_instance_heartbeat_idx\` ON \`peer_instance\` (\`heartbeat_at\`);`,
@@ -557,7 +695,7 @@ export default {
         `CREATE INDEX IF NOT EXISTS \`peer_instance_directory_idx\` ON \`peer_instance\` (\`directory\`,\`state\`);`,
       )
       yield* tx.run(
-        `CREATE UNIQUE INDEX IF NOT EXISTS \`peer_message_dedup_idx\` ON \`peer_message\` (\`receiver_session_id\`,\`sender_instance_id\`,\`message_id\`) WHERE state <> 'failed';`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS \`peer_message_dedup_idx\` ON \`peer_message\` (\`receiver_session_id\`,\`sender_key\`,\`message_id\`) WHERE state <> 'failed';`,
       )
       yield* tx.run(
         `CREATE INDEX IF NOT EXISTS \`peer_message_receiver_state_idx\` ON \`peer_message\` (\`receiver_session_id\`,\`state\`,\`id\`);`,
@@ -566,6 +704,9 @@ export default {
         `CREATE INDEX IF NOT EXISTS \`peer_message_directory_state_idx\` ON \`peer_message\` (\`receiver_directory\`,\`state\`);`,
       )
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`peer_message_created_idx\` ON \`peer_message\` (\`created_at\`);`)
+      yield* tx.run(
+        `CREATE INDEX IF NOT EXISTS \`peer_session_instance_idx\` ON \`peer_session\` (\`instance_id\`,\`at\`);`,
+      )
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`memory_fts_scope_idx\` ON \`memory_fts\` (\`scope\`,\`scope_id\`);`)
       yield* tx.run(`CREATE INDEX IF NOT EXISTS \`memory_fts_type_idx\` ON \`memory_fts\` (\`type\`);`)
     })

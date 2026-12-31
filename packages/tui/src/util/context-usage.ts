@@ -17,6 +17,9 @@ export interface ContextUsage {
   usable: number
   percent: number | null
   pressure: 0 | 1 | 2 | 3
+  // Hordecode G2: the configured compaction window (compaction.max_context or /context-limit)
+  // when it is below the model window, else null. `percent` stays over the model window.
+  cap: number | null
 }
 
 export function contextUsage(input: {
@@ -32,10 +35,12 @@ export function contextUsage(input: {
   // Overflow.contextWindow model parameter and Overflow.contextPressureLevel model match
   const model = input.model as Parameters<typeof Overflow.contextWindow>[0]["model"]
   const limit = model.limit?.context ?? 0
-  const usable = Overflow.contextWindow({ cfg, model }).usable
+  const window = Overflow.contextWindow({ cfg, model })
+  const usable = window.usable
+  const cap = window.source === "config" && window.effective < window.hard ? window.effective : null
 
-  if (!limit || limit <= 0) return { tokens, limit: 0, usable: 0, percent: null, pressure: 0 }
-  if (tokens <= 0) return { tokens: 0, limit, usable, percent: null, pressure: 0 }
+  if (!limit || limit <= 0) return { tokens, limit: 0, usable: 0, percent: null, pressure: 0, cap: null }
+  if (tokens <= 0) return { tokens: 0, limit, usable, percent: null, pressure: 0, cap }
 
   const percent = Math.round((tokens / limit) * 100)
   const pressure = Overflow.contextPressureLevel({
@@ -43,7 +48,7 @@ export function contextUsage(input: {
     tokens: input.tokens as Parameters<typeof Overflow.contextPressureLevel>[0]["tokens"],
     model,
   })
-  return { tokens, limit, usable, percent, pressure }
+  return { tokens, limit, usable, percent, pressure, cap }
 }
 
 export function pressureColor(theme: Pick<Theme, "error" | "warning" | "success" | "info">, pressure: 0 | 1 | 2 | 3): RGBA {
@@ -51,4 +56,24 @@ export function pressureColor(theme: Pick<Theme, "error" | "warning" | "success"
   if (pressure === 2) return theme.warning
   if (pressure === 1) return theme.info
   return theme.success
+}
+
+const NO_TOKENS = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+
+/**
+ * Hordecode-own: the answer that tells how full the context is, with its token count. A compaction summary counts the
+ * request that was compacted, not the new context, so its size is zero (unknown) until the next answer. A failed
+ * compaction changed nothing and is skipped.
+ */
+export function contextAnswer<
+  M extends { role: "assistant"; tokens: Tokens; summary?: boolean; finish?: string; error?: unknown } | { role: "user" },
+>(messages: ReadonlyArray<M>): { message: Extract<M, { role: "assistant" }>; tokens: Tokens } | undefined {
+  const message = messages.findLast(
+    (item): item is Extract<M, { role: "assistant" }> =>
+      item.role === "assistant" &&
+      // A finished summary counts also when the provider reported no usage for it.
+      (item.summary ? !item.error && (item.tokens.output > 0 || !!item.finish) : item.tokens.output > 0),
+  )
+  if (!message) return undefined
+  return { message, tokens: message.summary ? NO_TOKENS : message.tokens }
 }

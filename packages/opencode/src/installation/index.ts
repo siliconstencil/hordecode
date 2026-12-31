@@ -333,6 +333,15 @@ const { runPromise } = makeRuntime(Service, AppNodeBuilder.build(node))
 
 export const latest = (...args: Parameters<Interface["latest"]>) => runPromise((s) => s.latest(...args))
 export const method = () => runPromise((s) => s.method())
+
+// Hordecode-own: the startup update check picks its release source from the binary's path alone. method() runs
+// `npm list -g` (then yarn, pnpm, bun ...) as subprocesses, which on every TUI start wrote ~/.npm/_logs and read the
+// user's npm config; upstream 1.19.6 cli/upgrade.ts:23 calls method() at each start. npm, pnpm and bun installs all
+// resolve the version from the npm registry and place the binary under node_modules; every other install reads the
+// GitHub release. `horde upgrade` and `horde uninstall` still run the full method() detection.
+export function releaseSource(execPath = process.execPath): Method {
+  return execPath.split(/[\\/]/).includes("node_modules") ? "npm" : "curl"
+}
 export const upgrade = (...args: Parameters<Interface["upgrade"]>) => runPromise((s) => s.upgrade(...args))
 
 export * as Installation from "."

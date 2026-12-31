@@ -37,7 +37,7 @@ export namespace EffectFlock {
   export type LockError = LockTimeoutError | LockCompromisedError
 
   // ---------------------------------------------------------------------------
-  // Timing (baked in — no caller ever overrides these)
+  // Timing (defaults baked in; callers may pass a shorter bounded timeout)
   // ---------------------------------------------------------------------------
 
   const STALE_MS = 60_000
@@ -46,11 +46,14 @@ export namespace EffectFlock {
   const MAX_DELAY_MS = 2_000
   const HEARTBEAT_MS = Math.max(100, Math.floor(STALE_MS / 3))
 
-  const retrySchedule = Schedule.exponential(BASE_DELAY_MS, 1.7).pipe(
-    Schedule.either(Schedule.spaced(MAX_DELAY_MS)),
-    Schedule.jittered,
-    Schedule.while((meta) => meta.elapsed < TIMEOUT_MS),
-  )
+  // per-call bounded wait for memory writes
+  function retryScheduleFor(timeoutMs: number) {
+    return Schedule.exponential(BASE_DELAY_MS, 1.7).pipe(
+      Schedule.either(Schedule.spaced(MAX_DELAY_MS)),
+      Schedule.jittered,
+      Schedule.while((meta) => meta.elapsed < timeoutMs),
+    )
+  }
 
   // ---------------------------------------------------------------------------
   // Lock metadata schema
@@ -72,11 +75,23 @@ export namespace EffectFlock {
   // Service
   // ---------------------------------------------------------------------------
 
+  type Scoped = {
+    <A, E, R>(body: Effect.Effect<A, E, R>, key: string, dir?: string, timeoutMs?: number): Effect.Effect<A, E | LockError, R>
+  }
+
   export interface Interface {
-    readonly acquire: (key: string, dir?: string) => Effect.Effect<void, LockError, Scope.Scope>
+    // Hordecode-own; extends the file-tool memory lock to shell.
+    // Reader/writer pair over one key: any number of shared holders run together,
+    // an exclusive holder runs alone. An independent family from acquire/withLock
+    // (same key does not conflict with the plain mutex). Not reentrant: do not take
+    // the shared lock again while holding it, a waiting exclusive holder would block it.
+    readonly withSharedLock: Scoped
+    readonly withExclusiveLock: Scoped
+    // Optional timeoutMs bounds the retry wait
+    readonly acquire: (key: string, dir?: string, timeoutMs?: number) => Effect.Effect<void, LockError, Scope.Scope>
     readonly withLock: {
-      (key: string, dir?: string): <A, E, R>(body: Effect.Effect<A, E, R>) => Effect.Effect<A, E | LockError, R>
-      <A, E, R>(body: Effect.Effect<A, E, R>, key: string, dir?: string): Effect.Effect<A, E | LockError, R>
+      (key: string, dir?: string, timeoutMs?: number): <A, E, R>(body: Effect.Effect<A, E, R>) => Effect.Effect<A, E | LockError, R>
+      <A, E, R>(body: Effect.Effect<A, E, R>, key: string, dir?: string, timeoutMs?: number): Effect.Effect<A, E | LockError, R>
     }
   }
 
@@ -218,11 +233,11 @@ export namespace EffectFlock {
 
       // -- retry wrapper (preserves Handle type) --
 
-      const acquireHandle = (lockfile: string, key: string): Effect.Effect<Handle, LockError> =>
+      const acquireHandle = (lockfile: string, key: string, timeoutMs: number): Effect.Effect<Handle, LockError> =>
         tryAcquireLockDir(lockfile, key).pipe(
           Effect.retry({
             while: (err) => err._tag === "NotAcquired",
-            schedule: retrySchedule,
+            schedule: retryScheduleFor(timeoutMs),
           }),
           Effect.catchTag("NotAcquired", () => Effect.fail(new LockTimeoutError({ key }))),
         )
@@ -250,14 +265,14 @@ export namespace EffectFlock {
 
       // -- build service --
 
-      const acquire = Effect.fn("EffectFlock.acquire")(function* (key: string, dir?: string) {
+      const acquire = Effect.fn("EffectFlock.acquire")(function* (key: string, dir?: string, timeoutMs = TIMEOUT_MS) {
         const lockDir = dir ?? lockRoot
         yield* ensureDir(lockDir)
 
         const lockfile = path.join(lockDir, Hash.fast(key) + ".lock")
 
         // acquireRelease: acquire is uninterruptible, release is guaranteed
-        const handle = yield* Effect.acquireRelease(acquireHandle(lockfile, key), (handle) => release(handle))
+        const handle = yield* Effect.acquireRelease(acquireHandle(lockfile, key, timeoutMs), (handle) => release(handle))
 
         // Heartbeat fiber — scoped, so it's interrupted before release runs
         yield* fs
@@ -267,16 +282,79 @@ export namespace EffectFlock {
 
       const withLock: Interface["withLock"] = Function.dual(
         (args) => Effect.isEffect(args[0]),
-        <A, E, R>(body: Effect.Effect<A, E, R>, key: string, dir?: string): Effect.Effect<A, E | LockError, R> =>
+        <A, E, R>(
+          body: Effect.Effect<A, E, R>,
+          key: string,
+          dir?: string,
+          timeoutMs?: number,
+        ): Effect.Effect<A, E | LockError, R> =>
           Effect.scoped(
             Effect.gen(function* () {
-              yield* acquire(key, dir)
+              yield* acquire(key, dir, timeoutMs)
               return yield* body
             }),
           ),
       )
 
-      return Service.of({ acquire, withLock })
+      // -- shared / exclusive (reader-writer) family --
+      // Hordecode-own; extends the file-tool memory lock to shell.
+      // Gate = the plain mutex on "rw-gate:<key>". A writer holds the gate for its whole
+      // body after waiting for the reader directory to empty; a reader holds the gate only
+      // while it registers a marker file. Writers wait for readers with writer priority
+      // (readers cannot pass a held gate). A reader marker with no heartbeat for STALE_MS
+      // (crashed holder) is ignored and removed.
+      const READER_POLL_MS = 25
+      const readersDir = (dir: string, key: string) => path.join(dir, Hash.fast("rw-readers:" + key) + ".readers")
+
+      const liveReaders = Effect.fnUntraced(function* (rdir: string) {
+        const entries = yield* fs.readDirectory(rdir).pipe(Effect.catch(() => Effect.succeed([] as string[])))
+        let live = 0
+        for (const name of entries) {
+          const file = path.join(rdir, name)
+          const st = yield* safeStat(file)
+          if (!st) continue
+          if (wall() - mtimeMs(st) > STALE_MS) yield* forceRemove(file)
+          else live++
+        }
+        return live
+      })
+
+      const acquireShared = Effect.fnUntraced(function* (key: string, dir?: string, timeoutMs = TIMEOUT_MS) {
+        const lockDir = dir ?? lockRoot
+        yield* ensureDir(lockDir)
+        const rdir = readersDir(lockDir, key)
+        const marker = path.join(rdir, randomUUID())
+        yield* Effect.scoped(acquire("rw-gate:" + key, lockDir, timeoutMs).pipe(
+          Effect.andThen(
+            fs.makeDirectory(rdir, { recursive: true }).pipe(
+              Effect.andThen(fs.writeFileString(marker, "")),
+              Effect.orDie,
+            ),
+          ),
+        ))
+        yield* Effect.addFinalizer(() => forceRemove(marker))
+        yield* fs
+          .utimes(marker, new Date(), new Date())
+          .pipe(Effect.ignore, Effect.repeat(Schedule.spaced(HEARTBEAT_MS)), Effect.forkScoped)
+      })
+
+      const acquireExclusive = Effect.fnUntraced(function* (key: string, dir?: string, timeoutMs = TIMEOUT_MS) {
+        const lockDir = dir ?? lockRoot
+        yield* acquire("rw-gate:" + key, lockDir, timeoutMs)
+        const rdir = readersDir(lockDir, key)
+        const started = wall()
+        while ((yield* liveReaders(rdir)) > 0) {
+          if (wall() - started >= timeoutMs) return yield* new LockTimeoutError({ key })
+          yield* Effect.sleep(`${READER_POLL_MS} millis`)
+        }
+      })
+
+      const withSharedLock: Scoped = (body, key, dir, timeoutMs) =>
+        Effect.scoped(Effect.andThen(acquireShared(key, dir, timeoutMs), body))
+      const withExclusiveLock: Scoped = (body, key, dir, timeoutMs) =>
+        Effect.scoped(Effect.andThen(acquireExclusive(key, dir, timeoutMs), body))
+
+      return Service.of({ acquire, withLock, withSharedLock, withExclusiveLock })
     }),
   )
 

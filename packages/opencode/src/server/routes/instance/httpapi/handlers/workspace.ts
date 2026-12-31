@@ -60,7 +60,7 @@ export const workspaceHandlers = HttpApiBuilder.group(InstanceHttpApi, "workspac
     })
 
     const warp = Effect.fn("WorkspaceHttpApi.warp")(function* (ctx: { payload: typeof WarpPayload.Type }) {
-      yield* workspace
+      return yield* workspace
         .sessionWarp({
           workspaceID: ctx.payload.id ?? null,
           sessionID: ctx.payload.sessionID,
@@ -75,6 +75,14 @@ export const workspaceHandlers = HttpApiBuilder.group(InstanceHttpApi, "workspac
                 data: {
                   message: error.message,
                   reason: error.reason,
+                },
+              })
+            }
+            if (error instanceof Workspace.SessionWarpPartialError) {
+              return new ApiWorkspaceWarpError({
+                name: "WorkspaceWarpError",
+                data: {
+                  message: `${error.message}; skipped: ${error.skipped.join(", ") || "none"}`,
                 },
               })
             }

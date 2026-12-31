@@ -67,9 +67,9 @@ export const statsHandler = Effect.fn("Cli.stats")(function* (args: {
 }) {
   const ctx = yield* InstanceRef
   if (!ctx) return
-  // SCP: default to the instance directory, same admission rule as SX3. The
-  // explicit --all-sessions flag is the admin view; SX1 proposed that name but
-  // the mode was not built (reports/0.1.7/sx1-session-isolation.md:199-201).
+  // Default to the instance directory, same admission rule as the by-id routes. The
+  // explicit --all-sessions flag is the admin view; the default never
+  // aggregates over other directories.
   const stats = yield* aggregateSessionStats(
     args.days,
     args.project,
@@ -144,7 +144,7 @@ export const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* 
   const svc = yield* Session.Service
   const db = yield* Database.Service
   // SCP: `directory` undefined keeps the old global aggregate for the explicit
-  // admin path; otherwise the SX3 by-id admission (own directory or a root
+  // admin path; otherwise the by-id admission (own directory or a root
   // ancestor) filters first, so messages are only read for in-scope sessions.
   let sessions = yield* getAllSessions()
   if (directory !== undefined) {
@@ -240,8 +240,9 @@ export const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* 
     filteredSessions,
     (session) =>
       Effect.gen(function* () {
+        // MiMo 0.1.12 packages/opencode/src/cli/cmd/stats.ts:172 counts every agent slice.
         const messages = yield* svc
-          .messages({ sessionID: session.id })
+          .messages({ sessionID: session.id, agentID: "*" })
           .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed([])))
 
         const sessionCost = session.cost ?? 0

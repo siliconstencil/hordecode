@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Cause, Effect } from "effect"
+import { Effect } from "effect"
 import fs from "fs"
 import path from "path"
 import { Database } from "@opencode-ai/core/database/database"
@@ -64,33 +64,38 @@ describe("DBX statement retry", () => {
   )
 
   test(
-    "fails against a 30 s holder with the lock cause preserved",
+    "recovers a 35 s external holder",
     async () => {
-      const file = tempDb("hold30")
+      const file = tempDb("hold35")
       await run(
         Effect.gen(function* () {
           const { db } = yield* Database.Service
-          yield* db.run("CREATE TABLE IF NOT EXISTS dbx_retry30 (id text)")
+          yield* db.run("CREATE TABLE IF NOT EXISTS dbx_retry35 (id text)")
         }),
         file,
       )
-      const holder = await hold(file, 30000)
-      const error = await run(
+      const holder = await hold(file, 35000)
+      const start = Date.now()
+      try {
+        await run(
+          Effect.gen(function* () {
+            const { db } = yield* Database.Service
+            yield* db.run("INSERT INTO dbx_retry35 VALUES ('a')")
+          }),
+          file,
+        )
+        expect(Date.now() - start).toBeGreaterThan(34000)
+      } finally {
+        holder.kill()
+      }
+      const rows = await run(
         Effect.gen(function* () {
           const { db } = yield* Database.Service
-          yield* db.run("INSERT INTO dbx_retry30 VALUES ('a')")
+          return yield* db.get("SELECT COUNT(*) AS n FROM dbx_retry35")
         }),
         file,
-      ).then(
-        () => undefined,
-        (e) => e,
       )
-      holder.kill()
-      expect(error).toBeDefined()
-      const inner: any = error?.cause ? Cause.squash(error.cause) : error
-      const reason: any = inner?.reason
-      expect(reason?._tag ?? "").toContain("LockTimeout")
-      expect(String(reason?.cause?.code ?? reason?.cause?.errno)).toMatch(/5|SQLITE_BUSY/)
+      expect(Number((rows as any).n)).toBe(1)
     },
     60000,
   )

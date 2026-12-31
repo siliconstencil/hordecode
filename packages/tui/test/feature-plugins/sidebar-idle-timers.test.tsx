@@ -103,16 +103,18 @@ describe("supervisor sidebar timer", () => {
     expect(timers.timeouts.filter((ms) => ms > 1000 && ms <= FINISHED_ROW_TTL_MS + 1000)).toEqual([])
   })
 
-  test("a finished row arms one timeout to its expiry instead of a 1s interval", async () => {
+  // Finished rows stay listed, so nothing expires and no
+  // expiry timer is armed.
+  test("a finished row stays listed and arms no expiry timer and no 1s interval", async () => {
     const timers = spyTimers()
     setup = await testRender(
       () => <SupervisorView api={api({ supervisor: [row("completed", Date.now() - 7_777)] })} session_id="s1" /> as never,
       { width: 60, height: 10 },
     )
     expect(timers.intervals).not.toContain(1000)
-    const armed = timers.timeouts.filter((ms) => ms > 40_000 && ms <= FINISHED_ROW_TTL_MS + 1000)
-    expect(armed).toHaveLength(1)
-    expect(Math.abs(armed[0]! - (FINISHED_ROW_TTL_MS - 7_777))).toBeLessThan(500)
+    expect(timers.timeouts.filter((ms) => ms > 40_000 && ms <= FINISHED_ROW_TTL_MS + 1000)).toEqual([])
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("✓")
   })
 })
 

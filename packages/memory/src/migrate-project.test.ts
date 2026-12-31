@@ -10,6 +10,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Config } from "@opencode-ai/core/config/index"
 import { MemoryFtsTable } from "./fts.sql"
 import { Service as MemoryService, layer as memoryLayer } from "./service"
+import { memoryLockDeps } from "./test-deps"
 import { migrateProjectMemoryKey } from "./migrate-project"
 import { reconcileMemory } from "./reconcile"
 
@@ -44,6 +45,7 @@ function run<A>(fn: (ctx: { db: any; memory: MemoryService.Interface }) => Promi
   const memProvided = (memoryLayer as Layer.Layer<MemoryService, never, never>).pipe(
     Layer.provide(dbLayer),
     Layer.provide(makeConfigLayer()),
+    Layer.provide(memoryLockDeps),
   )
   const combined = Layer.merge(memProvided, dbLayer)
   const program = Effect.gen(function* () {

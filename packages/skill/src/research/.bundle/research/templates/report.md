@@ -38,7 +38,7 @@
 
 `<concrete, actionable recommendation with evidence basis>`
 
-## Review -- Standards vs Spec (S3, conditional -- only when spec/PR/milestone context exists)
+## Review -- Standards vs Spec (conditional -- only when spec/PR/milestone context exists)
 
 ### Standards
 

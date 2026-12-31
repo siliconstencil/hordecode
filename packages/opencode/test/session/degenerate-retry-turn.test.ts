@@ -5,7 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { SupervisorNode, SupervisorRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode } from "@/effect/shared-nodes"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "../../src/command"
@@ -93,10 +94,8 @@ const checkpointStub = Layer.succeed(
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -136,8 +135,8 @@ const makeMcp = () =>
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in dsml retry tests"),
       authenticate: () => Effect.die("unexpected MCP auth in dsml retry tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in dsml retry tests"),
@@ -251,6 +250,9 @@ const useServerConfig = Effect.fn("degenerate-retry.useServerConfig")(function* 
 
 const allowAll = [{ permission: "*", pattern: "*", action: "allow" as const }]
 
+const isCatalogReminder = (part: { metadata?: unknown }) =>
+  (part.metadata as { skillReminder?: unknown } | undefined)?.skillReminder !== undefined
+
 const reminders = Effect.fn("degenerate-retry.reminders")(function* (sessionID: SessionID) {
   const msgs = yield* MessageV2.filterCompactedEffect(sessionID)
   return msgs
@@ -260,6 +262,7 @@ const reminders = Effect.fn("degenerate-retry.reminders")(function* (sessionID: 
       (p) =>
         p.type === "text" &&
         p.synthetic === true &&
+        !isCatalogReminder(p) &&
         (p.text.includes("tool call") || p.text.includes("repeating") || p.text.includes("no usable answer")),
     )
 })
@@ -269,7 +272,7 @@ const userSyntheticText = Effect.fn("degenerate-retry.userSyntheticText")(functi
   return msgs
     .filter((m) => m.info.role === "user")
     .flatMap((m) => m.parts)
-    .filter((p) => p.type === "text" && p.synthetic === true)
+    .filter((p) => p.type === "text" && p.synthetic === true && !isCatalogReminder(p))
     .map((p) => (p as { text: string }).text)
 })
 
@@ -462,7 +465,7 @@ it.instance("the retry keeps the supervisor agentID and allowlist", () =>
 
     expect(yield* llm.calls).toBe(2)
     expect(yield* llm.calls).toBe(2)
-    const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+    const msgs = yield* MessageV2.filterCompactedEffect(chat.id, { agentID: "worker" })
     const reentry = msgs.findLast((m) => m.info.role === "user")
     expect(reentry?.info.role === "user" ? reentry.info.agentID : undefined).toBe("worker")
     const last = msgs.findLast((m) => m.info.role === "assistant")
@@ -716,7 +719,7 @@ it.instance("a checkpoint-writer empty step retries with the checkpoint reminder
   }),
 )
 
-it.instance("a second empty stop is bounded at two calls", () =>
+it.instance("empty stops are bounded at three calls by the continuation limit", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig()
     const prompt = yield* SessionPrompt.Service
@@ -725,10 +728,53 @@ it.instance("a second empty stop is bounded at two calls", () =>
 
     yield* llm.push(reply().stop())
     yield* llm.push(reply().stop())
+    yield* llm.push(reply().stop())
 
     yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
 
-    expect(yield* llm.calls).toBe(2)
+    expect(yield* llm.calls).toBe(3)
+    expect(yield* reminders(chat.id)).toHaveLength(2)
+    const errors = yield* assistantErrors(chat.id)
+    expect(errors).toHaveLength(1)
+    expect(JSON.stringify(errors[0])).toContain("no usable answer")
+  }),
+)
+
+// The checkpoint writer uses the same continuation limit, and every
+// retry reminder keeps the checkpoint contract instead of the user-facing nudge.
+it.instance("a checkpoint-writer empty loop is bounded and keeps the checkpoint reminder", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "checkpoint empty cap", permission: allowAll })
+    const user = yield* sessions.updateMessage({
+      id: MessageID.ascending(),
+      role: "user",
+      sessionID: chat.id,
+      agent: "checkpoint-writer",
+      model: modelRef,
+      time: { created: Date.now() },
+    })
+    yield* sessions.updatePart({
+      id: PartID.ascending(),
+      messageID: user.id,
+      sessionID: chat.id,
+      type: "text",
+      text: "write the checkpoint",
+    })
+
+    yield* llm.push(reply().stop())
+    yield* llm.push(reply().stop())
+    yield* llm.push(reply().stop())
+
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(3)
+    const text = yield* userSyntheticText(chat.id)
+    const checkpointReminders = text.filter((t) => t.includes("CHECKPOINT_COMPLETE"))
+    expect(checkpointReminders).toHaveLength(2)
+    expect(text.every((t) => !t.includes("Provide a final answer to the user"))).toBe(true)
     const errors = yield* assistantErrors(chat.id)
     expect(errors).toHaveLength(1)
     expect(JSON.stringify(errors[0])).toContain("no usable answer")
@@ -766,8 +812,142 @@ it.instance("a DSML reentry keeps the supervisor agentID", () =>
       parts: [{ type: "text", text: "hello" }],
     })
 
-    const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+    const msgs = yield* MessageV2.filterCompactedEffect(chat.id, { agentID: "worker" })
     const reentry = msgs.findLast((m) => m.info.role === "user")
     expect(reentry?.info.role === "user" ? reentry.info.agentID : undefined).toBe("worker")
+  }),
+)
+
+it.instance("a finish-less empty stream is retried once with a usable-answer reminder", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "no-finish empty retry", permission: allowAll })
+
+    yield* llm.push(reply().text(""))
+    yield* llm.text("Done.")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* reminders(chat.id)).toHaveLength(1)
+    expect(((yield* reminders(chat.id))[0] as { text?: string }).text ?? "").toContain("no usable answer")
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Done."))).toBe(true)
+  }),
+)
+
+it.instance("a finish-less stream with usable text is accepted without a retry", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "no-finish usable", permission: allowAll })
+
+    yield* llm.push(reply().text("Here is the answer."))
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* reminders(chat.id)).toHaveLength(0)
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Here is the answer."))).toBe(true)
+  }),
+)
+
+it.instance("the provider raw finish reason is persisted on the assistant message", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "raw finish", permission: allowAll })
+
+    yield* llm.text("Done.")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.info.role === "assistant" ? last.info.rawFinish : undefined).toBe("stop")
+  }),
+)
+
+it.instance("a finish-less reasoning-only stream is retried once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "no-finish think only", permission: allowAll })
+
+    yield* llm.push(reply().reason("thinking it through"))
+    yield* llm.text("Done.")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* reminders(chat.id)).toHaveLength(1)
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("Done."))).toBe(true)
+  }),
+)
+
+// Hordecode: SSE review fix - an output-length finish must still reach the continuation path.
+it.instance("an output-length finish still continues the turn", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "output length continue", permission: allowAll })
+
+    yield* llm.push(reply().text("partial answer").length())
+    yield* llm.text("continued answer")
+
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "hello" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect(JSON.stringify((yield* llm.inputs)[1])).toContain("hit the model output token limit")
+    const last = (yield* MessageV2.filterCompactedEffect(chat.id)).findLast((m) => m.info.role === "assistant")
+    expect(last?.parts.some((p) => p.type === "text" && p.text.includes("continued answer"))).toBe(true)
+  }),
+)
+
+// A model spent its whole output limit on thinking, was told to "continue from the exact point" and
+// worked on an invented task from there.
+it.instance("an answer cut off while thinking gets the user's request again, not 'continue where it stopped'", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "cut while thinking", permission: allowAll })
+
+    yield* llm.push(reply().reason("thinking without an end").length())
+    yield* llm.text("Done.")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      parts: [{ type: "text", text: "count the rows of table seven" }],
+    })
+
+    expect(yield* llm.calls).toBe(2)
+    const sent = (yield* userSyntheticText(chat.id)).filter((text) => text.includes("output limit") || text.includes("token limit"))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("count the rows of table seven")
+    expect(sent[0]).not.toContain("exact point where it stopped")
+  }),
+)
+
+it.instance("an answer cut off in its text still continues where it stopped", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "cut in the text", permission: allowAll })
+
+    yield* llm.push(reply().text("The first half of a long answer about the").length())
+    yield* llm.text("Done.")
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "write it" }] })
+
+    expect(yield* llm.calls).toBe(2)
+    expect((yield* userSyntheticText(chat.id)).filter((text) => text.includes("exact point where it stopped"))).toHaveLength(1)
   }),
 )

@@ -1,9 +1,17 @@
 import WebSocket from "ws"
+import { Log } from "@opencode-ai/core/util"
 import { ProviderError } from "@/provider/error"
 import { isRecord } from "@/util/record"
 import { OpenAIWebSocket } from "./ws"
 
 export const TITLE_HEADER = "x-opencode-title"
+const log = Log.create({ service: "openai.ws-pool" })
+
+export interface WebSocketFallbackNotice {
+  reason: "stream-failures" | "message-too-large"
+  streamFailures: number
+  streamRetries: number
+}
 
 export interface CreateWebSocketFetchOptions {
   httpFetch?: typeof globalThis.fetch
@@ -12,6 +20,7 @@ export interface CreateWebSocketFetchOptions {
   idleTimeout?: number
   maxConnectionAge?: number
   streamRetries?: number
+  onFallback?: (notice: WebSocketFallbackNotice) => void
 }
 
 interface PoolEntry {
@@ -35,6 +44,8 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
   const idleTimeout = options?.idleTimeout ?? DEFAULT_IDLE_TIMEOUT
   const maxConnectionAge = options?.maxConnectionAge ?? DEFAULT_MAX_CONNECTION_AGE
   const streamRetries = options?.streamRetries ?? 5
+  const notifyFallback =
+    options?.onFallback ?? ((notice: WebSocketFallbackNotice) => log.warn("websocket fallback to http", notice))
   const pruneTimer = setInterval(() => prune(), Math.min(idleTimeout, 60_000))
   if (typeof pruneTimer === "object" && "unref" in pruneTimer && typeof pruneTimer.unref === "function") {
     pruneTimer.unref()
@@ -113,8 +124,11 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         onConnectionInvalid: (_error, closeCode) => {
           entry.busy = false
           entry.lastUsedAt = Date.now()
-          if (closeCode === OpenAIWebSocket.MESSAGE_TOO_BIG_CLOSE_CODE) entry.fallback = true
-          else if (!entry.fallback) recordStreamFailure(entry)
+          if (closeCode === OpenAIWebSocket.MESSAGE_TOO_BIG_CLOSE_CODE) {
+            enableFallback(entry, "message-too-large")
+          } else if (!entry.fallback) {
+            recordStreamFailure(entry)
+          }
           invalidate(entry)
           resolveFirstEvent(false)
         },
@@ -161,10 +175,17 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     }
   }
 
+  // Announce HTTP fallback once instead of switching silently (opencode 1.19.6 packages/opencode/src/plugin/openai/ws-pool.ts:116-117,164-168).
+  function enableFallback(entry: PoolEntry, reason: WebSocketFallbackNotice["reason"]) {
+    if (entry.fallback) return
+    entry.fallback = true
+    notifyFallback({ reason, streamFailures: entry.streamFailures, streamRetries })
+  }
+
   function recordStreamFailure(entry: PoolEntry) {
     entry.streamFailures++
     // Codex counts retries after the initial failed WebSocket attempt.
-    if (entry.streamFailures > streamRetries) entry.fallback = true
+    if (entry.streamFailures > streamRetries) enableFallback(entry, "stream-failures")
   }
 
   function prune() {

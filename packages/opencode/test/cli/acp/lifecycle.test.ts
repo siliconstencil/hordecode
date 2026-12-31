@@ -7,15 +7,30 @@ import type {
 } from "@agentclientprotocol/sdk"
 import { Duration, Effect } from "effect"
 import { cliIt } from "../../lib/cli-process"
-import { expectOk, selectConfigOption } from "./acp-test-client"
+import { createAcpClient as createAcpTestClient, expectOk, selectConfigOption } from "./acp-test-client"
 import { createAcpClient, initialize, newSession, verifierConfig } from "./helpers"
 
 describe("opencode acp lifecycle subprocess", () => {
+  // Cold start is part of this one, and a loaded machine needs several seconds for it.
   cliIt.live(
-    "stdin EOF exits cleanly",
+    "stdin EOF during start exits cleanly",
     ({ opencode }) =>
       Effect.gen(function* () {
         const acp = yield* opencode.acp()
+        acp.close()
+
+        const code = yield* Effect.promise(() => acp.exited).pipe(Effect.timeout(Duration.seconds(30)))
+        expect(code).toBe(0)
+      }),
+    60_000,
+  )
+
+  cliIt.live(
+    "stdin EOF of a started server exits within 5 s",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        const acp = yield* opencode.acp({ env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(verifierConfig(llm.url)) } })
+        yield* initialize(createAcpTestClient(acp))
         acp.close()
 
         const code = yield* Effect.promise(() => acp.exited).pipe(Effect.timeout(Duration.seconds(5)))

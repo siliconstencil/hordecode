@@ -21,6 +21,7 @@ import { DatabaseError } from "@opencode-ai/core/v1/session"
 import { databaseErrorInfo } from "@opencode-ai/core/database/error"
 import { APICallError, convertToModelMessages, LoadAPIKeyError, type ModelMessage, type UIMessage } from "ai"
 import { Database } from "@opencode-ai/core/database/database"
+import { ColdStorage } from "@opencode-ai/core/database/cold"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { NotFoundError } from "@/storage/storage"
 import { and } from "drizzle-orm"
@@ -53,6 +54,12 @@ const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
 const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
 const IMAGE_REMOVED =
   "[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]"
+
+// The text that stands for a pruned tool result. It says how much is gone and what to do, and never changes for a part,
+// so the cached prompt prefix stays the same.
+export function clearedToolOutput(output: string) {
+  return `[Old tool result cleared to save context: ${output.length} characters. Read or search again if you need it.]`
+}
 
 function truncateToolOutput(text: string, maxChars?: number) {
   if (!maxChars || text.length <= maxChars) return text
@@ -90,6 +97,7 @@ const info = (row: typeof MessageTable.$inferSelect) =>
     ...row.data,
     id: row.id,
     sessionID: row.session_id,
+    agentID: row.agent_id,
   }) as Info
 
 const part = (row: typeof PartTable.$inferSelect) =>
@@ -311,7 +319,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           toolNames.add(part.tool)
           if (part.state.status === "completed") {
             const outputText = part.state.time.compacted
-              ? "[Old tool result content cleared]"
+              ? clearedToolOutput(part.state.output)
               : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
             const attachments =
               part.state.time.compacted || options?.stripMedia
@@ -511,6 +519,9 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   agentID?: string
 }) {
   const { db } = yield* Database.Service
+  // Fork addition: upstream opencode v1.19.6 has no cold storage; restore the
+  // session's parts on open before they are read.
+  yield* Effect.promise(() => ColdStorage.ensureHotAsync(Database.path(), input.sessionID))
   const before = input.before ? cursor.decode(input.before) : undefined
   const agentWhere = input.agentID === "*" ? undefined : eq(MessageTable.agent_id, input.agentID ?? "main")
   const sessionWhere = eq(MessageTable.session_id, input.sessionID)
@@ -541,7 +552,12 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
 
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
-  const items = yield* hydrate(db, slice)
+  const first = yield* hydrate(db, slice)
+  // A mover may have marked the session after the first check; its marker commits
+  // before any delete, so a second check after the read catches a partial read
+  // (messages never move, so only the parts are read again).
+  const late = yield* Effect.promise(() => ColdStorage.ensureHotAsync(Database.path(), input.sessionID))
+  const items = late?.restored ? yield* hydrate(db, slice) : first
   items.reverse()
   const tail = slice.at(-1)
   return {
@@ -551,13 +567,13 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   }
 })
 
-export function stream(sessionID: SessionID) {
+export function stream(sessionID: SessionID, options?: { agentID?: string }) {
   const size = 50
   return Effect.gen(function* () {
     const result = [] as WithParts[]
     let before: string | undefined
     while (true) {
-      const next = yield* page({ sessionID, limit: size, before }).pipe(
+      const next = yield* page({ sessionID, limit: size, before, agentID: options?.agentID }).pipe(
         Effect.catchIf(NotFoundError.isInstance, () =>
           Effect.succeed({ items: [] as WithParts[], more: false, cursor: undefined }),
         ),
@@ -590,6 +606,8 @@ export function parts(messageID: MessageID) {
 
 export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
   const { db } = yield* Database.Service
+  // Fork addition: upstream opencode v1.19.6 has no cold storage.
+  yield* Effect.promise(() => ColdStorage.ensureHotAsync(Database.path(), input.sessionID))
   const row = yield* db
     .select()
     .from(MessageTable)
@@ -658,8 +676,11 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
   return result
 }
 
-export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
-  return filterCompacted(yield* stream(sessionID))
+export const filterCompactedEffect = Effect.fnUntraced(function* (
+  sessionID: SessionID,
+  options?: { agentID?: string },
+) {
+  return filterCompacted(yield* stream(sessionID, options))
 })
 
 // FORK_DELTA: ported from mimocode v0.1.11 packages/opencode/src/session/prompt.ts:4749-4757 (hasSubstantiveContent);
@@ -792,6 +813,20 @@ export function fromError(
         return new ContextOverflowError(
           {
             message: parsed.message,
+            responseBody: parsed.responseBody,
+          },
+          { cause: e },
+        ).toObject()
+      }
+
+      // Hordecode: SSE row 4 -- payload and media rejections end the turn with a
+      // fixable error and never become context overflow (so they cannot compact).
+      if (parsed.type === "payload_too_large" || parsed.type === "media_limit") {
+        return new APIError(
+          {
+            message: parsed.message,
+            statusCode: parsed.statusCode,
+            isRetryable: false,
             responseBody: parsed.responseBody,
           },
           { cause: e },

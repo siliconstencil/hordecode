@@ -10,6 +10,7 @@ import { makeGlobalNode } from "./effect/app-node"
 import { Hash } from "./util/hash"
 import { ProjectDirectories } from "./project/directories"
 import { ProjectSchema } from "./project/schema"
+import { Flag } from "./flag/flag"
 
 export const ID = ProjectSchema.ID
 export type ID = ProjectSchema.ID
@@ -108,6 +109,8 @@ const layer = Layer.effect(
     })
 
     const resolve = Effect.fn("Project.resolve")(function* (input: AbsolutePath) {
+      // Follows MiMo 0.1.12 packages/opencode/src/project/project.ts:203
+      if (Flag.HORDECODE_DISABLE_GIT) return { id: ID.global, directory: input, vcs: undefined }
       const repo = yield* git.repo.discover(input)
       if (!repo) return { id: ID.global, directory: AbsolutePath.make(path.parse(input).root), vcs: undefined }
 

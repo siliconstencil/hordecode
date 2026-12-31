@@ -43,6 +43,30 @@ describe("fetchSessionExport", () => {
     })
   })
 
+  test("requests every agent slice", async () => {
+    const session = { id: "ses_sup", title: "Supervisor Session" } as Session
+    const main = { id: "msg_main", role: "user" } as Message
+    const supervisor = { id: "msg_supervisor", role: "user", agentID: "general-1" } as unknown as Message
+    let request: unknown
+    const client = {
+      session: {
+        get: async () => ({ data: session }),
+        messages: async (input: { sessionID: string; agent_id?: string }) => {
+          request = input
+          return { data: [{ info: main, parts: [] }, ...(input.agent_id === "*" ? [{ info: supervisor, parts: [] }] : [])] }
+        },
+      },
+    }
+
+    const result = await fetchSessionExport({
+      sessionID: "ses_sup",
+      client,
+    })
+
+    expect(request).toEqual({ sessionID: "ses_sup", agent_id: "*" })
+    expect(result.messages.map((message) => message.info.id)).toEqual(["msg_main", "msg_supervisor"])
+  })
+
   test("throws when session not found", async () => {
     const client = {
       session: {

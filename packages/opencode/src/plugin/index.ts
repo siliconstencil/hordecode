@@ -1,3 +1,4 @@
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import type {
   Hooks,
@@ -162,6 +163,8 @@ const layer = Layer.effect(
         const bridge = yield* EffectBridge.make()
 
         function publishPluginError(message: string) {
+          // The event is lost when no client listens yet, and `horde run` shows none of them.
+          reportLoadProblem(message.split("\n")[0]!)
           bridge.fork(events.publish(Session.Event.Error, { error: new NamedError.Unknown({ message }).toObject() }))
         }
 
@@ -270,7 +273,10 @@ const layer = Layer.effect(
               return message
             },
           }).pipe(
-            Effect.tapError((error) => Effect.logError("failed to load plugin", { path: load.spec, error })),
+            Effect.tapError((error) => {
+              reportLoadProblem(`Plugin ${load.spec} could not be loaded: ${reason(error)}`)
+              return Effect.logError("failed to load plugin", { path: load.spec, error })
+            }),
             Effect.catch(() => Effect.succeed(undefined)),
             Effect.map((r) => (typeof r === "string" ? undefined : r)),
           )
@@ -359,7 +365,10 @@ const layer = Layer.effect(
               try: () => import(`${pathToFileURL(match).href}?v=${Date.now()}`),
               catch: (err) => err,
             }).pipe(
-              Effect.tapError((err) => Effect.logError("failed to load file hook", { path: match, error: errorMessage(err) })),
+              Effect.tapError((err) => {
+                reportLoadProblem(`Hook file ${match} could not be loaded: ${reason(errorMessage(err))}`)
+                return Effect.logError("failed to load file hook", { path: match, error: errorMessage(err) })
+              }),
               Effect.catch(() => Effect.succeed(undefined)),
             )
             if (!mod) continue

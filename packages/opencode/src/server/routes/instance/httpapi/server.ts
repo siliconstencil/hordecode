@@ -1,3 +1,4 @@
+import * as CronScheduler from "@opencode-ai/cron/scheduler"
 import { Config as EffectConfig, Context, Effect, Layer } from "effect"
 import { HttpApiBuilder, OpenApi } from "effect/unstable/httpapi"
 import { HttpMiddleware, HttpRouter, HttpServer, HttpServerResponse } from "effect/unstable/http"
@@ -7,9 +8,11 @@ import * as Observability from "@opencode-ai/core/observability"
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { Auth } from "@/auth"
+import { GoUsage } from "@/usage/go"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "@/command"
 import { Config } from "@/config/config"
+import { ClientPresence } from "@/client-presence"
 import { Workspace } from "@/control-plane/workspace"
 import { Env } from "@/env"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -50,7 +53,8 @@ import { Truncate } from "@/tool/truncate"
 import { Worktree } from "@/worktree"
 import { PeerMessage } from "@/peer/message"
 import { RuntimeFlags } from "@/effect/runtime-flags"
-import { SupervisorNode, SupervisorRegistryNode, TaskRegistryNode } from "@/effect/supervisor-node"
+import { SupervisorNode } from "@/effect/supervisor-node"
+import { SupervisorRegistryNode, TaskRegistryNode } from "@/effect/shared-nodes"
 import { MoveSession } from "@opencode-ai/core/control-plane/move-session"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilderV1 } from "@/effect/app-node-builder-v1"
@@ -68,7 +72,6 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionExecution } from "@opencode-ai/core/session/execution"
-import * as SessionExecutionLocal from "@opencode-ai/core/session/execution/local"
 import { lazy } from "@/util/lazy"
 import { CorsConfig, isAllowedCorsOrigin, type CorsOptions } from "@opencode-ai/server/cors"
 import { serveUIEffect } from "@/server/shared/ui"
@@ -105,6 +108,7 @@ import { questionHandlers } from "./handlers/question"
 import { sessionHandlers } from "./handlers/session"
 import { syncHandlers } from "./handlers/sync"
 import { tuiHandlers } from "./handlers/tui"
+import { usageHandlers } from "./handlers/usage"
 import { handlers } from "@opencode-ai/server/handlers"
 import { LocationServiceMap } from "@opencode-ai/core/location-services"
 import { locationServiceMapLayer } from "@/project/config-plugin-gate"
@@ -163,7 +167,7 @@ const ptyConnectApiRoutes = HttpApiBuilder.layer(PtyConnectApi).pipe(
   Layer.provide([ptyConnectHttpApiAuthLayer, workspaceRoutingLive, instanceContextLayer]),
 )
 const instanceApiRoutes = HttpApiBuilder.layer(InstanceHttpApi).pipe(
-  // Hordecode: diagnosticsHandlers is FORK_ONLY. The list mirrors upstream server.ts:153-170
+  // Hordecode: diagnosticsHandlers and usageHandlers are . The list mirrors upstream server.ts:153-170
   // (instanceApiRoutes), which stays at parity.
   Layer.provide([
     configHandlers,
@@ -182,6 +186,7 @@ const instanceApiRoutes = HttpApiBuilder.layer(InstanceHttpApi).pipe(
     sessionHandlers,
     syncHandlers,
     tuiHandlers,
+    usageHandlers,
     workflowHandlers,
     workspaceHandlers,
   ]),
@@ -238,6 +243,7 @@ const app = LayerNode.group([
   FSUtil.node,
   Database.node,
   Auth.node,
+  GoUsage.node,
   Account.node,
   Config.node,
   Env.node,
@@ -254,6 +260,8 @@ const app = LayerNode.group([
   Discovery.node,
   Question.node,
   Permission.node,
+  // Hordecode-own: per-server interactive client presence for background permission asks.
+  ClientPresence.node,
   PermissionSaved.node,
   Todo.node,
   Session.node,
@@ -292,6 +300,7 @@ const app = LayerNode.group([
   ProjectV2.node,
   ProjectCopy.node,
   PtyTicket.node,
+  CronScheduler.node,
 ])
 
 export function createRoutes(
@@ -324,7 +333,9 @@ export function createRoutes(
     Layer.provide(
       AppNodeBuilderV1.build(SessionV2.node, [
         [LocationServiceMap.node, locationServiceMapV2],
-        [SessionExecution.node, SessionExecutionLocal.node],
+        // Sessions are run by this package's own prompt loop and its guarded tools. The V2 engine
+        // has a separate tool line with separate guards, so it may read and record but never run.
+        [SessionExecution.node, SessionExecution.closedNode],
       ]),
     ),
     Layer.provide(locationServiceMapV2),

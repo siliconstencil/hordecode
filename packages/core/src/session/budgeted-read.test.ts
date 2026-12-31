@@ -2,7 +2,7 @@ import { describe, test, expect } from "bun:test"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { readBudgetedSectionAware } from "./budgeted-read"
+import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
 import { CHECKPOINT_TEMPLATE, MEMORY_TEMPLATE } from "./checkpoint-templates"
 import { Token } from "../util/token"
 
@@ -12,6 +12,54 @@ async function fixture(name: string, content: string) {
   await writeFile(file, content)
   return file
 }
+
+function bodyLines(prefix: string, count: number) {
+  return Array.from({ length: count }, (_, i) => `${prefix}-${String(i).padStart(4, "0")} ${"a".repeat(40)}`)
+}
+
+function contentLines(text: string) {
+  return text.split("\n\n⚠️")[0].split("\n").filter((line) => line.length > 0)
+}
+
+describe("readBudgeted budget and line boundaries", () => {
+  test("never exceeds the budget and keeps whole lines", async () => {
+    const lines = bodyLines("note", 500)
+    const file = await fixture("notes.md", lines.join("\n") + "\n")
+    const budget = 200
+    const result = await readBudgeted(file, budget)
+    expect(result).toBeDefined()
+    expect(result!.truncated).toBe(true)
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(budget)
+    expect(result!.text).toContain("Truncated")
+    expect(contentLines(result!.text).every((line) => lines.includes(line))).toBe(true)
+  })
+
+  test("section-aware reader bounds a file with no sections at any level", async () => {
+    const lines = bodyLines("plain", 500)
+    const file = await fixture("plain.md", lines.join("\n") + "\n")
+    const budget = 300
+    const result = await readBudgetedSectionAware(file, budget, 3)
+    expect(result).toBeDefined()
+    expect(result!.truncated).toBe(true)
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(budget)
+    expect(result!.text).toContain("Truncated")
+    expect(contentLines(result!.text).every((line) => lines.includes(line))).toBe(true)
+  })
+
+  test("section-aware reader keeps headers and cuts a body on a line boundary", async () => {
+    const body = bodyLines("body", 300)
+    const text = `# Memory\n\n## Rules\n\n${body.join("\n")}\n\n## Architecture decisions\n\nshort body\n`
+    const file = await fixture("MEMORY.md", text)
+    const budget = 400
+    const result = await readBudgetedSectionAware(file, budget, 2)
+    expect(result).toBeDefined()
+    expect(result!.truncated).toBe(true)
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(budget)
+    expect(result!.text).toContain("## Rules")
+    expect(result!.text).toContain("## Architecture decisions")
+    expect(contentLines(result!.text).every((line) => text.includes(line))).toBe(true)
+  })
+})
 
 describe("readBudgetedSectionAware section levels", () => {
   test("truncates an over-budget checkpoint parsed at level 3", async () => {
@@ -40,6 +88,15 @@ describe("readBudgetedSectionAware section levels", () => {
     expect(result!.text).toContain("## Rules")
     expect(result!.text).toContain("## Architecture decisions")
     expect(result!.text).toContain("## Discovered durable knowledge")
+  })
+
+  test("keeps the memory spill index line under a small budget", async () => {
+    const text = `# Project memory\n\n## Rules\n- See MEMORY-rules.md (12 entries) — rules moved by dream\n${"w".repeat(20_000)}\n`
+    const file = await fixture("MEMORY.md", text)
+    const result = await readBudgetedSectionAware(file, 500, 2)
+    expect(result).toBeDefined()
+    expect(result!.truncated).toBe(true)
+    expect(result!.text).toContain("- See MEMORY-rules.md (12 entries)")
   })
 
   test("falls back to level 2 for a legacy '## ' checkpoint at level 3", async () => {

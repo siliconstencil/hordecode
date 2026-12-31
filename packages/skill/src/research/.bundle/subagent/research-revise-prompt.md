@@ -19,7 +19,7 @@ Use a title like "Filter evidence: <run-id>", name the input files and the word 
     ## Domain
     - Claim deduplication (merge identical/near-identical claims)
     - Source consolidation (same source referenced multiple times -> single entry)
-    - Raw text removal (keep source+confidence+flags only, drop full-text excerpts)
+    - Raw text removal (keep claim + source + confidence + flags, drop full-text excerpts)
     - Token budget enforcement (default 5K words per subtopic)
     - Overlap detection (claims that say the same thing with different wording)
 

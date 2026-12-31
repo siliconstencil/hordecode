@@ -18,3 +18,7 @@ export function formatDuration(secs: number) {
   const weeks = Math.floor(secs / 604800)
   return weeks === 1 ? "~1 week" : `~${weeks} weeks`
 }
+
+export function formatRetryAttempt(attempt: number, max?: number) {
+  return max === undefined ? `attempt #${attempt}` : `attempt #${attempt}/${max}`
+}

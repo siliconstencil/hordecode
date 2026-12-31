@@ -109,6 +109,8 @@ function WorkflowCard(props: { node: WfNode; onOpenChild?: (childRunID: string) 
       : props.node.status === "failed" || props.node.status === "cancelled"
         ? theme.error
         : theme.warning
+  // A card with no child run (or no handler) has nothing to open: no highlight, no "open" link.
+  const clickable = () => Boolean(props.node.childRunID && props.onOpenChild)
   return (
     <box
       {...SplitBorder}
@@ -118,10 +120,10 @@ function WorkflowCard(props: { node: WfNode; onOpenChild?: (childRunID: string) 
       paddingLeft={2}
       paddingTop={1}
       paddingBottom={1}
-      backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+      backgroundColor={hover() && clickable() ? theme.backgroundElement : theme.backgroundPanel}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
-      onMouseUp={() => props.onOpenChild?.(props.node.childRunID as string)}
+      onMouseUp={() => clickable() && props.onOpenChild?.(props.node.childRunID as string)}
     >
       <box flexDirection="row" gap={1}>
         <text fg={theme.accent} attributes={TextAttributes.BOLD}>
@@ -129,7 +131,9 @@ function WorkflowCard(props: { node: WfNode; onOpenChild?: (childRunID: string) 
         </text>
         <text fg={theme.textMuted}>sub-workflow · {props.node.status}</text>
         <box flexGrow={1} />
-        <text fg={hover() ? theme.text : theme.markdownLink}>open ↗</text>
+        <Show when={clickable()}>
+          <text fg={hover() ? theme.text : theme.markdownLink}>open ↗</text>
+        </Show>
       </box>
     </box>
   )

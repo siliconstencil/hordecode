@@ -35,10 +35,13 @@ export const TuiEvent = {
   ToastShow: BusEvent.define(
     "tui.toast.show",
     z.object({
+      sessionID: Str.optional(),
       title: Str.optional(),
       message: Str,
       variant: z.enum(["info", "success", "warning", "error"]),
       duration: z.number().default(5000).optional().describe("Duration in milliseconds"),
+      // Hordecode: every line of a coalesced notice burst, for the notice history (display uses message).
+      details: z.array(Str).optional(),
     }),
   ),
   SessionSelect: BusEvent.define(

@@ -1,6 +1,6 @@
 import type { Effect } from "effect"
 
-// XH slice 2: the core loop must drain peer rows without importing the
+// The core loop must drain peer rows without importing the
 // opencode peer service (core cannot depend on the product package). The
 // product sets this ref when its PeerMessage layer is built, exactly like
 // inbox-ref does for the supervisor queue. Undefined means no peer channel in

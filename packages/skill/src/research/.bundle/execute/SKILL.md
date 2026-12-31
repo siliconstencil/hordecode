@@ -46,9 +46,10 @@ Before moving to VERIFY:
 - [ ] At least 1 evidence file per subtopic
 - [ ] Each evidence file has at least 1 source
 - [ ] Total evidence files = total subtopics from brief
+- [ ] Every cited finding has a Gate A evidence record with source URL, verbatim quote, PASS support verdict, method and numeric span match
 
 Mechanical gate (run it; the checks above are not self-enforcing): write
-`findings/<run-id>/gather.evidence` from `../research/templates/evidence.md` and consolidate the sources and claims of every `evidence-<subtopic>.md` and fill the Tooling Preamble section.
+`findings/<run-id>/gather.evidence` from `../research/templates/evidence.md` and consolidate the sources, claims and Gate A evidence records of every `evidence-<subtopic>.md` and fill the Tooling Preamble section. The gate runs `scripts/research-cite.sh` live: every URL is fetched and classified resolved/unreachable/broken; broken or fabricated URLs, missing quotes, non-PASS support verdicts and numbers absent from the quote fail.
 Delete or mark `na` the conditional slots you do not use. Then, from the project root (the gate
 reads `findings/` relative to the working directory), run the gate script, resolving its path
 against this skill's base directory:

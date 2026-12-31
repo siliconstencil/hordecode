@@ -1,4 +1,5 @@
 import launch from "cross-spawn"
+import { randomBytes } from "node:crypto"
 import { type Config } from "./gen/types.gen.js"
 import { stop, bindAbort } from "./process.js"
 
@@ -32,10 +33,23 @@ export async function createOpencodeServer(options?: ServerOptions) {
   const args = [`serve`, `--hostname=${options.hostname}`, `--port=${options.port}`]
   if (options.config?.logLevel) args.push(`--log-level=${options.config.logLevel}`)
 
-  const proc = launch(`opencode`, args, {
+  // Fork delta: the server always runs with a password; one is generated when the
+  // environment has none and handed to the caller. opencode 1.19.6 sdk server.ts spawns without one.
+  const username = process.env.HORDECODE_SERVER_USERNAME || process.env.OPENCODE_SERVER_USERNAME || "hordecode"
+  const password =
+    process.env.HORDECODE_SERVER_PASSWORD ||
+    process.env.OPENCODE_SERVER_PASSWORD ||
+    randomBytes(32).toString("base64url")
+  // Fork delta (sdkbin): the SDK launches Hordecode's primary command `horde`, which both the npm package bin and
+  // install.sh provide. opencode 1.19.6 sdk server.ts launches `opencode`.
+  const proc = launch(`horde`, args, {
     env: {
       ...process.env,
       OPENCODE_CONFIG_CONTENT: JSON.stringify(options.config ?? {}),
+      HORDECODE_SERVER_USERNAME: username,
+      HORDECODE_SERVER_PASSWORD: password,
+      OPENCODE_SERVER_USERNAME: username,
+      OPENCODE_SERVER_PASSWORD: password,
     },
   })
   let clear = () => {}
@@ -53,7 +67,9 @@ export async function createOpencodeServer(options?: ServerOptions) {
       output += chunk.toString()
       const lines = output.split("\n")
       for (const line of lines) {
-        if (line.startsWith("opencode server listening")) {
+        // Fork delta: cli/cmd/serve.ts prints "hordecode server listening"; the line of opencode 1.19.6
+        // sdk server.ts:56 is still accepted.
+        if (/^(hordecode|opencode) server listening/.test(line)) {
           const match = line.match(/on\s+(https?:\/\/[^\s]+)/)
           if (!match) {
             clear()
@@ -92,6 +108,10 @@ export async function createOpencodeServer(options?: ServerOptions) {
 
   return {
     url,
+    username,
+    password,
+    /** Basic auth header for clients of this server. */
+    headers: { Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` },
     close() {
       clear()
       stop(proc)
@@ -115,7 +135,9 @@ export function createOpencodeTui(options?: TuiOptions) {
     args.push(`--agent=${options.agent}`)
   }
 
-  const proc = launch(`opencode`, args, {
+  // Fork delta (sdkbin): the SDK launches Hordecode's primary command `horde`, which both the npm package bin and
+  // install.sh provide. opencode 1.19.6 sdk server.ts launches `opencode`.
+  const proc = launch(`horde`, args, {
     stdio: "inherit",
     env: {
       ...process.env,

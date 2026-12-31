@@ -2,8 +2,8 @@ import { TextAttributes } from "@opentui/core"
 import { createStore } from "solid-js/store"
 import { Show } from "solid-js"
 import open from "open"
-import { useKeyboard } from "@opentui/solid"
 import { useTheme } from "../context/theme"
+import { useBindings } from "../keymap"
 import { useLanguage } from "../context/language"
 import { useDialog, type DialogContext } from "../ui/dialog"
 
@@ -32,16 +32,20 @@ export function DialogAgreement(props: { onConfirm?: () => void; onCancel?: () =
     props.onCancel?.()
   }
 
-  useKeyboard((evt) => {
-    if (evt.name === "return") {
-      if (store.active === "confirm") confirm()
-      else cancel()
-      return
-    }
-    if (evt.name === "left" || evt.name === "right") {
-      setStore("active", store.active === "confirm" ? "cancel" : "confirm")
-    }
-  })
+  const other = () => setStore("active", store.active === "confirm" ? "cancel" : "confirm")
+  // Through the keymap: a raw useKeyboard "return" or arrow never arrives (see dialog-switches.tsx).
+  useBindings(() => ({
+    bindings: [
+      {
+        key: "return",
+        desc: "Choose",
+        group: "Dialog",
+        cmd: () => (store.active === "confirm" ? confirm() : cancel()),
+      },
+      { key: "left", desc: "Other button", group: "Dialog", cmd: other },
+      { key: "right", desc: "Other button", group: "Dialog", cmd: other },
+    ],
+  }))
 
   return (
     <box paddingLeft={2} paddingRight={2} gap={1}>
@@ -56,7 +60,7 @@ export function DialogAgreement(props: { onConfirm?: () => void; onCancel?: () =
       <box flexDirection="row" flexWrap="wrap">
         <text fg={theme.textMuted}>{t("tui.home.agreement.prefix")}</text>
         <text
-          fg={theme.primary}
+          fg={theme.primaryText}
           attributes={TextAttributes.UNDERLINE}
           onMouseUp={() => open(TERMS_URL).catch(() => {})}
         >
@@ -64,7 +68,7 @@ export function DialogAgreement(props: { onConfirm?: () => void; onCancel?: () =
         </text>
         <text fg={theme.textMuted}>{t("tui.home.agreement.separator")}</text>
         <text
-          fg={theme.primary}
+          fg={theme.primaryText}
           attributes={TextAttributes.UNDERLINE}
           onMouseUp={() => open(PRIVACY_URL).catch(() => {})}
         >

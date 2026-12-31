@@ -4,6 +4,7 @@ import { Context, Effect, FiberMap, Iterable, Layer, Schema, Stream } from "effe
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { HttpBody, HttpClient, HttpClientError, HttpClientRequest } from "effect/unstable/http"
 import { Database } from "@opencode-ai/core/database/database"
+import { archivePath, readArchiveRows } from "@opencode-ai/core/database/archive"
 import { asc } from "drizzle-orm"
 import { eq } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
@@ -46,6 +47,9 @@ export type ConnectionStatus = WorkspaceEvent.ConnectionStatus
 
 export const Event = WorkspaceEvent
 
+// Bound reconnect attempts; upstream retries indefinitely (opencode 1.19.6 packages/opencode/src/control-plane/workspace.ts:366-440).
+export const MAX_SYNC_ATTEMPTS = 10
+
 function fromRow(row: typeof WorkspaceTable.$inferSelect): Info {
   return {
     id: row.id,
@@ -74,6 +78,12 @@ export const SessionWarpInput = Schema.Struct({
   copyChanges: Schema.optional(Schema.Boolean),
 })
 export type SessionWarpInput = Schema.Schema.Type<typeof SessionWarpInput>
+
+export const SessionWarpOutput = Schema.Struct({
+  warped: Schema.Array(SessionID),
+  skipped: Schema.Array(SessionID),
+})
+export type SessionWarpOutput = Schema.Schema.Type<typeof SessionWarpOutput>
 
 export class SyncHttpError extends Schema.TaggedErrorClass<SyncHttpError>()("WorkspaceSyncHttpError", {
   message: Schema.String,
@@ -108,6 +118,17 @@ export class SessionWarpHttpError extends Schema.TaggedErrorClass<SessionWarpHtt
   },
 ) {}
 
+export class SessionWarpPartialError extends Schema.TaggedErrorClass<SessionWarpPartialError>()(
+  "WorkspaceSessionWarpPartialError",
+  {
+    message: Schema.String,
+    workspaceID: WorkspaceV2.ID,
+    warped: Schema.Array(SessionID),
+    skipped: Schema.Array(SessionID),
+    failed: Schema.String,
+  },
+) {}
+
 export class SyncTimeoutError extends Schema.TaggedErrorClass<SyncTimeoutError>()("WorkspaceSyncTimeoutError", {
   message: Schema.String,
   state: Schema.Record(Schema.String, Schema.Number),
@@ -123,6 +144,7 @@ type SessionWarpError =
   | WorkspaceNotFoundError
   | SessionEventsNotFoundError
   | SessionWarpHttpError
+  | SessionWarpPartialError
   | Vcs.PatchApplyError
   | HttpClientError.HttpClientError
 type WaitForSyncError = SyncTimeoutError | SyncAbortedError
@@ -130,7 +152,7 @@ type SyncLoopError = SyncHttpError | HttpClientError.HttpClientError
 
 export interface Interface {
   readonly create: (input: CreateInput) => Effect.Effect<Info, CreateError>
-  readonly sessionWarp: (input: SessionWarpInput) => Effect.Effect<void, SessionWarpError>
+  readonly sessionWarp: (input: SessionWarpInput) => Effect.Effect<SessionWarpOutput, SessionWarpError>
   readonly list: (project: Project.Info) => Effect.Effect<Info[]>
   readonly syncList: (project: Project.Info) => Effect.Effect<void>
   readonly get: (id: WorkspaceV2.ID) => Effect.Effect<Info | undefined>
@@ -368,10 +390,11 @@ const layer = Layer.effect(
 
       if (target.type === "local") return
 
-      let attempt = 0
+      let failures = 0
 
       while (true) {
         setStatus(space.id, "connecting")
+        let received = false
 
         const stream = yield* connectSSE(target.url, target.headers).pipe(
           Effect.tap(() => syncHistory(space, target.url, target.headers)),
@@ -388,12 +411,11 @@ const layer = Layer.effect(
         )
 
         if (stream) {
-          attempt = 0
-
           setStatus(space.id, "connected")
 
           yield* parseSSE(stream, (evt) =>
             Effect.gen(function* () {
+              received = true
               if (!evt || typeof evt !== "object" || !("payload" in evt)) return
               const payload = evt.payload as { type?: string; syncEvent?: EventV2.SerializedEvent }
               if (payload.type === "server.heartbeat") return
@@ -431,10 +453,20 @@ const layer = Layer.effect(
           setStatus(space.id, "disconnected")
         }
 
+        failures = received ? 0 : failures + 1
+        if (failures >= MAX_SYNC_ATTEMPTS) {
+          setStatus(space.id, "error")
+          yield* Effect.logWarning("workspace sync gave up after maximum reconnect attempts", {
+            workspace: space.name,
+            workspaceID: space.id,
+            attempts: failures,
+          })
+          return
+        }
+
         // Back off reconnect attempts up to 2 minutes while the workspace
         // stays unavailable.
-        yield* Effect.sleep(`${Math.min(120_000, 1_000 * 2 ** attempt)} millis`)
-        attempt += 1
+        yield* Effect.sleep(`${Math.min(120_000, 1_000 * 2 ** Math.max(0, failures - 1))} millis`)
       }
     })
 
@@ -567,6 +599,27 @@ const layer = Layer.effect(
           .get()
           .pipe(Effect.orDie)
 
+        // MiMo 0.1.12 packages/opencode/src/session/session.ts:411 keeps subagents under their parent session.
+        const collectDescendants = (sessionID: SessionID): Effect.Effect<Session.Info[]> =>
+          session.children(sessionID).pipe(
+            Effect.flatMap((children) =>
+              Effect.forEach(children, (child) => collectDescendants(child.id)).pipe(
+                Effect.map((nested) => [...children, ...nested.flat()]),
+              ),
+            ),
+          )
+        const currentWorkspaceID = current?.workspaceID ?? undefined
+        const descendants = yield* collectDescendants(input.sessionID)
+        const warpSessions = [
+          input.sessionID,
+          ...descendants
+            .filter((descendant) => (descendant.workspaceID ?? undefined) === currentWorkspaceID)
+            .map((descendant) => descendant.id),
+        ]
+        const skipped = descendants
+          .filter((descendant) => (descendant.workspaceID ?? undefined) !== currentWorkspaceID)
+          .map((descendant) => descendant.id)
+
         if (current?.workspaceID) {
           const previous = yield* get(current.workspaceID)
           if (previous) {
@@ -583,12 +636,16 @@ const layer = Layer.effect(
                 ),
               )
             } else {
-              yield* prompt.cancel(input.sessionID)
+              yield* Effect.forEach(warpSessions, (sessionID) => prompt.cancel(sessionID), { discard: true })
             }
 
             // "claim" this session so any future events coming from
             // the old workspace are ignored
-            yield* events.claim(input.sessionID, input.workspaceID ?? previous.projectID)
+            yield* Effect.forEach(
+              warpSessions,
+              (sessionID) => events.claim(sessionID, input.workspaceID ?? previous.projectID),
+              { discard: true },
+            )
           }
         }
 
@@ -623,9 +680,13 @@ const layer = Layer.effect(
         }
 
         if (input.workspaceID === null) {
-          yield* session.setWorkspace({ sessionID: input.sessionID, workspaceID: undefined })
+          yield* Effect.forEach(
+            warpSessions,
+            (sessionID) => session.setWorkspace({ sessionID, workspaceID: undefined }),
+            { discard: true },
+          )
 
-          return
+          return { warped: warpSessions, skipped }
         }
 
         const workspaceID = input.workspaceID
@@ -639,79 +700,123 @@ const layer = Layer.effect(
         const target = yield* WorkspaceAdapterRuntime.target(space)
 
         if (target.type === "local") {
-          yield* session.setWorkspace({ sessionID: input.sessionID, workspaceID: input.workspaceID })
+          yield* Effect.forEach(
+            warpSessions,
+            (sessionID) => session.setWorkspace({ sessionID, workspaceID }),
+            { discard: true },
+          )
 
-          return
+          return { warped: warpSessions, skipped }
         }
 
-        const rows = yield* db
-          .select({
-            id: EventTable.id,
-            aggregateID: EventTable.aggregate_id,
-            seq: EventTable.seq,
-            type: EventTable.type,
-            data: EventTable.data,
-          })
-          .from(EventTable)
-          .where(eq(EventTable.aggregate_id, input.sessionID))
-          .orderBy(asc(EventTable.seq))
-          .all()
-          .pipe(Effect.orDie)
-        if (rows.length === 0)
-          return yield* new SessionEventsNotFoundError({
-            message: `No events found for session: ${input.sessionID}`,
-            sessionID: input.sessionID,
-          })
+        const warped: SessionID[] = []
+        const warpRemote = (sessionID: SessionID) =>
+          Effect.gen(function* () {
+            const rows = yield* db
+              .select({
+                id: EventTable.id,
+                aggregateID: EventTable.aggregate_id,
+                seq: EventTable.seq,
+                type: EventTable.type,
+                data: EventTable.data,
+              })
+              .from(EventTable)
+              .where(eq(EventTable.aggregate_id, sessionID))
+              .orderBy(asc(EventTable.seq))
+              .all()
+              .pipe(Effect.orDie)
+            // Upstream opencode v1.19.6 warps only live event rows;
+            // Hordecode falls back to the sibling archive DB for retention-pruned sessions.
+            const archived = yield* Effect.sync(() =>
+              readArchiveRows(archivePath(Database.path()), [sessionID]),
+            ).pipe(Effect.orDie)
+            const merged = new Map<number, (typeof rows)[number]>()
+            for (const row of rows) merged.set(row.seq, row)
+            for (const row of archived) {
+              if (merged.has(row.seq)) continue
+              merged.set(row.seq, {
+                id: row.id as EventV2.ID,
+                aggregateID: row.aggregate_id,
+                seq: row.seq,
+                type: row.type,
+                data: (typeof row.data === "string" ? JSON.parse(row.data) : row.data) as Record<string, unknown>,
+              })
+            }
+            const warpRows = [...merged.values()].sort((a, b) => a.seq - b.seq)
+            if (warpRows.length === 0)
+              return yield* new SessionEventsNotFoundError({
+                message: `No events found for session: ${sessionID}`,
+                sessionID,
+              })
 
-        const batches = Iterable.chunksOf(rows, 10)
-        const total = Iterable.size(batches)
+            const batches = Iterable.chunksOf(warpRows, 10)
 
-        yield* Effect.forEach(
-          batches,
-          (events, i) =>
-            Effect.gen(function* () {
-              const response = yield* http.execute(
-                HttpClientRequest.post(route(target.url, "/sync/replay"), {
-                  headers: new Headers(target.headers),
-                  body: HttpBody.jsonUnsafe({
-                    directory: space.directory ?? "",
-                    events,
-                  }),
+            yield* Effect.forEach(
+              batches,
+              (events) =>
+                Effect.gen(function* () {
+                  const response = yield* http.execute(
+                    HttpClientRequest.post(route(target.url, "/sync/replay"), {
+                      headers: new Headers(target.headers),
+                      body: HttpBody.jsonUnsafe({
+                        directory: space.directory ?? "",
+                        events,
+                      }),
+                    }),
+                  )
+
+                  if (response.status < 200 || response.status >= 300) {
+                    const body = yield* response.text
+                    return yield* new SessionWarpHttpError({
+                      message: `Failed to warp session ${sessionID} into workspace ${workspaceID}: HTTP ${response.status} ${body}`,
+                      workspaceID,
+                      sessionID,
+                      status: response.status,
+                      body,
+                    })
+                  }
                 }),
-              )
+              { discard: true },
+            )
 
-              if (response.status < 200 || response.status >= 300) {
-                const body = yield* response.text
-                return yield* new SessionWarpHttpError({
-                  message: `Failed to warp session ${input.sessionID} into workspace ${workspaceID}: HTTP ${response.status} ${body}`,
-                  workspaceID,
-                  sessionID: input.sessionID,
-                  status: response.status,
-                  body,
-                })
-              }
-            }),
-          { discard: true },
-        )
+            const response = yield* http.execute(
+              HttpClientRequest.post(route(target.url, "/sync/steal"), {
+                headers: new Headers(target.headers),
+                body: HttpBody.jsonUnsafe({ sessionID }),
+              }),
+            )
+            if (response.status < 200 || response.status >= 300) {
+              const body = yield* response.text
+              return yield* new SessionWarpHttpError({
+                message: `Failed to steal session ${sessionID} into workspace ${workspaceID}: HTTP ${response.status} ${body}`,
+                workspaceID,
+                sessionID,
+                status: response.status,
+                body,
+              })
+            }
 
-        const response = yield* http.execute(
-          HttpClientRequest.post(route(target.url, "/sync/steal"), {
-            headers: new Headers(target.headers),
-            body: HttpBody.jsonUnsafe({ sessionID: input.sessionID }),
+            yield* session.setWorkspace({ sessionID, workspaceID })
+            warped.push(sessionID)
+          })
+
+        yield* Effect.forEach(warpSessions, warpRemote, { discard: true }).pipe(
+          Effect.catch((error): Effect.Effect<never, SessionWarpError> => {
+            const failed = error instanceof Error ? error.message : String(error)
+            return warped.length > 0
+              ? Effect.fail(
+                  new SessionWarpPartialError({
+                    message: `${failed}; warped ${warped.length} of ${warpSessions.length} sessions`,
+                    workspaceID,
+                    warped: [...warped],
+                    skipped,
+                    failed,
+                  }),
+                )
+              : Effect.fail(error)
           }),
         )
-        if (response.status < 200 || response.status >= 300) {
-          const body = yield* response.text
-          return yield* new SessionWarpHttpError({
-            message: `Failed to steal session ${input.sessionID} into workspace ${workspaceID}: HTTP ${response.status} ${body}`,
-            workspaceID,
-            sessionID: input.sessionID,
-            status: response.status,
-            body,
-          })
-        }
-
-        yield* session.setWorkspace({ sessionID: input.sessionID, workspaceID: input.workspaceID })
+        return { warped: warpSessions, skipped }
       })
     })
 

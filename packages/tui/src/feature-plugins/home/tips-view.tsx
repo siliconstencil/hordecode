@@ -68,7 +68,7 @@ function parse(tip: string): TipPart[] {
   return parts
 }
 
-const NO_MODELS_TIP = "Run {highlight}/connect{/highlight} to add an AI provider and start coding"
+const NO_MODELS_TIP = "No model yet: run {highlight}/connect{/highlight} to add an API key or sign in with ChatGPT or Copilot"
 const NO_MODELS_PARTS = parse(NO_MODELS_TIP)
 
 function shortcutText(value: string) {
@@ -268,7 +268,12 @@ const TIPS: Tip[] = [
     shortcuts.commandList()
       ? `Toggle username display in chat via the command palette (${shortcutText(shortcuts.commandList())})`
       : "Toggle username display in chat via the command palette",
-  "Use {highlight}/connect{/highlight} with OpenCode Console for curated, tested models",
+  "Tell the agent to {highlight}remember{/highlight} a decision; project memory brings it back in later sessions",
+  "Long session? Checkpoints save the state by themselves; {highlight}/rebuild{/highlight} starts again from the last one",
+  "Ask for work {highlight}in the background{/highlight}: a subagent does it in its own session and reports back",
+  "Set a goal with {highlight}/goal{/highlight}; the agent goes on until a judge agrees that it is met",
+  "Ask for something {highlight}every morning{/highlight} or in an hour; {highlight}/loops{/highlight} lists the scheduled jobs",
+  "{highlight}/deep-research{/highlight} asks several agents and checks their sources before it answers",
   "Commit your project's {highlight}AGENTS.md{/highlight} file to Git for team sharing",
   "Use {highlight}/review{/highlight} to review uncommitted changes, branches, or PRs",
   (shortcuts) => `Use ${commandText("/help", shortcuts.helpShow())} to show the help dialog`,

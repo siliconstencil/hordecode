@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 
-// XH slice 3 (SX1): who may deliver a peer message to this instance. The
+// Who may deliver a peer message to this instance. The
 // policy is always the receiver's own config; the sender never decides.
 export type PeerAcceptMode = "off" | "same-directory" | "allowlist"
 

@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test"
+import { afterAll, beforeAll, describe, expect } from "bun:test"
+import { policy } from "@opencode-ai/core/util/ssrf"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -45,6 +46,91 @@ const exec = Effect.fn("WebFetchToolTest.exec")(function* (args: Tool.InferParam
   return yield* tool.execute(args, ctx)
 })
 
+// R10: the fixtures serve on loopback, so this file runs with the local opt-in on unless a test turns it off.
+const realAllowLocal = policy.allowLocal
+beforeAll(() => {
+  policy.allowLocal = true
+})
+afterAll(() => {
+  policy.allowLocal = realAllowLocal
+})
+
+const failureText = (exit: Exit.Exit<unknown, unknown>) => (exit._tag === "Failure" ? Cause.pretty(exit.cause) : "")
+
+describe("tool.webfetch redirects", () => {
+  it.instance("asks for a local address by name and does not request it when refused", () =>
+    Effect.gen(function* () {
+      policy.allowLocal = false
+      let requested = 0
+      const asked: Array<{ permission: string; patterns: ReadonlyArray<string> }> = []
+      yield* withFetch(
+        () => {
+          requested++
+          return new Response("dev server")
+        },
+        (url) =>
+          Effect.gen(function* () {
+            const info = yield* WebFetchTool
+            const tool = yield* info.init()
+            const run = (refuse: boolean) =>
+              tool.execute(
+                { url: url.toString(), format: "text" },
+                {
+                  ...ctx,
+                  ask: (req) =>
+                    Effect.sync(() => void asked.push(req)).pipe(
+                      Effect.andThen(
+                        refuse && req.permission === "webfetch_local" ? Effect.die(new Error("refused")) : Effect.void,
+                      ),
+                    ),
+                },
+              )
+            const refused = yield* run(true).pipe(Effect.exit)
+            expect(failureText(refused)).toContain("refused")
+            expect(requested).toBe(0)
+            expect(asked.map((item) => item.permission)).toEqual(["webfetch", "webfetch_local"])
+            expect(asked[1]!.patterns).toEqual([url.host])
+            expect((yield* run(false)).output).toBe("dev server")
+          }),
+      ).pipe(Effect.ensuring(Effect.sync(() => void (policy.allowLocal = true))))
+    }),
+  )
+
+  it.instance("checks a redirect hop before requesting it", () =>
+    withFetch(
+      () => new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } }),
+      (url) =>
+        Effect.gen(function* () {
+          const exit = yield* exec({ url: url.toString(), format: "text", timeout: 5 }).pipe(Effect.exit)
+          expect(failureText(exit)).toContain("SSRF protection")
+        }),
+    ),
+  )
+
+  it.instance("stops a body over the cap while streaming (no content-length)", () =>
+    withFetch(
+      () => {
+        let sent = 0
+        const chunk = new Uint8Array(1024 * 1024).fill(97)
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (sent++ >= 8) return controller.close()
+              controller.enqueue(chunk)
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/plain" } },
+        )
+      },
+      (url) =>
+        Effect.gen(function* () {
+          const exit = yield* exec({ url: url.toString(), format: "text" }).pipe(Effect.exit)
+          expect(failureText(exit)).toContain("too large")
+        }),
+    ),
+  )
+})
+
 describe("tool.webfetch", () => {
   it.instance("returns image responses as file attachments", () =>
     Effect.gen(function* () {
@@ -66,6 +152,21 @@ describe("tool.webfetch", () => {
           }),
       )
     }),
+  )
+
+  it.instance("refuses a password in the address before any question or request", () =>
+    withFetch(
+      () => new Response("reached"),
+      (url) =>
+        Effect.gen(function* () {
+          const target = new URL(url)
+          target.username = "someone"
+          target.password = "hunter2"
+          const exit = yield* Effect.exit(exec({ url: target.toString(), format: "text" }))
+          expect(String(exit)).toContain("must not contain a user name or password")
+          expect(String(exit)).not.toContain("hunter2")
+        }),
+    ),
   )
 
   it.instance("keeps svg as text output", () =>

@@ -1,3 +1,4 @@
+import { reason, reportLoadProblem } from "@/config/load-problems"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import path from "path"
@@ -13,6 +14,11 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { withTransientReadRetry } from "@opencode-ai/core/util/effect-http-client"
 import { Global } from "@opencode-ai/core/global"
 import type { MessageID } from "./schema"
+
+// When the project AGENTS.md has fewer than this many (trimmed) characters, treat it as
+// sparse and also load CLAUDE.md so its guidance isn't dropped by the first-match-wins rule.
+// Ported from MiMo 0.1.12 packages/opencode/src/session/instruction.ts:12-14.
+const CLAUDE_FALLBACK_MAX_CHARS = 500
 
 function extract(messages: SessionV1.WithParts[]) {
   const paths = new Set<string>()
@@ -89,7 +95,14 @@ const layer: Layer.Layer<
     })
 
     const read = Effect.fnUntraced(function* (filepath: string) {
-      return yield* fs.readFileString(filepath).pipe(Effect.catch(() => Effect.succeed("")))
+      return yield* fs.readFileString(filepath).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            reportLoadProblem(`Instruction file ${filepath} could not be read, its rules are not active: ${reason(error)}`)
+            return ""
+          }),
+        ),
+      )
     })
 
     const fetch = Effect.fnUntraced(function* (url: string) {
@@ -97,7 +110,12 @@ const layer: Layer.Layer<
         Effect.timeout(5000),
         Effect.catch(() => Effect.succeed(null)),
       )
-      if (!res) return ""
+      // An HTTP error status lands here too (filterStatusOk above). The query string can hold a token, so it is left out.
+      if (!res) {
+        const { origin, pathname } = new URL(url)
+        reportLoadProblem(`Instructions from ${origin}${pathname} could not be loaded, their rules are not active`)
+        return ""
+      }
       const body = yield* res.arrayBuffer.pipe(Effect.catch(() => Effect.succeed(new ArrayBuffer(0))))
       return new TextDecoder().decode(body)
     })
@@ -120,14 +138,33 @@ const layer: Layer.Layer<
       }
 
       // The first project-level match wins so we don't stack AGENTS.md/CLAUDE.md from every ancestor.
+      // Sparse-AGENTS.md fallback ported from MiMo 0.1.12 instruction.ts:136-165; global-first
+      // placement retained for opencode 1.19.6 parity.
       if (!Flag.HORDECODE_DISABLE_PROJECT_CONFIG && !Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
-        for (const file of instructionFiles) {
-          const matches = yield* fs
-            .findUp(file, ctx.directory, ctx.worktree)
-            .pipe(Effect.catch(() => Effect.succeed([])))
-          if (matches.length > 0) {
-            matches.forEach((item) => paths.add(path.resolve(item)))
-            break
+        const agents = yield* fs
+          .findUp("AGENTS.md", ctx.directory, ctx.worktree)
+          .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+        if (agents.length > 0) {
+          agents.forEach((item) => paths.add(path.resolve(item)))
+          if (!flags.disableClaudeCodePrompt) {
+            const content = (yield* Effect.forEach(agents, read, { concurrency: 8 })).join("").trim()
+            if (content.length < CLAUDE_FALLBACK_MAX_CHARS) {
+              const claude = yield* fs
+                .findUp("CLAUDE.md", ctx.directory, ctx.worktree)
+                .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+              claude.forEach((item) => paths.add(path.resolve(item)))
+            }
+          }
+        } else {
+          for (const file of instructionFiles) {
+            if (file === "AGENTS.md") continue
+            const matches = yield* fs
+              .findUp(file, ctx.directory, ctx.worktree)
+              .pipe(Effect.catch(() => Effect.succeed([])))
+            if (matches.length > 0) {
+              matches.forEach((item) => paths.add(path.resolve(item)))
+              break
+            }
           }
         }
       }
@@ -146,6 +183,9 @@ const layer: Layer.Layer<
               : relative(instruction)
           ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
           matches.forEach((item) => paths.add(path.resolve(item)))
+          // A pattern may match nothing on purpose; a plain file name may not.
+          if (matches.length === 0 && !/[*?{[]/.test(raw))
+            reportLoadProblem(`Instruction file ${raw} from the "instructions" setting was not found`)
         }
       }
 

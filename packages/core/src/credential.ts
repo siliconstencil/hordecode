@@ -98,6 +98,7 @@ const layer = Layer.effect(
           label: input.label ?? "default",
           value: input.value,
         })
+        // Upstream opencode v1.19.6 packages/core/src/credential.ts:102 has no transaction label.
         yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
@@ -115,6 +116,7 @@ const layer = Layer.effect(
                 })
                 .run()
             }),
+            { label: "credential.create" },
           )
           .pipe(Effect.orDie)
         return credential

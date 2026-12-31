@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { errorFormat as coreErrorFormat } from "@opencode-ai/core/util"
 import { errorData, errorFormat, errorMessage } from "../../src/util/error"
 
 describe("util.error", () => {
+  test("re-exports the single core error helpers", () => {
+    expect(errorFormat).toBe(coreErrorFormat)
+  })
+
   test("formats native Error instances", () => {
     const err = new Error("boom")
     expect(errorMessage(err)).toBe("boom")

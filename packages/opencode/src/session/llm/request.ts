@@ -10,6 +10,7 @@ import { ProviderTransform } from "@/provider/transform"
 import { SystemPrompt } from "../system"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Effect, Record } from "effect"
+import { createHash } from "node:crypto"
 import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
 import type { Plugin } from "@/plugin"
 import { mergeDeep } from "remeda"
@@ -27,6 +28,8 @@ type PrepareInput = {
   readonly agent: Agent.Info
   readonly permission?: PermissionV1.Ruleset
   readonly system: string[]
+  readonly prebuiltSystem?: string[]
+  readonly prefixMessageCount?: number
   readonly messages: ModelMessage[]
   readonly small?: boolean
   readonly tools: Record<string, Tool>
@@ -52,6 +55,7 @@ export type Prepared = {
   }
   readonly messageTransformOptions: Record<string, any>
   readonly headers: Record<string, string>
+  readonly prefixHash: string
 }
 
 const mergeOptions = (target: Record<string, any>, source: Record<string, any> | undefined): Record<string, any> =>
@@ -59,26 +63,33 @@ const mergeOptions = (target: Record<string, any>, source: Record<string, any> |
 
 export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: PrepareInput) {
   const isOpenaiOauth = input.provider.id === "openai" && input.auth?.type === "oauth"
-  const system = [
-    [
-      ...(input.agent.prompt ? [input.agent.prompt] : SystemPrompt.provider(input.model)),
-      ...input.system,
-      ...(input.user.system ? [input.user.system] : []),
-    ]
-      .filter((x) => x)
-      .join("\n"),
-  ]
+  const system =
+    input.prebuiltSystem !== undefined
+      ? [...input.prebuiltSystem]
+      : [
+          [
+            ...(input.agent.prompt
+              ? [input.agent.prompt]
+              : SystemPrompt.provider(input.model, { webfetch: "webfetch" in resolveTools(input) })),
+            ...input.system,
+            ...(input.user.system ? [input.user.system] : []),
+          ]
+            .filter((x) => x)
+            .join("\n\n"),
+        ]
 
-  const header = system[0]
-  yield* input.plugin.trigger(
-    "experimental.chat.system.transform",
-    { sessionID: input.sessionID, model: input.model },
-    { system },
-  )
-  if (system.length > 2 && system[0] === header) {
-    const rest = system.slice(1)
-    system.length = 0
-    system.push(header, rest.join("\n"))
+  if (input.prebuiltSystem === undefined) {
+    const header = system[0]
+    yield* input.plugin.trigger(
+      "experimental.chat.system.transform",
+      { sessionID: input.sessionID, model: input.model },
+      { system },
+    )
+    if (system.length > 2 && system[0] === header) {
+      const rest = system.slice(1)
+      system.length = 0
+      system.push(header, rest.join("\n\n"))
+    }
   }
 
   const variant =
@@ -90,6 +101,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     : ProviderTransform.options({
         model: input.model,
         sessionID: input.sessionID,
+        parentSessionID: input.parentSessionID,
         providerOptions: input.provider.options,
       })
   const options = mergeOptions(mergeOptions(mergeOptions(base, input.model.options), input.agent.options), variant)
@@ -142,7 +154,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     },
   )
 
-  const { headers } = yield* input.plugin.trigger(
+  const { headers: pluginHeaders } = yield* input.plugin.trigger(
     "chat.headers",
     {
       sessionID: input.sessionID,
@@ -189,35 +201,65 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     ? (yield* InstanceState.context).project.id
     : undefined
 
+  const routingSessionID =
+    input.agent.name === "checkpoint-writer" ? (input.parentSessionID ?? input.sessionID) : input.sessionID
+  // Follows MiMo 0.1.12 packages/opencode/src/session/llm.ts:758 (ProviderTransform.tools).
+  // Marked after sorting so the breakpoint lands on the last tool definition as sent.
+  const sortedTools = ProviderTransform.tools(
+    Object.fromEntries(Object.entries(tools).toSorted(([a], [b]) => a.localeCompare(b))),
+    input.model,
+  )
+  const sharedMessages =
+    input.prefixMessageCount === undefined ? input.messages : input.messages.slice(0, input.prefixMessageCount)
+
+  const headers: Record<string, string> = {
+    "x-opencode-session-id": routingSessionID,
+    "x-opencode-session": routingSessionID,
+    ...(input.parentSessionID ? { "x-opencode-parent-session-id": input.parentSessionID } : {}),
+    ...(input.model.providerID.startsWith("opencode")
+      ? {
+          ...(opencodeProjectID ? { "x-opencode-project": opencodeProjectID } : {}),
+          "x-opencode-request": input.user.id,
+          "x-opencode-client": input.flags.client,
+          "x-hordecode-client": input.flags.client,
+          "User-Agent": USER_AGENT,
+        }
+      : {
+          "x-session-affinity": routingSessionID,
+          "X-Session-Id": routingSessionID,
+          "User-Agent": USER_AGENT,
+        }),
+    ...(input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),
+    ...input.model.headers,
+    ...pluginHeaders,
+  }
+
   return {
     system,
     messages,
-    tools: Object.fromEntries(Object.entries(tools).toSorted(([a], [b]) => a.localeCompare(b))),
+    tools: sortedTools,
     params,
     messageTransformOptions: options,
-    headers: {
-      "x-opencode-session-id": input.sessionID,
-      ...(input.parentSessionID ? { "x-opencode-parent-session-id": input.parentSessionID } : {}),
-      ...(input.model.providerID.startsWith("opencode")
-        ? {
-            ...(opencodeProjectID ? { "x-opencode-project": opencodeProjectID } : {}),
-            "x-opencode-session": input.sessionID,
-            "x-opencode-request": input.user.id,
-            "x-opencode-client": input.flags.client,
-            "x-hordecode-client": input.flags.client,
-            "User-Agent": USER_AGENT,
-          }
-        : {
-            "x-session-affinity": input.sessionID,
-            "X-Session-Id": input.sessionID,
-            "User-Agent": USER_AGENT,
-          }),
-      ...(input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),
-      ...input.model.headers,
-      ...headers,
-    },
+    prefixHash: requestPrefixHash(system, sortedTools, sharedMessages),
+    headers: headers,
   }
 })
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (!value || typeof value !== "object") return typeof value === "function" ? undefined : value
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined && typeof entry !== "function")
+      .toSorted(([a], [b]) => a.localeCompare(b))
+      .map(([key, entry]) => [key, canonicalize(entry)]),
+  )
+}
+
+function requestPrefixHash(system: string[], tools: Record<string, Tool>, messages: ModelMessage[]): string {
+  const serialized = JSON.stringify(canonicalize({ system, tools, messages }))
+  return createHash("sha256").update(serialized).digest("hex").slice(0, 12)
+}
 
 function resolveTools(
   input: Pick<PrepareInput, "tools" | "toolSchema" | "agent" | "permission" | "user">,

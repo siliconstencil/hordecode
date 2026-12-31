@@ -12,6 +12,7 @@ Memory layout: `<data>/memory/global/<key>.md`; `<data>/memory/projects/<project
 Scopes: global | projects | sessions | episodic (written by memory_session) | cc (opt-in, see below)
 With no scope argument the search covers the current project plus global memory;
 pass a scope (and scope_id) only when you need another project or a session's rows.
+scope=sessions without a scope_id returns only the current project's sessions.
 
 QUERY GUIDELINES:
 - Queries are OR'd and ranked (BM25; plus semantic and RRF when embeddings
@@ -54,7 +55,7 @@ Actions:
 - search: OR-joined, hybrid-ranked query, optional scope/scope_id/type filters
 
 After search returns paths, use Read on the most relevant ones to
-load full content (snippets are truncated). Use Glob on
+load full content (long bodies are truncated; short ones come whole). Use Glob on
 `<data>/memory/**/*.md` to inspect the tree if you need to find files
 by name pattern instead of body.
 

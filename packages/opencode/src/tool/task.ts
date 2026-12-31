@@ -416,7 +416,13 @@ export const TaskTool = Tool.define<typeof parameters, Metadata, TaskRegistry.Se
           tasks.length === 0
             ? ["No tasks."]
             : tasks.map((t) => {
-                return `${t.id} ${t.status} — ${t.summary}`
+                // An open/in_progress task untouched for a week reads as live work; say how old.
+                const idle = Date.now() - (t.last_event_at ?? Date.now())
+                const stale =
+                  (t.status === "open" || t.status === "in_progress") && idle > 7 * 86_400_000
+                    ? ` (no activity for ${Math.floor(idle / 86_400_000)}d; finish, block or abandon it)`
+                    : ""
+                return `${t.id} ${t.status} — ${t.summary}${stale}`
               })
         return {
           title: `Tasks: ${tasks.length}`,
@@ -527,6 +533,7 @@ export const TaskTool = Tool.define<typeof parameters, Metadata, TaskRegistry.Se
       return yield* Effect.fail(new Error(`Unknown operation: ${(op as { action: string }).action}`))
     })
 
+    // Shell is part of Tool.DefWithoutID now (mirrors MiMo 0.1.12 packages/opencode/src/tool/shell-wrap.ts:21-27).
     return {
       description: DESCRIPTION,
       parameters,
@@ -539,7 +546,7 @@ export const TaskTool = Tool.define<typeof parameters, Metadata, TaskRegistry.Se
         parse: parseTaskScript,
         recover: recoverTaskArgs,
       },
-    } as unknown as Tool.DefWithoutID<typeof parameters, Metadata>
+    }
   }),
 )
 export const Parameters = parameters

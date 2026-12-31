@@ -1,5 +1,6 @@
 export * as AISDK from "./aisdk"
 
+import { guardRedirects } from "./provider/redirect"
 import { makeLocationNode } from "./effect/app-node"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { Cause, Context, Effect, Layer, Schema, Scope } from "effect"
@@ -110,7 +111,7 @@ function prepareOptions(model: ModelV2.Info, pkg: string) {
       }
     }
 
-    const res = await (typeof customFetch === "function" ? customFetch : fetch)(input, {
+    const res = await guardRedirects(typeof customFetch === "function" ? customFetch : fetch)(input, {
       ...opts,
       timeout: false,
     })

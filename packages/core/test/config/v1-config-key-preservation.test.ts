@@ -39,6 +39,11 @@ const decodeAsRuntime = (data: unknown): any => {
  * options parse.ts uses, and asserting each key round-trips with
  * its value intact.
  *
+ * Runtime consumption of tool.invocation_style and
+ * tool.invocation_style_by_tool is exercised on the live registry by
+ * packages/opencode/test/tool/registry-invocation-style.test.ts; the
+ * assertion here only proves the keys survive schema decoding.
+ *
  * If any of the three v1 additions regresses (experimental.predict_next_prompt,
  * history.kinds, tool.invocation_style or tool.invocation_style_by_tool),
  * the corresponding assertion below will fail with the value undefined.
@@ -122,6 +127,8 @@ describe("v1 config: all runtime-read keys survive decoding", () => {
     },
     workflow: {
       maxConcurrentAgents: 16,
+      maxDepth: 3,
+      maxLifecycleAgents: 250,
       scriptDeadlineMs: 12 * 60 * 60 * 1000,
     },
   }
@@ -184,6 +191,9 @@ describe("v1 config: all runtime-read keys survive decoding", () => {
     expect(decoded.watcher?.ignore).toEqual(["**/node_modules/**", "**/.git/**", "**/dist/**"])
 
     expect(decoded.workflow?.maxConcurrentAgents).toBe(16)
+    // Read by workflow/src/runtime.ts (maxDepth, maxLifecycleAgents).
+    expect(decoded.workflow?.maxDepth).toBe(3)
+    expect(decoded.workflow?.maxLifecycleAgents).toBe(250)
     expect(decoded.workflow?.scriptDeadlineMs).toBe(12 * 60 * 60 * 1000)
   })
 })

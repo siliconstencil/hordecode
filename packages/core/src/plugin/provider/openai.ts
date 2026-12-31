@@ -1,7 +1,7 @@
 import { createServer } from "node:http"
 import type { IntegrationOAuthMethodRegistration } from "@opencode-ai/plugin/v2/effect/integration"
 import { define } from "@opencode-ai/plugin/v2/effect/plugin"
-import { Deferred, Effect } from "effect"
+import { Clock, Deferred, Duration, Effect } from "effect"
 import type { Scope } from "effect"
 import { Credential } from "../../credential"
 import { InstallationVersion } from "../../installation/version"
@@ -15,6 +15,9 @@ const clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const issuer = "https://auth.openai.com"
 const callbackPort = 1455
 const pollingSafetyMargin = 3000
+const authRequestTimeout = Duration.seconds(30)
+// Reference: opencode 1.19.6 packages/opencode/src/plugin/xai.ts:25 uses 5 * 60 * 1000.
+const deviceCodeDefaultExpiresMs = 5 * 60 * 1000
 const browserMethodID = Integration.MethodID.make("chatgpt-browser")
 const headlessMethodID = Integration.MethodID.make("chatgpt-headless")
 
@@ -102,21 +105,26 @@ const headless = {
   },
   authorize: () =>
     Effect.gen(function* () {
-      const device = yield* request<{ device_auth_id: string; user_code: string; interval: string }>(
-        `${issuer}/api/accounts/deviceauth/usercode`,
-        {
-          method: "POST",
-          headers: headers("application/json"),
-          body: JSON.stringify({ client_id: clientID }),
-        },
-      )
+      const device = yield* request<{
+        device_auth_id: string
+        user_code: string
+        interval: string
+        expires_in?: number
+      }>(`${issuer}/api/accounts/deviceauth/usercode`, {
+        method: "POST",
+        headers: headers("application/json"),
+        body: JSON.stringify({ client_id: clientID }),
+      }, "OpenAI device authorization request timed out. Run /connect openai again.")
       const interval = Math.max(Number.parseInt(device.interval) || 5, 1) * 1000
+      const expiresIn = positiveSeconds(device.expires_in, deviceCodeDefaultExpiresMs)
+      const deadline = (yield* Clock.currentTimeMillis) + expiresIn
       return {
         mode: "auto" as const,
         url: `${issuer}/codex/device`,
         instructions: `Enter code: ${device.user_code}`,
         callback: Effect.gen(function* () {
-          while (true) {
+          let pollInterval = interval
+          while ((yield* Clock.currentTimeMillis) < deadline) {
             const response = yield* Effect.tryPromise({
               try: (signal) =>
                 fetch(`${issuer}/api/accounts/deviceauth/token`, {
@@ -126,7 +134,15 @@ const headless = {
                   signal,
                 }),
               catch: (cause) => cause,
-            })
+            }).pipe(
+              Effect.timeoutOrElse({
+                duration: authRequestTimeout,
+                orElse: () =>
+                  Effect.fail(
+                    new Error("OpenAI device authorization timed out. Run /connect openai again."),
+                  ),
+              }),
+            )
             if (response.ok) {
               const data = (yield* Effect.promise(() => response.json())) as {
                 authorization_code: string
@@ -141,10 +157,25 @@ const headless = {
               )
             }
             if (response.status !== 403 && response.status !== 404) {
-              return yield* Effect.fail(new Error(`Device authorization failed: ${response.status}`))
+              return yield* Effect.fail(
+                new Error(`OpenAI device authorization failed (${response.status}). Run /connect openai again.`),
+              )
             }
-            yield* Effect.sleep(interval + pollingSafetyMargin)
+            const pending = (yield* Effect.promise(() => response.json().catch(() => undefined))) as
+              | { error?: string; interval?: number | string }
+              | undefined
+            if (pending?.error === "access_denied" || pending?.error === "authorization_denied") {
+              return yield* Effect.fail(new Error("OpenAI device authorization was denied. Run /connect openai again."))
+            }
+            if (pending?.error === "slow_down") pollInterval += 5000
+            if (pending?.interval !== undefined) {
+              pollInterval = Math.max(positiveSeconds(pending.interval, pollInterval), 1000)
+            }
+            const remaining = deadline - (yield* Clock.currentTimeMillis)
+            if (remaining <= 0) break
+            yield* Effect.sleep(Duration.millis(Math.min(pollInterval + pollingSafetyMargin, remaining)))
           }
+          return yield* Effect.fail(new Error("OpenAI device authorization expired. Run /connect openai again."))
         }),
       }
     }),
@@ -208,15 +239,19 @@ function exchange(code: string, redirect: string, pkce: Pkce) {
 }
 
 function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "refresh" | "metadata">) {
-  return request<TokenResponse>(`${issuer}/oauth/token`, {
-    method: "POST",
-    headers: headers("application/x-www-form-urlencoded"),
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: value.refresh,
-      client_id: clientID,
-    }).toString(),
-  }).pipe(
+  return request<TokenResponse>(
+    `${issuer}/oauth/token`,
+    {
+      method: "POST",
+      headers: headers("application/x-www-form-urlencoded"),
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: value.refresh,
+        client_id: clientID,
+      }).toString(),
+    },
+    "OpenAI sign-in refresh timed out. Run /connect openai or check your network.",
+  ).pipe(
     Effect.map((tokens) => {
       const next = credential(methodID, tokens)
       return Credential.OAuth.make({ ...next, metadata: next.metadata ?? value.metadata })
@@ -224,15 +259,30 @@ function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "
   )
 }
 
-function request<A>(url: string, init: RequestInit) {
+function request<A>(
+  url: string,
+  init: RequestInit,
+  timeoutMessage = "OpenAI request timed out. Run /connect openai or check your network.",
+) {
   return Effect.tryPromise({
     try: async (signal) => {
       const response = await fetch(url, { ...init, signal })
-      if (!response.ok) throw new Error(`Request failed: ${response.status}`)
+      if (!response.ok) throw new Error(`Request failed: ${response.status}. Run /connect openai again.`)
       return response.json() as Promise<A>
     },
     catch: (cause) => cause,
-  })
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: authRequestTimeout,
+      orElse: () => Effect.fail(new Error(timeoutMessage)),
+    }),
+  )
+}
+
+function positiveSeconds(value: unknown, fallbackMs: number) {
+  const seconds = typeof value === "string" ? Number(value) : value
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return fallbackMs
+  return seconds * 1000
 }
 
 function credential(methodID: Integration.MethodID, tokens: TokenResponse) {

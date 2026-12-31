@@ -392,7 +392,11 @@ function normalizeMessages(
   if (
     typeof model.capabilities.interleaved === "object" &&
     model.capabilities.interleaved.field &&
-    model.api.npm !== "@openrouter/ai-sdk-provider"
+    model.api.npm !== "@openrouter/ai-sdk-provider" &&
+    // Hordecode: the opencode servers refuse a plain `reasoning_details` string in assistant history
+    // ("requires matching provider_metadata", 400 on every tool continuation; measured with
+    // opencode-go/iceman-contributor-free). Departs from opencode 1.19.6 transform.ts, which sends it.
+    !(model.capabilities.interleaved.field === "reasoning_details" && model.providerID.startsWith("opencode"))
   ) {
     const field = model.capabilities.interleaved.field
     return msgs.map((msg) => {
@@ -426,35 +430,76 @@ function normalizeMessages(
   return msgs
 }
 
-function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
-  const system = msgs.filter((msg) => msg.role === "system").slice(0, 2)
-  const final = msgs.filter((msg) => msg.role !== "system").slice(-2)
-
-  // Only Anthropic and OpenRouter take a TTL; the others ignore an unknown `ttl`, so it is threaded only there
-  // (same shape as core provider/transform.ts:339-341).
-  const ttl = model.cachePromptTTL === "1h" ? { ttl: "1h" as const } : {}
-  const providerOptions = {
-    anthropic: {
-      cacheControl: { type: "ephemeral", ...ttl },
-    },
-    openrouter: {
-      cacheControl: { type: "ephemeral", ...ttl },
-    },
-    bedrock: {
-      cachePoint: { type: "default" },
-    },
-    openaiCompatible: {
-      cache_control: { type: "ephemeral" },
-    },
-    copilot: {
-      copilot_cache_control: { type: "ephemeral" },
-    },
-    alibaba: {
-      cacheControl: { type: "ephemeral" },
-    },
+// Follows MiMo 0.1.12 packages/opencode/src/provider/transform.ts:253-273.
+// Inline cache markers only work on SDKs that understand them; multi-model
+// providers only qualify for Anthropic/Claude models.
+function supportsCacheMarkers(model: Provider.Model): boolean {
+  if (model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic") return true
+  if (model.providerID === "anthropic" || model.providerID === "google-vertex-anthropic") return true
+  if (model.api.npm === "@ai-sdk/amazon-bedrock") return true
+  if (
+    model.api.npm === "@openrouter/ai-sdk-provider" ||
+    model.api.npm === "@ai-sdk/github-copilot" ||
+    model.api.npm === "@ai-sdk/alibaba"
+  ) {
+    return (
+      model.api.id.includes("claude") ||
+      model.api.id.includes("anthropic") ||
+      model.id.includes("claude") ||
+      model.id.includes("anthropic")
+    )
   }
+  return false
+}
 
-  for (const msg of unique([...system, ...final])) {
+// Follows MiMo 0.1.12 packages/opencode/src/provider/transform.ts:506-518.
+// Only Anthropic and OpenRouter take a TTL; the others ignore an unknown `ttl`.
+function cacheMarkerOptions(model: Provider.Model) {
+  const ttl = model.cachePromptTTL === "1h" ? { ttl: "1h" as const } : {}
+  return {
+    anthropic: { cacheControl: { type: "ephemeral", ...ttl } },
+    openrouter: { cacheControl: { type: "ephemeral", ...ttl } },
+    bedrock: { cachePoint: { type: "default" } },
+    openaiCompatible: { cache_control: { type: "ephemeral" } },
+    copilot: { copilot_cache_control: { type: "ephemeral" } },
+    alibaba: { cacheControl: { type: "ephemeral" } },
+  }
+}
+
+// Follows MiMo 0.1.12 packages/opencode/src/provider/transform.ts:523-538.
+// Tools never pass through message(), so resolve the SDK namespace up front.
+function cacheMarkerFor(model: Provider.Model): Record<string, unknown> | undefined {
+  const shapes = cacheMarkerOptions(model)
+  const ns: keyof typeof shapes | undefined =
+    model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic"
+      ? "anthropic"
+      : model.api.npm === "@openrouter/ai-sdk-provider"
+        ? "openrouter"
+        : model.api.npm === "@ai-sdk/amazon-bedrock"
+          ? "bedrock"
+          : model.api.npm === "@ai-sdk/github-copilot"
+            ? "copilot"
+            : model.api.npm === "@ai-sdk/alibaba"
+              ? "alibaba"
+              : undefined
+  if (!ns) return undefined
+  return { [ns]: shapes[ns] }
+}
+
+// Follows MiMo 0.1.12 packages/opencode/src/provider/transform.ts:541-603.
+// Up to three message breakpoints leave room for tools() marker under Anthropic's max 4:
+// last system message plus the last two non-system messages (rolling double buffer).
+function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
+  const providerOptions = cacheMarkerOptions(model)
+  const targets: ModelMessage[] = []
+
+  const systemMsgs = msgs.filter((msg) => msg.role === "system")
+  if (systemMsgs.length > 0) targets.push(systemMsgs[systemMsgs.length - 1])
+
+  const nonSystem = msgs.filter((msg) => msg.role !== "system")
+  for (const msg of nonSystem.slice(-2)) targets.push(msg)
+
+  for (const msg of unique(targets)) {
     const useMessageLevelOptions =
       model.providerID === "anthropic" ||
       model.providerID.includes("bedrock") ||
@@ -686,6 +731,22 @@ export function message(msgs: ModelMessage[], model: Provider.Model, options: Re
   }
 
   return msgs
+}
+
+// Follows MiMo 0.1.12 packages/opencode/src/provider/transform.ts:1101-1109.
+// The strict-tool loop at :1091-1099 lives in session/llm/request.ts:170-179 here.
+// Marks the last tool definition with a cache breakpoint so the tool block joins
+// the cached prefix ahead of system and messages.
+export function tools<T extends Record<string, any>>(tools: T, model: Provider.Model): T {
+  if (!supportsCacheMarkers(model)) return tools
+  const marker = cacheMarkerFor(model)
+  if (!marker) return tools
+  const names = Object.keys(tools)
+  if (names.length === 0) return tools
+
+  const last = tools[names[names.length - 1]]
+  last.providerOptions = mergeDeep(last.providerOptions ?? {}, marker)
+  return tools
 }
 
 const GEMINI_2_5_RE = /gemini-2[.-]5(?:[.-]|$)/i
@@ -1392,9 +1453,13 @@ export function variants(model: Provider.Model): Record<string, Record<string, a
 export function options(input: {
   model: Provider.Model
   sessionID: string
+  parentSessionID?: string
   providerOptions?: Record<string, any>
 }): Record<string, any> {
   const result: Record<string, any> = {}
+  // Follows opencode 2.5.0 session/affinity.ts:6-8: child sessions share
+  // the parent's prompt cache key.
+  const cacheKey = input.parentSessionID ?? input.sessionID
 
   if (
     input.model.api.npm === "@ai-sdk/google-vertex/anthropic" ||
@@ -1494,7 +1559,7 @@ export function options(input: {
 
   if (input.providerOptions?.setCacheKey !== false) {
     if (input.model.api.npm === "@ai-sdk/deepinfra" || input.model.api.npm === "@ai-sdk/cerebras") {
-      result["prompt_cache_key"] = input.sessionID
+      result["prompt_cache_key"] = cacheKey
     } else if (
       input.model.api.npm === "@ai-sdk/openai" ||
       input.model.api.npm === "@ai-sdk/azure" ||
@@ -1503,7 +1568,7 @@ export function options(input: {
       input.model.api.npm === "venice-ai-sdk-provider" ||
       input.providerOptions?.setCacheKey === true
     ) {
-      result["promptCacheKey"] = input.sessionID
+      result["promptCacheKey"] = cacheKey
     }
   }
 
@@ -1550,7 +1615,7 @@ export function options(input: {
     }
 
     if (input.model.providerID.startsWith("opencode") && input.providerOptions?.setCacheKey !== false) {
-      result["promptCacheKey"] = input.sessionID
+      result["promptCacheKey"] = cacheKey
       result["include"] = INCLUDE_ENCRYPTED_REASONING
       result["reasoningSummary"] = "auto"
     }

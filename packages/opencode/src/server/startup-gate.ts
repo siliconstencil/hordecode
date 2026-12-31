@@ -8,7 +8,7 @@ type Handler = (req: IncomingMessage, res: ServerResponse) => void
 // built and only attaches the request handler (`server.on("request", handler)`,
 // NodeHttpServer.js:115) once the router layer has been built. Node emits "request" for every
 // connection accepted in between and, with no listener, never answers it: the client hangs.
-// Measured 2026-09-21 on hordecode 0.1.1: 8 of 10 fresh `horde serve` starts left the first
+// Measured on hordecode 0.1.1: 8 of 10 fresh `horde serve` starts left the first
 // accepted request unanswered. Upstream opencode 1.18.15/1.18.29 server.ts carries the same
 // window; MiMo (mimocode-v0.1.11 server.ts:112) binds its fetch handler at listen time.
 //

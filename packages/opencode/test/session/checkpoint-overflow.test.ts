@@ -44,7 +44,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
-import { TestLLMServer } from "../lib/llm-server"
+import { reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -56,6 +56,8 @@ import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/l
 import { Location } from "@opencode-ai/core/location"
 import { InstanceBootstrap } from "@/project/bootstrap"
 import { InstanceStore } from "@/project/instance-store"
+import { GlobalBus } from "@/bus/global"
+import { CompactionGuard } from "../../src/session/compaction-guard"
 
 const noopBootstrapLayer = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
 
@@ -87,8 +89,8 @@ function makeMcp(instructions: MCP.ServerInstructions[] = []) {
       add: () => Effect.succeed({ status: { status: "disabled" as const } }),
       connect: () => Effect.void,
       disconnect: () => Effect.void,
-      getPrompt: () => Effect.succeed(undefined),
-      readResource: () => Effect.succeed(undefined),
+      getPrompt: () => Effect.die("unexpected MCP prompt request"),
+      readResource: () => Effect.die("unexpected MCP resource read"),
       startAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
       authenticate: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
       finishAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
@@ -176,36 +178,47 @@ const locationNode = Location.boundNode(
   Location.Ref.make({ directory: process.cwd() as Location.Ref["directory"] }),
 )
 
-// The "memory-write-off" path never calls checkpoint/prune methods, so stub
-// both services with benign returns to avoid pulling in their heavy
-// defaultLayer dependency trees. Layer.mock throws UnimplementedError as a
-// DEFECT, which .catch() cannot intercept -- Layer.succeed is safe here.
+// Configurable so the provider-signalled compact test can assert the freshness
+// guard's call-site token input without a real checkpoint writer.
+const checkpointState = {
+  hasCheckpoint: false,
+  lastBoundary: undefined as MessageID | undefined,
+  renderRebuildContext: "",
+  insertCalls: 0,
+  startCalls: 0,
+}
 const checkpointStub = Layer.succeed(
   SessionCheckpoint.Service,
   SessionCheckpoint.Service.of({
-    hasCheckpoint: () => Effect.succeed(false),
-    lastBoundary: () => Effect.succeed(undefined),
-    insertRebuildBoundary: () => Effect.succeed(false),
+    hasCheckpoint: () => Effect.succeed(checkpointState.hasCheckpoint),
+    lastBoundary: () => Effect.succeed(checkpointState.lastBoundary),
+    insertRebuildBoundary: () =>
+      Effect.sync(() => {
+        checkpointState.insertCalls += 1
+        return true
+      }),
     isWriterRunning: () => Effect.succeed(false),
-    tryStartCheckpointWriter: () => Effect.succeed("skipped" as const),
-    waitForWriter: () => Effect.succeed("no-writer" as const),
+    tryStartCheckpointWriter: () =>
+      Effect.sync(() => {
+        checkpointState.startCalls += 1
+        return "started" as const
+      }),
+    waitForWriter: () => Effect.succeed("success" as const),
     waitForWriterSettlement: () => Effect.succeed({ outcome: "no-writer" } as const),
     drainWriters: () => Effect.succeed({ drained: 0, timedOut: 0 }),
     hasMemoryOrTasks: () => Effect.succeed(false),
     loadLatest: () => Effect.succeed(undefined),
     loadCheckpoints: () => Effect.succeed([]),
     renderIndex: () => Effect.succeed(""),
-    renderRebuildContext: () => Effect.succeed(""),
+    renderRebuildContext: () => Effect.succeed(checkpointState.renderRebuildContext),
     maybeCheckpointOnIdle: () => Effect.succeed("skipped" as const),
   }),
 )
 const pruneStub = Layer.succeed(
   SessionPrune.Service,
   SessionPrune.Service.of({
-    prune: () => Effect.void,
     resetThresholds: () => Effect.void,
     fireCheckpoints: () => Effect.void,
-    maxThresholdCrossed: () => Effect.succeed(false),
   }),
 )
 const checkpointNode = LayerNode.make({ service: SessionCheckpoint.Service, layer: checkpointStub, deps: [] })
@@ -398,5 +411,188 @@ it.instance(
       const info = yield* config.get()
       expect(info.memory?.cc_index).toBe(true)
       expect(info.memory?.disable_write).toBe(true)
+    }),
+)
+
+// Provider-signalled compact passes the just-finished response's tokens to the
+// freshness guard. With stale lastFinished tokens (42,950) the stale boundary
+// fits and is reused; with the true 80,832 tokens it must start a writer.
+it.instance(
+  "provider-signalled compact starts a writer using the just-finished response tokens",
+  () =>
+    Effect.gen(function* () {
+      checkpointState.hasCheckpoint = true
+      checkpointState.lastBoundary = "msg_stale_boundary" as MessageID
+      checkpointState.renderRebuildContext = "# Checkpoint\n\nR1 R4 only.\n"
+      checkpointState.insertCalls = 0
+      checkpointState.startCalls = 0
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        provider: {
+          ...providerCfg(url).provider,
+          test: {
+            ...providerCfg(url).provider.test,
+            models: {
+              "test-model": {
+                ...providerCfg(url).provider.test.models["test-model"],
+                limit: { context: 70000, output: 8000 },
+              },
+            },
+          },
+        },
+        agent: {
+          build: {
+            model: "test/test-model",
+          },
+        },
+        compaction: { reserved: 1000 },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "overflow rebuild" })
+
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "first turn" }],
+      })
+      // First response is below the 61,000 usable limit and continues via a
+      // tool call; the second overflows and signals compact.
+      yield* llm.push(
+        reply()
+          .tool("read", { filePath: path.join(dir, "opencode.json") })
+          .usage({ input: 42000, output: 950 }),
+      )
+      yield* llm.push(
+        reply()
+          .text("done")
+          .usage({ input: 80000, output: 832 })
+          .stop(),
+      )
+
+      yield* prompt.loop({ sessionID: chat.id }).pipe(
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () => Effect.succeed("timeout" as const),
+        }),
+        Effect.match({
+          onFailure: () => "failure" as const,
+          onSuccess: () => "ok" as const,
+        }),
+      )
+
+      expect(checkpointState.startCalls).toBe(1)
+      expect(checkpointState.insertCalls).toBe(0)
+    }),
+)
+
+// Provider-signalled overflow from an HTTP error carries no usage, so
+// handle.message.tokens is zero. Unknown post-overflow size must not be treated
+// as zero tokens; the stale boundary must be rejected and a writer started.
+it.instance(
+  "provider-error overflow with zero usage starts a writer instead of reusing a stale checkpoint",
+  () =>
+    Effect.gen(function* () {
+      checkpointState.hasCheckpoint = true
+      checkpointState.lastBoundary = "msg_stale_boundary" as MessageID
+      checkpointState.renderRebuildContext = "# Checkpoint\n\nR1 R4 only.\n"
+      checkpointState.insertCalls = 0
+      checkpointState.startCalls = 0
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        provider: {
+          ...providerCfg(url).provider,
+          test: {
+            ...providerCfg(url).provider.test,
+            models: {
+              "test-model": {
+                ...providerCfg(url).provider.test.models["test-model"],
+                limit: { context: 70000, output: 8000 },
+              },
+            },
+          },
+        },
+        agent: {
+          build: {
+            model: "test/test-model",
+          },
+        },
+        compaction: { reserved: 1000, auto: true },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "overflow rebuild error" })
+
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "overflow me" }],
+      })
+      yield* llm.error(400, { type: "error", error: { code: "context_length_exceeded" } })
+
+      yield* prompt.loop({ sessionID: chat.id }).pipe(
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () => Effect.succeed("timeout" as const),
+        }),
+        Effect.match({
+          onFailure: () => "failure" as const,
+          onSuccess: () => "ok" as const,
+        }),
+      )
+
+      expect(checkpointState.startCalls).toBe(1)
+      expect(checkpointState.insertCalls).toBe(0)
+    }),
+)
+
+// A window too small for base prompt + tools. Every
+// finished step already measures above usable, so overflow -> compaction repeats with no end.
+// The mock window is 30000 (usable 10000); each tool step reports 50000 input tokens and each
+// compaction summary succeeds, so the existing consecutive-compaction guard (which resets on any
+// finished step) never fires. Bounded here by queueing 15 step+summary pairs.
+it.instance(
+  "overflow immediately after every compaction stops with a visible window-too-small error",
+  () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        agent: { build: { model: "test/test-model" } },
+        compaction: { max_context: 30000 },
+        memory: { disable_write: true },
+      }))
+      const failed: Array<Record<string, unknown>> = []
+      const errors: string[] = []
+      const listener = (event: { payload: { type: string; properties: Record<string, unknown> } }) => {
+        if (event.payload.type === CompactionGuard.Failed.type) failed.push(event.payload.properties)
+        if (event.payload.type === "session.error") errors.push(JSON.stringify(event.payload.properties))
+      }
+      GlobalBus.on("event", listener)
+      yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", listener)))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "overflow loop" })
+      yield* prompt.prompt({ sessionID: chat.id, agent: "build", noReply: true, parts: [{ type: "text", text: "go" }] })
+      for (let i = 0; i < 15; i++) {
+        yield* llm.push(
+          reply()
+            .tool("read", { filePath: path.join(dir, "opencode.json") })
+            .usage({ input: 50000, output: 100 }),
+        )
+        yield* llm.text("summary", { usage: { input: 3000, output: 200 } })
+      }
+      yield* prompt.loop({ sessionID: chat.id }).pipe(
+        Effect.timeoutOrElse({ duration: "20 seconds", orElse: () => Effect.succeed("timeout" as const) }),
+        Effect.ignore,
+      )
+      const calls = yield* llm.calls
+      // Bounded: two compaction rounds (2 steps + 2 summaries) plus the step that trips the guard.
+      expect(calls).toBeLessThanOrEqual(7)
+      expect(failed.map((e) => e.reason)).toEqual(["window"])
+      // D13: the limit comes from compaction.max_context (model window 100000), so the notice names it.
+      expect(errors.some((e) => e.includes("compaction.max_context is 30000 tokens (model window 100000)"))).toBe(true)
+      expect(errors.some((e) => e.includes("model's context window is too small"))).toBe(false)
     }),
 )

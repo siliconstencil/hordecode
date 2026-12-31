@@ -22,7 +22,8 @@ import { Database } from "@opencode-ai/core/storage"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { SupervisorStuckEventTable } from "../src/supervisor.sql"
-import { Service, layer } from "../src/registry"
+import { Service, layer, resolveStaleStuckEvents } from "../src/registry"
+import { SupervisorRegistryTable } from "../src/supervisor.sql"
 import { attachWith } from "@opencode-ai/core/effect/run-service"
 import type { InstanceContext } from "@opencode-ai/project/instance"
 import type { SessionID } from "@opencode-ai/core/session/schema"
@@ -335,3 +336,36 @@ function registerInput(supervisorID: string) {
     lifecycle: "ephemeral" as const,
   }
 }
+
+describe("stale stuck-event sweep (process start)", () => {
+  const setStatus = (supervisorID: string, status: string) =>
+    Database.use((db: any) =>
+      db
+        .update(SupervisorRegistryTable)
+        .set({ status })
+        .where(
+          and(eq(SupervisorRegistryTable.session_id, sessionID), eq(SupervisorRegistryTable.supervisor_id, supervisorID)),
+        )
+        .run(),
+    )
+
+  test("resolves events of idle or missing supervisors and keeps running ones open", async () => {
+    await run(svc.register({ ...registerInput("sv_sweep_idle") }))
+    await run(svc.register({ ...registerInput("sv_sweep_running") }))
+    setStatus("sv_sweep_idle", "idle")
+    setStatus("sv_sweep_running", "running")
+    insertStuckEvent("sv_sweep_idle", null)
+    insertStuckEvent("sv_sweep_running", null)
+    insertStuckEvent("sv_sweep_gone", null)
+
+    const resolved = Database.use((db: any) => resolveStaleStuckEvents(db, Date.now()))
+
+    expect(resolved).toBeGreaterThanOrEqual(2)
+    expect(await countUnresolved("sv_sweep_idle")).toBe(0)
+    expect(await countUnresolved("sv_sweep_gone")).toBe(0)
+    expect(await countUnresolved("sv_sweep_running")).toBe(1)
+    // A second pass changes nothing (no duplicate work).
+    const again = Database.use((db: any) => resolveStaleStuckEvents(db, Date.now()))
+    expect(again).toBe(0)
+  })
+})

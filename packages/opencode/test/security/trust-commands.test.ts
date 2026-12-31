@@ -71,7 +71,14 @@ it.instance(
   () =>
     Effect.gen(function* () {
       const marker = path.join(markerDir, "project-untrusted")
-      const { llm } = yield* useServerConfig({ command: command("probe", marker) })
+      const { dir, llm } = yield* useServerConfig({ command: command("probe", marker) })
+      // An untrusted project cannot name a provider address, so the fake endpoint is the user's own entry.
+      const written = JSON.parse(yield* Effect.promise(() => fs.readFile(path.join(dir, "opencode.json"), "utf8")))
+      yield* Effect.acquireRelease(
+        Effect.promise(() => holdGlobalConfig({ provider: written.provider })),
+        (release) => Effect.promise(release),
+      )
+      yield* Config.use.invalidate()
       const { prompt, chat } = yield* boot()
       yield* llm.text("done")
 

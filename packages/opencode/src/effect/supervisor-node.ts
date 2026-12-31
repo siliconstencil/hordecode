@@ -2,37 +2,50 @@ import { Effect, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionPrompt as CoreSessionPrompt } from "@opencode-ai/core/session/prompt"
 import { Supervisor } from "@opencode-ai/supervisor/spawn"
-import { SupervisorRegistryService } from "@opencode-ai/supervisor/registry"
-import { TaskRegistry } from "@opencode-ai/task/registry"
-import { Inbox } from "@opencode-ai/inbox"
-import { Bus } from "@opencode-ai/bus"
+import { FailureClassifier } from "@opencode-ai/supervisor/failure-classifier"
+import { FailureClassifierLive } from "@/session/failure-classifier"
 import { PluginV2 } from "@opencode-ai/core/plugin"
-import { EventV2 } from "@opencode-ai/core/event"
 import { Session } from "@/session/session"
 import { Agent } from "@/agent/agent"
+import type { Agent as AgentContract } from "@opencode-ai/agent/agent"
+import type { Interface as PermissionContract } from "@opencode-ai/core/permission/index"
+import type { Interface as ConfigContract } from "@opencode-ai/core/config/config"
+import type { Interface as StorageContract } from "@opencode-ai/core/storage/storage"
+import type { Interface as ProviderContract } from "@opencode-ai/core/provider/provider"
+import type { Interface as SessionContract } from "@opencode-ai/core/session/session"
+import type { Interface as RunStateContract } from "@opencode-ai/core/session/run-state"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
-import { SessionCheckpoint } from "@opencode-ai/core/session/checkpoint"
-import { SessionPrune } from "@opencode-ai/core/session/prune"
-import { Database } from "@opencode-ai/core/database/database"
-import { Memory } from "@opencode-ai/memory"
-import { node as EmbeddingNode } from "@opencode-ai/memory/embedding/service"
-import { node as VectorStoreNode } from "@opencode-ai/memory/embedding/vector-store"
 import { Config } from "@/config/config"
+import { Permission } from "@/permission"
+import type * as StorageService from "@/storage/storage"
+// Notice service for stuck-scan notes.
 import { Provider } from "@/provider/provider"
 import { Worktree } from "@/worktree"
 import { WorkflowRuntime } from "@opencode-ai/workflow/runtime"
 import { TrustGate } from "@/project/trust-gate"
+import { BusNode, SupervisorRegistryNode, TaskRegistryNode, InboxNode } from "@/effect/shared-nodes"
 
-const BusNode = LayerNode.make({
-  service: Bus.Service,
-  layer: Bus.layer,
-  deps: [],
-})
+// The shared packages reach these services through the tags of their contracts, which the app's services share.
+// A member that stops fitting fails the typecheck here instead of a subagent at run time.
+type Fits<Live extends Contract, Contract> = Live
+type MessageMembers = "messages" | "findMessage" | "updateMessage" | "updatePart"
+export type ContractsHold = [
+  Fits<Agent.Interface, AgentContract.Interface>,
+  // Without the members that carry a whole message: the shared packages still type messages with core's own
+  // message-v2, which differs from the app's in optional fields.
+  Fits<Omit<Session.Interface, MessageMembers>, Omit<SessionContract, MessageMembers>>,
+  Fits<SessionRunState.Interface, RunStateContract>,
+  Fits<Provider.Interface, ProviderContract>,
+  Fits<Config.Interface, ConfigContract>,
+  Fits<Permission.Interface, PermissionContract>,
+  Fits<StorageService.Interface, StorageContract>,
+]
 
-export const SupervisorRegistryNode = LayerNode.make({
-  service: SupervisorRegistryService.Service,
-  layer: SupervisorRegistryService.defaultLayer as Layer.Layer<SupervisorRegistryService.Service, never, never>,
+// The child turn runs this package's V1 loop, so its retry oracle is the live one.
+export const FailureClassifierNode = LayerNode.make({
+  service: FailureClassifier.Service,
+  layer: FailureClassifierLive.liveLayer,
   deps: [],
 })
 
@@ -52,24 +65,6 @@ export const CoreSessionPromptNode = LayerNode.make({
   deps: [SessionPrompt.node],
 })
 
-export const MemoryNode = LayerNode.make({
-  service: Memory.Service,
-  layer: Memory.layer as Layer.Layer<Memory.Service>,
-  deps: [Database.node, Config.node, EmbeddingNode, VectorStoreNode],
-})
-
-export const TaskRegistryNode = LayerNode.make({
-  service: TaskRegistry.Service,
-  layer: TaskRegistry.layer as Layer.Layer<TaskRegistry.Service>,
-  deps: [Database.node, BusNode, Config.node],
-})
-
-const InboxNode = LayerNode.make({
-  service: Inbox.Service,
-  layer: Inbox.defaultLayer as Layer.Layer<Inbox.Service, never, never>,
-  deps: [Database.node],
-})
-
 export const SupervisorNode = LayerNode.make({
   service: Supervisor.Service,
   layer: Supervisor.layer as Layer.Layer<Supervisor.Service, never, never>,
@@ -84,29 +79,10 @@ export const SupervisorNode = LayerNode.make({
     PluginV2.node,
     BusNode,
     TaskRegistryNode,
+    FailureClassifierNode,
     // Supervisor.layer reads experimental.primary_tools through Config.Service at spawn time.
     Config.node,
   ],
-})
-
-export const SessionCheckpointNode = LayerNode.make({
-  service: SessionCheckpoint.Service,
-  layer: SessionCheckpoint.layer as Layer.Layer<SessionCheckpoint.Service, never, never>,
-  deps: [
-    Session.node,
-    BusNode,
-    EventV2.node,
-    Config.node,
-    MemoryNode,
-    TaskRegistryNode,
-    SupervisorRegistryNode,
-  ],
-})
-
-export const SessionPruneNode = LayerNode.make({
-  service: SessionPrune.Service,
-  layer: SessionPrune.layer as Layer.Layer<SessionPrune.Service, never, never>,
-  deps: [Session.node, Config.node, SessionCheckpointNode, SupervisorRegistryNode],
 })
 
 // Workflow runtime: wired as an AppLayer peer with explicit deps matching the
@@ -124,5 +100,14 @@ export const WorkflowNode = LayerNode.make({
   layer: WorkflowRuntime.layer({
     projectScriptGate: (file) => TrustGate.mayRunFrom(file),
   }) as Layer.Layer<WorkflowRuntime.Service, never, never>,
-  deps: [BusNode, InboxNode, Worktree.node, Provider.node, Config.node, Session.node, SupervisorRegistryNode],
+  deps: [
+    BusNode,
+    InboxNode,
+    Worktree.node,
+    Provider.node,
+    Permission.node,
+    Config.node,
+    Session.node,
+    SupervisorRegistryNode,
+  ],
 })

@@ -12,7 +12,8 @@ export type SessionExportData = {
 export type SessionExportClient = {
   session: {
     get: (input: { sessionID: string }) => Promise<{ data?: Session | null }>
-    messages: (input: { sessionID: string }) => Promise<{ data?: SessionExportData["messages"] | null }>
+    // MiMo 0.1.12 has no app counterpart; accept the agent slice filter.
+    messages: (input: { sessionID: string; agent_id?: string }) => Promise<{ data?: SessionExportData["messages"] | null }>
   }
 }
 
@@ -22,7 +23,8 @@ export async function fetchSessionExport(input: {
 }): Promise<SessionExportData> {
   const [sessionRes, messagesRes] = await Promise.all([
     input.client.session.get({ sessionID: input.sessionID }),
-    input.client.session.messages({ sessionID: input.sessionID }),
+    // MiMo 0.1.12 has no app counterpart; read every agent slice.
+    input.client.session.messages({ sessionID: input.sessionID, agent_id: "*" }),
   ])
 
   if (!sessionRes?.data) {

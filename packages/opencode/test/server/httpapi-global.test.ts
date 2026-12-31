@@ -1,9 +1,10 @@
 import { NodeHttpServer } from "@effect/platform-node"
 import { describe, expect } from "bun:test"
-import { Context, Effect, Layer, Option, Ref } from "effect"
+import { Context, Effect, Fiber, Layer, Option, Ref, Stream } from "effect"
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { Auth } from "../../src/auth"
+import { ClientPresence } from "../../src/client-presence"
 import { Config } from "../../src/config/config"
 import { Installation } from "../../src/installation"
 import { InstanceStore } from "../../src/project/instance-store"
@@ -16,7 +17,7 @@ import { controlPlaneHandlers } from "../../src/server/routes/instance/httpapi/h
 import { globalHandlers } from "../../src/server/routes/instance/httpapi/handlers/global"
 import { authorizationLayer } from "../../src/server/routes/instance/httpapi/middleware/authorization"
 import { schemaErrorLayer } from "../../src/server/routes/instance/httpapi/middleware/schema-error"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 
 const apiLayer = HttpRouter.serve(
   HttpApiBuilder.layer(RootHttpApi).pipe(
@@ -29,6 +30,7 @@ const apiLayer = HttpRouter.serve(
   { disableListenLog: true, disableLogger: true },
 ).pipe(
   Layer.provideMerge(NodeHttpServer.layerTest),
+  Layer.provideMerge(ClientPresence.layer),
   Layer.provide(Layer.mock(Auth.Service)({})),
   Layer.provide(Layer.mock(Config.Service)({})),
   Layer.provide(Layer.mock(MoveSession.Service)({})),
@@ -216,13 +218,23 @@ describe("global HttpApi", () => {
     }),
   )
 
-  // event: SSE stream. Pinned as a known-shape skip -- the existing
-  // /global/event handler in global.ts:78-80 returns an HttpServerResponse.stream
-  // with content-type "text/event-stream" and emits a `server.connected`
-  // event on subscribe. A real SSE round-trip would need Stream.take(1) +
-  // TextDecoder over response.stream and a `awaitWithTimeout` for the
-  // initial event (see httpapi-sdk.test.ts:711 for the established
-  // pattern). Leaving the test off here keeps the change focused; the
-  // SSE route wiring is otherwise exercised by httpapi-event.test.ts.
-  it.live.skip("opens a /global/event SSE stream and emits server.connected", () => Effect.void)
+  it.live("an open /global/event stream counts as an attached client until it closes", () =>
+    Effect.gen(function* () {
+      const presence = yield* ClientPresence.Service
+      const until = (want: boolean) =>
+        pollWithTimeout(
+          presence.attached().pipe(Effect.map((on) => (on === want ? true : undefined))),
+          `attached never became ${want}`,
+        )
+      expect(yield* presence.attached()).toBe(false)
+      const open = yield* HttpClient.get(GlobalPaths.event).pipe(
+        Effect.flatMap((response) => Stream.runDrain(response.stream)),
+        Effect.scoped,
+        Effect.forkChild,
+      )
+      yield* until(true)
+      yield* Fiber.interrupt(open)
+      yield* until(false)
+    }),
+  )
 })

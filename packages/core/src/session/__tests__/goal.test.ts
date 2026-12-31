@@ -33,13 +33,6 @@ class FakeGoal implements Interface {
     })
   }
 
-  evaluate(input: {
-    condition: string
-    msgs: unknown[]
-    model: { providerID: string; modelID: string }
-  }): Effect.Effect<{ ok: boolean; impossible?: boolean; reason: string }> {
-    return Effect.die(new Error("FakeGoal.evaluate must not be called in this test"))
-  }
 }
 
 function runGoal<A>(fn: (goal: Interface) => Effect.Effect<A>) {

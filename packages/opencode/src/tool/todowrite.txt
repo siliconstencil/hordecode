@@ -1,4 +1,4 @@
-Create and maintain a structured task list for the current coding session. Tracks progress, organizes multi-step work, and surfaces status to the user.
+Create and maintain a structured task list for the current coding session. Tracks progress, organizes multi-step work, and surfaces status to the user. The list is stored per session in the database and survives restarts; it is not re-injected into context on resume.
 
 ## When to use
 Use proactively when:

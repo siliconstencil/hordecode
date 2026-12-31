@@ -31,7 +31,7 @@ function fatConfig() {
 describe("HttpApi compression", () => {
   describe("encodes responses", () => {
     test("gzips JSON when Accept-Encoding includes gzip and body exceeds threshold", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "gzip" },
       })
@@ -45,7 +45,7 @@ describe("HttpApi compression", () => {
     })
 
     test("uses deflate when only deflate is acceptable", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "deflate" },
       })
@@ -58,7 +58,7 @@ describe("HttpApi compression", () => {
     })
 
     test("prefers gzip when both gzip and deflate are acceptable", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "gzip, deflate" },
       })
@@ -66,7 +66,7 @@ describe("HttpApi compression", () => {
     })
 
     test("does not include the original Content-Length when compressed", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "gzip" },
       })
@@ -79,7 +79,7 @@ describe("HttpApi compression", () => {
 
   describe("skips", () => {
     test("when no Accept-Encoding header is present", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path },
       })
@@ -87,7 +87,7 @@ describe("HttpApi compression", () => {
     })
 
     test("when Accept-Encoding only allows unsupported encodings", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "br" },
       })
@@ -107,7 +107,7 @@ describe("HttpApi compression", () => {
     })
 
     test("HEAD requests", async () => {
-      await using tmp = await tmpdir({ config: fatConfig() })
+      await using tmp = await tmpdir({ config: fatConfig(), trust: true })
       const response = await app().request("/config", {
         method: "HEAD",
         headers: { "x-opencode-directory": tmp.path, "accept-encoding": "gzip" },

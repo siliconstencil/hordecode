@@ -35,20 +35,67 @@ const layer = Layer.effect(
     const summary = yield* SessionSummary.Service
     const state = yield* SessionRunState.Service
 
+    // MiMo 0.1.12 revert.ts:43 reads every agent's messages from one shared
+    // session; Hordecode subagents are child sessions, so walk descendants.
+    const descendantMessages = Effect.fnUntraced(function* (parentID: SessionID, since: number) {
+      const messages: { time: number; message: SessionV1.WithParts }[] = []
+      const seen = new Set<SessionID>()
+      const walk: (id: SessionID) => Effect.Effect<void> = (id) =>
+        Effect.gen(function* () {
+          if (seen.has(id)) return
+          seen.add(id)
+          const kids = yield* sessions.children(id).pipe(Effect.orDie)
+          for (const kid of kids) {
+            if (kid.time.created >= since) {
+              // MiMo 0.1.12 packages/opencode/src/session/revert.ts:43 reads every agent slice.
+              const list = yield* sessions.messages({ sessionID: kid.id, agentID: "*" }).pipe(Effect.orDie)
+              for (const message of list) messages.push({ time: message.info.time.created, message })
+            }
+            yield* walk(kid.id)
+          }
+        })
+      yield* walk(parentID)
+      return messages
+    })
+
+    // opencode-1.19.6 revert.ts:39 and MiMo 0.1.12 revert.ts:42 reject a revert
+    // while the addressed session is busy, but they know nothing of child
+    // sessions. A descendant turn inside the reverted range may still be
+    // writing: its patch part is written only when the turn ends, so restoring
+    // now would leave that write in the working tree. Reject busy
+    // until the in-range descendants idle, like the guard above.
+    const assertDescendantsIdle = Effect.fnUntraced(function* (parentID: SessionID, since: number) {
+      const seen = new Set<SessionID>()
+      const walk: (id: SessionID) => Effect.Effect<void, Session.BusyError> = (id) =>
+        Effect.gen(function* () {
+          if (seen.has(id)) return
+          seen.add(id)
+          const kids = yield* sessions.children(id).pipe(Effect.orDie)
+          for (const kid of kids) {
+            if (kid.time.created >= since && (yield* state.isBusy(kid.id))) {
+              yield* new Session.BusyError({ sessionID: kid.id })
+            }
+            yield* walk(kid.id)
+          }
+        })
+      yield* walk(parentID)
+    })
+
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
       yield* state.assertNotBusy(input.sessionID)
-      const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+      // MiMo 0.1.12 packages/opencode/src/session/revert.ts:43 reads every agent slice.
+      const all = yield* sessions.messages({ sessionID: input.sessionID, agentID: "*" }).pipe(Effect.orDie)
       let lastUser: SessionV1.User | undefined
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
 
       let rev: Session.Info["revert"]
-      const patches: Snapshot.Patch[] = []
+      const patches: { time: number; patch: Snapshot.Patch }[] = []
       for (const msg of all) {
         if (msg.info.role === "user") lastUser = msg.info
         const remaining = []
         for (const part of msg.parts) {
           if (rev) {
-            if (part.type === "patch") patches.push(part)
+            if (part.type === "patch") patches.push({ time: msg.info.time.created, patch: part })
             continue
           }
 
@@ -67,13 +114,33 @@ const layer = Layer.effect(
 
       if (!rev) return session
 
+      const revMessage = all.find((msg) => msg.info.id === rev.messageID)
+      const since = revMessage ? revMessage.info.time.created : 0
+      yield* assertDescendantsIdle(input.sessionID, since)
+      // MiMo 0.1.12 revert.ts:43: children created at or after the revert
+      // point belong to the reverted range; merge their patches by time.
+      const descendants = yield* descendantMessages(input.sessionID, since)
+      const treePatches = [
+        ...patches,
+        ...descendants.flatMap((entry) =>
+          entry.message.parts.flatMap((part) => (part.type === "patch" ? [{ time: entry.time, patch: part }] : [])),
+        ),
+      ]
+      treePatches.sort((a, b) => a.time - b.time)
+
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track())
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
-      yield* snap.revert(patches)
+      yield* snap.revert(treePatches.map((entry) => entry.patch))
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
-      const diffs = yield* summary.computeDiff({ messages: range })
+      // The diff must describe every file reverted above, so the addressed
+      // session's suffix is merged with the same in-range descendant messages
+      // and ordered by time.
+      const diffMessages = [...range, ...descendants.map((entry) => entry.message)].sort(
+        (a, b) => a.info.time.created - b.info.time.created,
+      )
+      const diffs = yield* summary.computeDiff({ messages: diffMessages })
       yield* storage.write(["session_diff", input.sessionID], diffs).pipe(Effect.ignore)
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
       yield* sessions.setRevert({
@@ -92,8 +159,19 @@ const layer = Layer.effect(
       yield* Effect.logInfo("unreverting", { sessionID: input.sessionID })
       yield* state.assertNotBusy(input.sessionID)
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      if (!session.revert) return session
-      if (session.revert.snapshot) yield* snap.restore(session.revert.snapshot)
+      const current = session.revert
+      if (!current) return session
+      // Unrevert restores the snapshot taken at the revert point, undoing the
+      // same descendant patches revert merged. A descendant turn inside that
+      // range may still be writing; its patch part is written only when the
+      // turn ends, so restoring now would race the live write. Reject
+      // busy until those in-range descendants idle, exactly as revert does.
+      // MiMo 0.1.12 revert.ts has no unrevert message read; read every agent slice.
+      const messages = yield* sessions.messages({ sessionID: input.sessionID, agentID: "*" }).pipe(Effect.orDie)
+      const revMessage = messages.find((msg) => msg.info.id === current.messageID)
+      const since = revMessage ? revMessage.info.time.created : 0
+      yield* assertDescendantsIdle(input.sessionID, since)
+      if (current.snapshot) yield* snap.restore(current.snapshot)
       yield* sessions.clearRevert(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
@@ -101,7 +179,8 @@ const layer = Layer.effect(
     const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
       if (!session.revert) return
       const sessionID = session.id
-      const msgs = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
+      // MiMo 0.1.12 packages/opencode/src/session/revert.ts:106 reads every agent slice.
+      const msgs = yield* sessions.messages({ sessionID, agentID: "*" }).pipe(Effect.orDie)
       const messageID = session.revert.messageID
       const index = msgs.findIndex((msg) => msg.info.id === messageID)
       const target = index < 0 ? undefined : msgs[index]

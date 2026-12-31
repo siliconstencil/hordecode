@@ -2,12 +2,16 @@
 // the palette command and the typed inline form behave identically:
 //   - askSideQuestion: a question is already typed (inline `/btw <question>`).
 //   - openSideQuestion: ask for the question first (palette / bare `/btw`).
-// Both show a busy dialog across the blocking ask, then a dismissible alert
-// with the answer. The answer never enters the conversation.
+// The ask runs in the background (no blocking dialog; the user keeps working,
+// opencode 2.5.0 tui/src/feature-plugins/prompt/btw.tsx pattern), then a
+// dismissible alert shows the answer. The answer enters the conversation only when the user picks
+// "Use in prompt" (a real task asked in /btw had no way back to the session); it is
+// placed on the prompt line for the user to edit and send, never sent on its own.
 // Reference: MiMo 0.1.16 packages/cli/src/cli/cmd/tui/ui/dialog-prompt.tsx:120-215
 // and packages/cli/src/cli/cmd/tui/routes/session/index.tsx:694-745.
 import { createSignal } from "solid-js"
 import { DialogAlert } from "../ui/dialog-alert"
+import { DialogConfirm } from "../ui/dialog-confirm"
 import { DialogPrompt } from "../ui/dialog-prompt"
 import type { DialogContext } from "../ui/dialog"
 
@@ -81,44 +85,46 @@ export type SideQuestionInput = {
   busyText?: string
   placeholder?: string
   onError?: (message: string) => void
+  /** Called when the background ask starts, e.g. a toast "keep working". */
+  onStart?: (question: string) => void
+  /** 11q: put the question and answer on the main prompt line (not sent). */
+  onHandoff?: (question: string, answer: string) => void
+}
+
+/** Prompt text for a handed-off side answer; the user edits and sends it. */
+export function btwHandoffText(question: string, answer: string) {
+  return `Side question I asked: ${question}\n\nAnswer I got:\n${answer}\n\n`
 }
 
 function unavailable(input: SideQuestionInput) {
   return DialogAlert.show(input.dialog, BTW_SLASH, BTW_NO_SESSION)
 }
 
-async function finish(input: SideQuestionInput, result: AskResult, active: () => boolean) {
+async function finish(input: SideQuestionInput, result: AskResult, active: () => boolean, question: string) {
   if (!active()) return
   if (!result.ok) {
     input.dialog.clear()
     input.onError?.(result.error)
     return
   }
-  await DialogAlert.show(input.dialog, BTW_SLASH, result.answer)
+  if (!input.onHandoff) {
+    await DialogAlert.show(input.dialog, BTW_SLASH, result.answer)
+    return
+  }
+  const use = await DialogConfirm.show(input.dialog, BTW_SLASH, result.answer, "close", "use in prompt", "cancel")
+  // Enter keeps closing the answer as before; taking it to the prompt is a deliberate choice.
+  if (use === true) input.onHandoff(question, result.answer)
 }
 
-/** Inline form: the question is already on the prompt line. */
+/** Inline form: the question is already on the prompt line. Runs in the background. */
 export function askSideQuestion(input: SideQuestionInput & { question: string }): Promise<void> {
   const question = input.question.trim()
   if (!input.sessionID) return unavailable(input)
   if (isBtwQuestionRefused(question)) return openSideQuestion(input)
-  return new Promise<void>((resolve) => {
-    let dismissed = false
-    const active = () => !dismissed
-    input.dialog.replace(
-      () => (
-        <DialogPrompt title={BTW_SLASH} value={question} busy={true} busyText={input.busyText ?? BTW_DEFAULT_BUSY} />
-      ),
-      () => {
-        dismissed = true
-        resolve()
-      },
-    )
-    void requestAnswer({ ...input, sessionID: input.sessionID!, question }).then(async (result) => {
-      await finish(input, result, active)
-      resolve()
-    })
-  })
+  input.onStart?.(question)
+  return requestAnswer({ ...input, sessionID: input.sessionID!, question }).then((result) =>
+    finish(input, result, () => true, question),
+  )
 }
 
 /** Palette / bare `/btw`: ask for the question, then keep the same dialog busy. */
@@ -142,9 +148,11 @@ export function openSideQuestion(input: SideQuestionInput): Promise<void> {
               resolve()
               return
             }
-            setBusy(true)
+            // Close the prompt and answer in the background.
+            input.dialog.clear()
+            input.onStart?.(question)
             void requestAnswer({ ...input, sessionID: input.sessionID!, question }).then(async (result) => {
-              await finish(input, result, active)
+              await finish(input, result, () => true, question)
               resolve()
             })
           }}

@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
+import path from "path"
 import { asc } from "drizzle-orm"
 import { Effect } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
@@ -12,6 +13,7 @@ import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionTable, TodoTable } from "@opencode-ai/core/session/sql"
 import { SessionTodo } from "@opencode-ai/core/session/todo"
 import { testEffect } from "./lib/effect"
+import { tmpdir } from "./fixture/tmpdir"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node, SessionTodo.node])))
 const sessionID = SessionV2.ID.make("ses_todo_test")
@@ -91,4 +93,50 @@ describe("SessionTodo", () => {
       ])
     }),
   )
+
+  test("survives a reopened SQLite database", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "todo.sqlite")
+    const appLayer = () =>
+      AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node, SessionTodo.node]), [
+        [Database.node, Database.layerFromPath(file)],
+      ])
+    const seed = Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: Project.ID.global,
+          slug: "todo",
+          directory: "/project",
+          title: "todo",
+          version: "test",
+        })
+        .run()
+        .pipe(Effect.orDie)
+    })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* seed
+        const todos = yield* SessionTodo.Service
+        yield* todos.update({
+          sessionID,
+          todos: [{ content: "persisted", status: "in_progress", priority: "high" }],
+        })
+      }).pipe(Effect.provide(appLayer())),
+    )
+    const reopened = await Effect.runPromise(
+      Effect.gen(function* () {
+        const todos = yield* SessionTodo.Service
+        return yield* todos.get(sessionID)
+      }).pipe(Effect.provide(appLayer())),
+    )
+    expect(reopened).toEqual([{ content: "persisted", status: "in_progress", priority: "high" }])
+  })
 })

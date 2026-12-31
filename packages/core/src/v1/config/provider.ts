@@ -146,5 +146,11 @@ export const Info = Schema.Struct({
     ),
   ),
   models: Schema.optional(Schema.Record(Schema.String, Model)),
+  // MiMo 0.1.12 config/provider.ts:120. Was only in the unmounted twin
+  // core/src/config/provider.ts:98.
+  only_configured_models: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When true, show only the models listed in this provider's `models` map and hide the rest of the catalog (acts as an implicit whitelist). Defaults to false: `models` only augments/overrides the catalog without filtering it.",
+  }),
 }).annotate({ identifier: "ProviderConfig" })
 export type Info = Schema.Schema.Type<typeof Info>

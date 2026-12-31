@@ -2,38 +2,12 @@ import { BusEvent } from "@opencode-ai/bus/bus-event"
 import { SessionID, MessageID, PartID } from "./schema"
 import z from "zod"
 import { NamedError } from "@opencode-ai/shared/util/error"
-import {
-  APICallError,
-  convertToModelMessages,
-  LoadAPIKeyError,
-  RetryError,
-  type ModelMessage,
-  type UIMessage,
-} from "ai"
-import { LSP } from "../lsp"
 import { Snapshot } from "@opencode-ai/core/snapshot"
-import { SyncEvent } from "@opencode-ai/core/sync/index"
 import { Database, NotFoundError, and, desc, eq, inArray, lt, or } from "@opencode-ai/core/storage"
 import { MessageTable, PartTable, SessionTable } from "./session.sql"
-import { ProviderError } from "../provider/index"
-import { iife } from "../util/iife"
-import { errorMessage } from "../util/error"
-import { isMedia } from "@opencode-ai/core/util/media"
-import type { SystemError } from "bun"
-import type { Provider } from "../provider/index"
+import { ColdStorage } from "../database/cold"
 import { ModelID, ProviderID } from "../provider/schema"
 import { Effect } from "effect"
-import { EffectLogger } from "@opencode-ai/core/effect"
-
-/** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
-interface FetchDecompressionError extends Error {
-  code: "ZlibError"
-  errno: number
-  path: string
-}
-
-export const SYNTHETIC_ATTACHMENT_PROMPT = "Attached image(s) from tool result:"
-export { isMedia }
 
 export const OutputLengthError = NamedError.create("MessageOutputLengthError", z.object({}))
 export const AbortedError = NamedError.create("MessageAbortedError", z.object({ message: z.string() }))
@@ -500,57 +474,6 @@ export const Info = z.discriminatedUnion("role", [User, Assistant]).meta({
 })
 export type Info = z.infer<typeof Info>
 
-export const Event = {
-  Updated: SyncEvent.define({
-    type: "message.updated",
-    version: 1,
-    aggregate: "sessionID",
-    schema: z.object({
-      sessionID: SessionID.zod,
-      info: Info,
-    }),
-  }),
-  Removed: SyncEvent.define({
-    type: "message.removed",
-    version: 1,
-    aggregate: "sessionID",
-    schema: z.object({
-      sessionID: SessionID.zod,
-      messageID: MessageID.zod,
-    }),
-  }),
-  PartUpdated: SyncEvent.define({
-    type: "message.part.updated",
-    version: 1,
-    aggregate: "sessionID",
-    schema: z.object({
-      sessionID: SessionID.zod,
-      part: Part,
-      time: z.number(),
-    }),
-  }),
-  PartDelta: BusEvent.define(
-    "message.part.delta",
-    z.object({
-      sessionID: SessionID.zod,
-      messageID: MessageID.zod,
-      partID: PartID.zod,
-      field: z.string(),
-      delta: z.string(),
-    }),
-  ),
-  PartRemoved: SyncEvent.define({
-    type: "message.part.removed",
-    version: 1,
-    aggregate: "sessionID",
-    schema: z.object({
-      sessionID: SessionID.zod,
-      messageID: MessageID.zod,
-      partID: PartID.zod,
-    }),
-  }),
-}
-
 export const WithParts = z.object({
   info: Info,
   parts: z.array(Part),
@@ -617,325 +540,9 @@ function hydrate(rows: (typeof MessageTable.$inferSelect)[]) {
   }))
 }
 
-function providerMeta(metadata: Record<string, any> | undefined) {
-  if (!metadata) return undefined
-  const { providerExecuted: _, ...rest } = metadata
-  return Object.keys(rest).length > 0 ? rest : undefined
-}
-
-export const toModelMessagesEffect = Effect.fnUntraced(function* (
-  input: WithParts[],
-  model: Provider.Model,
-  options?: { stripMedia?: boolean },
-) {
-  const result: UIMessage[] = []
-  const toolNames = new Set<string>()
-  const supportsMediaInToolResults = (() => {
-    if (model.api.npm === "@ai-sdk/anthropic") return true
-    if (model.api.npm === "@ai-sdk/amazon-bedrock") return true
-    if (model.api.npm === "@ai-sdk/google-vertex/anthropic") return true
-    if (model.api.npm === "@ai-sdk/google") {
-      const id = model.api.id.toLowerCase()
-      return id.includes("gemini-3") && !id.includes("gemini-2")
-    }
-    return false
-  })()
-
-  const toModelOutput = (options: { toolCallId: string; input: unknown; output: unknown }) => {
-    const output = options.output
-    if (typeof output === "string") {
-      return { type: "text", value: output }
-    }
-
-    if (typeof output === "object") {
-      const outputObject = output as {
-        text: string
-        attachments?: Array<{ mime: string; url: string; filename?: string }>
-      }
-      const attachments = (outputObject.attachments ?? []).filter((attachment) => {
-        return attachment.url.startsWith("data:") && attachment.url.includes(",")
-      })
-
-      return {
-        type: "content",
-        value: [
-          { type: "text", text: outputObject.text },
-          ...attachments.map((attachment) => ({
-            type: "media",
-            mediaType: attachment.mime,
-            data: iife(() => {
-              const commaIndex = attachment.url.indexOf(",")
-              return commaIndex === -1 ? attachment.url : attachment.url.slice(commaIndex + 1)
-            }),
-          })),
-        ],
-      }
-    }
-
-    return { type: "json", value: output as never }
-  }
-
-  for (const msg of input) {
-    if (msg.parts.length === 0) continue
-
-    if (msg.info.role === "user") {
-      const userMessage: UIMessage = {
-        id: msg.info.id,
-        role: "user",
-        parts: [],
-      }
-      for (const msgPart of msg.parts) {
-        if (msgPart.type === "text" && !msgPart.ignored && msgPart.text !== "")
-          userMessage.parts.push({
-            type: "text",
-            text: msgPart.text,
-          })
-        if (msgPart.type === "file" && msgPart.mime !== "text/plain" && msgPart.mime !== "application/x-directory") {
-          if (options?.stripMedia && isMedia(msgPart.mime)) {
-            userMessage.parts.push({
-              type: "text",
-              text: `[Attached ${msgPart.mime}: ${msgPart.filename ?? "file"}]`,
-            })
-          } else {
-            userMessage.parts.push({
-              type: "file",
-              url: msgPart.url,
-              mediaType: msgPart.mime,
-              filename: msgPart.filename,
-            })
-          }
-        }
-
-        if (msgPart.type === "checkpoint") {
-          userMessage.parts.push({
-            type: "text" as const,
-            text: "Summary of previous conversation from checkpoint files:",
-          })
-        }
-        if (msgPart.type === "compaction") {
-          userMessage.parts.push({
-            type: "text" as const,
-            text: "Summary of previous conversation:",
-          })
-        }
-        if (msgPart.type === "subtask") {
-          userMessage.parts.push({
-            type: "text",
-            text: "The following tool was executed by the user",
-          })
-        }
-      }
-      if (userMessage.parts.length > 0) result.push(userMessage)
-    }
-
-    if (msg.info.role === "assistant") {
-      const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
-      const media: Array<{ mime: string; url: string; filename?: string }> = []
-
-      if (
-        msg.info.error &&
-        !(
-          AbortedError.isInstance(msg.info.error) &&
-          msg.parts.some((msgPart) => msgPart.type !== "step-start" && msgPart.type !== "reasoning")
-        )
-      ) {
-        continue
-      }
-      const assistantMessage: UIMessage = {
-        id: msg.info.id,
-        role: "assistant",
-        parts: [],
-      }
-      for (const msgPart of msg.parts) {
-        if (msgPart.type === "text")
-          assistantMessage.parts.push({
-            type: "text",
-            text: msgPart.text,
-            ...(differentModel ? {} : { providerMetadata: msgPart.metadata }),
-          })
-        if (msgPart.type === "step-start")
-          assistantMessage.parts.push({
-            type: "step-start",
-          })
-        if (msgPart.type === "tool") {
-          toolNames.add(msgPart.tool)
-          if (msgPart.state.status === "completed") {
-            const outputText = msgPart.state.time.compacted
-              ? "[Old tool result content cleared]"
-              : msgPart.state.output
-            const attachments =
-              msgPart.state.time.compacted || options?.stripMedia ? [] : (msgPart.state.attachments ?? [])
-
-            const mediaAttachments = attachments.filter((a) => isMedia(a.mime))
-            const nonMediaAttachments = attachments.filter((a) => !isMedia(a.mime))
-            if (!supportsMediaInToolResults && mediaAttachments.length > 0) {
-              media.push(...mediaAttachments)
-            }
-            const finalAttachments = supportsMediaInToolResults ? attachments : nonMediaAttachments
-
-            const output =
-              finalAttachments.length > 0
-                ? {
-                    text: outputText,
-                    attachments: finalAttachments,
-                  }
-                : outputText
-
-            assistantMessage.parts.push({
-              type: ("tool-" + msgPart.tool) as `tool-${string}`,
-              state: "output-available",
-              toolCallId: msgPart.callID,
-              input: msgPart.state.input,
-              output,
-              ...(msgPart.metadata?.providerExecuted ? { providerExecuted: true } : {}),
-              ...(differentModel ? {} : { callProviderMetadata: providerMeta(msgPart.metadata) }),
-            })
-          }
-          if (msgPart.state.status === "error") {
-            const output =
-              msgPart.state.metadata?.interrupted === true ? msgPart.state.metadata.output : undefined
-            if (typeof output === "string") {
-              assistantMessage.parts.push({
-                type: ("tool-" + msgPart.tool) as `tool-${string}`,
-                state: "output-available",
-                toolCallId: msgPart.callID,
-                input: msgPart.state.input,
-                output,
-                ...(msgPart.metadata?.providerExecuted ? { providerExecuted: true } : {}),
-                ...(differentModel ? {} : { callProviderMetadata: providerMeta(msgPart.metadata) }),
-              })
-            } else {
-              assistantMessage.parts.push({
-                type: ("tool-" + msgPart.tool) as `tool-${string}`,
-                state: "output-error",
-                toolCallId: msgPart.callID,
-                input: msgPart.state.input,
-                errorText: msgPart.state.error,
-                ...(msgPart.metadata?.providerExecuted ? { providerExecuted: true } : {}),
-                ...(differentModel ? {} : { callProviderMetadata: providerMeta(msgPart.metadata) }),
-              })
-            }
-          }
-          if (msgPart.state.status === "pending" || msgPart.state.status === "running")
-            assistantMessage.parts.push({
-              type: ("tool-" + msgPart.tool) as `tool-${string}`,
-              state: "output-error",
-              toolCallId: msgPart.callID,
-              input: msgPart.state.input,
-              errorText: "[Tool execution was interrupted]",
-              ...(msgPart.metadata?.providerExecuted ? { providerExecuted: true } : {}),
-              ...(differentModel ? {} : { callProviderMetadata: providerMeta(msgPart.metadata) }),
-            })
-        }
-        if (msgPart.type === "reasoning") {
-          assistantMessage.parts.push({
-            type: "reasoning",
-            text: msgPart.text,
-            ...(differentModel ? {} : { providerMetadata: msgPart.metadata }),
-          })
-        }
-      }
-      if (assistantMessage.parts.length > 0) {
-        result.push(assistantMessage)
-        if (media.length > 0) {
-          result.push({
-            id: MessageID.ascending(),
-            role: "user",
-            parts: [
-              {
-                type: "text" as const,
-                text: SYNTHETIC_ATTACHMENT_PROMPT,
-              },
-              ...media.map((attachment) => ({
-                type: "file" as const,
-                url: attachment.url,
-                mediaType: attachment.mime,
-                filename: attachment.filename,
-              })),
-            ],
-          })
-        }
-      }
-    }
-  }
-
-  const tools = Object.fromEntries(Array.from(toolNames).map((toolName) => [toolName, { toModelOutput }]))
-
-  // P196: opencode v1.19.6 packages/opencode/src/session/message-v2.ts:424-434
-  return boundImages(
-    yield* Effect.promise(() =>
-      convertToModelMessages(
-        result.filter((msg) => msg.parts.some((msgPart) => msgPart.type !== "step-start")),
-        {
-          //@ts-expect-error (convertToModelMessages expects a ToolSet but only actually needs tools[name]?.toModelOutput)
-          tools,
-        },
-      ),
-    ),
-  )
-})
-
-// P196: opencode v1.19.6 packages/opencode/src/session/message-v2.ts:49-53
-const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
-const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
-const IMAGE_REMOVED =
-  "[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]"
-
-// P196: opencode v1.19.6 packages/opencode/src/session/message-v2.ts:445-499
-export function boundImages(messages: ModelMessage[]) {
-  const sizes: number[] = []
-  replaceImages(messages, (bytes) => {
-    sizes.push(bytes)
-    return false
-  })
-  let cut = 0
-  let kept = 0
-  for (const size of sizes) {
-    kept += size
-    if (kept <= IMAGE_BYTES_TRIGGER) continue
-    while (kept > IMAGE_BYTES_TARGET) kept -= sizes[cut++]!
-  }
-  if (cut === 0) return messages
-
-  let index = 0
-  return replaceImages(messages, () => index++ < cut)
-}
-
-function replaceImages(messages: ModelMessage[], remove: (bytes: number) => boolean) {
-  const isImage = (mime: string | undefined) => mime?.toLowerCase().startsWith("image/") ?? false
-  const placeholder = () => ({ type: "text" as const, text: IMAGE_REMOVED })
-  return messages.map((message) => {
-    if (typeof message.content === "string") return message
-    const parts: Exclude<ModelMessage["content"], string>[number][] = message.content
-    const content = parts.map((part) => {
-      if (part.type === "image") return remove(inlineBytes(part.image)) ? placeholder() : part
-      if (part.type === "file") return isImage(part.mediaType) && remove(inlineBytes(part.data)) ? placeholder() : part
-      if (part.type !== "tool-result" || part.output.type !== "content") return part
-      const output = part.output
-      const value = output.value.map((item) =>
-        "data" in item && isImage(item.mediaType) && remove(item.data.length) ? placeholder() : item,
-      )
-      return value.every((item, i) => item === output.value[i]) ? part : { ...part, output: { ...output, value } }
-    })
-    return content.every((part, i) => part === parts[i]) ? message : ({ ...message, content } as ModelMessage)
-  })
-}
-
-function inlineBytes(data: string | URL | Uint8Array | ArrayBuffer) {
-  if (data instanceof URL) return 0
-  if (typeof data === "string") return data.length
-  return data.byteLength
-}
-
-export function toModelMessages(
-  input: WithParts[],
-  model: Provider.Model,
-  options?: { stripMedia?: boolean },
-): Promise<ModelMessage[]> {
-  return Effect.runPromise(toModelMessagesEffect(input, model, options).pipe(Effect.provide(EffectLogger.layer)))
-}
-
 export function page(input: { sessionID: SessionID; limit: number; before?: string; agentID?: string }) {
+  // Fork addition: upstream opencode v1.19.6 has no cold storage; restore on open.
+  ColdStorage.ensureHotOrThrow(Database.Path, input.sessionID)
   const before = input.before ? cursor.decode(input.before) : undefined
   const agentClause =
     input.agentID === "*"
@@ -968,7 +575,9 @@ export function page(input: { sessionID: SessionID; limit: number; before?: stri
 
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
-  const items = hydrate(slice)
+  const first = hydrate(slice)
+  // Second check after the read: a mover's marker commits before any delete.
+  const items = ColdStorage.ensureHotOrThrow(Database.Path, input.sessionID)?.restored ? hydrate(slice) : first
   items.reverse()
   const tail = slice.at(-1)
   return {
@@ -1022,21 +631,45 @@ export function get(input: { sessionID: SessionID; messageID: MessageID }): With
   }
 }
 
-export function filterCompacted(msgs: Iterable<WithParts>) {
+/**
+ * The history the checkpoint writer reads, oldest first. A checkpoint message ends it, and so does a compaction with a
+ * finished summary, after the tail it kept (the rule of packages/opencode/src/session/message-v2.ts; that one also puts
+ * the messages in model order). `until` is the last message the writer has covered: when it lies before the compaction,
+ * the history goes back to it, because nothing in between was written to the checkpoint yet.
+ * MiMo v0.1.12 session/message-v2.ts:1067 stops at every compaction: there a compaction writes a checkpoint.
+ */
+export function filterCompacted(msgs: Iterable<WithParts>, options?: { until?: string | undefined }) {
   const result = [] as WithParts[]
+  const finished = new Set<string>()
+  let covered = !options?.until
+  let tail: string | undefined
+  let end: number | undefined
   for (const msg of msgs) {
     result.push(msg)
-    if (msg.info.role === "user" && msg.parts.some((p) => p.type === "checkpoint" || p.type === "compaction")) break
+    const info = msg.info
+    if (info.role === "user" && msg.parts.some((p) => p.type === "checkpoint")) {
+      covered = true
+      break
+    }
+    if (info.id === options?.until) covered = true
+    if (end === undefined && tail === undefined && info.role === "user" && finished.has(info.id)) {
+      const compaction = msg.parts.find((p): p is CompactionPart => p.type === "compaction")
+      if (compaction) tail = compaction.tail_start_id ?? info.id
+    }
+    if (end === undefined && tail === info.id) end = result.length
+    if (end !== undefined && covered) break
+    if (info.role === "assistant" && info.parentID && info.summary && info.finish && !info.error) finished.add(info.parentID)
   }
+  if (!covered && end !== undefined) result.length = end
   result.reverse()
   return result
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (
   sessionID: SessionID,
-  options?: { contextFrom?: SessionID; contextWatermark?: MessageID; agentID?: string },
+  options?: { contextFrom?: SessionID; contextWatermark?: MessageID; agentID?: string; until?: MessageID | undefined },
 ) {
-  const ownMessages = filterCompacted(stream(sessionID, { agentID: options?.agentID }))
+  const ownMessages = filterCompacted(stream(sessionID, { agentID: options?.agentID }), { until: options?.until })
 
   if (!options?.contextFrom) return ownMessages
 
@@ -1052,130 +685,5 @@ export const filterCompactedEffect = Effect.fnUntraced(function* (
 
   return [...parentFiltered, ...ownMessages]
 })
-
-// Same rule as packages/opencode/src/session/message-v2.ts (hasSubstantiveContent).
-export function hasSubstantiveContent(parts: readonly Part[]): boolean {
-  return parts.some((p) => {
-    if (p.type === "text" && !p.ignored && p.text.length > 0) return true
-    if (p.type === "file" && p.mime !== "text/plain" && p.mime !== "application/x-directory") return true
-    if (p.type === "checkpoint" || p.type === "compaction" || p.type === "subtask") return true
-    return false
-  })
-}
-
-export function fromError(
-  e: unknown,
-  ctx: { providerID: ProviderID; aborted?: boolean },
-): NonNullable<Assistant["error"]> {
-  switch (true) {
-    case e instanceof DOMException && e.name === "AbortError":
-      return new AbortedError(
-        { message: e.message },
-        {
-          cause: e,
-        },
-      ).toObject()
-    case RetryError.isInstance(e): {
-      const inner = e.lastError ?? e.errors[e.errors.length - 1]
-      if (inner !== undefined && inner !== e) return fromError(inner, ctx)
-      return new APIError(
-        { message: e.message, isRetryable: true },
-        { cause: e },
-      ).toObject()
-    }
-    case OutputLengthError.isInstance(e):
-      return e
-    case LoadAPIKeyError.isInstance(e):
-      return new AuthError(
-        {
-          providerID: ctx.providerID,
-          message: e.message,
-        },
-        { cause: e },
-      ).toObject()
-    case (e as SystemError)?.code === "ECONNRESET":
-      return new APIError(
-        {
-          message: "Connection reset by server",
-          isRetryable: true,
-          metadata: {
-            code: (e as SystemError).code ?? "",
-            syscall: (e as SystemError).syscall ?? "",
-            message: (e as SystemError).message ?? "",
-          },
-        },
-        { cause: e },
-      ).toObject()
-    case e instanceof Error && (e as FetchDecompressionError).code === "ZlibError":
-      if (ctx.aborted) {
-        return new AbortedError({ message: e.message }, { cause: e }).toObject()
-      }
-      return new APIError(
-        {
-          message: "Response decompression failed",
-          isRetryable: true,
-          metadata: {
-            code: (e as FetchDecompressionError).code,
-            message: e.message,
-          },
-        },
-        { cause: e },
-      ).toObject()
-    case APICallError.isInstance(e):
-      const parsed = ProviderError.parseAPICallError({
-        providerID: ctx.providerID,
-        error: e,
-      })
-      if (parsed.type === "context_overflow") {
-        return new ContextOverflowError(
-          {
-            message: parsed.message,
-            responseBody: parsed.responseBody,
-          },
-          { cause: e },
-        ).toObject()
-      }
-
-      return new APIError(
-        {
-          message: parsed.message,
-          statusCode: parsed.statusCode,
-          isRetryable: parsed.isRetryable,
-          responseHeaders: parsed.responseHeaders,
-          responseBody: parsed.responseBody,
-          metadata: parsed.metadata,
-        },
-        { cause: e },
-      ).toObject()
-    case e instanceof Error:
-      return new NamedError.Unknown({ message: errorMessage(e) }, { cause: e }).toObject()
-    default:
-      try {
-        const parsed = ProviderError.parseStreamError(e)
-        if (parsed) {
-          if (parsed.type === "context_overflow") {
-            return new ContextOverflowError(
-              {
-                message: parsed.message,
-                responseBody: parsed.responseBody,
-              },
-              { cause: e },
-            ).toObject()
-          }
-          return new APIError(
-            {
-              message: parsed.message,
-              isRetryable: parsed.isRetryable,
-              responseBody: parsed.responseBody,
-            },
-            {
-              cause: e,
-            },
-          ).toObject()
-        }
-      } catch {}
-      return new NamedError.Unknown({ message: JSON.stringify(e) }, { cause: e }).toObject()
-  }
-}
 
 export * as MessageV2 from "./message-v2"

@@ -46,8 +46,8 @@ function View(props: { api: TuiPluginApi }) {
               <i>{item.error}</i>
             </Match>
             <Match when={item.status === "disabled"}>Disabled</Match>
-            <Match when={(item.status as string) === "pending"}>
-              <span style={{ fg: theme().warning }}>Pending approval</span>
+            <Match when={item.status === "pending"}>
+              <span style={{ fg: theme().warning }}>Connecting</span>
             </Match>
             <Match when={item.status === "needs_auth"}>Needs auth</Match>
             <Match when={item.status === "needs_client_registration"}>Needs client ID</Match>

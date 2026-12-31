@@ -163,6 +163,11 @@ describe("supervisor tool provider lock", () => {
         expect(text).toContain("anthropic/claude-haiku-4-5")
         expect(text).toContain("minimax/MiniMax-M3")
         expect(text).toContain('"supervisor.allow_cross_provider_models"')
+        // One clean refusal: no schema-failure framing, no doubled period.
+        expect(text).toContain('runs on "minimax"')
+        expect(text).not.toContain("Please rewrite the input")
+        expect(text).not.toContain("expected schema")
+        expect(text).not.toContain("..")
       }
     }),
   )
@@ -227,7 +232,10 @@ describe("session create provider lock", () => {
       expect(Exit.isFailure(exit)).toBe(true)
       expect(spawnCallCount).toBe(0)
       if (Exit.isFailure(exit)) {
-        expect(Cause.pretty(exit.cause)).toContain("minimax/MiniMax-M3")
+        const text = Cause.pretty(exit.cause)
+        expect(text).toContain("minimax/MiniMax-M3")
+        expect(text).not.toContain("Please rewrite the input")
+        expect(text).not.toContain("..")
       }
     }),
   )

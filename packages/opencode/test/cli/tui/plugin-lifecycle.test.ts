@@ -229,3 +229,57 @@ test(
   },
   { timeout: 15000 },
 )
+
+test(
+  "bounds total teardown and names the plugin that stalled",
+  async () => {
+    await using tmp = await tmpdir({
+      trust: true,
+      init: async (dir) => {
+        const file = path.join(dir, "slow-plugin.ts")
+        const spec = pathToFileURL(file).href
+        const source = [
+          "export default {",
+          '  id: "demo.slow",',
+          "  tui: async (api) => {",
+          "    api.lifecycle.onDispose(() => new Promise(() => {}))",
+          "  },",
+          "}",
+        ].join("\n")
+        await Bun.write(file, source)
+        return { spec }
+      },
+    })
+
+    const { config, restore } = mockTuiRuntime(tmp.path, [tmp.extra.spec])
+    const err = spyOn(console, "error").mockImplementation(() => {})
+
+    try {
+      await TuiPluginRuntime.init({ api: createTuiPluginApi(), config, disposeTimeoutMs: 120 })
+      const started = Date.now()
+      await TuiPluginRuntime.dispose(40)
+      const elapsed = Date.now() - started
+
+      expect(elapsed).toBeLessThan(500)
+      const hit = err.mock.calls.find(
+        (item) =>
+          typeof item[0] === "string" &&
+          item[0].includes("timed out disposing tui plugin") &&
+          typeof item[1] === "object" &&
+          item[1] !== null &&
+          "id" in item[1] &&
+          item[1].id === "demo.slow" &&
+          "timeout" in item[1] &&
+          item[1].timeout === 40,
+      )
+      expect(hit).toBeDefined()
+      // Let the inner per-plugin timeout settle before restoring console.error.
+      await Bun.sleep(150)
+    } finally {
+      await TuiPluginRuntime.dispose()
+      err.mockRestore()
+      restore()
+    }
+  },
+  { timeout: 15000 },
+)

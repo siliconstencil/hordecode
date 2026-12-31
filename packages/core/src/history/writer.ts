@@ -1,6 +1,5 @@
 import { Context, Effect, Layer, Queue } from "effect"
 import { Database } from "../storage"
-import { Bus } from "@opencode-ai/bus"
 import { EventV2 } from "../event"
 import { SessionV1 } from "../v1/session"
 import { MessageV2 } from "../session/message-v2"
@@ -23,11 +22,10 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/History.Writer") {}
 
-export const layer: Layer.Layer<Service, never, Config.Service | Bus.Service | EventV2.Service> = Layer.effect(
+export const layer: Layer.Layer<Service, never, Config.Service | EventV2.Service> = Layer.effect(
   Service,
   Effect.gen(function* () {
     const cfg = yield* Config.Service
-    const bus = yield* Bus.Service
     const events = yield* EventV2.Service
 
     const state = yield* InstanceState.make<{ started: boolean }>(
@@ -37,30 +35,34 @@ export const layer: Layer.Layer<Service, never, Config.Service | Bus.Service | E
         const enabled = new Set<Kind>(kinds as readonly Kind[])
         if (enabled.size === 0) return { started: true }
 
-        const queue = yield* Queue.unbounded<Job>()
+        const queue = yield* Queue.bounded<Job>(1024)
         const resolver = makeResolver()
+        const recent = new Map<string, number>()
+        let lastDropLog = 0
+        const offer = (key: string, job: Job) => {
+          const now = performance.now()
+          if (now - (recent.get(key) ?? -Infinity) < 100) return
+          recent.set(key, now)
+          if (recent.size > 1024) {
+            const oldest = recent.keys().next().value
+            if (oldest !== undefined) recent.delete(oldest)
+          }
+          if (Queue.offerUnsafe(queue, job)) return
+          if (now - lastDropLog < 1000) return
+          lastDropLog = now
+          log.error("write queue full, dropped history job", { key, depth: 1024 })
+        }
 
-        yield* bus.subscribeCallback(MessageV2.Event.PartUpdated, (evt) => {
-          const p = evt.properties as { part: MessageV2.Part; time: number }
-          Queue.offerUnsafe(queue, { type: "upsert", part: p.part, time: p.time })
-        })
-        yield* bus.subscribeCallback(MessageV2.Event.PartRemoved, (evt) => {
-          const p = evt.properties as { partID: string }
-          Queue.offerUnsafe(queue, { type: "delete", partID: p.partID })
-        })
-        // FORK_DELTA: MiMo v0.1.18 history/writer.ts:31-38 has a single Bus.
-        // The live engine publishes SessionV1 events through EventV2, so the
-        // legacy Bus subscription never sees a live prompt; mirror the v1
-        // PartUpdated/PartRemoved payloads into the same queue.
+        // MiMo v0.1.18 history/writer.ts:31-38 listens on its Bus; sessions here publish through EventV2.
         const unsubscribe = yield* events.listen((event) =>
           Effect.sync(() => {
             if (event.type === SessionV1.Event.PartUpdated.type) {
               const data = event.data as { part: MessageV2.Part; time: number }
-              Queue.offerUnsafe(queue, { type: "upsert", part: data.part, time: data.time })
+              offer(`upsert:${data.part.id}:${data.time}`, { type: "upsert", part: data.part, time: data.time })
             }
             if (event.type === SessionV1.Event.PartRemoved.type) {
               const data = event.data as { partID: string }
-              Queue.offerUnsafe(queue, { type: "delete", partID: data.partID })
+              offer(`delete:${data.partID}`, { type: "delete", partID: data.partID })
             }
           }),
         )
@@ -71,7 +73,7 @@ export const layer: Layer.Layer<Service, never, Config.Service | Bus.Service | E
             const job = yield* Queue.take(queue)
             yield* handle(job, resolver, enabled).pipe(
               Effect.catchCause((cause) =>
-                Effect.sync(() => log.warn("write failed", { cause: String(cause) })),
+                Effect.sync(() => log.error("history write failed", { cause: String(cause) })),
               ),
             )
           }),
@@ -91,7 +93,13 @@ export const layer: Layer.Layer<Service, never, Config.Service | Bus.Service | E
 
 function handle(job: Job, resolver: Resolver, enabled: ReadonlySet<Kind>) {
   if (job.type === "delete") {
-    return Effect.sync(() => Database.use((db) => deleteHistoryRows(db, job.partID)))
+    // MiMo v0.1.18
+    // history/writer.ts:57-95 writes through synchronous Database.use; that
+    // native busy wait blocked the JS thread for the full 5 s lock and delayed
+    // SIGINT. Use the yielding legacy retry already used by backfill.
+    return Effect.promise(() =>
+      Database.transactionAsync((tx) => deleteHistoryRows(tx, job.partID), { label: "history.writer" }),
+    )
   }
   return Effect.gen(function* () {
     const part = job.part
@@ -100,18 +108,23 @@ function handle(job: Job, resolver: Resolver, enabled: ReadonlySet<Kind>) {
     if (!extracted) return
     const projectID = yield* resolver.projectID(part.sessionID)
 
-    Database.use((db) =>
-      upsertHistoryBody(db, {
-        part_id: part.id,
-        session_id: part.sessionID,
-        message_id: part.messageID,
-        project_id: projectID,
-        kind: extracted.kind,
-        tool_name: extracted.tool_name,
-        body: extracted.body,
-        body_idx: extracted.body_idx,
-        time_created: job.time,
-      }),
+    yield* Effect.promise(() =>
+      Database.transactionAsync(
+        (tx) => {
+          upsertHistoryBody(tx, {
+            part_id: part.id,
+            session_id: part.sessionID,
+            message_id: part.messageID,
+            project_id: projectID,
+            kind: extracted.kind,
+            tool_name: extracted.tool_name,
+            body: extracted.body,
+            body_idx: extracted.body_idx,
+            time_created: job.time,
+          })
+        },
+        { label: "history.writer" },
+      ),
     )
   })
 }

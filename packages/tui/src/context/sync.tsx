@@ -1,3 +1,6 @@
+import { CHILD_SESSION_WINDOW, keepOpenSessions, mergeSessionWindows } from "./session-window"
+import { loadDescendantRows } from "./descendant-rows"
+import type { CronSidebarItem } from "../feature-plugins/sidebar/cron-status"
 import type {
   Message,
   Agent,
@@ -20,7 +23,7 @@ import type {
   SnapshotFileDiff,
   ConsoleState,
 } from "@opencode-ai/sdk/v2"
-import { createStore, produce, reconcile } from "solid-js/store"
+import { createStore, produce, reconcile, unwrap } from "solid-js/store"
 import { useProject } from "./project"
 import { useEvent } from "./event"
 import { useSDK } from "./sdk"
@@ -28,7 +31,8 @@ import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
-import { batch, onMount } from "solid-js"
+import { batch, onCleanup, onMount } from "solid-js"
+import { dedupeSupervisors, refreshedSupervisorLists } from "./supervisor-rows"
 import { useToast } from "../ui/toast"
 import {
   countsRefreshReason,
@@ -36,6 +40,17 @@ import {
   parseSessionCounts,
   type SessionCounts,
 } from "../util/session-counts"
+
+type TuiSidebarContractSync = {
+  id: string
+  objective: string
+  status: string
+  reason?: string
+  passed: number
+  total: number
+  reentries: number
+  unattended: boolean
+}
 
 type TuiSidebarGoalSync = {
   condition?: string
@@ -121,6 +136,25 @@ export function selectMessages<M extends { id: string }>(
   return newest?.[1] ?? []
 }
 
+function abortable<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task
+  if (signal.aborted) return Promise.reject(new Error("session sync aborted"))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("session sync aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    task.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 export const {
   context: SyncContext,
   use: useSync,
@@ -188,6 +222,9 @@ export const {
       session_goal: {
         [sessionID: string]: TuiSidebarGoalSync
       }
+      session_contract: {
+        [sessionID: string]: TuiSidebarContractSync
+      }
       supervisor: {
         [sessionID: string]: {
           supervisor_id: string
@@ -222,7 +259,7 @@ export const {
       workflowStructure: {
         [runID: string]: WorkflowNode[]
       }
-      cron: { id: string; name?: string; cron: string; prompt: string; kind?: string; recurring?: boolean }[]
+      cron: CronSidebarItem[]
     }>({
       provider_next: {
         all: [],
@@ -255,6 +292,7 @@ export const {
       formatter: [],
       vcs: undefined,
       session_goal: {},
+      session_contract: {},
       supervisor: {},
       workflow: {},
       workflowTranscript: {},
@@ -270,9 +308,24 @@ export const {
     try {
       toast = useToast()
     } catch {}
+    let lastPollWarning = 0
+    function warnPollFailure(message: string, error: unknown) {
+      const now = Date.now()
+      if (now - lastPollWarning < 30_000) return
+      lastPollWarning = now
+      console.warn(message, error)
+      try {
+        const detail = error instanceof Error ? error.message : String(error)
+        toast?.show({ variant: "error", message: `${message}: ${detail}`, duration: 6000 })
+      } catch {}
+    }
 
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
+    // Request IDs already answered or dismissed locally, so a pending
+    // question.list response that resolves later cannot resurrect them
+    // (opencode 1.19.6 packages/app/src/context/global-sync/bootstrap.ts:498-529).
+    const resolvedQuestions = new Set<string>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     // TS1: counts come from the server aggregate, never from the windowed store.
     const countedCompletions = new Set<string>()
@@ -315,6 +368,7 @@ export const {
     }
 
     function removeQuestionOptimistic(sessionID: string, requestID: string) {
+      resolvedQuestions.add(requestID)
       const requests = store.question[sessionID]
       if (!requests) return
       const match = search(requests, requestID, (r) => r.id)
@@ -329,19 +383,34 @@ export const {
     }
 
     function listQuery() {
-      // SX1: never `scope: "project"`; the server scopes by instance directory.
+      // Never `scope: "project"`; the server scopes by instance directory.
       return sessionListQuery({
         worktree: project.data.instance.path.worktree,
         directory: project.data.instance.path.directory,
       })
     }
 
-    function listSessions() {
-      return sdk.client.session
-        .list({ start: Date.now() - 30 * 24 * 60 * 60 * 1000, ...listQuery() })
-        .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
+    // Hordecode: roots and children load with separate limits, so a day with many subagents cannot push
+    // roots out of the 100-row window (sessgroup open decision 1). Children are kept only when their
+    // root chain is inside the loaded set; mergeSessionWindows bounds them by CHILD_SESSION_WINDOW.
+    // Keep sessions the TUI has open (messages loaded) and their parents across list reloads.
+    function withOpenSessions(list: Session[]) {
+      return keepOpenSessions(list, store.session, (id) => store.message[id] !== undefined)
     }
 
+    function listSessions() {
+      const start = Date.now() - 30 * 24 * 60 * 60 * 1000
+      const query = listQuery()
+      return Promise.all([
+        sdk.client.session.list({ start, ...query, roots: true }),
+        sdk.client.session.list({ start, ...query, limit: CHILD_SESSION_WINDOW }),
+      ]).then(([roots, all]) =>
+        mergeSessionWindows(roots.data ?? [], all.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)),
+      )
+    }
+
+    let mcpRefresh: ReturnType<typeof setTimeout> | undefined
+    onCleanup(() => clearTimeout(mcpRefresh))
     event.subscribe((event, { workspace }) => {
       // Supervisor/workflow events (compat: supervisor.*) (runtime — may not be in SDK Event union)
       {
@@ -544,8 +613,16 @@ export const {
           return
         }
 
+        // Hordecode-own (UXEYE G12): /contract state for the sidebar (task/src/events.ts ContractUpdated).
+        if (ext.type === "session.contract") {
+          const p = ext.properties as { sessionID: string; contract?: TuiSidebarContractSync }
+          if (p.contract) setStore("session_contract", p.sessionID, reconcile(p.contract))
+          else setStore(produce((s) => { delete s.session_contract[p.sessionID] }))
+          return
+        }
+
         if (ext.type === "cron.updated") {
-          const p = ext.properties as { tasks: { id: string; name?: string; cron: string; prompt: string; kind?: string; recurring?: boolean }[] }
+          const p = ext.properties as { tasks: CronSidebarItem[] }
           setStore("cron", reconcile(p.tasks ?? []))
           return
         }
@@ -602,6 +679,7 @@ export const {
 
         case "question.replied":
         case "question.rejected": {
+          resolvedQuestions.add(event.properties.requestID)
           const requests = store.question[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -666,6 +744,7 @@ export const {
               delete s.question[sid]
               delete s.session_status[sid]
               delete s.session_goal[sid]
+              delete s.session_contract[sid]
               delete s.session_diff[sid]
               delete s.todo[sid]
               delete s.task[sid]
@@ -865,6 +944,24 @@ export const {
           break
         }
 
+        // The status was read once at start, so a server that dropped or came back later kept its old line.
+        case "mcp.status.changed": {
+          clearTimeout(mcpRefresh)
+          mcpRefresh = setTimeout(() => {
+            const workspace = project.workspace.current()
+            void sdk.client.mcp
+              .status({ workspace })
+              .then((x) => x.data && setStore("mcp", reconcile(x.data)))
+              .catch(() => {})
+            // A server that came up late brings its prompts as slash commands.
+            void sdk.client.command
+              .list({ workspace, wait: "false" })
+              .then((x) => x.data && setStore("command", reconcile(x.data)))
+              .catch(() => {})
+          }, 200)
+          break
+        }
+
         case "vcs.branch.updated": {
           if (workspace === project.workspace.current()) {
             setStore("vcs", { branch: event.properties.branch })
@@ -883,6 +980,19 @@ export const {
         setStore("permission", reconcile({}))
         setStore("question", reconcile({}))
       })
+      // Hordecode-own (peer visibility): another session's request may be waiting from before this client
+      // listened.
+      void sdk.client.permission
+        .list({ workspace })
+        .then((result) => {
+          for (const request of result.data ?? []) {
+            if (request.permission !== "peer_inbound") continue
+            setStore("permission", request.sessionID, (list = []) =>
+              [...list.filter((item) => item.id !== request.id), request].toSorted((a, b) => a.id.localeCompare(b.id)),
+            )
+          }
+        })
+        .catch(() => {})
       const directory = sdk.directory
       const stale = () => sdk.directory !== directory
       const guard = <T,>(request: Promise<T>, apply: (value: T) => void) =>
@@ -890,10 +1000,24 @@ export const {
           if (stale()) return
           apply(value)
         })
+      // Hordecode: saved scheduled jobs for the first paint (sidebar Loops, local /loops); later changes come as
+      // cron.updated events. A failure leaves the list empty until the first event.
+      void (async () => {
+        const sp = new URLSearchParams()
+        if (directory) sp.set("directory", directory)
+        const qs = sp.toString() ? `?${sp.toString()}` : ""
+        const res = await sdk.fetch(`${sdk.url.replace(/\/$/, "")}/experimental/cron${qs}`, {
+          headers: directory ? { "x-opencode-directory": encodeURIComponent(directory) } : undefined,
+          signal: AbortSignal.timeout(10_000),
+        })
+        if (!res.ok || stale()) return
+        const tasks = (await res.json()) as unknown
+        if (Array.isArray(tasks) && !stale()) setStore("cron", reconcile(tasks as CronSidebarItem[]))
+      })().catch(() => {})
       const projectPromise = project.sync()
       const sessionListPromise = projectPromise.then(() => listSessions())
       const providersPromise = sdk.client.config.providers({ workspace }, { throwOnError: true })
-      const providerListPromise = sdk.client.provider.list({ workspace }, { throwOnError: true })
+      const providerListPromise = sdk.client.provider.list({ workspace, models: "false" }, { throwOnError: true })
       const consoleStatePromise = sdk.client.experimental.console
         .get({ workspace }, { throwOnError: true })
         .then((x) => x.data)
@@ -937,24 +1061,27 @@ export const {
               setStore("console_state", reconcile(consoleState))
               setStore("agent", reconcile(agents))
               setStore("config", reconcile(config))
-              if (sessions !== undefined) setStore("session", reconcile(sessions))
+              if (sessions !== undefined) setStore("session", reconcile(withOpenSessions(sessions)))
             })
           })
         })
         .then(() => {
           if (stale()) return
           if (store.status !== "complete") setStore("status", "partial")
-          void Promise.all([
-            ...(args.continue
-              ? []
-              : [guard(sessionListPromise, (sessions) => setStore("session", reconcile(sessions)))]),
-            guard(consoleStatePromise, (consoleState) => setStore("console_state", reconcile(consoleState))),
-            guard(sdk.client.command.list({ workspace }), (x) => setStore("command", reconcile(x.data ?? []))),
-            guard(sdk.client.lsp.status({ workspace }), (x) => setStore("lsp", reconcile(x.data ?? []))),
-            guard(sdk.client.mcp.status({ workspace }), (x) => setStore("mcp", reconcile(x.data ?? {}))),
+          // Not among the parts that complete the start: it waits for the slowest MCP server.
+          void Promise.resolve(
             guard(sdk.client.experimental.resource.list({ workspace }), (x) =>
               setStore("mcp_resource", reconcile(x.data ?? {})),
             ),
+          ).catch(() => {})
+          void Promise.all([
+            ...(args.continue
+              ? []
+              : [guard(sessionListPromise, (sessions) => setStore("session", reconcile(withOpenSessions(sessions))))]),
+            guard(consoleStatePromise, (consoleState) => setStore("console_state", reconcile(consoleState))),
+            guard(sdk.client.command.list({ workspace, wait: "false" }), (x) => setStore("command", reconcile(x.data ?? []))),
+            guard(sdk.client.lsp.status({ workspace }), (x) => setStore("lsp", reconcile(x.data ?? []))),
+            guard(sdk.client.mcp.status({ workspace }), (x) => setStore("mcp", reconcile(x.data ?? {}))),
             guard(sdk.client.formatter.status({ workspace }), (x) => setStore("formatter", reconcile(x.data ?? []))),
             guard(sdk.client.session.status({ workspace }), (x) => {
               setStore("session_status", reconcile(x.data ?? {}))
@@ -980,7 +1107,7 @@ export const {
       }
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => reject(new Error(`bootstrap timed out after ${BOOTSTRAP_TIMEOUT_MS}ms`)), BOOTSTRAP_TIMEOUT_MS)
+        timeoutHandle = setTimeout(() => reject(new Error(`Hordecode did not get ready within ${BOOTSTRAP_TIMEOUT_MS / 1000} s. Try again; if it repeats, "horde debug paths" shows the folder with the log.`)), BOOTSTRAP_TIMEOUT_MS)
       })
       try {
         await Promise.race([runBootstrap(fatal, workspace), timeoutPromise])
@@ -1039,7 +1166,7 @@ export const {
         },
         async refresh() {
           const list = await listSessions()
-          setStore("session", reconcile(list))
+          setStore("session", reconcile(withOpenSessions(list)))
         },
         status(sessionID: string) {
           const session = result.session.get(sessionID)
@@ -1051,20 +1178,25 @@ export const {
           if (last.role === "user") return "working"
           return last.time.completed ? "idle" : "working"
         },
-        async sync(sessionID: string) {
+        // Optional abort signal for session open cancellation (opencode 1.19.6 packages/tui/src/context/sync.tsx:846-863).
+        async sync(sessionID: string, signal?: AbortSignal) {
           if (fullSyncedSessions.has(sessionID)) {
             return
           }
-          const syncing = syncingSessions.get(sessionID)
-          if (syncing) {
-            return syncing
+          const existing = syncingSessions.get(sessionID)
+          if (existing) {
+            return abortable(existing, signal)
           }
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
           hydratingSessions.set(sessionID, tracker)
+          // One shared hydration task serves every caller; it never carries a caller's signal so
+          // one caller's cancellation cannot abort another caller's in-flight sync.
           const task = (async () => {
-            const [session, messages, todo, diff, taskList, supervisor] = await Promise.all([
+            const [session, messages, todo, diff, taskList, supervisor, children, questions, , allChildren] = await Promise.all([
               sdk.client.session.get({ sessionID }, { throwOnError: true }),
-              sdk.client.session.messages({ sessionID, limit: 100, agent_id: "*" }),
+              // Own (opencode 1.19.6 context/sync.tsx:603 drops the error): a failed load showed an empty session,
+              // as if the conversation were gone, and never tried again.
+              sdk.client.session.messages({ sessionID, limit: 100, agent_id: "*" }, { throwOnError: true }),
               sdk.client.session.todo({ sessionID }),
               sdk.client.session.diff({ sessionID }),
               (async () => {
@@ -1091,8 +1223,19 @@ export const {
                 console.warn("tui supervisor fetch failed", { sessionID, error })
                 return { data: [] }
               }),
+              // MiMo 0.1.11 context/sync.tsx:985-995 merges visible peer children only.
+              sdk.client.session.children({ sessionID, visible: "true" }).catch(() => undefined),
+              // Rehydrate pending questions for this session and its visible
+              // children when the session opens (opencode 1.19.6 packages/app/src/context/global-sync/bootstrap.ts:498-529).
+              sdk.client.question.list().catch(() => undefined),
               // TS1: on session load, before the first completed assistant event.
               countsRefresher.refresh(sessionID),
+              // Hordecode: every descendant row, hidden ones (checkpoint writer) included, so the
+              // reopened sidebar cost matches the live one and the server's tree cap, which walks
+              // the whole tree (reopen showed $0.03 while the cap read $0.0583).
+              loadDescendantRows(sessionID, (id) =>
+                sdk.client.session.children({ sessionID: id }).then((r) => r.data ?? []),
+              ).then((data) => ({ data }), () => undefined),
             ])
             const diffData = diff.data ?? []
             setStore(
@@ -1100,11 +1243,51 @@ export const {
                 const match = search(draft.session, sessionID, (s) => s.id)
                 if (match.found) draft.session[match.index] = session.data!
                 if (!match.found) draft.session.splice(match.index, 0, session.data!)
+                const visibleChildIDs = new Set((children?.data ?? []).map((child) => child.id))
+                const spendRows = (allChildren?.data ?? []).filter((child) => !visibleChildIDs.has(child.id))
+                for (const child of [...(children?.data ?? []), ...spendRows]) {
+                  const childMatch = search(draft.session, child.id, (s) => s.id)
+                  if (childMatch.found) draft.session[childMatch.index] = child
+                  if (!childMatch.found) draft.session.splice(childMatch.index, 0, child)
+                }
                 draft.todo[sessionID] = todo.data ?? []
                 draft.task[sessionID] = (taskList.data ?? []) as Task[]
-                draft.supervisor[sessionID] = (
+                const questionScope = new Set([sessionID, ...(children?.data ?? []).map((child) => child.id)])
+                const partsForMessage = (messageID: string) => [
+                  ...(store.part[messageID] ?? []),
+                  ...(messages.data?.find((message) => message.info.id === messageID)?.parts ?? []),
+                ]
+                const pendingQuestions = (questions?.data ?? []).filter(
+                  (request) =>
+                    questionScope.has(request.sessionID) &&
+                    !resolvedQuestions.has(request.id) &&
+                    !(
+                      request.tool &&
+                      partsForMessage(request.tool.messageID).some(
+                        (part) =>
+                          part.type === "tool" &&
+                          part.callID === request.tool!.callID &&
+                          (part.state.status === "completed" || part.state.status === "error"),
+                      )
+                    ),
+                )
+                for (const request of pendingQuestions) {
+                  const existing = draft.question[request.sessionID] ?? []
+                  if (existing.some((item) => item.id === request.id)) continue
+                  const next = [...existing, request].toSorted((a, b) => a.id.localeCompare(b.id))
+                  draft.question[request.sessionID] = next
+                }
+                const supervisorRows = (
                   ((supervisor as { data?: unknown[] }).data ?? []) as typeof draft.supervisor[string]
                 ).toSorted((a, b) => a.time_created - b.time_created)
+                draft.supervisor[sessionID] = supervisorRows
+                for (const row of supervisorRows) {
+                  if (!row.session_id || row.session_id === sessionID) continue
+                  draft.supervisor[row.session_id] = dedupeSupervisors([
+                    ...(draft.supervisor[row.session_id] ?? []),
+                    row,
+                  ]).toSorted((a, b) => a.time_created - b.time_created)
+                }
                 const currentMessages: Message[] = Object.values(draft.message[sessionID] ?? {}).flat() as Message[]
                 const infos = (messages.data ?? []).flatMap((message) => {
                   if (!tracker.messages.has(message.info.id)) return [message.info]
@@ -1162,15 +1345,25 @@ export const {
               hydratingSessions.delete(sessionID)
             })
           syncingSessions.set(sessionID, task)
-          return task
+          return abortable(task, signal)
         },
         async refreshSupervisor(sessionID: string) {
           try {
-            const result = await sdk.client.session.supervisor({ sessionID })
-            const rows = (result.data ?? []) as typeof store.supervisor[string]
-            setStore("supervisor", sessionID, rows.toSorted((a, b) => a.time_created - b.time_created))
-          } catch {
-            // best-effort reconciliation; swallow errors
+            const result = await sdk.client.session.supervisor(
+              { sessionID },
+              { throwOnError: true, signal: AbortSignal.timeout(10_000) },
+            )
+            const lists = refreshedSupervisorLists(
+              unwrap(store.supervisor),
+              sessionID,
+              (result.data ?? []) as typeof store.supervisor[string],
+            )
+            // One update for all lists: every separate write made each reader of the rows run again.
+            batch(() => {
+              for (const [key, rows] of lists) setStore("supervisor", key, rows)
+            })
+          } catch (error) {
+            warnPollFailure("supervisor refresh failed", error)
           }
         },
       },
@@ -1180,7 +1373,7 @@ export const {
       // Workflow/supervisor helpers (server routes ported in  item-1)
       loadWorkflows(sessionID: string) {
         void sdk.client.workflow
-          .list({ sessionID }, { throwOnError: true })
+          .list({ sessionID }, { throwOnError: true, signal: AbortSignal.timeout(10_000) })
           .then((x) => {
             const runs = (x.data ?? []) as Array<{
               runID: string
@@ -1199,6 +1392,7 @@ export const {
             }
           })
           .catch((error) => {
+            warnPollFailure("workflow list refresh failed", error)
           })
       },
       resumeWorkflow(runID: string) {
@@ -1208,22 +1402,24 @@ export const {
       },
       loadWorkflowTranscript(runID: string) {
         void sdk.client.workflow
-          .transcript({ runID }, { throwOnError: true })
+          .transcript({ runID }, { throwOnError: true, signal: AbortSignal.timeout(10_000) })
           .then((x) => {
             const transcript = x.data?.transcript
             if (transcript) setStore("workflowTranscript", runID, transcript)
           })
           .catch((error) => {
+            warnPollFailure("workflow transcript refresh failed", error)
           })
       },
       loadWorkflowStructure(runID: string) {
         void sdk.client.workflow
-          .structure({ runID }, { throwOnError: true })
+          .structure({ runID }, { throwOnError: true, signal: AbortSignal.timeout(10_000) })
           .then((x) => {
             const nodes = x.data?.nodes
             if (nodes) setStore("workflowStructure", runID, nodes as WorkflowNode[])
           })
           .catch((error) => {
+            warnPollFailure("workflow structure refresh failed", error)
           })
       },
     }

@@ -28,18 +28,18 @@ for PHASE in ${PHASES}; do
     continue
   fi
   SCORE=$(cat "${SCORE_FILE}")
-  TOTAL=$(echo "scale=2; ${TOTAL} + ${SCORE}" | bc)
+  TOTAL=$(awk -v t="${TOTAL}" -v s="${SCORE}" 'BEGIN { printf "%.2f", t + s }')
   COUNT=$((COUNT + 1))
 
   # Track minimum
-  IS_LOWER=$(echo "${SCORE} < ${MIN}" | bc || true)
+  IS_LOWER=$(awk -v s="${SCORE}" -v m="${MIN}" 'BEGIN { print (s < m) ? 1 : 0 }')
   if [[ ${IS_LOWER} -eq 1 ]]; then
     MIN="${SCORE}"
     MIN_PHASE="${PHASE}"
   fi
 
   # Check phase gate (score < 0.3 = fail)
-  IS_LOW=$(echo "${SCORE} < 0.3" | bc || true)
+  IS_LOW=$(awk -v s="${SCORE}" 'BEGIN { print (s < 0.3) ? 1 : 0 }')
   if [[ ${IS_LOW} -eq 1 ]]; then
     ALL_PASS=false
   fi
@@ -47,7 +47,7 @@ done
 
 # Compute average
 if [[ ${COUNT} -gt 0 ]]; then
-  AVG=$(echo "scale=2; ${TOTAL} / ${COUNT}" | bc)
+  AVG=$(awk -v t="${TOTAL}" -v c="${COUNT}" 'BEGIN { printf "%.2f", t / c }')
 else
   AVG="0.0"
 fi

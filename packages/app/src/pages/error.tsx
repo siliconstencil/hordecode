@@ -86,10 +86,15 @@ function formatInitError(error: InitError, t: Translator): string {
       return lines.join("\n")
     }
     case "ProviderModelNotFoundError": {
-      const { providerID, modelID, suggestions } = data as {
+      const { providerID, modelID, suggestions, needsCredentials } = data as {
         providerID: string
         modelID: string
         suggestions?: string[]
+        needsCredentials?: boolean
+      }
+
+      if (needsCredentials === true) {
+        return `Model ${providerID}/${modelID} needs credentials. Run /connect ${providerID}.`
       }
 
       const suggestionsLine =

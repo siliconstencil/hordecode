@@ -7,7 +7,8 @@ import { useSDK } from "../context/sdk"
 import { useSync } from "../context/sync"
 import { useToast } from "../ui/toast"
 import { dict } from "../i18n/en"
-import { advisorEnabled, setAdvisorEnabled } from "./advisor-state"
+import { useRoute } from "../context/route"
+import { advisorEnabled, latestAdvisorReview, setAdvisorEnabled, type AdvisorReview } from "./advisor-state"
 
 // Fork addition (FORK_ONLY). Edits the `experimental.advisor` config key (model, sensitivity, notes; on/off is
 // a runtime toggle, see advisor-state.ts): an optional second model that
@@ -20,6 +21,7 @@ export type AdvisorSettings = {
   enabled?: boolean
   // "providerID/modelID"
   model?: string
+  fallback?: string
   sensitivity?: AdvisorSensitivity
   min_severity?: AdvisorMinSeverity
   // Keys the dialog does not edit are kept as they are.
@@ -33,7 +35,7 @@ type ModelRef = { providerID: string; modelID: string }
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
-type AdvisorRow = "enabled" | "model" | "sensitivity" | "notes"
+type AdvisorRow = "enabled" | "model" | "fallback" | "sensitivity" | "notes" | "chain"
 
 // The generated SDK config type does not carry `experimental.advisor` yet, so it is declared here.
 type ConfigWithAdvisor = {
@@ -80,6 +82,16 @@ export function advisorPatch(current: AdvisorSettings, change: Partial<AdvisorSe
   }
 }
 
+// Pure: the advisor chain for the dialog, read-only. Model, then the optional fallback, then the session's own
+// model (always last), and any model skipped for this session with its reason.
+export function advisorChainRows(settings: AdvisorSettings, review?: AdvisorReview, t: Translate = englishT) {
+  const steps = [settings.model?.trim(), settings.fallback?.trim()].filter((value): value is string => !!value)
+  return {
+    chain: t("tui.advisor.chain", { value: [...steps, t("tui.advisor.session_model")].join(" > ") }),
+    skipped: (review?.skipped ?? []).map((row) => t("tui.advisor.skipped", { model: row.model, reason: row.reason })),
+  }
+}
+
 // Pure: row titles for the main view. Exported for tests.
 export function advisorSummary(settings: AdvisorSettings, t: Translate = englishT) {
   const sensitivityTitle =
@@ -96,6 +108,9 @@ export function advisorSummary(settings: AdvisorSettings, t: Translate = english
     model: settings.model
       ? t("tui.advisor.model", { value: settings.model })
       : t("tui.advisor.model_not_set"),
+    fallback: settings.fallback?.trim()
+      ? t("tui.advisor.fallback", { value: settings.fallback })
+      : t("tui.advisor.fallback_not_set"),
     sensitivity: t("tui.advisor.sensitivity", { value: t(sensitivityTitle) }),
     notes: t(notesKey),
   }
@@ -167,6 +182,14 @@ export function DialogAdvisor(props: { settings?: AdvisorSettings }) {
   const sdk = useSDK()
   const sync = useSync()
   const toast = useToast()
+  const route = useRoute()
+
+  // The latest review of the open session tells which models were skipped and why.
+  const review = (): AdvisorReview | undefined => {
+    if (route.data.type !== "session") return undefined
+    const messages = Object.values(sync.data.message[route.data.sessionID] ?? {}).flat() // bucketed
+    return latestAdvisorReview(messages, sync.data.part as never)
+  }
 
   // The values just saved win over the sync store, which may lag behind the save.
   const settings = (): AdvisorSettings => props.settings ?? readAdvisor(sync.data.config)
@@ -185,7 +208,11 @@ export function DialogAdvisor(props: { settings?: AdvisorSettings }) {
       toast.show({ variant: "error", message: error })
       return
     }
-    toast.show({ variant: "success", message: t("tui.advisor.updated"), duration: 3000 })
+    toast.show({
+      variant: "success",
+      message: t(enabled ? "tui.advisor.switched.on" : "tui.advisor.switched.off"),
+      duration: 8000,
+    })
     DialogAdvisor.show(dialog, current)
   }
 
@@ -196,6 +223,16 @@ export function DialogAdvisor(props: { settings?: AdvisorSettings }) {
     if (next) DialogAdvisor.show(dialog, next)
   }
 
+  // Read-only rows: the chain and any model skipped for this session (selecting one only reopens the view).
+  const chainOptions = (current: AdvisorSettings): DialogSelectOption<AdvisorRow>[] => {
+    const rows = advisorChainRows(current, review(), t)
+    return [rows.chain, ...rows.skipped].map((title) => ({
+      value: "chain" as const,
+      title,
+      onSelect: () => DialogAdvisor.show(dialog, settings()),
+    }))
+  }
+
   const options = (): DialogSelectOption<AdvisorRow>[] => {
     const current = settings()
     const summary = advisorSummary(current, t)
@@ -203,11 +240,17 @@ export function DialogAdvisor(props: { settings?: AdvisorSettings }) {
       { value: "enabled", title: summary.enabled, onSelect: () => void toggleEnabled() },
       { value: "model", title: summary.model, onSelect: () => DialogAdvisorModel.show(dialog, settings()) },
       {
+        value: "fallback",
+        title: summary.fallback,
+        onSelect: () => DialogAdvisorModel.show(dialog, settings(), false, "fallback"),
+      },
+      {
         value: "sensitivity",
         title: summary.sensitivity,
         onSelect: () => DialogAdvisorSensitivity.show(dialog, settings()),
       },
       { value: "notes", title: summary.notes, onSelect: () => void toggleNotes() },
+      ...chainOptions(current),
     ]
   }
 
@@ -257,6 +300,8 @@ DialogAdvisorSensitivity.show = (dialog: DialogContext, settings: AdvisorSetting
 export function DialogAdvisorModel(props: {
   settings: AdvisorSettings
   enableOnSelect?: boolean
+  // Which key the pick writes: the main advisor model or the backup. Both persist to config the same way.
+  field?: "model" | "fallback"
   setDone: (value: boolean) => void
 }) {
   const dialog = useDialog()
@@ -268,7 +313,8 @@ export function DialogAdvisorModel(props: {
 
   async function choose(ref: ModelRef) {
     // The model is a saved preference; on/off is not (advisor-state.ts).
-    const change: Partial<AdvisorSettings> = { model: `${ref.providerID}/${ref.modelID}` }
+    const value = `${ref.providerID}/${ref.modelID}`
+    const change: Partial<AdvisorSettings> = props.field === "fallback" ? { fallback: value } : { model: value }
     // Set before the save so the picker's close does not re-open the main view; undone if the save fails.
     props.setDone(true)
     const next = await saveAdvisor(sdk, toast, t, props.settings, change)
@@ -303,9 +349,9 @@ export function DialogAdvisorModel(props: {
 
   return (
     <DialogSelect<ModelRef>
-      title={t("tui.advisor.model_title")}
+      title={t(props.field === "fallback" ? "tui.advisor.fallback_title" : "tui.advisor.model_title")}
       flat={true}
-      current={parseModel(props.settings.model)}
+      current={parseModel(props.field === "fallback" ? props.settings.fallback : props.settings.model)}
       options={options()}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1}>
@@ -316,8 +362,13 @@ export function DialogAdvisorModel(props: {
   )
 }
 
-DialogAdvisorModel.show = (dialog: DialogContext, settings: AdvisorSettings, enableOnSelect?: boolean) => {
+DialogAdvisorModel.show = (
+  dialog: DialogContext,
+  settings: AdvisorSettings,
+  enableOnSelect?: boolean,
+  field?: "model" | "fallback",
+) => {
   openSubPicker(dialog, settings, (setDone) => (
-    <DialogAdvisorModel settings={settings} enableOnSelect={enableOnSelect} setDone={setDone} />
+    <DialogAdvisorModel settings={settings} enableOnSelect={enableOnSelect} field={field} setDone={setDone} />
   ))
 }

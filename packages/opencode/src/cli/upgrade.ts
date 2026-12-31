@@ -8,7 +8,8 @@ import { GlobalBus } from "@/bus/global"
 export async function upgrade() {
   const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.getGlobal()))
   if (config.autoupdate === false || Flag.OPENCODE_DISABLE_AUTOUPDATE) return
-  const method = await Installation.method()
+  // Lazy detection (installation/index.ts releaseSource): no package-manager subprocess at startup.
+  const method = Installation.releaseSource()
   const latest = await Installation.latest(method).catch(() => {})
   if (!latest) return
 

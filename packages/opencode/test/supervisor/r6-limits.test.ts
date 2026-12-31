@@ -2,7 +2,7 @@
 // the session tool's create, and workflow `agent()` all apply the same rule from
 // packages/supervisor/src/limits.ts. The controls pin the supervisor-tool refusals.
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import { SessionPrompt } from "../../src/session/prompt"
 import { Session } from "@/session/session"
 import { TestLLMServer, reply } from "../lib/llm-server"
@@ -138,7 +138,7 @@ describe("breadth limit (R6-1 item 5)", () => {
             ) as never,
             "supervisor",
           ),
-        ).toContain("already running in this session")
+        ).toContain("1 subagent is already running in this session")
       }),
     90_000,
   )
@@ -157,7 +157,7 @@ describe("breadth limit (R6-1 item 5)", () => {
         try {
           const result = yield* ask(target.id, "QUESTION-Q")
           expect(result.forkRequests).toHaveLength(0)
-          expect(result.output).toContain("already running")
+          expect(result.output).toContain("1 subagent is already running")
         } finally {
           release()
         }
@@ -166,7 +166,7 @@ describe("breadth limit (R6-1 item 5)", () => {
   )
 
   it.instance(
-    "with max_subagents 1 and the slot taken, a workflow agent() does not start a second subagent",
+    "with max_subagents 1 and the slot taken, a workflow agent() waits for the slot and then runs",
     () =>
       Effect.gen(function* () {
         yield* useConfig({ supervisor: { max_subagents: 1 } })
@@ -179,21 +179,54 @@ describe("breadth limit (R6-1 item 5)", () => {
           script,
         })
         yield* llm.textMatch((hit) => has(hit, "WF-AGENT-PROMPT") && !has(hit, "WF-GO"), "WF-AGENT-ANSWER")
-        // The continuation must not depend on the subagent's answer: this test asserts
-        // that the answer is absent, so a refused agent() returns null here.
         yield* llm.textMatch(
           (hit) => has(hit, "WF-GO") && messages(hit).filter((m) => m.role === "tool").length >= 1,
           "wf done",
         )
         try {
-          yield* runner.prompt({ sessionID: parent.id, agent: "build", parts: [{ type: "text", text: "WF-GO" }] })
+          const turn = yield* runner
+            .prompt({ sessionID: parent.id, agent: "build", parts: [{ type: "text", text: "WF-GO" }] })
+            .pipe(Effect.forkScoped)
+          yield* Effect.sleep("2 seconds")
+          const early = yield* llm.inputs
+          expect(early.some((b) => has({ body: b }, "WF-GO"))).toBe(true)
+          expect(early.some((b) => has({ body: b }, "WF-AGENT-PROMPT") && !has({ body: b }, "WF-GO"))).toBe(false)
+          release()
+          yield* Fiber.join(turn)
           const msgs = yield* finished(parent.id, "wf done")
-          expect(
-            toolText(msgs.filter((m) => JSON.stringify(m.parts).includes("r6b")) as never, "workflow"),
-          ).not.toContain("WF-AGENT-ANSWER")
+          expect(toolText(msgs.filter((m) => JSON.stringify(m.parts).includes("r6b")) as never, "workflow")).toContain(
+            "WF-AGENT-ANSWER",
+          )
         } finally {
           release()
         }
+      }),
+    90_000,
+  )
+
+  it.instance(
+    "a workflow fan-out wider than max_subagents gets every answer",
+    () =>
+      Effect.gen(function* () {
+        yield* useConfig({ supervisor: { max_subagents: 2 } })
+        const llm = yield* TestLLMServer
+        const runner = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const parent = yield* sessions.create({ title: "R6 workflow fan-out", permission: allowAll })
+        const script = `export const meta = { name: "r6c", description: "r6 fan-out" }\nconst out = await parallel([1, 2, 3, 4, 5, 6].map((n) => () => agent("WF-FAN " + n, { agentType: "general" })))\nreturn "answers=" + out.filter(Boolean).length`
+        yield* llm.toolMatch((hit) => has(hit, "FAN-GO") && lastRole(hit) === "user", "workflow", {
+          operation: "run",
+          script,
+        })
+        for (const n of [1, 2, 3, 4, 5, 6])
+          yield* llm.textMatch((hit) => has(hit, `WF-FAN ${n}`) && !has(hit, "FAN-GO"), `ANSWER ${n}`)
+        yield* llm.textMatch(
+          (hit) => has(hit, "FAN-GO") && messages(hit).some((m) => m.role === "tool"),
+          "fan done",
+        )
+        yield* runner.prompt({ sessionID: parent.id, agent: "build", parts: [{ type: "text", text: "FAN-GO" }] })
+        const msgs = yield* finished(parent.id, "fan done")
+        expect(toolText(msgs as never, "workflow")).toContain("answers=6")
       }),
     90_000,
   )

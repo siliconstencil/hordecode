@@ -45,24 +45,14 @@ describe("skill.search", () => {
   })
 
   test("ranks description matches with BM25 and returns at most three results", () => {
-    const results = searchSkills(
-      "action analyze and generate input sales spreadsheet output business review presentation audience executives",
-      [
-        skill(
-          "business-review",
-          "Analyze sales spreadsheets and generate business review presentations for executive management.",
-        ),
-        skill("spreadsheet-analysis", "Analyze sales data and spreadsheets for business metrics."),
-        skill("presentation-design", "Generate polished presentations for executive audiences."),
-        skill("sales-research", "Research sales accounts and customer opportunities."),
-      ],
-    )
-
-    expect(results.map((result) => result.skill_id)).toEqual([
-      "business-review",
-      "spreadsheet-analysis",
-      "presentation-design",
+    const results = searchSkills("sales report", [
+      skill("d-report", "Build a sales report."),
+      skill("a-report", "Build a sales report."),
+      skill("c-report", "Build a sales report."),
+      skill("b-report", "Build a sales report."),
     ])
+
+    expect(results.map((result) => result.skill_id)).toEqual(["a-report", "b-report", "c-report"])
   })
 
   test("assigns high confidence to a BM25 result that covers the structured query", () => {
@@ -75,12 +65,10 @@ describe("skill.search", () => {
     expect(results[0].score).toBeLessThan(1)
   })
 
-  test("excludes harness skills from the searchable manifest", () => {
-    expect(searchSkills("harness:tdd", [skill("harness:tdd", "Use test-driven development.")])).toEqual([])
-  })
-
-  test("excludes harness-next from the searchable manifest", () => {
-    expect(searchSkills("harness-next", [skill("harness-next", "End-to-end feature orchestration for frontier models.")])).toEqual([])
+  test("searches every skill the caller passes, harness namespace included", () => {
+    expect(searchSkills("harness:tdd", [skill("harness:tdd", "Use test-driven development.")])[0]?.skill_id).toBe(
+      "harness:tdd",
+    )
   })
 
   test("caller-side filtering: when harness-next is absent from the input list, it does not appear in results", () => {
@@ -90,5 +78,24 @@ describe("skill.search", () => {
     ]
     const results = searchSkills("harness-next end to end feature orchestration", availableForDefaultAgent)
     expect(results.every((r) => r.skill_id !== "harness-next")).toBe(true)
+  })
+
+  test("returns nothing when only a stray query term matches", () => {
+    const results = searchSkills(
+      "implement a python cli subcommand per the repo contract with unit tests and list output for developers",
+      [
+        skill("docx-official", "Create, edit and list Word documents with tracked changes."),
+        skill("rust-testing", "Write Rust unit tests with cargo."),
+      ],
+    )
+    expect(results).toEqual([])
+  })
+
+  test("keeps a match whose terms cover enough of the query", () => {
+    const results = searchSkills("tdd red green refactor test first", [
+      skill("mp-tdd", "Test-driven development with red green refactor loop, test first."),
+      skill("docx-official", "Create Word documents."),
+    ])
+    expect(results[0]?.skill_id).toBe("mp-tdd")
   })
 })

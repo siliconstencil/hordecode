@@ -26,6 +26,37 @@ async function run(body: string, env: Record<string, string> = {}) {
 }
 
 describe("workspace trust", () => {
+  test("case folds on macOS and Windows only", async () => {
+    const body = (platform: string) => `
+      const { PathCase } = await import(${JSON.stringify(import.meta.resolve("@opencode-ai/core/util/path-case"))})
+      PathCase.seam.platform = "${platform}"
+      await trust.markTrusted("/Case/${platform}/Proj")
+      const again = await trust.markTrusted("/case/${platform}/proj")
+      const out = {
+        same: await trust.checkTrust("/case/${platform}/proj/src"),
+        again: again.status,
+        home: (await trust.markTrusted(process.env.HOME.toUpperCase())).status,
+      }
+      await trust.revokeTrust("/CASE/${platform}/PROJ")
+      return { ...out, revoked: await trust.checkTrust("/Case/${platform}/Proj") }
+    `
+    const fake = path.join(home, "Users", "Me")
+    for (const platform of ["darwin", "win32"])
+      expect(await run(body(platform), { HOME: fake, USERPROFILE: fake })).toEqual({
+        same: "trusted",
+        again: "already",
+        home: "refused",
+        revoked: "untrusted",
+      })
+    // Linux: the second spelling is a separate entry, so it is written and then trusted on its own.
+    expect(await run(body("linux"), { HOME: fake, USERPROFILE: fake })).toEqual({
+      same: "trusted",
+      again: "written",
+      home: "written",
+      revoked: "trusted",
+    })
+  })
+
   test("an unknown directory is untrusted, a trusted one and its children are trusted, siblings are not", async () => {
     const out = await run(`
       const before = await trust.checkTrust("/work/project")

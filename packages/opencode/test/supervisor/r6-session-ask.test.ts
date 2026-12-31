@@ -71,7 +71,7 @@ describe("session ask (R6-1 item 4)", () => {
         const result = yield* ask(target.id, "QUESTION-Q")
         expect(result.forkRequests).toHaveLength(1)
         const used = result.forkRequests[0]!["model"]
-        // BTW decision (2026-11-22): the side question runs on the main session's model.
+        // The side question runs on the main session's model.
         // The previous pin (project default) followed MiMo 0.1.11's tool path; MiMo 0.1.16
         // passes the selected model and the owner chose the main-session model here.
         expect(used).toBe("other-model")

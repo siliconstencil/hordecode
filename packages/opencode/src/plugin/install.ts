@@ -7,7 +7,7 @@ import {
   printParseErrorCode,
 } from "jsonc-parser"
 
-import * as ConfigPaths from "@opencode-ai/core/config/paths"
+import { ConfigPaths } from "@/config/paths"
 import { Global } from "@opencode-ai/core/global"
 import { Filesystem } from "@opencode-ai/core/util"
 import { Flock } from "@opencode-ai/shared/util/flock"

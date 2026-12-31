@@ -27,7 +27,7 @@ Use a title like "Gather: <subtopic>". Fill in the subtopic, the run id, the out
     1. **Every research claim MUST have a source**: URL, paper (arXiv ID + authors), or code reference (file:line).
     2. **UNVERIFIED claims are flagged**: `UNCORROBORATED -- <reason>`.
     3. **Source reliability hierarchy**: academic/official > industry-primary > industry-secondary > blog/social.
-    4. **Recency**: web sources 2026 Q2/Q3 preferred; older flagged as `STALE -- <year>`.
+    4. **Recency**: web sources from the last 6 months (counted from today) preferred; older flagged as `STALE -- <year>`.
     5. **No fabrication**: if a source cannot be found, say so. Do not approximate.
 
     ## Output Format (evidence.md template)

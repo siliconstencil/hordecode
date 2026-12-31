@@ -156,6 +156,8 @@ export async function resolveSession(sdk: RunInput["sdk"], sessionID: string, li
   const response = await sdk.session.messages({
     sessionID,
     limit,
+    // MiMo 0.1.12 has no CLI run counterpart; read every agent slice.
+    agent_id: "*",
   })
   return createSession(response.data ?? [])
 }

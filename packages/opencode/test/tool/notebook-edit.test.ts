@@ -1,7 +1,7 @@
 import { afterEach, describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import path from "path"
 import fs from "fs/promises"
 import { NotebookEditTool } from "../../src/tool/notebook-edit"
@@ -173,6 +173,62 @@ describe("tool.notebook_edit", () => {
       const cell = parsed.cells.find((c) => c.id === "cell1")
       expect(cell).toBeDefined()
       expect(cell!.source).toEqual(["print(2)\n"])
+    }),
+  )
+
+  it.instance("keeps a BOM and refuses a notebook that is not valid UTF-8", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const text = JSON.stringify({ cells: [{ cell_type: "code", id: "a", metadata: {}, source: "x", outputs: [] }], metadata: {}, nbformat: 4, nbformat_minor: 5 })
+      const edit = (file: string) =>
+        run({ notebook_path: file, cell_id: "a", new_source: "y", edit_mode: "replace" } as never).pipe(Effect.exit)
+      const marked = path.join(test.directory, "bom.ipynb")
+      yield* Effect.promise(() => fs.writeFile(marked, "\uFEFF" + text))
+      expect(Exit.isSuccess(yield* edit(marked))).toBe(true)
+      const written = yield* Effect.promise(() => fs.readFile(marked, "utf8"))
+      expect(written.charCodeAt(0)).toBe(0xfeff)
+      expect(JSON.parse(written.slice(1)).cells[0].source).toBeDefined()
+
+      const legacy = path.join(test.directory, "legacy.ipynb")
+      const original = Buffer.from(text.replace('"x"', '"\u00fe"'), "latin1")
+      yield* Effect.promise(() => fs.writeFile(legacy, original))
+      const exit = yield* edit(legacy)
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("not valid UTF-8")
+      expect(yield* Effect.promise(() => fs.readFile(legacy))).toEqual(original)
+    }),
+  )
+
+  it.instance("keeps CRLF line ends, indentation and final newline", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const filepath = path.join(test.directory, "formatted.ipynb")
+      const original = JSON.stringify(notebookJson(), null, 2).replace(/\n/g, "\r\n") + "\r\n"
+      yield* Effect.promise(() => fs.writeFile(filepath, original, "utf-8"))
+      yield* run({ notebook_path: filepath, cell_id: "cell1", new_source: "print(2)\n", edit_mode: "replace" })
+      const written = yield* Effect.promise(() => fs.readFile(filepath, "utf8"))
+      expect(written.includes("\r\n")).toBe(true)
+      expect(written.replace(/\r\n/g, "\n").includes("\n")).toBe(true)
+      expect(written.endsWith("\r\n")).toBe(true)
+      const lines = written.split("\r\n")
+      expect(lines.some((line) => line.startsWith("  \"metadata\""))).toBe(true)
+      const parsed = JSON.parse(written) as { cells: Array<{ id?: string; source: string[] }> }
+      expect(parsed.cells.find((cell) => cell.id === "cell1")!.source).toEqual(["print(2)\n"])
+    }),
+  )
+
+  it.instance("keeps LF, four-space indentation and no final newline", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const filepath = path.join(test.directory, "lf-indent.ipynb")
+      const original = JSON.stringify(notebookJson(), null, 4)
+      yield* Effect.promise(() => fs.writeFile(filepath, original, "utf-8"))
+      yield* run({ notebook_path: filepath, cell_id: "cell1", new_source: "print(2)\n", edit_mode: "replace" })
+      const written = yield* Effect.promise(() => fs.readFile(filepath, "utf8"))
+      expect(written.includes("\r")).toBe(false)
+      expect(written.endsWith("\n")).toBe(false)
+      expect(written.split("\n").some((line) => line.startsWith("    \"metadata\""))).toBe(true)
+      const parsed = JSON.parse(written) as { cells: Array<{ id?: string; source: string[] }> }
+      expect(parsed.cells.find((cell) => cell.id === "cell1")!.source).toEqual(["print(2)\n"])
     }),
   )
 

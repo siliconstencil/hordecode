@@ -1,3 +1,5 @@
+import { PeerSecrets } from "@/peer/secrets"
+import { isPeerOrigin } from "@/peer/origin"
 import path from "path"
 import { Effect, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
@@ -7,6 +9,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { assertDreamReadScope, assertExternalDirectoryEffect } from "./external-directory"
 import DESCRIPTION from "./grep.txt"
 import * as Tool from "./tool"
+import { looksLikeEnvFile, readPattern } from "@/permission/env-file"
 
 export const Parameters = Schema.Struct({
   pattern: Schema.String.annotate({ description: "The regex pattern to search for in file contents" }),
@@ -78,7 +81,7 @@ export const GrepTool = Tool.define(
           })
           if (result.length === 0) return empty
 
-          const rows = result.map((item) => ({
+          const found = result.map((item) => ({
             path: path.resolve(
               requestedInfo?.type === "Directory" ? requested : path.dirname(requested),
               item.entry.path,
@@ -86,6 +89,16 @@ export const GrepTool = Tool.define(
             line: item.line,
             text: item.text,
           }))
+          // Hordecode-own: a directory search by a peer-triggered turn skips credential, key and env files.
+          const peer = isPeerOrigin(ctx.sessionID, ctx.messageID)
+          const rows = peer ? found.filter((item) => !PeerSecrets.isSecretPath(item.path)) : found
+
+          // Hordecode R11: matched env files go through the same `read` rule as the read tool.
+          const envFiles = [...new Set(rows.map((row) => row.path).filter(looksLikeEnvFile))]
+          if (envFiles.length > 0) {
+            const patterns = envFiles.map((file) => readPattern(file, ins.worktree))
+            yield* ctx.ask({ permission: "read", patterns, always: patterns, metadata: { files: envFiles } })
+          }
 
           const limit = 100
           const truncated = rows.length === limit

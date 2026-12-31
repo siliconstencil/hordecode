@@ -5,10 +5,12 @@ import Http from "node:http"
 import path from "node:path"
 import { NodeHttpServer } from "@effect/platform-node"
 import { Effect, Exit, Fiber, Layer, Schema } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { eq } from "drizzle-orm"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
 import { Database } from "@opencode-ai/core/database/database"
+import { archivePath, archiveRows, openArchive } from "@opencode-ai/core/database/archive"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -888,6 +890,66 @@ describe("workspace CRUD", () => {
   )
 
   it.instance(
+    "sessionWarp moves a session's subagent sessions into a local workspace",
+    () => {
+      return Effect.gen(function* () {
+        const { directory: dir } = yield* TestInstance
+        const instance = yield* requireInstance
+        const workspace = yield* Workspace.Service
+        const sessionSvc = yield* SessionNs.Service
+        const previousType = unique("warp-subagents-prev-local")
+        const targetType = unique("warp-subagents-target-local")
+        const otherType = unique("warp-subagents-other-local")
+        const previous = workspaceInfo(instance.project.id, previousType)
+        const target = workspaceInfo(instance.project.id, targetType)
+        const other = workspaceInfo(instance.project.id, otherType)
+        yield* insertWorkspace(previous)
+        yield* insertWorkspace(target)
+        yield* insertWorkspace(other)
+        registerAdapter(
+          instance.project.id,
+          previousType,
+          localAdapter(path.join(dir, "warp-subagents-prev-local")).adapter,
+        )
+        registerAdapter(
+          instance.project.id,
+          targetType,
+          localAdapter(path.join(dir, "warp-subagents-target-local")).adapter,
+        )
+        registerAdapter(instance.project.id, otherType, localAdapter(path.join(dir, "warp-subagents-other-local")).adapter)
+        const root = yield* sessionSvc.create({})
+        const child = yield* sessionSvc.create({ parentID: root.id })
+        const grandchild = yield* sessionSvc.create({ parentID: child.id })
+        const otherChild = yield* sessionSvc.create({ parentID: root.id })
+        yield* attachSessionToWorkspace(root.id, previous.id)
+        yield* attachSessionToWorkspace(child.id, previous.id)
+        yield* attachSessionToWorkspace(grandchild.id, previous.id)
+        yield* attachSessionToWorkspace(otherChild.id, other.id)
+
+        const result = yield* workspace.sessionWarp({ workspaceID: target.id, sessionID: root.id })
+        expect([...result.warped].sort()).toEqual([root.id, child.id, grandchild.id].sort())
+        expect(result.skipped).toEqual([otherChild.id])
+
+        const { db } = yield* Database.Service
+        const workspaceID = (sessionID: SessionID) =>
+          db
+            .select({ workspaceID: SessionTable.workspace_id })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, sessionID))
+            .get()
+            .pipe(Effect.orDie)
+        expect((yield* workspaceID(root.id))?.workspaceID).toBe(target.id)
+        expect((yield* workspaceID(child.id))?.workspaceID).toBe(target.id)
+        expect((yield* workspaceID(grandchild.id))?.workspaceID).toBe(target.id)
+        expect((yield* workspaceID(otherChild.id))?.workspaceID).toBe(other.id)
+        expect(yield* sessionSequenceOwner(child.id)).toBe(target.id)
+        expect(yield* sessionSequenceOwner(grandchild.id)).toBe(target.id)
+      })
+    },
+    { git: true },
+  )
+
+  it.instance(
     "sessionWarp applies source workspace patch to local target workspace",
     () => {
       return Effect.gen(function* () {
@@ -996,6 +1058,115 @@ describe("workspace CRUD", () => {
     { git: true },
   )
 
+  it.live("sessionWarp replays archived events when live rows were pruned", () => {
+    const calls: FetchCall[] = []
+    return Effect.gen(function* () {
+      yield* HttpServer.serveEffect()(
+        Effect.gen(function* () {
+          const req = yield* HttpServerRequest.HttpServerRequest
+          const bodyText = yield* req.text
+          const call = {
+            url: new URL(req.url, "http://localhost"),
+            method: req.method,
+            headers: new Headers(req.headers),
+            bodyText,
+            json: bodyText ? JSON.parse(bodyText) : undefined,
+          }
+          calls.push(call)
+          if (call.url.pathname === "/warp-source/sync/history") return yield* HttpServerResponse.json([])
+          if (call.url.pathname === "/warp-target/sync/replay")
+            return yield* HttpServerResponse.json({ sessionID: "ok" })
+          if (call.url.pathname === "/warp-target/sync/steal")
+            return yield* HttpServerResponse.json({ sessionID: "ok" })
+          return HttpServerResponse.text("unexpected", { status: 500 })
+        }),
+      )
+      const url = yield* serverUrl()
+      yield* provideTmpdirInstance(
+        () =>
+          Effect.gen(function* () {
+            const workspace = yield* Workspace.Service
+            const instance = yield* requireInstance
+            const previousType = unique("warp-archived-source")
+            const targetType = unique("warp-archived-target")
+            const previous = workspaceInfo(instance.project.id, previousType)
+            const target = workspaceInfo(instance.project.id, targetType, { directory: "remote-target-dir" })
+            yield* insertWorkspace(previous)
+            yield* insertWorkspace(target)
+            registerAdapter(instance.project.id, previousType, remoteAdapter(`${url}/warp-source`).adapter)
+            registerAdapter(instance.project.id, targetType, remoteAdapter(`${url}/warp-target`).adapter)
+            const now = Date.now()
+            const sessionID = SessionID.make(`ses_warp_archived_${now}`)
+            const { db } = yield* Database.Service
+            yield* db
+              .insert(SessionTable)
+              .values({
+                id: sessionID,
+                project_id: instance.project.id,
+                workspace_id: previous.id,
+                parent_id: null,
+                slug: `warp-archived-${now}`,
+                directory: (yield* requireInstance).directory,
+                title: "archived warp",
+                version: "test",
+                time_created: now,
+                time_updated: now,
+              })
+              .run()
+              .pipe(Effect.orDie)
+            const file = Database.path()
+            if (file !== ":memory:") {
+              const archive = openArchive(archivePath(file))
+              archiveRows(
+                archive,
+                [
+                  {
+                    id: `evt_warp_archived_0_${now}`,
+                    aggregate_id: sessionID,
+                    seq: 0,
+                    type: "session.created",
+                    data: JSON.stringify({ sessionID }),
+                  },
+                  {
+                    id: `evt_warp_archived_1_${now}`,
+                    aggregate_id: sessionID,
+                    seq: 1,
+                    type: "session.updated.1",
+                    data: JSON.stringify({ sessionID }),
+                  },
+                ],
+                now,
+              )
+              archive.close()
+            }
+
+            yield* workspace.sessionWarp({ workspaceID: target.id, sessionID })
+
+            expect(calls.map((call) => `${call.method} ${call.url.pathname}`)).toEqual([
+              "POST /warp-source/sync/history",
+              "POST /warp-target/sync/replay",
+              "POST /warp-target/sync/steal",
+            ])
+            expect(calls[1].json).toMatchObject({
+              events: [
+                { aggregateID: sessionID, seq: 0, type: "session.created" },
+                { aggregateID: sessionID, seq: 1, type: "session.updated.1" },
+              ],
+            })
+            expect(
+              (yield* db
+                .select({ workspaceID: SessionTable.workspace_id })
+                .from(SessionTable)
+                .where(eq(SessionTable.id, sessionID))
+                .get()
+                .pipe(Effect.orDie))?.workspaceID,
+            ).toBe(target.id)
+          }),
+        { git: true },
+      )
+    })
+  })
+
   it.live("sessionWarp syncs previous remote history, replays it, steals, and claims the sequence", () => {
     const calls: FetchCall[] = []
     let historySessionID: SessionID | undefined
@@ -1050,7 +1221,9 @@ describe("workspace CRUD", () => {
             registerAdapter(instance.project.id, previousType, remoteAdapter(`${url}/warp-source`).adapter)
             registerAdapter(instance.project.id, targetType, remoteAdapter(`${url}/warp-target`).adapter)
             const session = yield* sessionSvc.create({})
+            const child = yield* sessionSvc.create({ parentID: session.id })
             yield* attachSessionToWorkspace(session.id, previous.id)
+            yield* attachSessionToWorkspace(child.id, previous.id)
             historySessionID = session.id
             historySession = { ...session, workspaceID: previous.id, title: "from source history" }
             historyNextSeq = ((yield* sessionSequence(session.id)) ?? -1) + 1
@@ -1063,8 +1236,10 @@ describe("workspace CRUD", () => {
               "POST /warp-target/vcs/apply",
               "POST /warp-target/sync/replay",
               "POST /warp-target/sync/steal",
+              "POST /warp-target/sync/replay",
+              "POST /warp-target/sync/steal",
             ])
-            expect(calls[0].json).toEqual({ [session.id]: historyNextSeq - 1 })
+            expect(calls[0].json).toEqual({ [session.id]: historyNextSeq - 1, [child.id]: 0 })
             expect(calls[2].json).toEqual({ patch: "remote patch" })
             expect(calls[3].json).toMatchObject({
               directory: "remote-target-dir",
@@ -1082,8 +1257,71 @@ describe("workspace CRUD", () => {
               ],
             })
             expect(calls[4].json).toEqual({ sessionID: session.id })
+            expect(calls[5].json).toMatchObject({
+              directory: "remote-target-dir",
+              events: [{ aggregateID: child.id, seq: 0, type: "session.created.1" }],
+            })
+            expect(calls[6].json).toEqual({ sessionID: child.id })
             expect((yield* sessionSvc.get(session.id)).title).toBe("from source history")
             expect(yield* sessionSequenceOwner(session.id)).toBe(target.id)
+            expect((yield* sessionSvc.get(child.id)).workspaceID).toBe(target.id)
+            expect(yield* sessionSequenceOwner(child.id)).toBe(target.id)
+          }),
+        { git: true },
+      )
+    })
+  })
+
+  it.live("sessionWarp reports the partial state when a remote session fails mid-way", () => {
+    let steals = 0
+    return Effect.gen(function* () {
+      yield* HttpServer.serveEffect()(
+        Effect.gen(function* () {
+          const req = yield* HttpServerRequest.HttpServerRequest
+          const bodyText = yield* req.text
+          const call = { url: new URL(req.url, "http://localhost"), bodyText }
+          if (call.url.pathname === "/warp-target/sync/replay")
+            return yield* HttpServerResponse.json({ sessionID: "ok" })
+          if (call.url.pathname === "/warp-target/sync/steal") {
+            steals++
+            if (steals > 1) return HttpServerResponse.text("boom", { status: 500 })
+            return yield* HttpServerResponse.json({ sessionID: "ok" })
+          }
+          return HttpServerResponse.text("unexpected", { status: 500 })
+        }),
+      )
+      const url = yield* serverUrl()
+      yield* provideTmpdirInstance(
+        () =>
+          Effect.gen(function* () {
+            const workspace = yield* Workspace.Service
+            const sessionSvc = yield* SessionNs.Service
+            const instance = yield* requireInstance
+            const previousType = unique("warp-partial-source")
+            const targetType = unique("warp-partial-target")
+            const previous = workspaceInfo(instance.project.id, previousType, { directory: instance.directory })
+            const target = workspaceInfo(instance.project.id, targetType, { directory: "remote-partial-dir" })
+            yield* insertWorkspace(previous)
+            yield* insertWorkspace(target)
+            registerAdapter(instance.project.id, previousType, localAdapter(instance.directory, { createDir: false }).adapter)
+            registerAdapter(instance.project.id, targetType, remoteAdapter(`${url}/warp-target`).adapter)
+            const session = yield* sessionSvc.create({})
+            const child = yield* sessionSvc.create({ parentID: session.id })
+            yield* attachSessionToWorkspace(session.id, previous.id)
+            yield* attachSessionToWorkspace(child.id, previous.id)
+
+            const error = yield* workspace
+              .sessionWarp({ workspaceID: target.id, sessionID: session.id })
+              .pipe(Effect.flip)
+
+            expect(error).toBeInstanceOf(Workspace.SessionWarpPartialError)
+            if (!(error instanceof Workspace.SessionWarpPartialError)) return
+            expect(error.warped).toEqual([session.id])
+            expect(error.skipped).toEqual([])
+            expect(error.message).toContain(child.id)
+            expect(error.message).toContain("500")
+            expect((yield* sessionSvc.get(session.id)).workspaceID).toBe(target.id)
+            expect((yield* sessionSvc.get(child.id)).workspaceID).toBe(previous.id)
           }),
         { git: true },
       )
@@ -1316,6 +1554,50 @@ describe("workspace sync state", () => {
               }),
             )
             expect(yield* workspace.isSyncing(info.id)).toBe(false)
+            yield* workspace.remove(info.id)
+          }),
+        { git: true },
+      )
+    }),
+  )
+
+  it.effect("remote reconnect attempts are bounded and stop after persistent failures", () =>
+    Effect.gen(function* () {
+      const calls: string[] = []
+      yield* HttpServer.serveEffect()(
+        Effect.gen(function* () {
+          const req = yield* HttpServerRequest.HttpServerRequest
+          const pathname = new URL(req.url, "http://localhost").pathname
+          calls.push(pathname)
+          if (pathname === "/bounded/global/event") return HttpServerResponse.text("nope", { status: 503 })
+          return HttpServerResponse.fromWeb(Response.json([]))
+        }),
+      )
+      const url = yield* serverUrl()
+      yield* provideTmpdirInstance(
+        () =>
+          Effect.gen(function* () {
+            const workspace = yield* Workspace.Service
+            const sessionSvc = yield* SessionNs.Service
+            const instance = yield* requireInstance
+            const type = unique("remote-reconnect-bounded")
+            const info = workspaceInfo(instance.project.id, type)
+            yield* insertWorkspace(info)
+            registerAdapter(instance.project.id, type, remoteAdapter(`${url}/bounded`).adapter)
+            yield* attachSessionToWorkspace((yield* sessionSvc.create({})).id, info.id)
+
+            yield* workspace.startWorkspaceSyncing(instance.project.id)
+            const waitReal = (ms: number) => Effect.promise(() => new Promise((resolve) => setTimeout(resolve, ms)))
+            for (let i = 0; i < 20; i++) {
+              yield* TestClock.adjust("120 seconds")
+              yield* waitReal(30)
+            }
+
+            expect(calls.filter((pathname) => pathname === "/bounded/global/event")).toHaveLength(
+              Workspace.MAX_SYNC_ATTEMPTS,
+            )
+            expect(yield* workspace.isSyncing(info.id)).toBe(false)
+            expect((yield* workspace.status()).find((item) => item.workspaceID === info.id)?.status).toBe("error")
             yield* workspace.remove(info.id)
           }),
         { git: true },

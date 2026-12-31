@@ -1,3 +1,4 @@
+// Follows MiMo 0.1.12 packages/opencode/src/tool/invocation-style.ts:1-17
 export type InvocationStyle = "json" | "shell"
 
 // Shape of the `tool` config block (config.ts: cfg.tool). Kept structural so the

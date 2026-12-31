@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { SessionPaths } from "@/server/routes/instance/httpapi/groups/session"
 
-// G6: every session-scoped HTTP route that takes a session id runs the SX1/SX3
+// Every session-scoped HTTP route that takes a session id runs the
 // directory admission. The route list is derived from the endpoint declarations,
 // not copied, so a new route without the guard fails the gate. The two routes
 // outside the session group (TUI select, workflow list) are checked separately.
@@ -54,7 +54,7 @@ describe("G6 by-id route guard coverage", () => {
 
   test("the derived inventory matches the release-gate count", () => {
     // share and unshare register on the same path, so they are two endpoints.
-    expect(sessionScoped.length).toBe(28)
-    expect(sessionScoped.length + 2).toBe(30)
+    expect(sessionScoped.length).toBe(30)
+    expect(sessionScoped.length + 2).toBe(32)
   })
 })

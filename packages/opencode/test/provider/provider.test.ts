@@ -25,6 +25,7 @@ import { InstanceStore } from "@/project/instance-store"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Flag } from "@opencode-ai/core/flag/flag"
 
 const originalEnv = new Map<string, string | undefined>()
 
@@ -81,10 +82,8 @@ const list = Provider.use.list()
 const paid = (providers: Record<string, { models: Record<string, { cost: { input: number } }> }>) => {
   const item = providers[ProviderV2.ID.make("opencode")]
   expect(item).toBeDefined()
-  const models = Object.values(item.models)
-  // the opencode free tier (cost.input === 0) is never listed, keyed or not
-  expect(models.filter((model) => model.cost.input === 0).length).toBe(0)
-  return models.filter((model) => model.cost.input > 0).length
+  // Parity with opencode 1.19.6 test/provider/provider.test.ts:79-83; the free tier stays listed.
+  return Object.values(item.models).filter((model) => model.cost.input > 0).length
 }
 
 const languageBaseURL = (language: unknown) => (language as { config: { baseURL: string } }).config.baseURL
@@ -123,6 +122,20 @@ it.instance("provider loaded from env variable", () =>
     // merge additional options.
     expect(providers[ProviderV2.ID.anthropic].source).toBe("env")
     expect(providers[ProviderV2.ID.anthropic].options.headers["anthropic-beta"]).toBeDefined()
+  }),
+)
+
+it.instance("HORDECODE_DISABLE_PROVIDER_ENV skips env-sourced providers", () =>
+  Effect.gen(function* () {
+    const original = Flag.HORDECODE_DISABLE_PROVIDER_ENV
+    Flag.HORDECODE_DISABLE_PROVIDER_ENV = true
+    try {
+      yield* setProcessEnv("ANTHROPIC_API_KEY", "test-api-key")
+      const providers = yield* list
+      expect(providers[ProviderV2.ID.anthropic]).toBeUndefined()
+    } finally {
+      Flag.HORDECODE_DISABLE_PROVIDER_ENV = original
+    }
   }),
 )
 
@@ -168,6 +181,27 @@ it.instance(
     expect(models.length).toBe(1)
   }),
   { config: { provider: { anthropic: { whitelist: ["claude-sonnet-4-6"] } } } },
+)
+
+// MiMo 0.1.12 provider/provider.ts:1527-1546 opt-in implicit whitelist.
+it.instance(
+  "only_configured_models keeps only the models listed in the provider models map",
+  Effect.gen(function* () {
+    yield* setProcessEnv("ANTHROPIC_API_KEY", "test-api-key")
+    const providers = yield* list
+    expect(Object.keys(providers[ProviderV2.ID.anthropic].models)).toEqual(["claude-sonnet-4-6"])
+  }),
+  { config: { provider: { anthropic: { only_configured_models: true, models: { "claude-sonnet-4-6": {} } } } } },
+)
+
+it.instance(
+  "a provider models map without only_configured_models keeps the full catalog",
+  Effect.gen(function* () {
+    yield* setProcessEnv("ANTHROPIC_API_KEY", "test-api-key")
+    const providers = yield* list
+    expect(Object.keys(providers[ProviderV2.ID.anthropic].models).length).toBeGreaterThan(1)
+  }),
+  { config: { provider: { anthropic: { models: { "claude-sonnet-4-6": {} } } } } },
 )
 
 it.instance(
@@ -736,6 +770,41 @@ it.instance(
   },
 )
 
+// A model named in the config kept its base price only, so long requests were counted too cheap.
+it.instance(
+  "a model named in the config keeps the catalog's long-context prices",
+  Effect.gen(function* () {
+    yield* setProcessEnv("OPENAI_API_KEY", "test-api-key")
+    const model = (yield* list)[ProviderV2.ID.make("openai")].models["gpt-5.6"]
+    expect(model.name).toBe("Named")
+    expect(model.cost.tiers?.length).toBeGreaterThan(0)
+    expect(model.cost.experimentalOver200K).toBeDefined()
+  }),
+  { config: { provider: { openai: { models: { "gpt-5.6": { name: "Named" } } } } } },
+)
+
+it.instance(
+  "context_over_200k from the config reaches the price that is charged",
+  Effect.gen(function* () {
+    const model = (yield* list)[ProviderV2.ID.make("long")].models["m"]
+    expect(model.cost.experimentalOver200K).toEqual({ input: 10, output: 30, cache: { read: 5, write: 0 } })
+  }),
+  {
+    config: {
+      provider: {
+        long: {
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          options: { apiKey: "test" },
+          models: {
+            m: { cost: { input: 5, output: 15, context_over_200k: { input: 10, output: 30, cache_read: 5 } } },
+          },
+        },
+      },
+    },
+  },
+)
+
 it.instance(
   "a config cost override is used as given",
   Effect.gen(function* () {
@@ -1192,6 +1261,18 @@ it.instance("ModelNotFoundError suggests catalog models for unloaded providers",
   }),
 )
 
+it.instance("ModelNotFoundError names credentials for an unconnected catalog provider", () =>
+  Effect.gen(function* () {
+    yield* remove("ANTHROPIC_API_KEY")
+    const error = yield* Provider.use
+      .getModel(ProviderV2.ID.anthropic, ModelV2.ID.make("claude-haiku-4-5"))
+      .pipe(Effect.flip)
+    if (!Provider.ModelNotFoundError.isInstance(error)) throw error
+    expect(error.needsCredentials).toBe(true)
+    expect(error.message).toBe("Model anthropic/claude-haiku-4-5 needs credentials. Run /connect anthropic.")
+  }),
+)
+
 it.instance("getProvider returns undefined for nonexistent provider", () =>
   Effect.gen(function* () {
     const provider = yield* Provider.Service.use((svc) => svc.getProvider(ProviderV2.ID.make("nonexistent")))
@@ -1239,6 +1320,46 @@ it.instance(
       provider: {
         "no-limit": {
           name: "No Limit Provider",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: { model: { name: "Model", tool_call: true } },
+          options: { apiKey: "test" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "warns once per model when limit.context falls back to the default",
+  Effect.gen(function* () {
+    const original = process.stderr.write
+    const writes: string[] = []
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString())
+      return true
+    }) as unknown as typeof process.stderr.write
+    try {
+      const first = yield* list
+      const second = yield* list
+      expect(first[ProviderV2.ID.make("twin3-no-limit")].models["model"].limit.context).toBe(0)
+      expect(second[ProviderV2.ID.make("twin3-no-limit")].models["model"].limit.context).toBe(0)
+      const warnings = writes.filter((line) =>
+        line.includes("limit.context not configured and not found in models.dev") &&
+        line.includes("providerID=twin3-no-limit") &&
+        line.includes("modelID=model"),
+      )
+      expect(warnings.length).toBe(1)
+      expect(warnings[0]).toContain("defaulting_to=0")
+    } finally {
+      process.stderr.write = original
+    }
+  }),
+  {
+    config: {
+      provider: {
+        "twin3-no-limit": {
+          name: "Twin3 No Limit Provider",
           npm: "@ai-sdk/openai-compatible",
           env: [],
           models: { model: { name: "Model", tool_call: true } },
@@ -1982,8 +2103,6 @@ const provideMultiInstance = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
 it.effect("plugin config providers persist after instance dispose", () =>
   Effect.gen(function* () {
     const dir = yield* tmpdirScoped()
-    // K2: the project plugin only loads for a trusted worktree.
-    yield* Effect.promise(() => TrustGate.trust(dir))
     const configDir = path.join(dir, ".opencode")
     const root = path.join(configDir, "plugin")
     yield* Effect.promise(() => mkdir(root, { recursive: true }))
@@ -2018,6 +2137,8 @@ it.effect("plugin config providers persist after instance dispose", () =>
       ),
     )
 
+    // K2: the project plugin only loads for a trusted worktree; trusted once the plugin is there, as a user would.
+    yield* Effect.promise(() => TrustGate.trust(dir))
     const loadAndList = Effect.gen(function* () {
       const plugin = yield* Plugin.Service
       const provider = yield* Provider.Service
@@ -2078,16 +2199,18 @@ it.effect("opencode loader keeps paid models when config apiKey is present", () 
       config: { provider: { opencode: { options: { apiKey: "test-key" } } } },
     })
 
+    // A project config supplies apiKey only when the project is trusted.
     const listIn = (directory: string) =>
       Provider.use
         .list()
-        .pipe(provideInstanceEffect(directory))
+        .pipe(provideInstanceEffect(directory, { trust: true }))
         .pipe(Effect.provide(instanceStoreLayer), Effect.provide(AppNodeBuilder.build(CrossSpawnSpawner.node)))
 
-    const none = (yield* listIn(noneDir))[ProviderV2.ID.make("opencode")]
+    // Parity with opencode 1.19.6: without credentials only the free models stay listed.
+    const none = paid(yield* listIn(noneDir))
     const keyedCount = paid(yield* listIn(keyedDir))
 
-    expect(none).toBeUndefined()
+    expect(none).toBe(0)
     expect(keyedCount).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
@@ -2103,7 +2226,8 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
         .pipe(provideInstanceEffect(directory))
         .pipe(Effect.provide(instanceStoreLayer), Effect.provide(AppNodeBuilder.build(CrossSpawnSpawner.node)))
 
-    const none = (yield* listIn(noneDir))[ProviderV2.ID.make("opencode")]
+    // Parity with opencode 1.19.6: without credentials only the free models stay listed.
+    const none = paid(yield* listIn(noneDir))
 
     const authPath = path.join(Global.Path.data, "auth.json")
     const original = yield* Effect.promise(() => Filesystem.readText(authPath).catch(() => undefined))
@@ -2119,7 +2243,7 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
 
     const keyedCount = paid(yield* listIn(keyedDir))
 
-    expect(none).toBeUndefined()
+    expect(none).toBe(0)
     expect(keyedCount).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
@@ -2228,4 +2352,19 @@ it.instance("getVisionModel prefers explicit vision_model config", () =>
     expect(String(model?.id)).toBe("claude-sonnet-4-6")
   }),
   { config: { vision_model: "anthropic/claude-sonnet-4-6" } },
+)
+
+it.instance(
+  "ModelNotFoundError names the filter that hides a connected provider",
+  Effect.gen(function* () {
+    yield* set("ANTHROPIC_API_KEY", "test-api-key")
+    const ask = (provider: string) =>
+      Provider.use.getModel(ProviderV2.ID.make(provider), ModelV2.ID.make("claude-haiku-4-5")).pipe(Effect.flip)
+    const hidden = yield* ask("anthropic")
+    expect(hidden.message).toContain("is not available")
+    expect(hidden.message).toContain("filtered out by enabled_providers in ")
+    expect(hidden.message).not.toContain("credentials")
+    expect((yield* ask("antropic")).message).toContain("Did you mean: anthropic")
+  }),
+  { config: { enabled_providers: ["openai"] } },
 )

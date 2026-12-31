@@ -1,7 +1,7 @@
 // regression test -- stats directory scope (SCP).
 //
 // `horde stats` used to aggregate every session in the store through a raw
-// db.select. The default is now the instance directory using the SX3 by-id
+// db.select. The default is now the instance directory using the by-id
 // admission (own directory or a root ancestor). The explicit --all-sessions
 // path keeps the old global aggregate.
 //
@@ -29,6 +29,7 @@ import { aggregateSessionStats } from "@/cli/cmd/stats"
 type StatsResult = {
   totalSessions: number
   totalMessages: number
+  modelUsage: Record<string, { messages: number; cost: number }>
 }
 
 const UNIQ = () => `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
@@ -138,6 +139,76 @@ describe("aggregateSessionStats directory scope", () => {
 
     expect(result.totalSessions).toBe(3)
     expect(result.totalMessages).toBe(6)
+  })
+
+  it("counts messages from every agent slice", async () => {
+    const suffix = UNIQ()
+    const directory = `/tmp/scp-stats-slice-${suffix}`
+    const projectID = `prj_slice_${suffix}`
+    const sessionID = SessionID.make(`ses_slice_${suffix}`)
+    const result = (await runWithCheckpoint(() =>
+      Effect.gen(function* () {
+        const { db } = yield* CoreDatabase.Service
+        const now = Date.now()
+        yield* db
+          .insert(ProjectTable)
+          .values({ id: projectID as never, name: "slice", worktree: directory as never, sandboxes: [] })
+          .onConflictDoNothing()
+          .run()
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: sessionID,
+            project_id: projectID as never,
+            slug: `slice-${suffix}`,
+            directory,
+            title: "slice",
+            version: "test",
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+        yield* db
+          .insert(MessageTable)
+          .values({
+            id: MessageID.make(`msg_slice_main_${suffix}`),
+            session_id: sessionID,
+            agent_id: "main",
+            time_created: now,
+            time_updated: now,
+            data: { role: "user", time: { created: now }, agent: "build" } as never,
+          })
+          .run()
+        yield* db
+          .insert(MessageTable)
+          .values({
+            id: MessageID.make(`msg_slice_supervisor_${suffix}`),
+            session_id: sessionID,
+            agent_id: "general-1",
+            time_created: now + 1,
+            time_updated: now + 1,
+            data: {
+              role: "assistant",
+              time: { created: now + 1, completed: now + 2 },
+              parentID: `msg_slice_main_${suffix}`,
+              modelID: "super-model",
+              providerID: "super-provider",
+              mode: "build",
+              agent: "build",
+              path: { cwd: directory, root: directory },
+              cost: 7,
+              tokens: { input: 10, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+              finish: "stop",
+            } as never,
+          })
+          .run()
+        return (yield* aggregateSessionStats(undefined, undefined, undefined, directory)) as StatsResult
+      }) as Effect.Effect<StatsResult, never, never>,
+    )) as StatsResult
+
+    expect(result.totalSessions).toBe(1)
+    expect(result.totalMessages).toBe(2)
+    expect(result.modelUsage["super-provider/super-model"]).toMatchObject({ messages: 1, cost: 7 })
   })
 
   it("keeps the global aggregate on the explicit admin path", async () => {

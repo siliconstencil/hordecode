@@ -73,6 +73,9 @@ describe("checkpoint writer project-memory key", () => {
 
         const context = yield* svc.renderRebuildContext(sessionID, { agentID: "main", skipWriterWait: true })
         expect(context).toContain(marker)
+        expect(context).toContain("The following blocks are auto-loaded from your session memory.")
+        expect(context).toContain("Memory recall protocol for this rebuild:")
+        expect(context).toContain("Don't ask the user about something memory may already record.")
       }),
     )
   })

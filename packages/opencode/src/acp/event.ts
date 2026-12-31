@@ -9,8 +9,10 @@ import type {
   ToolPart,
 } from "@opencode-ai/sdk/v2"
 import { Effect } from "effect"
+import { Log } from "@opencode-ai/core/util"
 import { ACPSession } from "./session"
 import { ACPPermission } from "./permission"
+import { ACPSubagent } from "./subagent"
 import { partsToContentChunks, type ReplayPart } from "./content"
 import {
   duplicateRunningToolUpdate,
@@ -29,6 +31,25 @@ type GlobalEventEnvelope = {
 type GlobalEventStream = {
   stream: AsyncIterable<GlobalEventEnvelope>
 }
+type ConnectionWaiter = {
+  resolve: () => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+export type SubscriptionTiming = {
+  reconnectDelayMs?: number
+  maxAttempts?: number
+  connectTimeoutMs?: number
+}
+
+const RECONNECT_DELAY_MS = 1000
+const MAX_ATTEMPTS = 30
+const CONNECT_TIMEOUT_MS = 10_000
+const log = Log.create({ service: "acp.event" })
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
 
 export function start(input: { sdk: OpencodeClient; connection: Connection; session: ACPSession.Interface }) {
   const subscription = new Subscription(input)
@@ -40,11 +61,17 @@ export class Subscription {
   private readonly abort = new AbortController()
   private readonly shellSnapshots = new Map<string, string>()
   private readonly toolStarts = new Set<string>()
-  private readonly connectionWaiters = new Set<() => void>()
+  private readonly connectionWaiters = new Set<ConnectionWaiter>()
   private readonly idleWaiters = new Map<string, Set<ReturnType<typeof signal>>>()
   private readonly permission: ACPPermission.Handler
+  private readonly subagents: ACPSubagent.Resolver
+  private readonly reconnectDelayMs: number
+  private readonly maxAttempts: number
+  private readonly connectTimeoutMs: number
   private connected = false
   private started = false
+  private attempts = 0
+  private terminalError?: Error
 
   constructor(
     private readonly input: {
@@ -52,22 +79,31 @@ export class Subscription {
       connection: Connection
       session: ACPSession.Interface
     },
+    timing: SubscriptionTiming = {},
   ) {
-    this.permission = new ACPPermission.Handler(input)
+    this.reconnectDelayMs = timing.reconnectDelayMs ?? RECONNECT_DELAY_MS
+    this.maxAttempts = timing.maxAttempts ?? MAX_ATTEMPTS
+    this.connectTimeoutMs = timing.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    this.subagents = new ACPSubagent.Resolver(input)
+    this.permission = new ACPPermission.Handler({ ...input, subagents: this.subagents })
   }
 
   start() {
     if (this.started) return
     this.started = true
-    this.run().catch(() => {
+    this.run().catch((error) => {
       if (this.abort.signal.aborted) return
+      log.error("acp event subscription failed", { error: errorMessage(error) })
     })
   }
 
   stop() {
     this.abort.abort()
     this.disconnected()
-    for (const resolve of this.connectionWaiters) resolve()
+    for (const waiter of this.connectionWaiters) {
+      clearTimeout(waiter.timer)
+      waiter.resolve()
+    }
     this.connectionWaiters.clear()
   }
 
@@ -91,6 +127,10 @@ export class Subscription {
   }
 
   async handle(event: Event) {
+    // fork: ACP registers only root sessions; track the parent_id chain so a
+    // subagent's permission ask can be routed to the ACP session (opencode 1.19.6
+    // packages/opencode/src/acp/permission.ts:53 filters by the exact session id).
+    this.subagents.observe(event)
     switch (event.type) {
       case "session.status":
         if (event.properties.status.type === "idle") this.idle(event.properties.sessionID)
@@ -141,11 +181,42 @@ export class Subscription {
     }
   }
 
+  // fork: bound reconnect attempts and connection waits; opencode 1.19.6
+  // packages/opencode/src/acp/event.ts:151-179 retries forever and swallows errors.
   private async run() {
     while (!this.abort.signal.aborted) {
-      await this.consume().catch(() => {})
+      let failure: unknown
+      try {
+        await this.consume()
+      } catch (error) {
+        failure = error
+      }
+      if (this.abort.signal.aborted) return
       this.disconnected()
-      if (!this.abort.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 1000))
+      this.attempts += 1
+      if (failure === undefined) {
+        log.warn("acp event stream ended", { attempt: this.attempts, maxAttempts: this.maxAttempts })
+      } else {
+        log.warn("acp event stream failed", {
+          attempt: this.attempts,
+          maxAttempts: this.maxAttempts,
+          error: errorMessage(failure),
+        })
+      }
+      if (this.attempts >= this.maxAttempts) {
+        const error = new Error(`ACP event stream unavailable after ${this.maxAttempts} attempts`)
+        this.terminalError = error
+        log.error("acp event stream stopped", { error: error.message })
+        for (const waiter of this.connectionWaiters) {
+          clearTimeout(waiter.timer)
+          waiter.reject(error)
+        }
+        this.connectionWaiters.clear()
+        return
+      }
+      if (!this.abort.signal.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, this.reconnectDelayMs))
+      }
     }
   }
 
@@ -154,20 +225,39 @@ export class Subscription {
       signal: this.abort.signal,
     })) as GlobalEventStream
     this.connected = true
-    for (const resolve of this.connectionWaiters) resolve()
+    for (const waiter of this.connectionWaiters) {
+      clearTimeout(waiter.timer)
+      waiter.resolve()
+    }
     this.connectionWaiters.clear()
 
     for await (const event of events.stream) {
       if (this.abort.signal.aborted) return
       if (!event.payload) continue
-      await this.handle(event.payload).catch(() => {})
+      this.attempts = 0
+      await this.handle(event.payload).catch((error) => {
+        log.warn("acp event handling failed", { error: errorMessage(error) })
+      })
     }
   }
 
   private async waitUntilConnected() {
     while (!this.connected) {
       if (this.abort.signal.aborted) throw new Error("ACP event subscription stopped")
-      await new Promise<void>((resolve) => this.connectionWaiters.add(resolve))
+      if (this.terminalError) throw this.terminalError
+      await new Promise<void>((resolve, reject) => {
+        const waiter: ConnectionWaiter = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            this.connectionWaiters.delete(waiter)
+            const error = new Error(`ACP event connection timed out after ${this.connectTimeoutMs}ms`)
+            log.warn("acp event connection timed out", { timeoutMs: this.connectTimeoutMs })
+            reject(error)
+          }, this.connectTimeoutMs),
+        }
+        this.connectionWaiters.add(waiter)
+      })
     }
   }
 
@@ -191,12 +281,12 @@ export class Subscription {
   private async handlePartUpdated(event: EventMessagePartUpdated) {
     const part = event.properties.part
     const sessionId = part.sessionID || event.properties.sessionID
-    const session = await Effect.runPromise(this.input.session.tryGet(sessionId))
-    if (!session) return
+    const owner = await this.route(sessionId)
+    if (!owner) return
 
     await Effect.runPromise(
       this.input.session.recordPartMetadata({
-        sessionId: session.id,
+        sessionId: owner.session.id,
         messageId: part.messageID,
         partId: part.id,
         partType: part.type,
@@ -207,18 +297,18 @@ export class Subscription {
       }),
     )
     if (part.type === "tool") {
-      await this.handleToolPart(session.id, part, session.cwd)
+      await this.handleToolPart(owner.session.id, part, owner.directory)
     }
   }
 
   private async handlePartDelta(event: EventMessagePartDelta) {
     const props = event.properties
-    const session = await Effect.runPromise(this.input.session.tryGet(props.sessionID))
-    if (!session) return
+    const owner = await this.route(props.sessionID)
+    if (!owner) return
 
     const known = await Effect.runPromise(
       this.input.session.tryGetPartMetadata({
-        sessionId: session.id,
+        sessionId: owner.session.id,
         messageId: props.messageID,
         partId: props.partID,
       }),
@@ -226,11 +316,11 @@ export class Subscription {
     const metadata =
       known?.role && known.partType
         ? known
-        : await this.fetchPartMetadata(session.id, session.cwd, props.messageID, props.partID)
+        : await this.fetchPartMetadata(props.sessionID, owner.directory, props.messageID, props.partID, owner.session.id)
     if (metadata?.role !== "assistant") return
     if (metadata.partType === "text" && props.field === "text" && metadata.ignored !== true) {
       await this.input.connection.sessionUpdate({
-        sessionId: session.id,
+        sessionId: owner.session.id,
         update: {
           sessionUpdate: "agent_message_chunk",
           messageId: props.messageID,
@@ -245,7 +335,7 @@ export class Subscription {
 
     if (metadata.partType === "reasoning" && props.field === "text") {
       await this.input.connection.sessionUpdate({
-        sessionId: session.id,
+        sessionId: owner.session.id,
         update: {
           sessionUpdate: "agent_thought_chunk",
           messageId: props.partID,
@@ -258,7 +348,22 @@ export class Subscription {
     }
   }
 
-  private async fetchPartMetadata(sessionId: string, cwd: string, messageId: string, partId: string) {
+  // ACP registers only root sessions. A part event from a subagent is routed
+  // to the ACP root that owns its parent_id chain, the same bounding the
+  // permission handler uses.
+  private async route(sessionId: string) {
+    const session = await Effect.runPromise(this.input.session.tryGet(sessionId))
+    if (session) return { session, directory: session.cwd }
+    return await this.subagents.resolve(sessionId)
+  }
+
+  private async fetchPartMetadata(
+    sessionId: string,
+    cwd: string,
+    messageId: string,
+    partId: string,
+    ownerSessionId: string,
+  ) {
     const message = await this.input.sdk.session
       .message(
         {
@@ -274,7 +379,7 @@ export class Subscription {
 
     const part = message.parts.find((item) => item.id === partId)
     if (!part) return
-    return await this.recordFetchedPart(sessionId, message, part)
+    return await this.recordFetchedPart(ownerSessionId, message, part)
   }
 
   private async recordFetchedPart(sessionId: string, message: SessionMessageResponse, part: Part) {

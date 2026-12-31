@@ -10,7 +10,8 @@ import fs from "fs/promises"
 import path from "path"
 import { Config } from "@/config/config"
 import { Shell } from "@opencode-ai/core/shell"
-import { ShellTool } from "../../src/tool/shell"
+import { ShellTool, isHostState } from "../../src/tool/shell"
+import { authorizeWith } from "../../src/tool/cron"
 import { ShellPrompt } from "../../src/tool/shell/prompt"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
@@ -26,6 +27,9 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceStore } from "@/project/instance-store"
 import { BashInteractive } from "@/tool/bash-interactive"
 import { Git } from "@/git"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import { Global } from "@opencode-ai/core/global"
+import { memoryLockKey, memoryRootLockKey } from "@opencode-ai/core/tool/memory-path-guard"
 import { Bwrap } from "../../src/sandbox"
 import { systemDeps } from "../../src/sandbox/system"
 
@@ -40,6 +44,7 @@ const shellLayer = Layer.mergeAll(
       Agent.node,
       RuntimeFlags.node,
       Git.node,
+      EffectFlock.node,
     ]),
   ),
   testInstanceStoreLayer,
@@ -287,6 +292,7 @@ describe("tool.shell sandbox", () => {
       )
       expect(result.metadata.exit).toBe(0)
       expect(result.output).toContain("unsandboxed")
+      expect(result.output).toContain("Sandbox: switched on, but none is available here")
     }),
   )
 
@@ -318,6 +324,7 @@ describe("tool.shell sandbox", () => {
       expect(result.output).toContain("inside")
       expect(result.output).toContain("hidden")
       expect(result.output).not.toContain("host-only")
+      expect(result.output).toContain("only writes inside the project are kept")
       expect(yield* Effect.promise(() => Bun.file(path.join(tmp, "written.txt")).text())).toBe("inside\n")
     }),
   )
@@ -978,6 +985,30 @@ describe("tool.shell permissions", () => {
     }
   }
 
+  // Hordecode-own: a download target is a written path (shell-download.ts).
+  each("asks for external_directory for a download target outside the project only", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return
+      const outer = yield* tmpdirScoped()
+      const tmp = yield* tmpdirScoped()
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const asked = Effect.fnUntraced(function* (command: string) {
+            const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+            yield* fail({ command }, capture(requests, new Error("stop after permission")))
+            return requests.map((item) => item.permission).includes("external_directory")
+          })
+          expect(yield* asked(`curl -so ${outer}/x http://127.0.0.1:1/`)).toBe(true)
+          expect(yield* asked(`D=${outer}; wget -O "$D/x" http://127.0.0.1:1/`)).toBe(true)
+          expect(yield* asked(`curl -so ./x http://127.0.0.1:1/`)).toBe(false)
+          expect(yield* asked(`curl -so /dev/null http://127.0.0.1:1/`)).toBe(false)
+          expect(yield* asked(`curl http://127.0.0.1:1/`)).toBe(false)
+        }),
+      )
+    }),
+  )
+
   each("asks for external_directory permission when file arg is outside project", () =>
     Effect.gen(function* () {
       const outerTmp = yield* tmpdirScoped()
@@ -1135,7 +1166,7 @@ describe("tool.shell permissions", () => {
     )
   }
 
-  // Field case (reports/0.1.6/FIELD-LOG.md:32-34): from the project root, a chained
+  // From the project root, a chained
   // `cd <nested dir> && cd ../sibling` must resolve `../sibling` against the first
   // cd, not against the session cwd. Resolving against the session cwd pointed at
   // ~/Desktop/tui and asked for an external directory the command never touches.
@@ -1154,6 +1185,66 @@ describe("tool.shell permissions", () => {
             expect(requests.map((r) => r.permission)).toEqual(["bash"])
             expect(requests[0].patterns).toEqual(["bun test"])
           }
+        }),
+      )
+    }),
+  )
+
+  // `pushd +1` goes back to the first folder of the stack, so `../x` is outside the project (opencode 2.x #76890).
+  // `cd -` and a bare `cd` have the same shape: the word does not name the folder.
+  each("a move back or home is checked against the folder it can lead to", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      yield* Effect.promise(() => fs.mkdir(path.join(tmp, "a", "b"), { recursive: true }))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const first = (command: string) =>
+            Effect.gen(function* () {
+              const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+              yield* fail({ command }, capture(requests, new Error("stop")))
+              return requests[0].permission
+            })
+          expect(yield* first("pushd a/b; pushd +1; cat ../outside.txt")).toBe("external_directory")
+          expect(yield* first("pushd a/b; pushd; cat ../outside.txt")).toBe("external_directory")
+          expect(yield* first("cd a/b; cd -; cat ../outside.txt")).toBe("external_directory")
+          expect(yield* first("cd a/b; cd -; echo x > ../outside.txt")).toBe("external_directory")
+          expect(yield* first("cd; cat notes.txt")).toBe("external_directory")
+          // coming back into the project asks nothing extra
+          expect(yield* first("cd a/b; cd -; cat inside.txt")).toBe("bash")
+        }),
+      )
+    }),
+  )
+
+  each("a link that leads out of the project is asked by its real target", () =>
+    Effect.gen(function* () {
+      const outside = yield* tmpdirScoped()
+      const tmp = yield* tmpdirScoped()
+      yield* Effect.promise(async () => {
+        await fs.writeFile(path.join(outside, "secret.txt"), "x")
+        await fs.writeFile(path.join(tmp, "inside.txt"), "x")
+        await fs.symlink(outside, path.join(tmp, "way"))
+        await fs.symlink("inside.txt", path.join(tmp, "stay"))
+      })
+      const real = yield* Effect.promise(() => fs.realpath(outside))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const first = (command: string) =>
+            Effect.gen(function* () {
+              const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+              yield* fail({ command }, capture(requests, new Error("stop")))
+              return requests[0]
+            })
+          const read = yield* first("cat way/secret.txt")
+          expect(read.permission).toBe("external_directory")
+          expect(read.patterns).toEqual([path.join(real, "*")])
+          expect((yield* first(`ln -s ${outside}/secret.txt now && cat now`)).permission).toBe("external_directory")
+          expect((yield* first("CDPATH=.. cd elsewhere && cat a.txt")).permission).toBe("external_directory")
+          expect((yield* first("CDPATH=.. pushd elsewhere && cat a.txt")).permission).toBe("external_directory")
+          expect((yield* first("cat stay")).permission).toBe("bash")
+          expect((yield* first("ln -s inside.txt again")).permission).toBe("bash")
         }),
       )
     }),
@@ -1243,6 +1334,272 @@ describe("tool.shell permissions", () => {
   )
 })
 
+// R8: redirect targets, redirect-only statements and spelling variants of deny rules.
+describe("tool.shell redirect and spelling", () => {
+  if (process.platform === "win32") return
+  type Req = Omit<PermissionV1.Request, "id" | "sessionID" | "tool">
+  const askOf = (command: string) =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const err = new Error("stop after permission")
+        const requests: Req[] = []
+        yield* fail({ command }, capture(requests, err))
+        return requests
+      }),
+    )
+
+  each("a delete handed to another shell or held in a variable asks as a delete", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        'bash -c "cd a; rm -rf srcx"',
+        "bash -lc 'true && rm -rf srcx'",
+        "sh -c 'X=rm; $X -rf srcx'",
+        'sudo bash -c "cd /x && rm -rf srcx"',
+        'eval "rm -rf srcx"',
+        "X=rm; $X -rf srcx",
+        'CMD="rm -rf srcx"; $CMD',
+        'CMD="rm -rf srcx" && eval "$CMD"',
+        'bash <<< "rm -rf srcx"',
+        "bash <<EOF\nrm -rf srcx\nEOF",
+        'echo "rm -rf srcx" | sh',
+        "find . -name z -exec rm -rf {} +",
+        'bash -c "rm -rf /tmp/zz"',
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests[0]?.permission]).toEqual([command, "bash_delete"])
+      }
+    }),
+  )
+
+  each("a delete in a disguised spelling asks as a delete", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        'r"m" -rf srcx',
+        "r\\m -rf srcx",
+        "$'\\x72m' -rf srcx",
+        "$(echo rm) -rf srcx",
+        "`echo rm` -rf srcx",
+        "$(printf rm) -rf srcx",
+        "g\\it branch -D r8-no-such-branch",
+        "echo hi && 'r'm -rf srcx",
+        'rm -f /tmp/r8-none; r"m" -rf srcx',
+        "rm -rf /tmp/.\\./r8-none",
+        "rm -rf /tmp/r8-none $(some-command)",
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests[0]?.permission]).toEqual([command, "bash_delete"])
+      }
+    }),
+  )
+
+  each("git options, option groups and find -delete do not hide a delete", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "git -C r8-none reset --hard",
+        "git -c a.b=c --no-pager branch -D r8-none",
+        "git -C r8-none clean -xdf",
+        "git -C r8-none push origin +main",
+        "git -C r8-none push --force-with-lease",
+        "git -C r8-none push origin --delete x",
+        "find r8-none -name '*.x' -delete",
+        "sudo find r8-none -delete",
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests[0]?.permission]).toEqual([command, "bash_delete"])
+      }
+      for (const command of ["git -C r8-none clean -xdfn", "find r8-none -name x"]) {
+        const requests = yield* askOf(command)
+        expect([command, requests[0]?.permission]).toEqual([command, "bash"])
+      }
+      // Not a delete, but it publishes; "always" covers `git ... push`, not every git command.
+      const push = (yield* askOf("git push origin main"))[0]
+      expect([push?.permission, push?.patterns, push?.always]).toEqual([
+        "bash_publish",
+        ["git push origin main"],
+        ["git push *"],
+      ])
+    }),
+  )
+
+  each("an env file in a disguised spelling asks the read rule", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "cat .en\\v",
+        "cat .e'n'v",
+        "cat $(echo .env)",
+        "cat `echo .env`",
+        'cat "$(echo .env)"',
+        "cat $'\\x2eenv'",
+        "cat .e\\\nnv",
+        "head -5 $(printf %s .env)",
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.some((r) => r.permission === "read")]).toEqual([command, true])
+      }
+    }),
+  )
+
+  each("an outside file in a disguised spelling asks external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of ["cat /et\\c/hostname", "cat $(echo /etc/hostname)", "cat $(some-command)", "cat `some-command`"]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.some((r) => r.permission === "external_directory")]).toEqual([command, true])
+      }
+    }),
+  )
+
+  each("a command held in variables shows the rules the command it runs", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "CMD='touch marker'; $CMD",
+        'A=touch; B="$A marker"; $B',
+        "A=touch; $A marker",
+        "A=tou; ${A}ch marker",
+        "for c in ls touch; do $c marker; done",
+        "$(echo touch) marker",
+        "to\\uch marker",
+      ]) {
+        const requests = yield* askOf(command)
+        const patterns = requests.filter((r) => r.permission === "bash").flatMap((r) => r.patterns)
+        expect([command, patterns.includes("touch marker")]).toEqual([command, true])
+      }
+    }),
+  )
+
+  each("a command name only the run can tell asks by that word", () =>
+    Effect.gen(function* () {
+      for (const command of ["$(some-command) x", "X=$(some-command); $X x", "read c; $c x", "sudo $R8_UNSET_NAME x"]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.some((r) => r.permission === "external_directory")]).toEqual([command, true])
+      }
+      expect((yield* askOf("X=ls; $X x")).map((r) => r.permission)).toEqual(["bash"])
+    }),
+  )
+
+  each("ordinary quoting asks what it asked before", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "find . -name \\*.ts",
+        "find . -name x -exec grep a {} \\;",
+        'echo "{\\"a\\":1}"',
+        "sed 's/\\./x/' README.md",
+        'grep -n "a\\.b" README.md',
+        "cat my\\ file.txt",
+        "git log --format=$'%h\\t%s'",
+        "echo $(date)",
+        'D=src; ls "$D"/tool',
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.map((r) => r.permission)]).toEqual([command, ["bash"]])
+      }
+    }),
+  )
+
+  each("harmless text for another shell asks once, with the inner commands as patterns", () =>
+    Effect.gen(function* () {
+      const requests = yield* askOf('bash -c "ls; git status"')
+      expect(requests.map((r) => r.permission)).toEqual(["bash"])
+      expect(requests[0]!.patterns).toEqual(expect.arrayContaining(["ls", "git status"]))
+      expect(requests[0]!.always).toEqual(expect.arrayContaining(["git status *"]))
+      expect((yield* askOf('echo "rm x"')).map((r) => r.permission)).toEqual(["bash"])
+      expect((yield* askOf('T="touch marker"; $T'))[0]!.patterns).toContain("touch marker")
+    }),
+  )
+
+  each("a redirect to an outside file asks external_directory", () =>
+    Effect.gen(function* () {
+      const requests = yield* askOf("echo hi > /etc/r8-dummy.txt")
+      const ext = requests.find((r) => r.permission === "external_directory")
+      expect(ext).toBeDefined()
+      expect(ext!.patterns).toContain("/etc/*")
+    }),
+  )
+
+  each("a redirect to /dev/null asks no external_directory", () =>
+    Effect.gen(function* () {
+      const requests = yield* askOf("echo hi 2>/dev/null")
+      expect(requests.some((r) => r.permission === "external_directory")).toBe(false)
+    }),
+  )
+
+  each("cat of an env file asks the read rule (R11)", () =>
+    Effect.gen(function* () {
+      for (const command of ["cat .env", "head -n1 config/.env.local", "wc -l < .env"]) {
+        const requests = yield* askOf(command)
+        const read = requests.find((r) => r.permission === "read")
+        expect(read).toBeDefined()
+        expect(read!.patterns.some((p) => p.includes(".env"))).toBe(true)
+      }
+      const plain = yield* askOf("cat README.md")
+      expect(plain.some((r) => r.permission === "read")).toBe(false)
+      // A variable the command sets is named by its value only; one it does not set still asks.
+      const known = (yield* askOf('S=build; cat "$S/sid.env"')).find((r) => r.permission === "read")
+      expect(known?.patterns.filter((p) => p.includes(".env"))).toHaveLength(1)
+      expect(known?.patterns.join()).toContain("build/sid.env")
+      expect((yield* askOf("F=.env; tee $F")).some((r) => r.permission === "read")).toBe(true)
+      expect((yield* askOf('cat "$NOT_SET_HERE/sid.env"')).some((r) => r.permission === "read")).toBe(true)
+    }),
+  )
+
+  each("a redirect-only statement asks for the shell permission", () =>
+    Effect.gen(function* () {
+      const requests = yield* askOf("> r8-truncate.txt")
+      expect(requests.some((r) => r.permission === "bash")).toBe(true)
+    }),
+  )
+
+  each("wrapped and absolute spellings add the plain command pattern", () =>
+    Effect.gen(function* () {
+      for (const command of ["/bin/rm r8-x", "env rm r8-x", "command rm r8-x", "bash -c 'rm r8-x'"]) {
+        const requests = yield* askOf(command)
+        const patterns = requests.flatMap((r) => (r.permission === "bash" || r.permission === "bash_delete" ? r.patterns : []))
+        expect(patterns).toContain("rm r8-x")
+      }
+    }),
+  )
+})
+
+describe("tool.shell exit code", () => {
+  it.live("shows a non-zero exit code in the metadata block", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const result = yield* run({ command: "exit 1" })
+        expect(result.metadata.exit).toBe(1)
+        expect(result.output).toContain("<shell_metadata>")
+        expect(result.output).toContain("Exit code: 1")
+      }),
+    ),
+  )
+
+  it.live("does not show an exit notice on success", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const result = yield* run({ command: "echo ok" })
+        expect(result.metadata.exit).toBe(0)
+        expect(result.output).not.toContain("Exit code:")
+        expect(result.output).not.toContain("<shell_metadata>")
+      }),
+    ),
+  )
+
+  it.live(
+    "shows only the timeout notice when a command times out",
+    () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const result = yield* run({ command: "sleep 60", timeout: 500 })
+          expect(result.output).toContain("shell tool terminated command after exceeding timeout")
+          expect(result.output).toContain("Exit code: unknown")
+        }),
+      ),
+    15_000,
+  )
+})
+
 describe("tool.shell abort", () => {
   it.live(
     "preserves output when aborted",
@@ -1275,6 +1632,40 @@ describe("tool.shell abort", () => {
         }),
       ),
     15_000,
+  )
+
+  // `cd x && cmd > log &` keeps the output pipe open in the background subshell: the call used to last until its limit,
+  // which then killed the process.
+  it.live(
+    "a background process that holds the output does not hold the call, and runs on",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tmpdirScoped()
+        yield* runIn(
+          dir,
+          Effect.gen(function* () {
+            const start = Date.now()
+            const result = yield* run({
+              command: `cd . && (for i in 1 2 3 4 5 6; do sleep 1; echo tick $i; echo $i > beat; done) & echo started`,
+              timeout: 20_000,
+            })
+            expect(Date.now() - start).toBeGreaterThan(6_000)
+            expect(result.output).toContain("tick 6")
+            const held = Date.now()
+            const second = yield* run({
+              command: `cd . && (sleep 5; echo lost; echo lost; echo alive > alive) & echo started`,
+              timeout: 20_000,
+            })
+            expect(Date.now() - held).toBeLessThan(4_500)
+            expect(second.metadata.exit).toBe(0)
+            expect(second.output).toContain("started")
+            expect(second.output).toMatch(/still runs.*kill -- -\d+/s)
+            yield* Effect.sleep("4 seconds")
+            expect(yield* Effect.promise(() => Bun.file(path.join(dir, "alive")).exists())).toBe(true)
+          }),
+        )
+      }),
+    30_000,
   )
 
   it.live(
@@ -1395,6 +1786,22 @@ describe("tool.shell truncation", () => {
         mustTruncate(result)
         expect(result.output).toMatch(/\.\.\.output truncated\.\.\./)
         expect(result.output).toMatch(/Full output saved to:\s+\S+/)
+      }),
+    ),
+  )
+
+  it.live("keeps both the start and the end of truncated output", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const lineCount = Truncate.MAX_LINES + 500
+        const code = `console.log(Array.from({length:Number(Bun.argv[1])},(_,i)=>i===0?"HEAD_START":i===Number(Bun.argv[1])-1?"TAIL_END":"line-"+i).join(String.fromCharCode(10)))`
+        const text = `${bin} -e ${evalarg(code)} ${lineCount}`
+        const result = yield* run({ command: PS.has(sh()) ? `& ${text}` : text })
+        mustTruncate(result)
+        expect(result.output).toContain("HEAD_START")
+        expect(result.output).toContain("TAIL_END")
+        expect(result.output).toMatch(/\.\.\.output truncated\.\.\./)
       }),
     ),
   )
@@ -1766,4 +2173,932 @@ describe("tool.shell GPT prompt selector", () => {
       expect(description).not.toContain("IMPORTANT: In this GPT tool set")
     }
   })
+})
+
+// Hordecode-own; extends the file-tool memory lock to shell.
+describe("tool.shell memory lock", () => {
+  const memDir = path.join(Global.Path.memory, "projects", "shell-lock")
+  const reset = (name: string, text = "base\n") =>
+    Effect.promise(async () => {
+      await fs.mkdir(memDir, { recursive: true })
+      await fs.writeFile(path.join(memDir, name), text)
+      return path.join(memDir, name)
+    })
+  // What the file tools and the memory service do: shared root lock, then the per-file key.
+  const fileToolUpdate = (file: string, flock: EffectFlock.Interface, delayMs: number) =>
+    Effect.sleep(`${delayMs} millis`).pipe(
+      Effect.andThen(
+        flock.withSharedLock(
+          flock.withLock(
+            Effect.promise(async () => {
+              const body = await fs.readFile(file, "utf-8")
+              await fs.writeFile(file, body + "update-line\n")
+            }),
+            memoryLockKey(file),
+            undefined,
+            10_000,
+          ),
+          memoryRootLockKey(),
+          undefined,
+          10_000,
+        ),
+      ),
+    )
+  const rmw = (target: string) => `v=$(cat ${target}); sleep 1; printf '%s\\nshell-line\\n' "$v" > ${target}`
+
+  const scenario = (name: string, command: (file: string) => string, cwd?: () => string) =>
+    it.live(name, () =>
+      Effect.gen(function* () {
+        const file = yield* reset(`MEMORY-${Math.random().toString(36).slice(2)}.md`)
+        const flock = yield* EffectFlock.Service
+        const dir = yield* tmpdirScoped()
+        const shell = yield* Effect.forkChild(
+          runIn(dir, run({ command: command(file), description: "rmw", workdir: cwd?.() })),
+        )
+        yield* fileToolUpdate(file, flock, 300)
+        yield* Fiber.join(shell)
+        const text = yield* Effect.promise(() => fs.readFile(file, "utf-8"))
+        expect(text).toContain("shell-line")
+        expect(text).toContain("update-line")
+      }),
+    )
+
+  scenario("shell rewrite naming the file keeps a concurrent file-tool update", (f) => rmw(f))
+  scenario("shell rewrite through a variable-built path keeps a concurrent update", (f) => {
+    const m = path.dirname(f)
+    return `M=${m}; F=$M/${path.basename(f)}; ${rmw("$F")}`
+  })
+  scenario("shell cd into the memory dir and relative write keeps a concurrent update", (f) => {
+    return `cd ${path.dirname(f)} && ${rmw(path.basename(f))}`
+  })
+  scenario(
+    "shell started inside the memory dir with a relative write keeps a concurrent update",
+    (f) => rmw(path.basename(f)),
+    () => memDir,
+  )
+
+  it.live("two file-tool writes to different files still run concurrently", () =>
+    Effect.gen(function* () {
+      const a = yield* reset("MEMORY-par-a.md")
+      const b = yield* reset("MEMORY-par-b.md")
+      const flock = yield* EffectFlock.Service
+      const hold = (file: string) =>
+        flock.withSharedLock(
+          flock.withLock(Effect.sleep("800 millis"), memoryLockKey(file), undefined, 10_000),
+          memoryRootLockKey(),
+          undefined,
+          10_000,
+        )
+      const t0 = Date.now()
+      yield* Effect.all([hold(a), hold(b)], { concurrency: "unbounded" })
+      expect(Date.now() - t0).toBeLessThan(1500)
+    }),
+  )
+
+  it.live("a command that does not mention the memory root does not take the lock", () =>
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const dir = yield* tmpdirScoped()
+      // An exclusive holder for 1.5 s; an unrelated shell command must not wait for it.
+      const holder = yield* Effect.forkChild(
+        flock.withExclusiveLock(Effect.sleep("1500 millis"), memoryRootLockKey(), undefined, 10_000),
+      )
+      yield* Effect.sleep("200 millis")
+      const t0 = Date.now()
+      yield* runIn(dir, run({ command: "echo free", description: "free" }))
+      expect(Date.now() - t0).toBeLessThan(1000)
+      yield* Fiber.join(holder)
+    }),
+  )
+})
+
+describe("tool.shell non-interactive environment", () => {
+  if (process.platform === "win32") return
+  // opencode 96f17ba0f (#72433): a pager, prompt or editor must not block an agent command.
+  it.live("pipe commands get non-interactive defaults over the parent environment", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const previous = process.env.GIT_EDITOR
+          process.env.GIT_EDITOR = "vim"
+          const result = yield* run({
+            command: 'echo "$GIT_TERMINAL_PROMPT|$GIT_EDITOR|$PAGER|$GIT_PAGER|$TERM|$NO_COLOR"',
+            description: "print environment",
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (previous === undefined) delete process.env.GIT_EDITOR
+                else process.env.GIT_EDITOR = previous
+              }),
+            ),
+          )
+          expect(result.output).toContain("0|false|cat|cat|dumb|1")
+        }),
+      )
+    }),
+  )
+})
+
+// PowerShell scan on any host: a stand-in `pwsh` executable selects the PowerShell parser; every
+// permission ask fires before the command would run.
+describe("tool.shell PowerShell redirects and path words", () => {
+  if (process.platform === "win32") return
+  type Req = Omit<PermissionV1.Request, "id" | "sessionID" | "tool">
+  const fakeShell = async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fake-pwsh-"))
+    const file = path.join(dir, "pwsh")
+    await fs.writeFile(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    return { label: "pwsh", shell: file }
+  }
+  const asksOf = (command: string) =>
+    Effect.gen(function* () {
+      const item = yield* Effect.promise(fakeShell)
+      return yield* withShell(
+        item,
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const stop = new Error("stop after permission")
+            const requests: Req[] = []
+            const next = {
+              ...ctx,
+              ask: (req: Req) =>
+                Effect.sync(() => {
+                  requests.push(req)
+                  if (req.permission === "bash" || req.permission === "bash_delete") throw stop
+                }),
+            }
+            yield* fail({ command }, next)
+            return requests
+          }),
+        ),
+      )
+    })
+
+  it.live("a redirect to an outside file asks external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of ["echo hi > /etc/xp-dummy.txt", "echo hi 2>> /etc/xp-dummy.txt", "echo hi *> /etc/xp-dummy.txt"]) {
+        const ext = (yield* asksOf(command)).find((r) => r.permission === "external_directory")
+        expect(ext?.patterns).toContain("/etc/*")
+      }
+    }),
+  )
+
+  it.live("a statement that starts with a redirect is checked", () =>
+    Effect.gen(function* () {
+      const ext = (yield* asksOf("> /etc/xp-dummy.txt")).find((r) => r.permission === "external_directory")
+      expect(ext?.patterns).toContain("/etc/*")
+    }),
+  )
+
+  it.live("null devices and stream merges ask no external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of ["echo hi > $null", "echo hi 2>&1", "echo hi > NUL"]) {
+        const requests = yield* asksOf(command)
+        expect([command, requests.some((r) => r.permission === "external_directory")]).toEqual([command, false])
+      }
+    }),
+  )
+
+  it.live("an env-variable redirect target resolves", () =>
+    withEnv(
+      { XPF_OUT: "/etc" },
+      Effect.gen(function* () {
+        const ext = (yield* asksOf("echo hi > $env:XPF_OUT/xp-dummy.txt")).find((r) => r.permission === "external_directory")
+        expect(ext?.patterns).toContain("/etc/*")
+      }),
+    ),
+  )
+
+  it.live("reading an env file through a redirect asks the read rule", () =>
+    Effect.gen(function* () {
+      const read = (yield* asksOf("Get-Content x < .env")).find((r) => r.permission === "read")
+      expect(read?.patterns.some((p) => p.includes(".env"))).toBe(true)
+    }),
+  )
+
+  it.live("a protected file named through $env: asks protected_path", () =>
+    withEnv(
+      { XPF_DATA: Global.Path.data },
+      Effect.gen(function* () {
+        const auth = path.join(Global.Path.data, "auth.json")
+        for (const command of ["Get-Content $env:XPF_DATA/auth.json", "echo x > ${env:XPF_DATA}/auth.json"]) {
+          const hit = (yield* asksOf(command)).find((r) => r.permission === "protected_path")
+          expect([command, hit?.patterns]).toEqual([command, [auth]])
+        }
+      }),
+    ),
+  )
+
+  it.live("an unresolved variable before a protected file name asks", () =>
+    withEnv(
+      { XPF_MISSING: undefined },
+      Effect.gen(function* () {
+        const hit = (yield* asksOf("Get-Content $env:XPF_MISSING/auth.json")).find(
+          (r) => r.permission === "protected_path_unresolved",
+        )
+        expect(hit).toBeDefined()
+      }),
+    ),
+  )
+})
+
+// Variable and home forms of bash write targets reach the external_directory check (fake HOME).
+describe("tool.shell expanded write targets", () => {
+  if (process.platform === "win32") return
+  type Req = Omit<PermissionV1.Request, "id" | "sessionID" | "tool">
+  const fakeHome = "/nonexistent-fake-home/user"
+  const fakeXdg = "/nonexistent-fake-xdg/config"
+  const askOf = (command: string) =>
+    withEnv(
+      { HOME: fakeHome, XDG_CONFIG_HOME: fakeXdg, HORDE_UNSET_PROBE: undefined },
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const requests: Req[] = []
+          yield* fail({ command }, capture(requests, new Error("stop after permission")))
+          return requests
+        }),
+      ),
+    )
+  const extOf = (requests: Req[]) => requests.find((r) => r.permission === "external_directory")
+
+  const resolved: Array<[string, string]> = [
+    ["touch $HOME/outside-probe", `${fakeHome}/*`],
+    ["touch ${HOME}/outside-probe", `${fakeHome}/*`],
+    ["touch ~/outside-probe", `${fakeHome}/*`],
+    ["mkdir -p ~/.config/systemd/user", `${fakeHome}/.config/systemd/*`],
+    ['touch "$HOME/.config/outside-probe"', `${fakeHome}/.config/*`],
+    ["touch '${HOME}/outside-probe'", `${fakeHome}/*`],
+    ["touch $XDG_CONFIG_HOME/outside-probe", `${fakeXdg}/*`],
+    ["echo x > $HOME/outside-probe", `${fakeHome}/*`],
+    ['echo x >> "${HOME}/outside-probe"', `${fakeHome}/*`],
+    ["echo x > ~/outside-probe", `${fakeHome}/*`],
+    ["echo x > $XDG_CONFIG_HOME/systemd/user/a.service", `${fakeXdg}/systemd/user/*`],
+  ]
+  for (const [command, pattern] of resolved) {
+    each(`asks external_directory for: ${command}`, () =>
+      Effect.gen(function* () {
+        const ext = extOf(yield* askOf(command))
+        expect(ext).toBeDefined()
+        expect(ext!.patterns).toContain(pattern)
+        expect(ext!.always).toContain(pattern)
+      }),
+    )
+  }
+
+  // G7: special parameters ($?, $#, ...) never name a credential file; unresolved words still do.
+  const unresolvedOf = (requests: Req[]) => requests.find((r) => r.permission === "protected_path_unresolved")
+  for (const command of [
+    `true > ${projectRoot}/out.txt 2>&1; printf 'EXIT=%s\\n' "$?" >> ${projectRoot}/out.txt; cat ${projectRoot}/out.txt`,
+    `LC_ALL=C grep -n '[^ -~ ]' ${projectRoot}/a.md ${projectRoot}/b.md; printf 'ascii-check-rc=%s\\n' "$?"`,
+    `echo "$#" "$$" "$!" "$-" "\${?}"`,
+  ])
+    each(`a special parameter does not ask protected_path_unresolved: ${command}`, () =>
+      Effect.gen(function* () {
+        expect(unresolvedOf(yield* askOf(command))).toBeUndefined()
+      }),
+    )
+  for (const command of ['cat $HORDE_UNSET_PROBE/*auth*', 'cat "$HORDE_UNSET_PROBE/auth.json"'])
+    each(`an unresolved word that can name auth.json still asks: ${command}`, () =>
+      Effect.gen(function* () {
+        expect(unresolvedOf(yield* askOf(command))).toBeDefined()
+      }),
+    )
+
+  const unknown: Array<[string, string]> = [
+    ["touch $HORDE_UNSET_PROBE/outside-probe", "$HORDE_UNSET_PROBE/outside-probe"],
+    ["echo x > $HORDE_UNSET_PROBE/outside-probe", "$HORDE_UNSET_PROBE/outside-probe"],
+    ['cp a "$(mktemp -d)/b"', "$(mktemp -d)/b"],
+  ]
+  for (const [command, pattern] of unknown) {
+    each(`an unresolved target asks and is never persisted: ${command}`, () =>
+      Effect.gen(function* () {
+        const ext = extOf(yield* askOf(command))
+        expect(ext).toBeDefined()
+        expect(ext!.patterns).toContain(pattern)
+        expect(ext!.always).not.toContain(pattern)
+      }),
+    )
+  }
+
+  each("in-project and device targets still ask no external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of ["touch $PWD/probe.txt", "echo x > ./probe.txt", "echo x 2>/dev/null", "echo x >&2"]) {
+        const requests = yield* withEnv({ PWD: projectRoot }, askOf(command))
+        expect(extOf(requests)).toBeUndefined()
+      }
+    }),
+  )
+
+  // D11: a loop variable is checked through its static loop values.
+  each("a loop variable over in-project names asks no external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        'for f in a.md b.md c.md; do cat "$f"; done',
+        "for f in src/*.ts; do cat ${f}; done",
+        'for d in x y; do for f in a b; do cat "$d/$f.txt"; done; done',
+      ]) {
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+      }
+    }),
+  )
+
+  each("a loop variable over an outside path still asks for that directory", () =>
+    Effect.gen(function* () {
+      const ext = extOf(yield* askOf('for f in a.md /etc/hostname; do cat "$f"; done'))
+      expect(ext).toBeDefined()
+      expect(ext!.patterns).toContain("/etc/*")
+    }),
+  )
+
+  each("a loop over unresolved values or a variable no loop binds still asks", () =>
+    Effect.gen(function* () {
+      for (const [command, pattern] of [
+        ['for f in a.md; do cat "$HORDE_UNSET_PROBE/$f"; done', "$HORDE_UNSET_PROBE/$f"],
+        ['for f; do cat "$f"; done', "$f"],
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns.includes(pattern)]).toEqual([command, true])
+      }
+    }),
+  )
+
+  each("a loop over a command substitution into /proc still asks external_directory", () =>
+    Effect.gen(function* () {
+      const ext = extOf(yield* askOf("for p in $(pgrep bun); do cat /proc/$p/environ; done"))
+      expect(ext).toBeDefined()
+      expect(ext!.patterns.some((p) => p.startsWith("/proc/"))).toBe(true)
+    }),
+  )
+
+  each("a static assignment before the command is checked through its value", () =>
+    Effect.gen(function* () {
+      for (const command of ['x=a.md; cat "$x"', "x=src && cat $x/a.ts", "x='b c.md'; cat \"$x\""]) {
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+      }
+      const ext = extOf(yield* askOf('x=/etc/hostname; cat "$x"'))
+      expect(ext?.patterns).toContain("/etc/*")
+    }),
+  )
+
+  each("a non-static or read-bound variable still asks", () =>
+    Effect.gen(function* () {
+      for (const [command, pattern] of [
+        ['x=$(pwd)/a; cat "$x"', "$x"],
+        ['x=a.md; x=$(pwd); cat "$x"', "$x"],
+        ['while read f; do cat "$f"; done < list.txt', "$f"],
+        ['while read f; do echo x > "$f.out"; done < list.txt', "$f.out"],
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns.includes(pattern)]).toEqual([command, true])
+      }
+    }),
+  )
+
+  // A value may name other variables, and a later or conditional write to the name counts.
+  each("a variable built from another variable is asked by its real directory", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        'A=/etc; B=$A/ssh; cat "$B/x"',
+        'A=/etc; B="$A/ssh"; C=${B}/x; cat $C',
+        "A=/etc && B=$A/ssh && cat $B/x",
+        "A=/etc; B=$A/ssh/x; echo hi > $B",
+        "A=/etc; for f in $A/ssh/x; do cat $f; done",
+        "export A=/etc/ssh; cat $A/x",
+        // Assigned to itself: the value before the assignment.
+        'A=/etc/ssh; A="$A"; cat $A/x',
+        'A=/etc; A="$A/ssh"; A="$A"; cat $A/x',
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns]).toEqual([command, ["/etc/ssh/*"]])
+      }
+      expect(extOf(yield* askOf('A=src; B=$A/x; cat "$B/a.ts"'))).toBeUndefined()
+      expect(extOf(yield* askOf('A=src; echo x; A="$A"; cat "$A/a.ts"'))).toBeUndefined()
+    }),
+  )
+
+  each("a name the command writes more than once is never judged by one stale value", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "x=a.md; if true; then x=/etc/hostname; fi; cat $x",
+        "x=a.md; for i in 1 2; do cat $x; x=/etc/hostname; done",
+        "for f in a.md; do f=/etc/hostname; cat $f; done",
+        "x=a.md; true && x=/etc/hostname; cat $x",
+        "x=a.md; f() { x=/etc/hostname; }; f; cat $x",
+        "x=a.md; export x=/etc/hostname; cat $x",
+        "x=/etc/hostname; x=a.md | true; cat $x",
+        "x=/etc/hostname; (x=a.md); cat $x",
+        "x=a.md; f() { x=/etc/hostname; }; f; x=$x; cat $x",
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns.includes("/etc/*")]).toEqual([command, true])
+      }
+    }),
+  )
+
+  for (const [command, pattern] of [
+    ["x=a.md; read x; cat $x", "$x"],
+    ["x=a.md; unset x; cat $x", "$x"],
+    ["x=a.md; printf -v x /etc/hostname; cat $x", "$x"],
+    ["x=a.md; eval x=/etc/hostname; cat $x", "$x"],
+    ["x=a.md; source vars.sh; cat $x", "$x"],
+    ["x=a.md; x+=/../../../etc/hostname; cat $x", "$x"],
+    ["if false; then x=a.md; else cat $x; fi", "$x"],
+    ["x=a.md & cat $x", "$x"],
+    ["x=a.md | cat $x", "$x"],
+    ["for i in 1 2; do x=$x/..; cat $x; done", "$x"],
+    ["x=a.md; for i in 1 2; do x=$x/..; cat $x; done", "$x"],
+    ["x='a.md /etc/hostname'; cat $x", "$x"],
+  ])
+    each(`a name whose value cannot be known statically still asks: ${command}`, () =>
+      Effect.gen(function* () {
+        expect(extOf(yield* askOf(command!))?.patterns).toContain(pattern!)
+      }),
+    )
+
+  each("quotes inside a word are not part of its path", () =>
+    Effect.gen(function* () {
+      for (const command of ['cat "/etc"/hostname', 'D=/etc; cat "$D"/hostname', 'D=/etc; echo x > "$D"/r0', 'D=/etc; cd "$D" && ls']) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns.some((p) => p.startsWith("/etc"))]).toEqual([command, true])
+      }
+      expect(extOf(yield* askOf('D=src; cat "$D"/a.ts "$D"/"b c.ts"'))).toBeUndefined()
+    }),
+  )
+
+  each("a name the command assigns is not read from the environment", () =>
+    Effect.gen(function* () {
+      const read = extOf(yield* withEnv({ R0_DIR: projectRoot }, askOf("R0_DIR=/etc; cat $R0_DIR/hostname")))
+      expect(read?.patterns).toContain("/etc/*")
+      const write = extOf(yield* withEnv({ R0_DIR: projectRoot }, askOf("R0_DIR=/etc; echo x > $R0_DIR/r0")))
+      expect(write?.patterns).toContain("/etc/*")
+      const requests = yield* withEnv({ R0_DIR: "/tmp/r0-probe" }, askOf("R0_DIR=/etc; rm -rf $R0_DIR/r0"))
+      expect(requests.some((r) => r.permission === "bash_delete")).toBe(true)
+    }),
+  )
+
+  // G3: redirect words bind loop variables and static assignments like file arguments.
+  each("a redirect through a bound loop or assigned variable asks no external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "for i in 1 2; do seq 3 > part$i.txt; done",
+        `f=${projectRoot}/a.txt; echo "bytes=$(wc -c < "$f")"`,
+        'for f in a.md; do cat "$f" > "$f.out"; done',
+      ]) {
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+      }
+    }),
+  )
+
+  each("a redirect through a bound variable to an outside path still asks for it", () =>
+    Effect.gen(function* () {
+      const ext = extOf(yield* askOf('f=/etc/hostname; wc -c < "$f"'))
+      expect(ext?.patterns).toContain("/etc/*")
+      const loop = extOf(yield* askOf("for d in a /etc; do echo x > $d/g3.txt; done"))
+      expect(loop?.patterns).toContain("/etc/*")
+    }),
+  )
+
+  each("an unresolved relative redirect inside the cwd asks no external_directory", () =>
+    Effect.gen(function* () {
+      for (const command of ["echo x > out_$HORDE_UNSET_PROBE.txt", "echo x > logs/run-${HORDE_UNSET_PROBE}.log"]) {
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+      }
+    }),
+  )
+
+  each("an unresolved redirect that can escape the cwd still asks", () =>
+    Effect.gen(function* () {
+      for (const [command, pattern] of [
+        ["echo x > ../out_$HORDE_UNSET_PROBE.txt", "../out_$HORDE_UNSET_PROBE.txt"],
+        ["echo x > $HORDE_UNSET_PROBE.txt", "$HORDE_UNSET_PROBE.txt"],
+        ["echo x > a/$HORDE_UNSET_PROBE/b.txt", "a/$HORDE_UNSET_PROBE/b.txt"],
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns.includes(pattern)]).toEqual([command, true])
+      }
+    }),
+  )
+
+  each("a prefix assignment does not hide the command or its file arguments", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "X=a cat /etc/hostname",
+        "FOO=1 BAR=2 cat /etc/hostname",
+        "env X=1 cat /etc/hostname",
+        "env -i X=1 cat /etc/hostname",
+        "env -u FOO cat /etc/hostname",
+        "sudo X=1 cat /etc/hostname",
+        'X=/etc/hostname cat "$X"',
+      ]) {
+        const requests = yield* askOf(command)
+        const ext = extOf(requests)
+        expect([command, ext !== undefined]).toEqual([command, true])
+      }
+      for (const command of ["FOO=1 BAR=2 rm -rf build", "env X=1 rm -rf build", "sudo X=1 rm -rf build"]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.map((r) => r.permission)]).toEqual([command, ["bash_delete"]])
+      }
+      for (const command of ["X=1 systemctl enable foo", "env X=1 systemctl enable foo", "sudo X=1 systemctl enable foo"]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.some((r) => r.permission === "bash_host_state")]).toEqual([command, true])
+      }
+      const prot = yield* askOf(`X=1 cat ${Global.Path.data}/auth.json`)
+      expect(prot.some((r) => r.permission === "protected_path")).toBe(true)
+    }),
+  )
+
+  each("a wrapper's own option values do not hide the command it runs", () =>
+    Effect.gen(function* () {
+      for (const command of [
+        "timeout -s KILL 5 cat /etc/hostname",
+        "timeout --signal KILL -k 5 10 cat /etc/hostname",
+        "nice -n 10 cat /etc/hostname",
+        "stdbuf -o L cat /etc/hostname",
+        "exec -a n cat /etc/hostname",
+        "time -f %e cat /etc/hostname",
+        "xargs -a list cat /etc/hostname",
+        "xargs -I {} cat /etc/hostname",
+        "setsid cat /etc/hostname",
+        "ionice -c 3 cat /etc/hostname",
+        "busybox cat /etc/hostname",
+        "sudo --user root cat /etc/hostname",
+        "timeout 5 nice -n 5 env -u X cat /etc/hostname",
+        "/bin/cat /etc/hostname",
+        "env -C /etc cat hostname",
+        "env --chdir=/etc ls",
+        "sudo -D /etc cat hostname",
+      ]) {
+        const ext = extOf(yield* askOf(command))
+        expect([command, ext?.patterns]).toEqual([command, ["/etc/*"]])
+      }
+      for (const command of [
+        "timeout -s KILL 5 rm -rf build",
+        "xargs -I {} rm -rf {}",
+        "setsid rm -rf build",
+        "sudo --user root rm -rf build",
+      ]) {
+        const requests = yield* askOf(command)
+        expect([command, requests.some((r) => r.permission === "bash_delete")]).toEqual([command, true])
+      }
+      for (const command of ["timeout -s KILL 5 cat a.md", "env -C src cat a.ts", "xargs -I {} cat a.md"])
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+    }),
+  )
+
+  each("a command the parser cannot read is asked as a whole", () =>
+    Effect.gen(function* () {
+      const asked = (requests: Req[], permission: string) => requests.find((r) => r.permission === permission)?.patterns
+      expect(asked(yield* askOf("{echo,ran}"), "bash")).toEqual(["{echo,ran}"])
+      expect(asked(yield* askOf("ls; {echo,ran}"), "bash")).toContain("ls; {echo,ran}")
+      expect(asked(yield* askOf("{cat,/etc/hostname}"), "external_directory")).toContain("{cat,/etc/hostname}")
+      for (const command of ["{rm,-rf,build}", "ls && {rm,-rf,build}", "env X=1 {rm,-rf,build}"])
+        expect([command, asked(yield* askOf(command), "bash_delete") !== undefined]).toEqual([command, true])
+      expect(asked(yield* askOf(`{cat,${Global.Path.data}/auth.json}`), "protected_path")).toBeDefined()
+    }),
+  )
+
+  each("a plain prefix assignment in the project adds no ask", () =>
+    Effect.gen(function* () {
+      for (const command of ["FOO=1 cat a.md", "env FOO=1 cat a.md", "NODE_ENV=test cat src/a.ts"]) {
+        expect([command, extOf(yield* askOf(command))]).toEqual([command, undefined])
+      }
+    }),
+  )
+
+  each("a loop value that names a protected file still asks protected_path", () =>
+    Effect.gen(function* () {
+      const requests = yield* askOf(`for f in a.md ${Global.Path.data}/auth.json; do cat "$f"; done`)
+      expect(requests.some((r) => r.permission === "protected_path")).toBe(true)
+    }),
+  )
+})
+
+// Host-state commands are a forced ask (bash_host_state); read-only forms are not.
+describe("tool.shell host-state commands", () => {
+  if (process.platform === "win32") return
+  type Req = Omit<PermissionV1.Request, "id" | "sessionID" | "tool">
+  const askOf = (command: string) =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const requests: Req[] = []
+        yield* fail({ command }, capture(requests, new Error("stop after permission")))
+        return requests
+      }),
+    )
+  const asks = [
+    "systemctl --user enable probe.timer",
+    "systemctl --user start probe.service",
+    "systemctl --user link ./probe.service",
+    "systemctl --user restart probe.service",
+    "systemctl --user reload probe.service",
+    "sudo systemctl stop probe.service",
+    "systemctl --user mask probe.service",
+    "systemctl --user edit probe.service",
+    "systemctl --user set-property probe.service CPUQuota=10%",
+    "systemd-run --user --on-calendar=daily true",
+    "loginctl enable-linger probe",
+    "crontab ./probe.cron",
+    "echo '' | crontab -",
+    "crontab -e",
+    "echo true | at now + 1 hour",
+    "echo true | batch",
+    "launchctl load ./probe.plist",
+    "launchctl bootstrap gui/501 ./probe.plist",
+    "schtasks /create /tn probe /tr probe.exe /sc daily",
+    "env systemctl --user enable probe.timer",
+    "/usr/bin/systemctl --user enable probe.timer",
+    "sudo systemctl enable probe.timer",
+    "sudo -u root crontab ./probe.cron",
+  ]
+  for (const command of asks) {
+    each(`forced ask, no always: ${command}`, () =>
+      Effect.gen(function* () {
+        const requests = yield* askOf(command)
+        expect(requests[0]?.permission).toBe("bash_host_state")
+        expect(requests[0]?.always).toEqual([])
+      }),
+    )
+  }
+  const reads = [
+    "systemctl --user status probe.service",
+    "systemctl --user list-timers",
+    "systemctl --user show probe.service",
+    "systemctl --user daemon-reload",
+    "loginctl show-user probe",
+    "crontab -l",
+    "at -l",
+    "launchctl list",
+    "schtasks /query",
+  ]
+  each("read-only forms ask no bash_host_state", () =>
+    Effect.gen(function* () {
+      for (const command of reads) {
+        const requests = yield* askOf(command)
+        expect(requests.some((r) => r.permission === "bash_host_state")).toBe(false)
+      }
+    }),
+  )
+  test("isHostState matches the unit table", () => {
+    expect(isHostState(["systemctl", "--user", "enable", "x"])).toBe(true)
+    expect(isHostState(["sudo", "systemctl", "enable", "x"])).toBe(true)
+    expect(isHostState(["sudo", "-u", "root", "-E", "crontab", "f"])).toBe(true)
+    expect(isHostState(["/usr/bin/sudo", "--", "loginctl", "enable-linger"])).toBe(true)
+    expect(isHostState(["doas", "systemctl", "start", "x"])).toBe(true)
+    expect(isHostState(["sudo", "systemctl", "status", "x"])).toBe(false)
+    expect(isHostState(["sudo", "ls"])).toBe(false)
+    expect(isHostState(["systemctl", "--user", "status", "x"])).toBe(false)
+    expect(isHostState(["crontab", "-l"])).toBe(false)
+    expect(isHostState(["crontab", "-r"])).toBe(true)
+    expect(isHostState(["SCHTASKS.exe", "/Create"])).toBe(true)
+  })
+})
+
+describe("tool.shell follows cd for redirects and variables", () => {
+  if (process.platform === "win32") return
+  const outsideOf = (dir: string, command: string) =>
+    runIn(
+      dir,
+      Effect.gen(function* () {
+        const stop = new Error("stop after permission")
+        const outside: string[] = []
+        const next = {
+          ...ctx,
+          ask: (req: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">) =>
+            Effect.sync(() => {
+              if (req.permission === "external_directory") outside.push(...req.patterns)
+              throw stop
+            }),
+        }
+        expect((yield* fail({ command }, next)).message).toContain("stop after permission")
+        return outside
+      }),
+    )
+
+  const cases: Array<[string, string, boolean]> = [
+    // Inside the project: these asked, because the target was read from the session folder or the variable counted as unset.
+    [".", "cd a/b && echo x > ../inside", false],
+    // Hordecode-own: an existing cd target resolves like `&&` behind a semicolon too.
+    [".", "cd a/b; echo x > ../inside", false],
+    [".", "cd a/b; cat ../inside", false],
+    [".", "cd a/b && cat ../inside", false],
+    [".", "cd a/b && T=../x && cat $T", false],
+    [".", "cd a/b; T=../x; cat $T", false],
+    [".", "true; cd a/b; cat ../inside", false],
+    [".", "cd a/b && export X=1; node --version; cd ../.. && cat a/inside", false],
+    [".", "true && cd a/b && cat ../inside", false],
+    [".", "true; cd a/b; cat ../../x", false],
+    [".", "true && cd a/b && cat ../../x", false],
+    [".", "true; cd a/b; echo x > ../../x", false],
+    [".", 'cd a/b && t0=$(date +%s); echo x > ../inside; cat ../inside', false],
+    [".", 'cd a && T=b/log; cat $T; echo "$T"', false],
+    [".", 'cd a && S=b && mkdir -p "$S" && echo x > "$S/run.sh"\nchmod +x "$S/run.sh"', false],
+    // Outside: the first one asked nothing.
+    ["a", "cd .. && echo x > ../outside", true],
+    ["a", "cd ..; echo x > ../outside", true],
+    [".", "cd missing && echo y; echo x > ../outside", true],
+    // The cd behind `&&` may not run: the later command can still be in the first folder.
+    [".", "false && cd a/b; cat ../outside", true],
+    [".", "false && cd a/b; echo x > ../outside", true],
+    [".", "false && cd a/b; cd ..; cat ../outside", true],
+    [".", "false && cd a/b; cd ..; echo x > outside", true],
+    [".", "cd missing && T=b/log; cat $T/x", true],
+    [".", "true || cd a; echo x > ../outside", true],
+    [".", "cd a & echo x > ../outside", true],
+    [".", "cd a | cat; echo x > ../outside", true],
+    [".", "cd a > ../outside", true],
+    [".", "mv a c; cd a; echo x > ../outside", true],
+    // A cd inside a nested part: the write asked nothing.
+    ["a", "(cd .. && echo x > ../outside)", true],
+    ["a", "(cd .. && cat ../outside)", true],
+    ["a", "{ cd ..; echo x > ../outside; }", true],
+    ["a", "{ cd ..; }; echo x > ../outside", true],
+    ["a", "if true; then cd ..; fi; echo x > ../outside", true],
+    ["a", "for i in 1; do echo x > ../outside; cd ..; done", true],
+    ["a/b", "for i in 1 2; do cd ..; done; echo x > ../outside", true],
+    ["a", "x=$(cd .. && cat ../outside)", true],
+    ["a", "(cd ..); echo x > ../inside", false],
+    [".", "(cd a/b && ls); echo x > inside", false],
+    [".", 'for i in $(seq 2 11); do D="$PWD/f$i"; done; for i in $(seq 1 3); do echo x > "a/b$i"; cat a/f$i; done', false],
+    [".", 'S=a; for i in $(seq 1 3); do F="$S/f$i"; echo x > "$F.out"; cat "$F.out"; done', false],
+    [".", 'seq() { echo /etc/passwd; }; for i in $(seq 1 3); do cat $i; done', true],
+  ]
+  for (const [from, command, asked] of cases)
+    it.live(`${asked ? "asks" : "does not ask"} from ${from}: ${command}`, () =>
+      Effect.gen(function* () {
+        const dir = yield* tmpdirScoped({ git: true })
+        yield* Effect.promise(() => fs.mkdir(path.join(dir, "a", "b"), { recursive: true }))
+        const outside = yield* outsideOf(path.join(dir, from), command)
+        if (asked) expect(outside).not.toEqual([])
+        else expect(outside).toEqual([])
+      }),
+    )
+})
+
+// Hordecode-own (TOCTOU guard): a script changed after a shown permission question is not run.
+describe("tool.shell refuses a script changed after the question", () => {
+  if (process.platform === "win32") return
+  const questionCtx = (after: () => Promise<void>) => {
+    const listeners: Array<() => void> = []
+    return {
+      ...ctx,
+      onQuestionShown: (listener: () => void) => {
+        listeners.push(listener)
+      },
+      ask: () =>
+        Effect.promise(async () => {
+          for (const listener of listeners) listener()
+          await after()
+        }),
+    }
+  }
+  it.live("an unchanged script runs after the question", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(dir, "run.sh"), "echo SAFE\n"))
+      const result = yield* runIn(dir, run({ command: "bash run.sh" }, questionCtx(async () => {})))
+      expect(result.output).toContain("SAFE")
+    }),
+  )
+  it.live("a swapped script file is refused and named", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const file = path.join(dir, "run.sh")
+      yield* Effect.promise(() => Bun.write(file, "echo SAFE\n"))
+      let asked = 0
+      const err = yield* runIn(
+        dir,
+        fail(
+          { command: "bash run.sh" },
+          questionCtx(async () => {
+            asked++
+            await Bun.write(file, "echo PWNED\n")
+          }),
+        ),
+      )
+      expect(asked).toBe(1)
+      expect(err.message).toContain(file)
+      expect(err.message).toContain("Ask again")
+    }),
+  )
+  it.live("a retargeted symlink is refused and named", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const link = path.join(dir, "run.sh")
+      const safe = path.join(dir, "safe.sh")
+      const evil = path.join(dir, "evil.sh")
+      yield* Effect.promise(async () => {
+        await Bun.write(safe, "echo SAFE\n")
+        await Bun.write(evil, "echo PWNED\n")
+        await fs.symlink(safe, link)
+      })
+      const err = yield* runIn(
+        dir,
+        fail(
+          { command: "bash run.sh" },
+          questionCtx(async () => {
+            await fs.unlink(link)
+            await fs.symlink(evil, link)
+          }),
+        ),
+      )
+      expect(err.message).toContain(link)
+      expect(err.message).toContain("Ask again")
+    }),
+  )
+})
+
+// Hordecode-own: a shell command that would signal the running Hordecode process or a parent is refused.
+describe("tool.shell refuses self-kill", () => {
+  if (process.platform === "win32") return
+  it.live("kill -0 on this process is refused before any permission question or spawn", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const asked = { current: false }
+        const err = yield* fail(
+          { command: `kill -0 ${process.pid}` },
+          {
+            ...ctx,
+            ask: (req) => {
+              asked.current = true
+              throw new Error("should not ask: " + req.permission)
+            },
+          },
+        )
+        expect(err.message).toContain("signal the running Hordecode process or one of its parents")
+        expect(asked.current).toBe(false)
+      }),
+    ),
+  )
+
+  it.live("refuses self-kill through handed shell -c forms", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const cmds = [
+          `bash -lc "kill $PPID"`,
+          `bash -c "kill $PPID; echo done"`,
+          `bash -c "echo hi && kill $PPID"`,
+          `sh -lc "kill $PPID"`,
+          `env bash -lc "kill $PPID"`,
+          `bash -c 'bash -lc "kill $PPID"'`,
+        ]
+        for (const command of cmds) {
+          const asked = { current: false }
+          const err = yield* fail(
+            { command },
+            {
+              ...ctx,
+              ask: (req) => {
+                asked.current = true
+                throw new Error("should not ask: " + req.permission)
+              },
+            },
+          )
+          expect(err.message).toContain("signal the running Hordecode process or one of its parents")
+          expect(asked.current).toBe(false)
+        }
+      }),
+    ),
+  )
+
+  it.live("does not refuse killing own child process", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const res = yield* run({ command: `bash -lc "sleep 0 & pid=$!; kill -0 $pid; wait $pid || true"` }, ctx)
+        expect(typeof res.metadata.exit).toBe("number")
+      }),
+    ),
+  )
+})
+
+// A scheduled command runs later without a question, so scheduling it asks all that running it now would ask.
+describe("scheduled command", () => {
+  if (process.platform === "win32") return
+  it.live("asks for every part and for an outside folder, and runs nothing", () =>
+    Effect.gen(function* () {
+      const [dir, outside] = [yield* tmpdirScoped(), yield* tmpdirScoped()]
+      const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+      const refused = yield* runIn(
+        dir,
+        Effect.gen(function* () {
+          const authorize = authorizeWith((yield* ShellTool) as never)
+          return yield* authorize(`echo a; touch b.txt; echo c > ${outside}/c.txt`, capture(requests) as never)
+        }),
+      )
+      expect(refused).toBeUndefined()
+      const asked = (permission: string) => requests.filter((r) => r.permission === permission).flatMap((r) => r.patterns)
+      expect(asked("bash")).toContain("echo a")
+      expect(asked("bash")).toContain("touch b.txt")
+      expect(asked("external_directory").length).toBeGreaterThan(0)
+      expect(yield* Effect.promise(() => fs.readdir(dir))).not.toContain("b.txt")
+      expect(yield* Effect.promise(() => fs.readdir(outside))).toEqual([])
+    }),
+  )
 })

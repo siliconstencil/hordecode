@@ -24,17 +24,17 @@
 
 - **Milestone**: `<M7|M10|M12|M13|...>`
 - **Task**: `<task ID or "new task needed">`
-- **Queue**: `<QUEUE row # or "no queue entry">`
+- **Log row**: `<decision log row or "no log entry">`
 
-## Context Delta (S3, merge -- CONTEXT.md linkage, conditional on ARCH/decide)
+## Context Delta (conditional -- CONTEXT.md linkage)
 
 - **CONTEXT.md delta**: `<what changed in CONTEXT.md or "no CONTEXT change -- link to diff/patch">`
 
-## ADR 3-Gate Checklist (S3, conditional on ADR linkage)
+## ADR 3-Gate Checklist (conditional on ADR linkage)
 
 - [ ] Gate 1 -- decision state ADOPT/DEFER/REJECT recorded
 - [ ] Gate 2 -- consequences enumerated
-- [ ] Gate 3 -- linkage exists (ADR-LOG row / QUEUE row / file:line ref non-placeholder)
+- [ ] Gate 3 -- linkage exists (decision log row / file:line ref non-placeholder)
 
 ## ADR
 
@@ -44,4 +44,4 @@
 ---
 
 <!-- Decision state: ADOPT/DEFER/REJECT + reason + milestone + ADR linkage -->
-<!-- This record feeds into: QUEUE.md Decision column, ADR-LOG.md, monthly distillation -->
+<!-- This record feeds into: the project decision log when the project keeps one -->

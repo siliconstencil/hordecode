@@ -140,6 +140,32 @@ describe("SupervisorTurn.runTurn", () => {
     expect(entry?.lastError).toBeUndefined()
   })
 
+  test("classified completed work settles failure without changing the result", async () => {
+    const sid = "ses_test_turn_a" as SessionID
+    await run(
+      svc.register({
+        sessionID: sid,
+        supervisorID: "turn-sv-a2",
+        mode: "subagent",
+        agent: "main",
+        description: "turn test supervisor",
+        contextMode: "full",
+        background: false,
+        lifecycle: "persistent",
+      }),
+    )
+    const result = await run(
+      SupervisorTurn.runTurn(sid, "turn-sv-a2", Effect.succeed("bad"), {
+        failure: (value) => (value === "bad" ? "classified failure" : undefined),
+      }),
+    )
+    expect(result).toBe("bad")
+    const entry = await run(svc.get(sid, "turn-sv-a2"))
+    expect(entry?.status).toBe("idle")
+    expect(entry?.lastOutcome).toBe("failure")
+    expect(entry?.lastError).toContain("classified failure")
+  })
+
   test("running -> idle / failure with last_error on Effect.fail", async () => {
     const sid = "ses_test_turn_b" as SessionID
     await run(

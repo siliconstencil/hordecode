@@ -78,14 +78,21 @@ type Variant = {
 type ColorValue = HexColor | RefName | Variant | RGBA | number
 type ThemeJson = {
   defs?: Record<string, HexColor | RefName>
-  theme: Omit<Record<ThemeColor, ColorValue>, "selectedListItemText" | "backgroundMenu"> & {
+  theme: Omit<Record<ThemeColor, ColorValue>, "selectedListItemText" | "backgroundMenu" | "primaryText" | "agentMax"> & {
     selectedListItemText?: ColorValue
     backgroundMenu?: ColorValue
+    // Optional tui theme keys (hordecode theme); the run footer does not use them.
+    primaryText?: ColorValue
+    advisor?: ColorValue
+    agentMax?: ColorValue
     thinkingOpacity?: number
   }
 }
 
 type SharedSyntaxTheme = TuiThemeCurrent & {
+  primaryText: RGBA
+  advisor: RGBA
+  agentMax: RGBA
   _hasSelectedListItemText: boolean
 }
 
@@ -309,7 +316,7 @@ export function resolveTheme(theme: ThemeJson, pick: "dark" | "light"): TuiTheme
 
   const resolved = Object.fromEntries(
     Object.entries(theme.theme)
-      .filter(([key]) => key !== "selectedListItemText" && key !== "backgroundMenu" && key !== "thinkingOpacity")
+      .filter(([key]) => key !== "selectedListItemText" && key !== "backgroundMenu" && key !== "primaryText" && key !== "advisor" && key !== "agentMax" && key !== "thinkingOpacity")
       .map(([key, value]) => [key, resolveColor(value as ColorValue)]),
   ) as Partial<Record<ThemeColor, RGBA>>
 
@@ -674,6 +681,9 @@ export async function resolveRunTheme(renderer: CliRenderer): Promise<RunTheme> 
     const shared = await import("@opencode-ai/tui/context/theme")
     const syntaxTheme: SharedSyntaxTheme = {
       ...scrollbackTheme,
+      primaryText: scrollbackTheme.primary,
+      advisor: scrollbackTheme.accent,
+      agentMax: scrollbackTheme.accent,
       _hasSelectedListItemText: true,
     }
     const syntax = shared.generateSyntax(syntaxTheme)

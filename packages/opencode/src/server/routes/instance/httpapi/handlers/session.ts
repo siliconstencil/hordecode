@@ -1,3 +1,4 @@
+import { PeerExchange } from "@/peer/exchange"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -69,7 +70,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const scope = yield* Scope.Scope
 
     const list = Effect.fn("SessionHttpApi.list")(function* (ctx: { query: typeof ListQuery.Type }) {
-      // SX1: the instance directory is the only list boundary. Client `path`, `scope`
+      // The instance directory is the only list boundary. Client `path`, `scope`
       // and `directory` hints cannot widen it; the old kv toggle sent scope=project.
       const directory = yield* InstanceState.directory
       return yield* session.list({
@@ -78,6 +79,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         start: ctx.query.start,
         search: ctx.query.search,
         limit: ctx.query.limit,
+        system: ctx.query.system,
       })
     })
 
@@ -85,18 +87,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return Object.fromEntries(yield* statusSvc.list())
     })
 
-    // SX1: the by-id guard lives in ./session-access; it reads the caller's
+    // The by-id guard lives in ./session-access; it reads the caller's
     // directory (header/query) rather than the routed instance directory.
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
       return yield* requireSession(ctx.params.sessionID)
     })
 
-    const children = Effect.fn("SessionHttpApi.children")(function* (ctx: { params: { sessionID: SessionID } }) {
+    // Visible filter ported from MiMo 0.1.11 session/session.ts:519-554.
+    const children = Effect.fn("SessionHttpApi.children")(function* (ctx: {
+      params: { sessionID: SessionID }
+      query: { visible?: boolean }
+    }) {
       yield* requireSession(ctx.params.sessionID)
-      return yield* session.children(ctx.params.sessionID)
+      return yield* session.children(ctx.params.sessionID, { visible: ctx.query.visible })
     })
 
-    // TS1: same SX1 by-id guard, so a foreign directory gets the bare 404.
+    // Same by-id guard, so a foreign directory gets the bare 404.
     const counts = Effect.fn("SessionHttpApi.counts")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
       return yield* session.counts(ctx.params.sessionID)
@@ -104,6 +110,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const todo = Effect.fn("SessionHttpApi.todo")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
+      // The TUI reads the todo list once when it opens a session; the stored goal follows as its usual event.
+      yield* promptSvc.announceGoal(ctx.params.sessionID)
       return yield* todoSvc.get(ctx.params.sessionID)
     })
 
@@ -304,11 +312,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
-      // SX1: a missing id stays idempotent, but a present foreign session is refused.
+      // A missing id stays idempotent, but a present foreign session is refused.
       const info = yield* session.get(ctx.params.sessionID).pipe(Effect.option)
       if (Option.isSome(info) && !(yield* inScope(info.value))) {
         return yield* Effect.fail(notFound(`Session not found: ${ctx.params.sessionID}`))
       }
+      // Hordecode-own: the receiving user's interrupt also stops what other sessions are doing with this one.
+      yield* PeerExchange.cancelFor(ctx.params.sessionID)
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true
     })
@@ -400,6 +410,18 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         selectedModel,
       ).pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
       return { answer }
+    })
+
+    // Prompt suggestion prediction (MiMo 0.1.18 packages/cli/src/server/routes/instance/session.ts:1408-1446).
+    const predict = Effect.fn("SessionHttpApi.predict")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
+      return { prediction: yield* promptSvc.predict({ sessionID: ctx.params.sessionID }) }
+    })
+
+    // Local return recap generation (no upstream equivalent).
+    const recap = Effect.fn("SessionHttpApi.recap")(function* (ctx: { params: { sessionID: SessionID } }) {
+      yield* requireSession(ctx.params.sessionID)
+      return { recap: yield* promptSvc.recap({ sessionID: ctx.params.sessionID }) }
     })
 
     const prompt = Effect.fn("SessionHttpApi.prompt")(function* (ctx: {
@@ -543,6 +565,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("unshare", unshare)
       .handle("summarize", summarize)
       .handle("ask", ask)
+      .handle("predict", predict)
+      .handle("recap", recap)
       .handle("prompt", prompt)
       .handle("promptAsync", promptAsync)
       .handle("command", command)

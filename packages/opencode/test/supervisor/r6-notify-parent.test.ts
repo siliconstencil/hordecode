@@ -51,7 +51,8 @@ describe("notifyParentOnComplete (R6-1 item 6)", () => {
         sessionPromptRef.current = {
           ...real,
           loop: (input: Parameters<typeof real.loop>[0]) => {
-            seen.push({ ...input })
+            // The ref is process-wide: a session left by another test file may wake here too.
+            if (input.sessionID === chat.id) seen.push({ ...input })
             return real.loop(input)
           },
         }

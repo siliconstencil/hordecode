@@ -55,7 +55,8 @@ export function trace(): Trace | undefined {
     return state || undefined
   }
 
-  if (!process.env.OPENCODE_DIRECT_TRACE) {
+  // HORDECODE_ first per docs/NETWORK.md:6
+  if (!(process.env.HORDECODE_DIRECT_TRACE ?? process.env.OPENCODE_DIRECT_TRACE)) {
     state = false
     return undefined
   }

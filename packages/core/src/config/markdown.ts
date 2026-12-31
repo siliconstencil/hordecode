@@ -9,11 +9,15 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import matter from "gray-matter"
 import { Filesystem } from "../util"
 
+// Pass options to skip gray-matter's process-global cache. It stores
+// the file object before parsing, so a thrown raw-YAML parse leaves a poisoned
+// entry whose next read returns empty `data`, silently dropping the skill on the
+// second discovery (gray-matter@4.0.3 index.js:39-51).
 export function parse(content: string) {
   try {
-    return matter(content)
+    return matter(content, {})
   } catch {
-    return matter(sanitize(content))
+    return matter(sanitize(content), {})
   }
 }
 
@@ -111,11 +115,11 @@ export async function parseFile(filePath: string) {
   const template = await Filesystem.readText(filePath)
 
   try {
-    const md = matter(template)
+    const md = matter(template, {})
     return md
   } catch {
     try {
-      return matter(fallbackSanitization(template))
+      return matter(fallbackSanitization(template), {})
     } catch (err) {
       throw new FrontmatterError(
         {

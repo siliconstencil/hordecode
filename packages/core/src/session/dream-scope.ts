@@ -5,6 +5,7 @@ import { and, desc, eq, gte } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/storage"
 import type { ProjectID } from "@opencode-ai/project/schema"
 import { SessionTable } from "./sql"
+import { Global } from "@opencode-ai/global"
 import { globalMemoryPath, memoryPath, metaDir, notesPath, projectMemoryKey } from "./checkpoint-paths"
 
 const SYSTEM_TITLES: ReadonlySet<string> = new Set(["Auto Dream", "Auto Distill"])
@@ -27,7 +28,15 @@ export type DreamScope = {
  * unrelated projects. This block is the only session list and memory allowlist
  * the agent is told to use.
  */
-export function buildDreamScope(input: { directory: string; projectID: ProjectID; windowDays?: number }) {
+export function buildDreamScope(input: {
+  directory: string
+  projectID: ProjectID
+  windowDays?: number
+  // Facts the dream/distill prompts ask for but no tool can supply.
+  // Absent on the tool-guard path (memoryScopeFor), which needs only the lists.
+  mode?: "manual" | "auto"
+  assetDirs?: string[]
+}) {
   return Effect.gen(function* () {
     const directory = path.resolve(input.directory)
     const windowDays = input.windowDays ?? 7
@@ -56,11 +65,35 @@ export function buildDreamScope(input: { directory: string; projectID: ProjectID
     }
 
     const memoryFiles = [memoryPath(projectKey), globalMemoryPath()]
+    // The prompts ask for a health line (lines / bytes) the agent has no
+    // tool to measure; the runtime measures the file once per run.
+    const memoryText = input.mode
+      ? yield* Effect.promise(() => fs.readFile(memoryPath(projectKey), "utf-8").catch(() => undefined))
+      : undefined
+    const health =
+      memoryText === undefined
+        ? "absent"
+        : `${memoryText.length === 0 ? 0 : memoryText.replace(/\n$/, "").split("\n").length} lines, ${Buffer.byteLength(memoryText)} bytes`
+    // Dream and distill have bash again (MiMo 0.1.12), so the SQL scope
+    // lines and the database path are their working inputs.
     const quoted = directory.replaceAll("'", "''")
     const block = [
       "## Scope (code-generated; obey exactly)",
+      ...(input.mode
+        ? [
+            input.mode === "manual"
+              ? "Run mode: manual (the user started this run and is watching)"
+              : "Run mode: automatic (no user is watching; do not ask questions)",
+            `Memory root: ${Global.Path.memory}`,
+            `Database: ${Database.Path} (SQLite, read-only)`,
+            `Project MEMORY.md health (measured at run start): ${health}`,
+          ]
+        : []),
       `Project directory: ${directory}`,
       `Project memory key: ${projectKey}`,
+      ...(input.assetDirs
+        ? [`Asset dirs (Glob and Read only inside these; any other path is refused): ${input.assetDirs.join(", ") || "(none)"}`]
+        : []),
       `Session SQL: session.directory = '${quoted}'`,
       `Session-id SQL: session_id IN (${sessionIDs.map((id) => `'${String(id).replaceAll("'", "''")}'`).join(", ") || "NULL"})`,
       "For inbox use receiver_session_id with the same id list.",

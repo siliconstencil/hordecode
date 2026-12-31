@@ -73,7 +73,7 @@ export const SessionDeleteCommand = effectCmd({
   handler: Effect.fn("Cli.session.delete")(function* (args) {
     const svc = yield* Session.Service
     const sessionID = SessionID.make(args.sessionID)
-    // SX3: same admission as the server guard (MiMo 0.1.11
+    // Same admission as the server guard (MiMo 0.1.11
     // packages/opencode/src/session/session.ts:868-871); a foreign id is not found.
     const instance = yield* InstanceState.context
     const removed = yield* removeInDirectory(svc, sessionID, instance.directory)
@@ -82,7 +82,9 @@ export const SessionDeleteCommand = effectCmd({
   }),
 })
 
-export const SessionImportClaudeCommand = cmd({
+// Hordecode: run inside the instance bootstrap so database migrations apply first; as a plain cmd a
+// fresh install failed with "no such table: external_import" (MiMo 0.1.18 cli/cmd/session.ts runs it the same plain way).
+export const SessionImportClaudeCommand = effectCmd({
   command: "import-claude",
   describe: "import Claude Code sessions (~/.claude/projects) into hordecode",
   builder: (yargs) =>
@@ -91,17 +93,21 @@ export const SessionImportClaudeCommand = cmd({
       type: "boolean",
       default: false,
     }),
-  handler: async (args) => {
+  handler: Effect.fn("Cli.session.import")(function* (args) {
+    yield* Effect.promise(async () => {
     const stats = await ClaudeImport.run({ force: args.force })
     UI.println(
       `Claude import: scanned ${stats.scanned}, imported ${stats.imported}, resynced ${stats.resynced}, skipped ${stats.skipped}` +
         (stats.errors.length ? `, errors ${stats.errors.length}` : ""),
     )
     for (const err of stats.errors) UI.error(err)
-  },
+    })
+  }),
 })
 
-export const SessionImportCodexCommand = cmd({
+// Hordecode: run inside the instance bootstrap so database migrations apply first; as a plain cmd a
+// fresh install failed with "no such table: external_import" (MiMo 0.1.18 cli/cmd/session.ts runs it the same plain way).
+export const SessionImportCodexCommand = effectCmd({
   command: "import-codex",
   describe: "import Codex CLI sessions (~/.codex/sessions) into hordecode",
   builder: (yargs) =>
@@ -110,17 +116,21 @@ export const SessionImportCodexCommand = cmd({
       type: "boolean",
       default: false,
     }),
-  handler: async (args) => {
+  handler: Effect.fn("Cli.session.import")(function* (args) {
+    yield* Effect.promise(async () => {
     const stats = await CodexImport.run({ force: args.force })
     UI.println(
       `Codex import: scanned ${stats.scanned}, imported ${stats.imported}, resynced ${stats.resynced}, skipped ${stats.skipped}` +
         (stats.errors.length ? `, errors ${stats.errors.length}` : ""),
     )
     for (const err of stats.errors) UI.error(err)
-  },
+    })
+  }),
 })
 
-export const SessionImportOpencodeCommand = cmd({
+// Hordecode: run inside the instance bootstrap so database migrations apply first; as a plain cmd a
+// fresh install failed with "no such table: external_import" (MiMo 0.1.18 cli/cmd/session.ts runs it the same plain way).
+export const SessionImportOpencodeCommand = effectCmd({
   command: "import-opencode",
   describe: "import opencode sessions into hordecode",
   builder: (yargs) =>
@@ -129,17 +139,21 @@ export const SessionImportOpencodeCommand = cmd({
       type: "boolean",
       default: false,
     }),
-  handler: async (args) => {
+  handler: Effect.fn("Cli.session.import")(function* (args) {
+    yield* Effect.promise(async () => {
     const stats = await OpencodeImport.run({ force: args.force })
     UI.println(
       `opencode import: scanned ${stats.scanned}, imported ${stats.imported}, resynced ${stats.resynced}, skipped ${stats.skipped}` +
         (stats.errors.length ? `, errors ${stats.errors.length}` : ""),
     )
     for (const err of stats.errors) UI.error(err)
-  },
+    })
+  }),
 })
 
-export const SessionImportAllCommand = cmd({
+// Hordecode: run inside the instance bootstrap so database migrations apply first; as a plain cmd a
+// fresh install failed with "no such table: external_import" (MiMo 0.1.18 cli/cmd/session.ts runs it the same plain way).
+export const SessionImportAllCommand = effectCmd({
   command: "import",
   describe: "import sessions from external sources (Claude Code, Codex, opencode)",
   builder: (yargs) =>
@@ -156,7 +170,8 @@ export const SessionImportAllCommand = cmd({
         type: "boolean",
         default: false,
       }),
-  handler: async (args) => {
+  handler: Effect.fn("Cli.session.import")(function* (args) {
+    yield* Effect.promise(async () => {
     const sources = (Array.isArray(args.source) ? args.source : args.source ? [args.source] : undefined) as
       | Array<"cc" | "codex" | "opencode">
       | undefined
@@ -169,7 +184,8 @@ export const SessionImportAllCommand = cmd({
       )
       for (const err of stats.errors) UI.error(err)
     }
-  },
+    })
+  }),
 })
 
 export const SessionListCommand = effectCmd({

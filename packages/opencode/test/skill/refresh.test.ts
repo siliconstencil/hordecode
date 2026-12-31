@@ -40,4 +40,22 @@ describe("skill refresh", () => {
       { git: true },
     ),
   )
+
+  it.live("sees a skill in a .hordecode folder created after startup, after refresh", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const skill = yield* Skill.Service
+          // Load once with no .hordecode/ folder, so the cached config directory list lacks it.
+          expect((yield* skill.all()).some((s) => s.name === "late-skill")).toBe(false)
+
+          yield* Effect.promise(() =>
+            Bun.write(path.join(dir, ".hordecode", "skills", "late-skill", "SKILL.md"), body("late-skill")),
+          )
+          yield* skill.refresh()
+          expect((yield* skill.all()).some((s) => s.name === "late-skill")).toBe(true)
+        }),
+      { git: true },
+    ),
+  )
 })

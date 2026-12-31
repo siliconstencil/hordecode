@@ -128,7 +128,7 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
     }
     setProgress("Moving session")
     try {
-      await sdk.client.experimental.controlPlane.moveSession(
+      const result = await sdk.client.experimental.controlPlane.moveSession(
         {
           sessionID,
           destination: { directory },
@@ -136,6 +136,13 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
         },
         { throwOnError: true },
       )
+      if (result.data?.skipped.length) {
+        toast.show({
+          title: "Session moved",
+          message: `Skipped descendants: ${result.data.skipped.join(", ")}`,
+          variant: "warning",
+        })
+      }
       await sdk.client.session
         .promptAsync({
           sessionID,

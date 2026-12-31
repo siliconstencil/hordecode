@@ -97,7 +97,7 @@ describe("ripgrep large-result fixture", () => {
         // (the size threshold that used to trigger the 1 MiB cap).
         // Read the child's stdout as a stream: collecting a multi-MiB pipe through the
         // Bun shell (`$...`.text()) stalled at the test's 30 s cap under full-package load
-        // (2 of 5 runs, 2026-09-17); Bun.spawn with a streamed read never blocks the child.
+        // (2 of 5 runs); Bun.spawn with a streamed read never blocks the child.
         const proc = Bun.spawn(["rg", "--json", "--no-config", "--no-messages", "needle", path.join(dir, "big.ts")], {
           stdin: "ignore",
           stdout: "pipe",

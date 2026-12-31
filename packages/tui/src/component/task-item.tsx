@@ -16,6 +16,8 @@ export interface TaskItemProps {
   depth: number
   // False while the owning session and its subagent sessions are all idle: the row keeps its in-progress marker but the spinner stops redrawing.
   busy?: boolean
+  // Active task with no event for 7 days: dimmed, static marker, "stale" label. Display only.
+  stale?: boolean
 }
 
 // The animated spinner only runs for an in-progress task whose session tree is working; every other case draws a static marker.
@@ -31,7 +33,7 @@ export function taskGlyph(status: string) {
 export function TaskItem(props: TaskItemProps) {
   const { theme } = useTheme()
   const visual = useVisualMode()
-  const running = () => props.status === "in_progress"
+  const running = () => props.status === "in_progress" && !props.stale
   // A function, not a value read once: the sidebar renders rows with <Index>, which keeps a row's component
   // and changes its props when a task moves from open to done, so the marker has to follow props.status.
   const glyph = () => taskGlyph(props.status)
@@ -64,6 +66,9 @@ export function TaskItem(props: TaskItemProps) {
       </Show>
       <text flexGrow={1} wrapMode="none" style={{ fg: fg() }}>
         <span style={{ fg: theme.textMuted }}>{props.id}</span> {props.summary}
+        <Show when={props.stale}>
+          <span style={{ fg: theme.textMuted }}> (stale)</span>
+        </Show>
       </text>
     </box>
   )

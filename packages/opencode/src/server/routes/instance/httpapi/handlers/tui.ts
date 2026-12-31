@@ -97,7 +97,7 @@ export const tuiHandlers = HttpApiBuilder.group(InstanceHttpApi, "tui", (handler
       payload: typeof TuiEvent.SessionSelect.data.Type
     }) {
       if (!ctx.payload.sessionID.startsWith("ses")) return yield* new HttpApiError.BadRequest({})
-      // SX1b: the select event names a session; a foreign session is a bare 404.
+      // The select event names a session; a foreign session is a bare 404.
       yield* requireSession(ctx.payload.sessionID)
       yield* events.publish(TuiEvent.SessionSelect, ctx.payload)
       return true

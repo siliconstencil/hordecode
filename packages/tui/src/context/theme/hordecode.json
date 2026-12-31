@@ -14,12 +14,16 @@
     "darkStep11": "#9c8f8c",
     "darkStep12": "#f5efed",
     "darkSecondary": "#c22626",
-    "darkAccent": "#d4453a",
+    "darkAccent": "#d84a3f",
     "darkRed": "#e8695d",
     "darkOrange": "#d4a574",
     "darkGreen": "#7a9a6d",
     "darkCyan": "#8a9aa0",
     "darkYellow": "#c4a86b",
+    "darkBlue": "#6ea8e8",
+    "darkAmber": "#e6b832",
+    "darkHot": "#ff6e3a",
+    "darkViolet": "#a98fe0",
     "lightStep1": "#faf8f7",
     "lightStep2": "#f5f0ee",
     "lightStep3": "#ebe4e1",
@@ -38,12 +42,40 @@
     "lightOrange": "#9a6a40",
     "lightGreen": "#4a7a40",
     "lightCyan": "#5a7078",
-    "lightYellow": "#8a7a40"
+    "lightYellow": "#8a7a40",
+    "lightBlue": "#2f5f9e",
+    "lightAmber": "#8a6100",
+    "lightHot": "#b04a10",
+    "lightViolet": "#6b4ba8"
   },
   "theme": {
     "primary": {
       "dark": "darkStep9",
       "light": "lightStep9"
+    },
+    "primaryText": {
+      "dark": "darkRed",
+      "light": "lightStep9"
+    },
+    "agentBuild": {
+      "dark": "darkGreen",
+      "light": "lightGreen"
+    },
+    "agentPlan": {
+      "dark": "darkAmber",
+      "light": "lightAmber"
+    },
+    "agentResearch": {
+      "dark": "darkBlue",
+      "light": "lightBlue"
+    },
+    "agentMax": {
+      "dark": "darkHot",
+      "light": "lightHot"
+    },
+    "advisor": {
+      "dark": "darkViolet",
+      "light": "lightViolet"
     },
     "secondary": {
       "dark": "darkSecondary",
@@ -58,16 +90,16 @@
       "light": "lightRed"
     },
     "warning": {
-      "dark": "darkOrange",
-      "light": "lightOrange"
+      "dark": "darkAmber",
+      "light": "lightAmber"
     },
     "success": {
       "dark": "darkGreen",
       "light": "lightGreen"
     },
     "info": {
-      "dark": "darkCyan",
-      "light": "lightCyan"
+      "dark": "darkBlue",
+      "light": "lightBlue"
     },
     "text": {
       "dark": "darkStep12",
@@ -158,7 +190,7 @@
       "light": "lightAccent"
     },
     "markdownLink": {
-      "dark": "darkStep9",
+      "dark": "darkRed",
       "light": "lightStep9"
     },
     "markdownLinkText": {
@@ -186,7 +218,7 @@
       "light": "lightStep11"
     },
     "markdownListItem": {
-      "dark": "darkStep9",
+      "dark": "darkRed",
       "light": "lightStep9"
     },
     "markdownListEnumeration": {
@@ -194,7 +226,7 @@
       "light": "lightCyan"
     },
     "markdownImage": {
-      "dark": "darkStep9",
+      "dark": "darkRed",
       "light": "lightStep9"
     },
     "markdownImageText": {
@@ -214,11 +246,11 @@
       "light": "lightAccent"
     },
     "syntaxFunction": {
-      "dark": "darkStep9",
+      "dark": "darkRed",
       "light": "lightStep9"
     },
     "syntaxVariable": {
-      "dark": "darkRed",
+      "dark": "darkCyan",
       "light": "lightRed"
     },
     "syntaxString": {

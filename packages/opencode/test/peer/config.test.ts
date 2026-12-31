@@ -15,6 +15,11 @@ describe("peer config schema", () => {
     })
   })
 
+  test("accepts peer.inbound ask, auto and deny only", () => {
+    for (const inbound of ["ask", "auto", "deny"] as const) expect(decode({ peer: { inbound } })).toEqual({ peer: { inbound } })
+    expect(() => decode({ peer: { inbound: "always" } })).toThrow()
+  })
+
   test("rejects an unknown accept value", () => {
     expect(() => decode({ peer: { accept: "everyone" } })).toThrow()
   })

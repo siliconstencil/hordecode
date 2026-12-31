@@ -75,7 +75,7 @@ export class OauthCodeMissing extends Schema.TaggedErrorClass<OauthCodeMissing>(
 
 export class OauthCallbackFailed extends Schema.TaggedErrorClass<OauthCallbackFailed>()(
   "ProviderAuthOauthCallbackFailed",
-  {},
+  { message: Schema.optional(Schema.String) },
 ) {}
 
 export class ValidationFailed extends Schema.TaggedErrorClass<ValidationFailed>()("ProviderAuthValidationFailed", {
@@ -198,7 +198,7 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.
       const result = yield* Effect.promise(() =>
         match.method === "code" ? match.callback(input.code!) : match.callback(),
       )
-      if (!result || result.type !== "success") return yield* new OauthCallbackFailed({})
+      if (!result || result.type !== "success") return yield* new OauthCallbackFailed({ message: result?.message })
 
       if ("key" in result) {
         yield* auth.set(input.providerID, {

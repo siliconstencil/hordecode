@@ -28,6 +28,8 @@ export type SandboxOptions = {
    * runtime passes a hash of runID so resume gets the same seed naturally;
    * tests / one-off callers that don't care can omit this. */
   seed?: number
+  /** Cooperative cancellation; aborts bytecode execution and rejects a parked host wait. */
+  signal?: AbortSignal
 }
 
 const DEFAULT_DEADLINE_MS = 12 * 60 * 60 * 1000
@@ -97,8 +99,28 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
   const QuickJS = await newQuickJSWASMModuleFromVariant(singlefileVariant)
   const rt = QuickJS.newRuntime()
   rt.setMemoryLimit(opts.memoryLimitBytes ?? DEFAULT_MEMORY)
-  rt.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + (opts.deadlineMs ?? DEFAULT_DEADLINE_MS)))
+  const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS
+  const deadlineExpired = shouldInterruptAfterDeadline(Date.now() + deadlineMs)
+  rt.setInterruptHandler(() => {
+    if (opts.signal?.aborted) return true
+    return deadlineExpired(rt)
+  })
   const vm = rt.newContext()
+
+  // Event-driven pump: drain guest-internal pending jobs only while work exists.
+  // A guest parked on a host promise schedules no timers at all, so the idle
+  // wakeup rate is zero instead of 1-20 ms polling.
+  let pumpTimer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
+  const wake = () => {
+    if (closed || pumpTimer !== undefined) return
+    pumpTimer = setTimeout(() => {
+      pumpTimer = undefined
+      if (closed || !rt.hasPendingJob()) return
+      rt.executePendingJobs()
+      wake()
+    }, 0)
+  }
 
   // Arena: every handle we create goes here and is disposed in `finally`.
   const arena: QuickJSHandle[] = []
@@ -112,7 +134,7 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
   }
 
   try {
-    injectHooks(vm, hooks, track, deferreds)
+    injectHooks(vm, hooks, track, deferreds, wake)
     // Determinism: the guest is a bare quickjs-emscripten JS engine -- no Web/Node
     // APIs exist (no crypto/performance/fetch/timers/process/Temporal/gc; all
     // already undefined). We neutralize the JS built-ins whose output or timing is
@@ -157,7 +179,7 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
     }
     pre.value.dispose()
     // Inject args as a guest global (by value).
-    const argsHandle = marshalIn(vm, opts.args ?? null)
+    const argsHandle = marshalIn(vm, opts.args ?? undefined)
     vm.setProp(vm.global, "args", argsHandle)
     argsHandle.dispose()
     const wrapped = `(async () => {\n${body}\n})()`
@@ -168,36 +190,7 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
       throw new Error(`workflow script error: ${formatGuestError(err)}`)
     }
     const promiseHandle = track(evalRes.value)
-    // Concurrent pump: a BACKSTOP that drains guest microtasks while we await
-    // the guest promise. NOTE: agent() results do NOT depend on this loop's
-    // latency -- injectHooks already calls executePendingJobs() synchronously the
-    // moment a host promise settles (resolve/reject/settled below). This pump
-    // only catches guest-INTERNAL pending jobs (e.g. a parallel() Promise.all
-    // advancing between host settles).
-    //
-    // Adaptive cadence to avoid idle CPU churn: a guest parked for minutes on a
-    // slow agent() has no pending jobs, so a fixed 1ms interval would burn 1000
-    // wakeups/sec for nothing. Instead we self-reschedule: stay FAST right after
-    // finding work, and back off to SLOW once the guest has been idle for a
-    // window. idleTicks resets to 0 whenever work is found, so a busy guest
-    // stays at FAST_MS the whole time; a truly-parked guest decays to SLOW_MS.
-    // This NEVER stops polling, so it cannot deadlock -- worst case it adds
-    // <=SLOW_MS latency to a guest-internal chain that wakes during an idle gap.
-    const FAST_MS = 1
-    const SLOW_MS = 50
-    const FAST_WINDOW = 50
-    let pumpTimer: ReturnType<typeof setTimeout> | undefined
-    let idleTicks = 0
-    const pumpOnce = () => {
-      if (rt.hasPendingJob()) {
-        rt.executePendingJobs()
-        idleTicks = 0
-      } else {
-        idleTicks++
-      }
-      pumpTimer = setTimeout(pumpOnce, idleTicks < FAST_WINDOW ? FAST_MS : SLOW_MS)
-    }
-    pumpTimer = setTimeout(pumpOnce, FAST_MS)
+    wake()
     // Host-side wall-clock deadline. The runtime interrupt handler above only
     // fires while the guest is executing bytecode, so it kills runaway
     // *synchronous* guest code (e.g. `while(true){}`) -- but NOT a guest parked
@@ -210,11 +203,19 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
     const deadline = new Promise<never>((_, reject) => {
       deadlineTimer = setTimeout(
         () => reject(new Error("workflow script deadline exceeded")),
-        opts.deadlineMs ?? DEFAULT_DEADLINE_MS,
+        deadlineMs,
       )
     })
+    const onAbort = () => rejectCancel(new Error("workflow script cancelled"))
+    let rejectCancel: (err: Error) => void = () => {}
+    const cancelled = new Promise<never>((_, reject) => {
+      rejectCancel = reject
+      if (opts.signal?.aborted) reject(new Error("workflow script cancelled"))
+      else opts.signal?.addEventListener("abort", onAbort, { once: true })
+    })
+    if (opts.signal?.aborted) rejectCancel(new Error("workflow script cancelled"))
     try {
-      const resolved = await Promise.race([vm.resolvePromise(promiseHandle), deadline])
+      const resolved = await Promise.race([vm.resolvePromise(promiseHandle), deadline, cancelled])
       if (resolved.error) {
         const err = vm.dump(resolved.error)
         resolved.error.dispose()
@@ -223,8 +224,10 @@ export async function evalScript(body: string, hooks: Record<string, HostFn>, op
       const valueHandle = track(resolved.value)
       return vm.dump(valueHandle)
     } finally {
+      closed = true
       clearTimeout(pumpTimer)
       clearTimeout(deadlineTimer)
+      opts.signal?.removeEventListener("abort", onAbort)
     }
   } finally {
     // Dispose deferreds BEFORE the arena/context: an unsettled deferred still
@@ -246,6 +249,7 @@ function injectHooks(
   hooks: Record<string, HostFn>,
   track: <H extends QuickJSHandle>(h: H) => H,
   deferreds: QuickJSDeferredPromise[],
+  wake: () => void,
 ): void {
   for (const [name, fn] of Object.entries(hooks)) {
     const fnHandle = vm.newFunction(name, (...argHandles) => {
@@ -263,6 +267,7 @@ function injectHooks(
             promise.resolve(vh)
             vh.dispose()
             vm.runtime.executePendingJobs()
+            wake()
           },
           (err) => {
             if (!vm.alive) return
@@ -270,10 +275,13 @@ function injectHooks(
             promise.reject(eh)
             eh.dispose()
             vm.runtime.executePendingJobs()
+            wake()
           },
         )
         promise.settled.then(() => {
-          if (vm.alive) vm.runtime.executePendingJobs()
+          if (!vm.alive) return
+          vm.runtime.executePendingJobs()
+          wake()
         })
         return promise.handle
       }
@@ -285,7 +293,10 @@ function injectHooks(
 
 /** Marshal a host JS value INTO the guest (by copy via JSON for structured data). */
 function marshalIn(vm: QuickJSContext, value: unknown): QuickJSHandle {
-  if (value === undefined || value === null) return vm.undefined
+  if (value === undefined) return vm.undefined
+  // FORK_DELTA: MiMo 0.1.12 workflow/sandbox.ts:334 hands null over as undefined, so the documented `=== null` test for a
+  // failed agent() or a missing file never matched and the built-in pipelines counted a failed step as done.
+  if (value === null) return vm.null
   // newString truncates at the first NUL byte (C-string boundary). Route
   // NUL-containing strings through the JSON path below, where \0 is escaped
   // as the 6-char sequence \u0000 and restored by the guest's JSON.parse.

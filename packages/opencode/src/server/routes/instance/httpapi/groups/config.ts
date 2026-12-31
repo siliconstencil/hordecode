@@ -1,6 +1,7 @@
 import { Config } from "@/config/config"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Provider } from "@/provider/provider"
+import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
@@ -9,13 +10,24 @@ import { described } from "./metadata"
 
 const root = "/config"
 
+// GET /config exposes derived provider filter origins; upstream 1.19.6 has no derived config fields.
+const ConfigInfo = Schema.Struct({
+  ...ConfigV1.Info.fields,
+  provider_filter_origins: Schema.optional(
+    Schema.Struct({
+      enabled_providers: Schema.optional(Schema.String),
+      disabled_providers: Schema.optional(Schema.String),
+    }),
+  ),
+}).annotate({ identifier: "ConfigInfo" })
+
 export const ConfigApi = HttpApi.make("config")
   .add(
     HttpApiGroup.make("config")
       .add(
         HttpApiEndpoint.get("get", root, {
           query: WorkspaceRoutingQuery,
-          success: described(ConfigV1.Info, "Get config info"),
+          success: described(ConfigInfo, "Get config info"),
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "config.get",

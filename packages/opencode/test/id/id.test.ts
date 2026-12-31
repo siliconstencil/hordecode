@@ -3,7 +3,7 @@ import { Identifier } from "@/id/id"
 
 test("id generation delegates to the canonical schema identifier", async () => {
   const source = await Bun.file(new URL("../../src/id/id.ts", import.meta.url)).text()
-  expect(source).toContain("@opencode-ai/schema/identifier")
+  expect(source).toContain("@opencode-ai/core/id/id")
   expect(source).not.toContain('from "crypto"')
 })
 

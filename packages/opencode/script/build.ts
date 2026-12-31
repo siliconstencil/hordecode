@@ -39,7 +39,7 @@ function getDirSize(dirPath: string): string {
 // x64/arm64. One layout, one binding: the vendor copy under
 // vendor/node_modules/onnxruntime-node/bin/napi-v6/<os>/<arch>/ is the only onnxruntime_binding.node,
 // and the runtime library sits beside it so the binding's $ORIGIN rpath resolves. A second copy under
-// runtime/onnxruntime/ would register a second native binding in the process (MA1 crash, 2026-11-28).
+// runtime/onnxruntime/ would register a second native binding in the process (it crashed).
 // win32: service.ts loads onnxruntime.dll by absolute path first, because Windows does not search the
 // binding's folder. The DirectML and DirectX compiler DLLs serve only the DirectML provider;
 // embeddings run on the CPU.
@@ -285,6 +285,10 @@ for (const item of targets) {
   await $`mkdir -p dist/${name}/bin`
 
   const workerPath = "./src/cli/tui/worker.ts"
+  // Hordecode-own: the memory models run in their own worker (packages/memory/src/embedding/model-host.ts).
+  const modelWorkerPath = "./src/memory/model-worker.ts"
+  // Hordecode-own: archive seal and backup jobs run in their own worker (core/src/database/archive-host.ts).
+  const archiveWorkerPath = "./src/database/archive-worker.ts"
   const treeSitterWorkerPath = "opentui-tree-sitter-worker.js"
   const bunfsRoot = item.os === "win32" ? "B:/~BUN/root/" : "/$bunfs/root/"
 
@@ -329,6 +333,8 @@ for (const item of targets) {
     entrypoints: [
       "./src/index.ts",
       workerPath,
+      modelWorkerPath,
+      archiveWorkerPath,
       treeSitterWorkerPath,
       ...(embeddedFileMap ? ["opencode-web-ui.gen.ts"] : []),
     ],
@@ -339,6 +345,8 @@ for (const item of targets) {
       OPENCODE_MODELS_DEV: generated.modelsData,
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + treeSitterWorkerPath,
       OPENCODE_WORKER_PATH: workerPath,
+      HORDECODE_MODEL_WORKER_PATH: JSON.stringify(modelWorkerPath),
+      HORDECODE_ARCHIVE_WORKER_PATH: JSON.stringify(archiveWorkerPath),
       OPENCODE_CHANNEL: `'${Script.channel}'`,
       HORDECODE_CHANNEL: `'${Script.channel}'`,
       OPENCODE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "",
@@ -353,13 +361,18 @@ for (const item of targets) {
   // directory (process.execPath) and the embedded $bunfs root are used instead.
   {
     const file = `dist/${name}/bin/hordecode${item.os === "win32" ? ".exe" : ""}`
-    const needle = Buffer.from(path.resolve(dir, "../.."))
-    const placeholder = Buffer.from("/hordecode-build".padEnd(needle.length, "/").slice(0, needle.length))
+    const tree = path.resolve(dir, "../..")
     const buf = fs.readFileSync(file)
     let count = 0
-    for (let at = buf.indexOf(needle); at !== -1; at = buf.indexOf(needle, at + needle.length)) {
-      placeholder.copy(buf, at)
-      count++
+    // Bun stores a chunk that holds a character outside Latin-1 as UTF-16, so both encodings are searched.
+    for (const encoding of ["utf8", "utf16le"] as const) {
+      const needle = Buffer.from(tree, encoding)
+      const placeholder = Buffer.from("/hordecode-build".padEnd(tree.length, "/").slice(0, tree.length), encoding)
+      if (placeholder.length !== needle.length) throw new Error(`build path must be ASCII: ${tree}`)
+      for (let at = buf.indexOf(needle); at !== -1; at = buf.indexOf(needle, at + needle.length)) {
+        placeholder.copy(buf, at)
+        count++
+      }
     }
     if (count > 0) fs.writeFileSync(file, buf)
     console.log(`  -> build path scrubbed: ${count} occurrence(s) of the source tree path replaced`)
