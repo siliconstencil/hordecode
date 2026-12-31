@@ -30,6 +30,9 @@ const TABLE_RE = /\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?\\?
 //   - actor_fork_context / actor_task_link : pre-rename names, renamed to the
 //     canonical supervisor_fork_context / supervisor_task_link (in storage/db.ts).
 //   - session_entry : created by a migration then dropped by a later migration.
+//   - supervisor_registry_fk : rename-intermediate of supervisor_registry.
+// archive_catalog_fts is permanent, but src/database/migration.ts runs the statements of its
+// migration on a fresh database itself, so it needs no copy in schema.gen.ts.
 const MIGRATION_INTERNAL_TABLES = new Set([
   "__new_project_directory",
   "__new_session_input",
@@ -39,6 +42,8 @@ const MIGRATION_INTERNAL_TABLES = new Set([
   "actor_fork_context",
   "actor_task_link",
   "session_entry",
+  "supervisor_registry_fk",
+  "archive_catalog_fts",
 ])
 
 // Comments are prose, not DDL: a sentence such as "CREATE TABLE IF NOT EXISTS so this is safe"
